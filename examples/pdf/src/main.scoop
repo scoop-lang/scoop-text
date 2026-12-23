@@ -1,0 +1,91 @@
+package scoop.examples.pdf
+
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+import scoop.text.layout.compat.*
+import scoop.platform.fs.Path
+import scoop.platform.fs.readAllBytes
+import scoop.platform.fs.writeAllBytes
+import scoop.pdf.*
+import scoop.pdf.writer.*
+
+/** The host owns pagination. The renderer never receives a cursor to uncommitted content. */
+private fun pages(fonts: FontPack, style: TextStyle): Array<ParagraphFragment> {
+    val input = convertPlain(SourceStamp(1L, 1L), "First office 是\nSecond e\u{0301}", style)
+    return skiaEngine(fonts)
+        .use { engine ->
+            val paragraph = engine.prepare(input.input)
+            val first = paragraph.layout(260.0, FlowOptions(maxLines = Some(1L)))
+            if (first.stop != FlowStop.LineLimit)
+                throw IllegalStateException(Some("expected a continuation"))
+            val next = first.next ?: throw IllegalStateException(Some("missing paragraph cursor"))
+            val second = paragraph.flow(next, rectRegion(310.0, Some(48.0)))
+            if (second.stop != FlowStop.Complete)
+                throw IllegalStateException(Some("second page did not fit"))
+            [first.fragment, second.fragment]
+        }
+}
+
+private fun export(fonts: FontPack): PdfOutput {
+    val style = textStyle {
+        families = ["Latin", "Chinese"]
+        fontSize = 18.0
+    }
+    val fragments = pages(fonts, style)
+    return graphicsFonts(fonts)
+        .use { collection ->
+            Paragraph(collection, "Legacy office 是\nLegacy e\u{0301}", style)
+                .use { legacy ->
+                    legacy
+                        .layout(260.0)
+                        .use { original ->
+                            skiaRenderer(fonts)
+                                .use { renderer ->
+                                    writePdf { document ->
+                                        for (i in 0L..<2L) {
+                                            document
+                                                .page(
+                                                    PdfPageSize(300.0 + i.toDouble() * 50.0, 180.0)
+                                                ) { page ->
+                                                    renderer
+                                                        .draw(
+                                                            page.canvas,
+                                                            fragments[i],
+                                                            Point(20.0, 20.0)
+                                                        )
+                                                    page
+                                                        .canvas
+                                                        .drawRect(
+                                                            Rect(20.0, 70.0, 240.0, 1.0),
+                                                            Paint(Color(0.5, 0.5, 0.5))
+                                                        )
+                                                    page
+                                                        .drawLines(
+                                                            original,
+                                                            TextLineRange(i, i + 1L),
+                                                            Point(20.0, 92.0)
+                                                        )
+                                                }
+                                        }
+                                    }
+                                }
+                        }
+                }
+        }
+}
+
+fun main(args: Array<String>) {
+    if (args.size != 4L)
+        throw IllegalArgumentException(Some("expected Latin font, CJK font and output path"))
+    val fonts = fontPack(
+        [
+            FontEntry("Latin", Path.fromString(args[1L]).readAllBytes()),
+            FontEntry("Chinese", Path.fromString(args[2L]).readAllBytes())
+        ]
+    )
+    val result = export(fonts)
+    Path.fromString(args[3L]).writeAllBytes(result.bytes)
+    println(f"pages=${result.pageCount}, bytes=${result.bytes.size}")
+}

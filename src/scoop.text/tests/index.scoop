@@ -1,0 +1,72 @@
+package scoop.text
+
+import scoop.test.*
+
+@Test
+private class TextIndexTest {
+    @Test
+    fun scalarAndSurrogateRoundTrip() {
+        val index = TextIndex("A中é\r\n😀B")
+        assertEquals(14L, index.utf8Length)
+        assertEquals(9L, index.utf16Length)
+        assertEquals(8L, index.scalarCount)
+        val bytes = [0L, 1L, 4L, 5L, 7L, 8L, 9L, 13L, 14L]
+        val units = [0L, 1L, 2L, 3L, 4L, 5L, 6L, 8L, 9L]
+        for (i in 0L..<bytes.size) {
+            assertEquals(bytes[i], index.byteAt(i))
+            assertEquals(i, index.scalarAt(bytes[i]))
+            assertEquals(units[i], index.utf16At(bytes[i]))
+            assertEquals(bytes[i], index.byteAtUtf16(units[i]))
+        }
+        assertTrue(index.isBoundary(5L))
+        assertFalse(index.isGrapheme(5L))
+        assertFalse(index.isGrapheme(8L))
+        assertEquals(Position(7L), index.snap(Position(5L)))
+        assertEquals(Position(4L, Affinity.Upstream), index.snap(Position(5L, Affinity.Upstream)))
+        assertEquals(ByteRange(7L, 9L), index.graphemeAt(Position(8L))!!)
+        assertEquals("😀", index.slice(ByteRange(9L, 13L)))
+    }
+
+    @Test
+    fun rejectsSplitOrReversedInput() {
+        val index = TextIndex("😀")
+        assertFalse(index.isBoundary(1L))
+        assertFalse(index.isBoundary(-1L))
+        assertFalse(index.isGrapheme(5L))
+        assertFailsWith<IllegalArgumentException> { index.utf16At(3L) }
+        assertFailsWith<IllegalArgumentException> { index.byteAtUtf16(1L) }
+        assertFailsWith<IllegalArgumentException> { index.byteAt(2L) }
+        assertFailsWith<IllegalArgumentException> { index.wordAt(Position(2L)) }
+        assertFailsWith<IllegalArgumentException> { index.slice(ByteRange(4L, 0L)) }
+        assertFailsWith<IllegalArgumentException> { index.slice(ByteRange(0L, 1L)) }
+        assertFailsWith<IllegalArgumentException> { index.snap(Position(-1L)) }
+    }
+
+    @Test
+    fun graphemesAndWordAffinity() {
+        val index = TextIndex("can't 👨‍👩‍👧‍👦")
+        assertEquals(ByteRange(0L, 5L), index.wordAt(Position(5L, Affinity.Upstream))!!)
+        assertEquals(ByteRange(5L, 6L), index.wordAt(Position(5L))!!)
+        assertEquals(ByteRange(6L, index.utf8Length), index.graphemeAt(Position(10L))!!)
+        assertEquals(
+            ByteRange(6L, index.utf8Length),
+            index.graphemeAt(Position(index.utf8Length))!!
+        )
+        assertEquals(ByteRange(0L, 1L), index.graphemeAt(Position(0L, Affinity.Upstream))!!)
+        assertEquals("", index.slice(ByteRange(5L, 5L)))
+    }
+
+    @Test
+    fun emptyStringHasOneBoundary() {
+        val index = TextIndex("")
+        assertEquals(1L, index.graphemes.size)
+        assertEquals(1L, index.words.size)
+        assertTrue(index.isGrapheme(0L))
+        assertEquals(0L, index.utf16At(0L))
+        assertEquals(0L, index.byteAt(0L))
+        assertEquals(0L, index.byteAtUtf16(0L))
+        assertEquals(Position(0L), index.snap(Position(0L)))
+        assertEquals(None, index.graphemeAt(Position(0L)))
+        assertEquals(None, index.wordAt(Position(0L)))
+    }
+}

@@ -1,0 +1,145 @@
+package scoop.text
+
+import scoop.charset.graphemeBoundaries
+import scoop.charset.wordBoundaries
+
+/** Half-open UTF-8 byte range. A TextIndex validates it against a concrete source. */
+public struct ByteRange(val start: Long, val end: Long)
+
+/** Prefer the end of the preceding unit or the start of the following unit. */
+public enum Affinity {
+    Upstream, Downstream
+}
+
+/** UTF-8 byte offset in one particular source. Affinity does not change source order. */
+public struct Position(val offset: Long, val affinity: Affinity = Affinity.Downstream)
+
+private fun lowerBound(items: Array<Long>, value: Long): Long {
+    var a = 0L
+    var b = items.size
+    while (a < b) {
+        val m = a + (b - a) / 2L
+        if (items[m] < value) a = m + 1L else b = m
+    }
+    return a
+}
+
+private fun exact(items: Array<Long>, value: Long): Long {
+    val i = lowerBound(items, value)
+    if (i == items.size || items[i] != value)
+        throw IllegalArgumentException(Some("offset splits a Unicode scalar or is out of bounds"))
+    return i
+}
+
+private struct Tables(val bytes: Array<Long>, val units: Array<Long>)
+
+private fun buildTables(text: String): Tables {
+    val offsets = ArrayList<Long>()
+    val units = ArrayList<Long>()
+    var offset = 0L
+    var count = 0L
+    for (ch in text) {
+        offsets.add(offset)
+        units.add(count)
+        val n = ch.code
+        offset += if (n < 128) 1L else if (n < 2048) 2L else if (n < 65536) 3L else 4L
+        count += if (n < 65536) 1L else 2L
+    }
+    offsets.add(offset)
+    units.add(count)
+    return Tables(offsets.toArray(), units.toArray())
+}
+
+private fun mapIndices(indices: Array<Long>, bytes: Array<Long>): Array<Long> = Array<Long>(
+    indices.size
+) { i -> bytes[indices[i]] }
+
+/**
+ * Immutable mapping for the original string. Never normalizes the source.
+ * Offsets include both ends of the string. Invalid conversions throw
+ * IllegalArgumentException, including the interior of a UTF-16 surrogate pair.
+ */
+public class TextIndex public constructor(public val text: String) {
+    private val bytes = text.toByteArray()
+    private val tables = buildTables(text)
+    private val starts = tables.bytes
+    private val utf16 = tables.units
+    /** UTF-8 boundaries of extended graphemes, including 0 and utf8Length. */
+    public val graphemes = mapIndices(graphemeBoundaries(text), starts)
+    /** UTF-8 word boundaries, including whitespace and punctuation segments. */
+    public val words = mapIndices(wordBoundaries(text), starts)
+
+    public val scalarCount: Long get() = starts.size - 1L
+    public val utf8Length: Long get() = bytes.size
+    public val utf16Length: Long get() = utf16[scalarCount]
+
+    public fun byteAt(scalar: Long): Long {
+        if (scalar < 0L || scalar > scalarCount)
+            throw IllegalArgumentException(Some("scalar index out of bounds"))
+        return starts[scalar]
+    }
+
+    public fun scalarAt(byteOffset: Long): Long = exact(starts, byteOffset)
+    public fun utf16At(byteOffset: Long): Long = utf16[scalarAt(byteOffset)]
+    public fun byteAtUtf16(utf16Offset: Long): Long = starts[exact(utf16, utf16Offset)]
+
+    public fun isBoundary(offset: Long): Boolean = offset >=
+        0L &&
+        offset <=
+        bytes.size &&
+        (offset == bytes.size || (bytes[offset].toInt() and 192) != 128)
+
+    public fun isGrapheme(offset: Long): Boolean {
+        val i = lowerBound(graphemes, offset)
+        return i < graphemes.size && graphemes[i] == offset
+    }
+
+    /** Validate scalar boundaries and order. Empty ranges are valid. */
+    public fun check(range: ByteRange) {
+        if (range.start > range.end || !isBoundary(range.start) || !isBoundary(range.end))
+            throw IllegalArgumentException(Some("invalid UTF-8 source range"))
+    }
+
+    public fun slice(range: ByteRange): String {
+        check(range)
+        if (range.start == 0L && range.end == utf8Length) return text
+        return String.fromUtf8(Array<Byte>(range.end - range.start) { i -> bytes[range.start + i] })
+    }
+
+    private fun segment(edges: Array<Long>, position: Position): ByteRange? {
+        val offset = position.offset
+        if (!isBoundary(offset)) throw IllegalArgumentException(Some("invalid source position"))
+        if (utf8Length == 0L) return None
+        val i = lowerBound(edges, offset)
+        val left = if (i == 0L)
+            0L
+        else if (i ==
+            edges.size -
+            1L ||
+            edges[i] !=
+            offset ||
+            position.affinity ==
+            Affinity.Upstream
+        )
+            i - 1L
+        else
+            i
+        return Some(ByteRange(edges[left], edges[left + 1L]))
+    }
+
+    /** At either outer edge return the adjacent grapheme. Empty strings return None. */
+    public fun graphemeAt(position: Position): ByteRange? = segment(graphemes, position)
+
+    /** Like graphemeAt, including word-break segments consisting solely of spaces or symbols. */
+    public fun wordAt(position: Position): ByteRange? = segment(words, position)
+
+    /** Snap an interior scalar to a grapheme edge without moving an existing boundary. */
+    public fun snap(position: Position): Position {
+        if (!isBoundary(position.offset))
+            throw IllegalArgumentException(Some("invalid source position"))
+        val index = lowerBound(graphemes, position.offset)
+        if (graphemes[index] == position.offset) return position
+        val edge = if (position.affinity == Affinity.Upstream) index - 1L else index
+        return Position(graphemes[edge], position.affinity)
+    }
+}

@@ -74,6 +74,24 @@ private class HostTest {
     }
 
     @Test
+    fun anIncompletePageDoesNotLeaveAnImpossibleWidow() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                val left = rectRegion(10.0, Some(20.0))
+                val policy = PagePolicy(minBefore = 1L, minAfter = 2L)
+                for (text in ["abc", "a\nb\n"]) {
+                    val p = engine.prepare(plainParagraph(stamp, text, style))
+                    val first = paginate(p, [left], policy)
+                    assertEquals(1L, first.pages[0L].rolledBack)
+                    assertEquals(1L, first.pages[0L].fragment.lines.size)
+                    val rest = paginate(p, [left], policy, first.next)
+                    assertTrue(rest.complete)
+                    assertEquals(2L, rest.pages[0L].fragment.lines.size)
+                }
+            }
+    }
+
+    @Test
     fun exclusionUnionBudgetAndResume() {
         LayoutEngine(HostFont())
             .use { engine ->

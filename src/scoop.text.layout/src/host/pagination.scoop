@@ -1,5 +1,6 @@
 package scoop.text.layout.host
 
+import scoop.text.ByteRange
 import scoop.text.layout.*
 import scoop.collections.ArrayDeque
 import scoop.collections.HashMap
@@ -80,6 +81,27 @@ private fun matchesCheckpoint(flow: FlowResult, expected: LineCursor): Boolean {
         expected.pendingEmpty
 }
 
+/** A last empty line is a real pending line. Even if the next frame were arbitrarily
+ * narrow, no source grapheme could produce more than one additional nonempty line. */
+private fun canLeaveTail(p: PreparedParagraph, next: LineCursor, minAfter: Long): Boolean {
+    if (minAfter == 1L) return true
+    if (next.pendingEmpty) return false
+    val edges = p.input.index.graphemes
+    var lo = 0L
+    var hi = edges.size
+    while (lo < hi) {
+        val mid = lo + (hi - lo) / 2L
+        if (edges[mid] < next.offset) lo = mid + 1L else hi = mid
+    }
+    val remaining = edges.size - lo - 1L
+    if (remaining >= minAfter) return true
+    if (remaining + 1L < minAfter) return false
+    val tail = p.input.index.slice(ByteRange(edges[edges.size - 2L], p.input.index.utf8Length))
+    for (ending in ["\r", "\n", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"])
+        if (tail == ending) return true
+    return false
+}
+
 /** Find a complete path first, preferring fuller early columns. At an unsatisfied widow limit
  * replay the previous region with one fewer line and verify the exact checkpoint. The explicit
  * stack avoids recursion even when many pages or empty regions are supplied.
@@ -155,6 +177,16 @@ public fun paginate(
         val path = Some(Trail(page, dest.path))
         val next = result.next ?: return Pagination(chronological(path), None, trials)
         if (policy.keepTogether || count < policy.minBefore) continue
+        val resumable = canLeaveTail(paragraph, next, policy.minAfter)
+        // An incomplete list of columns still has to leave a viable suffix. Replaying
+        // this last region can avoid committing a lone final glyph or pending blank.
+        if ((more || !resumable) &&
+            count >
+            policy.minBefore &&
+            (start.lineOrdinal == 0L || count > policy.minAfter)
+        )
+            queue.addLast(Trial.Shorten(dest, whole, count - 1L))
+        if (!resumable) continue
         if (next.offset >
             progress.offset ||
             (next.offset == progress.offset && next.lineOrdinal > progress.lineOrdinal)
@@ -163,8 +195,6 @@ public fun paginate(
             best = path
         }
         if (!more) continue
-        if (count > policy.minBefore && (start.lineOrdinal == 0L || count > policy.minAfter))
-            queue.addLast(Trial.Shorten(dest, whole, count - 1L))
         queue.addLast(Trial.Enter(Destination(index + 1L, next, path)))
     }
     return Pagination(chronological(best), Some(progress), trials)

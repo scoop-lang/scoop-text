@@ -49,6 +49,14 @@ cxx_flags = ["-Wmost", "-Wextra", "-Werror", "-Wno-unused-parameter", "-fno-rtti
 [[native.sources]]
 path = "native/shaping.cpp"
 
+[[native.sources]]
+path = "native/platform_fonts.cpp"
+
+[[native.libraries]]
+name = "native_drawing"
+kind = "dynamic"
+when = { os = "hmos" }
+
 [[native.libraries]]
 name = "scoop_skia"
 kind = "static"

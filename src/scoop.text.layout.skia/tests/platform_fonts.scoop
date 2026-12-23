@@ -1,0 +1,115 @@
+package scoop.text.layout.skia
+
+import scoop.graphics.*
+import scoop.platform.concurrent.Thread
+import scoop.platform.system.*
+import scoop.test.*
+import scoop.text.layout.*
+
+private val platformOptions = EngineOptions(
+    required = [Capability.SystemFonts],
+    missingGlyph = MissingGlyphPolicy.Fail,
+    fontMode = FontMode.Platform
+)
+
+private fun verifyReadback(pack: FontPack, request: FontRequest, text: String) {
+    val page = skiaEngine(pack, platformOptions)
+        .use { engine ->
+            val input = plainParagraph(SourceStamp(4L, 1L), text, RunStyle(request))
+            engine.prepare(input).natural()
+        }
+    assertEquals(text, page.copyText(page.consumed))
+    for (run in page.glyphRuns()) {
+        val entry = pack.entries[run.font.face]
+        assertEquals(entry.resolvedFamily!!, run.font.family)
+        assertEquals(entry.collectionIndex, run.font.collectionIndex)
+        assertTrue(entry.data.size > 0L)
+        for (glyph in run.glyphs)
+            assertTrue(glyph.id > 0)
+    }
+    RasterSurface(240, 80)
+        .use { surface ->
+            skiaRenderer(pack)
+                .use { renderer ->
+                    surface
+                        .draw { canvas ->
+                            canvas.clear(Color.White)
+                            renderer.draw(canvas, page)
+                        }
+                }
+            var hasInk = false
+            for (b in surface.readPixels())
+                if ((b.toInt() and 255) != 255) hasInk = true
+            assertTrue(hasInk)
+        }
+}
+
+@Test
+private class PlatformFontTest {
+    @Test
+    fun snapshotTravelsWithoutNativeHandles() {
+        val font = FontRequest(["sans-serif"], 18.0)
+        val text = "Office"
+        if (operatingSystem == OperatingSystem.Unknown || operatingSystem == OperatingSystem.Wasi) {
+            assertFailsWith<LayoutException> { platformFontPack(font, text) }
+            return
+        }
+        val sample = PlatformFontRequest(font, text)
+        val pack = platformFontPack([sample, sample.{font: font.{weight: 700}}])
+        assertEquals(FontMode.Platform, pack.mode)
+        assertEquals("sans-serif", pack.entries[0L].family)
+        assertTrue(!pack.entries[0L].fallback)
+        assertFailsWith<LayoutException> { skiaEngine(pack).close() }
+        Thread.start { verifyReadback(pack, font, text) }.join()
+        verifyReadback(pack, font.{weight: 700}, text)
+    }
+
+    @Test
+    fun explicitFamilyAndLanguageFallback() {
+        if (operatingSystem != OperatingSystem.Darwin) return
+        val font = FontRequest(["Helvetica"], 18.0)
+        val text = "ABC中文"
+        val pack = platformFontPack(font, text, "zh-Hans")
+        assertTrue(pack.entries.size >= 2L)
+        assertTrue(pack.entries[1L].fallback)
+        assertTrue(pack.entries[0L].resolvedFamily != pack.entries[1L].resolvedFamily)
+        verifyReadback(pack, font, text)
+        assertFailsWith<LayoutException> {
+            platformFontPack(FontRequest(["ScoopUnknownFamily123456"], 15.0))
+        }
+    }
+
+    @Test
+    fun missingGlyphPolicyDoesNotInventCoverage() {
+        if (operatingSystem != OperatingSystem.Darwin) return
+        val request = FontRequest(["Helvetica"], 18.0)
+        val text = "A\u{10ffff}"
+        val error = assertFailsWith<LayoutException> { platformFontPack(request, text) }
+        assertEquals(LayoutError.MissingGlyph, error.kind)
+        val pack = platformFontPack(request, text, missing = MissingGlyphPolicy.Placeholder)
+        val options = platformOptions.{missingGlyph: MissingGlyphPolicy.Placeholder}
+        val page = skiaEngine(pack, options)
+            .use { engine ->
+                engine
+                    .prepare(plainParagraph(SourceStamp(4L, 2L), text, RunStyle(request)))
+                    .natural()
+            }
+        var missing = false
+        for (diagnostic in page.diagnostics)
+            if (diagnostic.code == DiagnosticCode.MissingGlyph) missing = true
+        assertTrue(missing)
+    }
+
+    @Test
+    fun rejectInvalidRequestsBeforeReadingFontData() {
+        assertFailsWith<IllegalArgumentException> { platformFontPack([]) }
+        if (operatingSystem == OperatingSystem.Unknown || operatingSystem == OperatingSystem.Wasi)
+            return
+        assertFailsWith<IllegalArgumentException> {
+            platformFontPack(FontRequest(["sans-serif\u{0}alias"], 12.0))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            platformFontPack(FontRequest(["sans-serif"], 12.0), "abc", "ja\u{0}zh")
+        }
+    }
+}

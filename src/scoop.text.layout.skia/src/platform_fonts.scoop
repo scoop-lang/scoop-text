@@ -1,0 +1,272 @@
+package scoop.text.layout.skia
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** An ordered family request and the text whose additional glyph coverage is needed.
+ * Include all display forms, generated marks and annotations the application will use. */
+public struct PlatformFontRequest(
+    val font: FontRequest,
+    val text: String = "",
+    val language: String = "und"
+)
+
+/** Capture one system font request. The resulting immutable pack has Platform provenance.
+ * Pass EngineOptions(fontMode = FontMode.Platform) when opening an engine with this pack. */
+public fun platformFontPack(
+    request: FontRequest,
+    text: String = "",
+    language: String = "und",
+    missing: MissingGlyphPolicy = MissingGlyphPolicy.Fail
+): FontPack = platformFontPack([PlatformFontRequest(request, text, language)], missing)
+
+/** Resolve system faces once and copy their streams, collection indices and current variation
+ * coordinates. No native object is shared with later engines or renderers. Missing named
+ * families are skipped in order, and at least one primary must match per request.
+ *
+ * The default missing policy rejects uncovered graphemes. Placeholder permits the engine
+ * to diagnose those when shaping. A platform that cannot supply font data reports Unsupported.
+ * Keep the copied system fonts local unless their license explicitly permits redistribution.
+ */
+public fun platformFontPack(
+    requests: Array<PlatformFontRequest>,
+    missing: MissingGlyphPolicy = MissingGlyphPolicy.Fail
+): FontPack {
+    if (requests.size == 0L) throw IllegalArgumentException(Some("no system font requests"))
+    val entries = discover(requests, missing)
+    try {
+        return platformSnapshot(entries)
+    } catch (_: IllegalArgumentException) {
+        throw LayoutException(
+            LayoutError.Unsupported,
+            "system font cannot be reopened with its original collection index and coordinates"
+        )
+    }
+}
+
+private fun discover(
+    requests: Array<PlatformFontRequest>,
+    missing: MissingGlyphPolicy
+): Array<FontEntry> {
+    val collector = openCatalog()
+    try {
+        for (request in requests)
+            collect(collector, request, missing)
+        return readEntries(collector)
+    } finally {
+        @Unsafe {
+            closeCatalog(collector)
+        }
+    }
+}
+
+private fun checkName(text: String) {
+    if (text.byteLength == 0L || text.byteLength > Int.MAX_VALUE.toLong())
+        throw IllegalArgumentException(Some("invalid family or language length"))
+    for (c in text)
+        if (c.code == 0) throw IllegalArgumentException(Some("embedded NUL in font name or locale"))
+}
+
+private fun collect(catalog: Ptr<Unit>, request: PlatformFontRequest, missing: MissingGlyphPolicy) {
+    val font = request.font
+    val language = request.language
+    checkName(language)
+    if (request.text.byteLength > Int.MAX_VALUE.toLong())
+        throw LayoutException(LayoutError.LimitExceeded, "font sample exceeds native limit")
+    // Use the same style validation and original grapheme boundaries as prepare().
+    val input = plainParagraph(SourceStamp(0L, 0L), request.text, RunStyle(font, language))
+    val slant = when (font.slant) {
+        case Upright -> 0
+        case Italic -> 1
+        case Oblique -> 2
+    }
+    @Unsafe {
+        language
+            .withUtf8Bytes { bytes, length ->
+                @Unsafe {
+                    checkNative(
+                        beginRequest(catalog, font.weight, font.width, slant, bytes, length),
+                        "configure system font request"
+                    )
+                }
+            }
+    }
+    var matched = false
+    var unavailable = false
+    for (family in font.families) {
+        checkName(family)
+        @Unsafe {
+            val result = family
+                .withUtf8Bytes { bytes, length ->
+                    @Unsafe {
+                        return@withUtf8Bytes addFamily(catalog, bytes, length)
+                    }
+                }
+            if (result == -2) unavailable = true
+            if (result == -1)
+                throw LayoutException(LayoutError.BackendFailure, "resolve font family")
+            if (result > 0) matched = true
+        }
+    }
+    if (!matched && unavailable)
+        throw LayoutException(
+            LayoutError.Unsupported,
+            "requested system face cannot be reopened from its font stream"
+        )
+    if (!matched) throw LayoutException(LayoutError.FontMismatch, "no requested family installed")
+    if (request.text.byteLength == 0L) return
+    val strict = missing == MissingGlyphPolicy.Fail
+    val result = resolveText(catalog, input.index, strict)
+    if (result < -1L) throw LayoutException(LayoutError.BackendFailure, "system font fallback")
+    if (result >= 0L && strict)
+        throw LayoutException(
+            LayoutError.MissingGlyph,
+            "no system face covers the grapheme at byte " + result.toString()
+        )
+}
+
+private fun resolveText(catalog: Ptr<Unit>, index: TextIndex, strict: Boolean): Long {
+    @Unsafe {
+        return index
+            .text
+            .withUtf8Bytes { bytes, length ->
+                lookup(catalog, bytes, length, index.graphemes, strict)
+            }
+    }
+}
+
+private fun lookup(
+    catalog: Ptr<Unit>,
+    bytes: Ptr<UInt8>,
+    length: Long,
+    graphemes: Array<Long>,
+    strict: Boolean
+): Long {
+    @Unsafe {
+        return graphemes
+            .withDataPointer { edges, count ->
+                @Unsafe {
+                    return@withDataPointer cover(catalog, bytes, length, edges, count, strict)
+                }
+            }
+    }
+}
+
+private fun openCatalog(): Ptr<Unit> {
+    @Unsafe {
+        return newCatalog() ?:
+            throw LayoutException(
+                LayoutError.Unsupported,
+                "platform font discovery unavailable"
+            )
+    }
+}
+
+private fun readEntries(catalog: Ptr<Unit>): Array<FontEntry> {
+    @Unsafe {
+        val n = faceCount(catalog)
+        return Array<FontEntry>(n) { i -> readEntry(catalog, i) }
+    }
+}
+
+/** Metadata, coordinates and bytes belong to one face stream. Copy before advancing. */
+private fun readEntry(catalog: Ptr<Unit>, i: Long): FontEntry {
+    @Unsafe {
+        val info = openStream(catalog, i)
+        if (info.length <= 0L || info.index < 0 || info.axes < 0)
+            throw LayoutException(
+                LayoutError.Unsupported,
+                "system face cannot be reproduced from a font stream"
+            )
+        val alias = name(info.alias)
+        val resolved = name(info.resolved)
+        val axes = Array<Axis>(info.axes.toLong()) { j ->
+            @Unsafe {
+                val point = readAxis(catalog, j.toInt())
+                val tag = point.tag ?:
+                    throw LayoutException(LayoutError.BackendFailure, "read font axis")
+                return@Array Axis(String.fromUtf8(tag, 4L), point.value)
+            }
+        }
+        val data = MutableArray<Byte>(info.length) { _ -> 0.toByte() }
+        data
+            .withDataPointer { bytes, length ->
+                @Unsafe {
+                    checkNative(copyStream(catalog, bytes, length), "copy platform font data")
+                }
+            }
+        return FontEntry(
+            alias,
+            data.toArray(),
+            info.index,
+            axes,
+            info.fallback != 0,
+            Some(resolved)
+        )
+    }
+}
+
+private fun name(text: PlatformName): String {
+    @Unsafe {
+        val data = text.bytes ?:
+            throw LayoutException(LayoutError.BackendFailure, "empty font name")
+        return String.fromUtf8(data, text.length)
+    }
+}
+
+@CLayout
+private struct PlatformName(val bytes: Ptr<UInt8>?, val length: Long)
+
+@CLayout
+private struct PlatformFace(
+    val alias: PlatformName,
+    val resolved: PlatformName,
+    val length: Long,
+    val index: Int,
+    val axes: Int,
+    val fallback: Int
+)
+
+@CLayout
+private struct PlatformAxis(val tag: Ptr<UInt8>?, val value: Double)
+
+@Extern(name = "scoop_tl_platform_open")
+private fun newCatalog(): Ptr<Unit>?
+
+@Extern(name = "scoop_tl_platform_close")
+private fun closeCatalog(catalog: Ptr<Unit>)
+
+@Extern(name = "scoop_tl_platform_begin")
+private fun beginRequest(
+    catalog: Ptr<Unit>,
+    weight: Int,
+    width: Int,
+    slant: Int,
+    language: Ptr<UInt8>,
+    length: Long
+): Int
+
+@Extern(name = "scoop_tl_platform_family")
+private fun addFamily(catalog: Ptr<Unit>, family: Ptr<UInt8>, length: Long): Int
+
+@Extern(name = "scoop_tl_platform_cover")
+private fun cover(
+    catalog: Ptr<Unit>,
+    text: Ptr<UInt8>,
+    length: Long,
+    edges: Ptr<Long>,
+    count: Long,
+    strict: Boolean
+): Long
+
+@Extern(name = "scoop_tl_platform_count")
+private fun faceCount(catalog: Ptr<Unit>): Long
+
+@Extern(name = "scoop_tl_platform_read")
+private fun openStream(catalog: Ptr<Unit>, id: Long): PlatformFace
+
+@Extern(name = "scoop_tl_platform_axis")
+private fun readAxis(catalog: Ptr<Unit>, axis: Int): PlatformAxis
+
+@Extern(name = "scoop_tl_platform_copy")
+private fun copyStream(catalog: Ptr<Unit>, output: Ptr<Byte>, length: Long): Int

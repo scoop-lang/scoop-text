@@ -1,0 +1,112 @@
+package scoop.text.layout.host
+
+import scoop.text.layout.*
+
+public enum CellAlignment {
+    Start, Center, End
+}
+
+public enum CellRotation {
+    Unrotated, Clockwise, HalfTurn, CounterClockwise
+}
+
+/** A cell-local transform, including padding and alignment, followed by a rotation of the
+ * entire cell. Apply toCell for drawing and toFragment for pointer coordinates.
+ */
+public class CellLayout internal constructor(
+    public val flow: FlowResult,
+    public val offset: LayoutPoint,
+    public val unrotated: LayoutSize,
+    public val rotation: CellRotation
+) {
+    public val fragment: ParagraphFragment get() = flow.fragment
+    public val size: LayoutSize
+        get() = when (rotation) {
+            case Clockwise -> LayoutSize(unrotated.height, unrotated.width)
+            case CounterClockwise -> LayoutSize(unrotated.height, unrotated.width)
+            case _ -> unrotated
+        }
+    public fun toCell(local: LayoutPoint): LayoutPoint {
+        val x = local.x + offset.x
+        val y = local.y + offset.y
+        return when (rotation) {
+            case Unrotated -> LayoutPoint(x, y)
+            case Clockwise -> LayoutPoint(unrotated.height - y, x)
+            case HalfTurn -> LayoutPoint(unrotated.width - x, unrotated.height - y)
+            case CounterClockwise -> LayoutPoint(y, unrotated.width - x)
+        }
+    }
+    public fun toFragment(point: LayoutPoint): LayoutPoint {
+        val x = point.x
+        val y = point.y
+        val local = when (rotation) {
+            case Unrotated -> point
+            case Clockwise -> LayoutPoint(y, unrotated.height - x)
+            case HalfTurn -> LayoutPoint(unrotated.width - x, unrotated.height - y)
+            case CounterClockwise -> LayoutPoint(unrotated.width - y, x)
+        }
+        return LayoutPoint(local.x - offset.x, local.y - offset.y)
+    }
+    public fun hitTest(point: LayoutPoint, mode: HitMode = HitMode.Strict): Hit? {
+        if (mode == HitMode.Strict && !LayoutRect(0.0, 0.0, size.width, size.height).contains(point)
+        )
+            return None
+        return fragment.hitTest(toFragment(point), mode)
+    }
+}
+
+/** Columns measure the paragraph's logical inline axis. A supplied block extent includes
+ * padding. An absent block extent sizes the cell to its full laid-out content.
+ */
+public fun layoutCell(
+    cell: CellInput,
+    columns: ColumnSolution,
+    block: Double? = None,
+    alignment: CellAlignment = CellAlignment.Start,
+    rotation: CellRotation = CellRotation.Unrotated,
+    options: FlowOptions = FlowOptions(),
+    control: WorkControl? = None
+): CellLayout {
+    checkCell(cell, columns.widths.size)
+    val extent = spanWidth(columns.widths, cell.column, cell.span)
+    val pad = cell.padding
+    val limit = when (block) {
+        case None -> None
+
+        case Some(val size) -> {
+            if (!size.isFinite() || size < 0.0)
+                throw IllegalArgumentException(Some("invalid cell height"))
+            val inside = size - pad.before - pad.after
+            Some(if (inside < 0.0) 0.0 else inside)
+        }
+    }
+    val width = extent - pad.start - pad.end
+    val p = cell.paragraph
+    val region = rectRegion(if (width < 0.0) 0.0 else width, limit)
+    val flow = p.flow(p.start, region, options, control)
+    val used = flow.fragment.usedBlock
+    val height = block ?: (used + pad.before + pad.after)
+    if (!height.isFinite()) throw LayoutException(LayoutError.LimitExceeded, "cell height overflow")
+    val spare = height - pad.before - pad.after - used
+    val shift = if (spare <= 0.0)
+        0.0
+    else
+        when (alignment) {
+            case Start -> 0.0
+            case Center -> spare / 2.0
+            case End -> spare
+        }
+    val top = pad.before + shift
+    val mode = p.input.style.writingMode
+    val inline = if (p.baseRtl) pad.end else pad.start
+    val offset = when (mode) {
+        case HorizontalTb -> LayoutPoint(inline, top)
+        case VerticalLr -> LayoutPoint(top, inline)
+        case VerticalRl -> LayoutPoint(height - top - used, inline)
+    }
+    val size = if (mode == WritingMode.HorizontalTb)
+        LayoutSize(extent, height)
+    else
+        LayoutSize(height, extent)
+    return CellLayout(flow, offset, size, rotation)
+}

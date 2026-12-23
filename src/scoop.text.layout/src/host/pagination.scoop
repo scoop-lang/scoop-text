@@ -1,0 +1,171 @@
+package scoop.text.layout.host
+
+import scoop.text.layout.*
+import scoop.collections.ArrayDeque
+import scoop.collections.HashMap
+
+/** Minimum lines before and after each split. An unsatisfied policy defers content. */
+public struct PagePolicy(
+    val minBefore: Long = 2L,
+    val minAfter: Long = 2L,
+    val keepTogether: Boolean = false,
+    val fit: FitPolicy = FitPolicy.Defer,
+    val maxTrials: Long = 65536L
+)
+
+public struct ColumnFragment(
+    val regionIndex: Long,
+    val fragment: ParagraphFragment,
+    val rolledBack: Long,
+    val start: LineCursor,
+    val next: LineCursor?
+)
+
+/** Empty skipped columns are absent. A partial result can resume in a fresh list of regions. */
+public struct Pagination(
+    val pages: Array<ColumnFragment>,
+    val next: LineCursor?,
+    val trials: Long
+) {
+    public val complete: Boolean
+        get() = when (next) {
+            case None -> true;
+            case Some(_) -> false
+        }
+}
+
+private class Trail(val item: ColumnFragment, val previous: Trail?)
+
+private fun chronological(tail: Trail?): Array<ColumnFragment> {
+    val reverse = ArrayList<ColumnFragment>()
+    var cursor = tail
+    while (true) {
+        val entry = cursor ?: break
+        reverse.add(entry.item)
+        cursor = entry.previous
+    }
+    return Array<ColumnFragment>(reverse.size) { i -> reverse[reverse.size - 1L - i] }
+}
+
+private struct Boundary(val region: Long, val byte: Long, val ordinal: Long, val pending: Boolean) :
+    Equals<Boundary>,
+    Hash {
+    public override operator fun equals(other: Boundary): Boolean = region ==
+        other.region &&
+        byte ==
+        other.byte &&
+        ordinal ==
+        other.ordinal &&
+        pending ==
+        other.pending
+    public override fun hash(): Long = region.hash() xor
+        (byte.hash() shl 1L) xor
+        (ordinal.hash() shl 2L) xor
+        pending.hash()
+}
+
+private struct Destination(val region: Long, val cursor: LineCursor, val path: Trail?)
+
+private enum Trial {
+    Enter(Destination), Shorten(Destination, FlowResult, Long)
+}
+
+private fun matchesCheckpoint(flow: FlowResult, expected: LineCursor): Boolean {
+    val next = flow.next ?: return false
+    return next.offset ==
+        expected.offset &&
+        next.lineOrdinal ==
+        expected.lineOrdinal &&
+        next.pendingEmpty ==
+        expected.pendingEmpty
+}
+
+/** Find a complete path first, preferring fuller early columns. At an unsatisfied widow limit
+ * replay the previous region with one fewer line and verify the exact checkpoint. The explicit
+ * stack avoids recursion even when many pages or empty regions are supplied.
+ */
+public fun paginate(
+    paragraph: PreparedParagraph,
+    regions: Array<Region>,
+    policy: PagePolicy = PagePolicy(),
+    from: LineCursor? = None,
+    control: WorkControl? = None
+): Pagination {
+    if (regions.size == 0L || policy.minBefore < 1L || policy.minAfter < 1L || policy.maxTrials < 1L
+    )
+        throw IllegalArgumentException(Some("missing regions or invalid column policy"))
+    val initial = from ?: paragraph.start
+    val queue = ArrayDeque<Trial>()
+    val seen = HashMap<Boundary, Boolean>()
+    queue.addLast(Trial.Enter(Destination(0L, initial, None)))
+    var trials = 0L
+    var best: Trail? = None
+    var progress = initial
+    while (true) {
+        val task = queue.removeLastOrNone() ?: break
+        val dest = when (task) {
+            case Enter(val value) -> value;
+            case Shorten(val value, _, _) -> value
+        }
+        val index = dest.region
+        val start = dest.cursor
+        val more = index + 1L < regions.size
+        val(whole, result) = when (task) {
+            case Enter(_) -> {
+                val key = Boundary(index, start.offset, start.lineOrdinal, start.pendingEmpty)
+                if (seen.put(key, true) != None) continue
+                if (more) queue.addLast(Trial.Enter(dest.{region: index + 1L}))
+                trials += 1L
+                if (trials > policy.maxTrials)
+                    throw LayoutException(
+                        LayoutError.LimitExceeded,
+                        "pagination trial budget exceeded"
+                    )
+                val filled = paragraph
+                    .flow(start, regions[index], FlowOptions(fit = policy.fit), control)
+                (filled, filled)
+            }
+
+            case Shorten(_, val prior, val count) -> {
+                trials += 1L
+                if (trials > policy.maxTrials)
+                    throw LayoutException(
+                        LayoutError.LimitExceeded,
+                        "pagination trial budget exceeded"
+                    )
+                val replay = paragraph
+                    .flow(
+                        start, regions[index],
+                        FlowOptions(fit = policy.fit, maxLines = Some(count)), control
+                    )
+                if (!matchesCheckpoint(replay, prior.checkpoints[count]))
+                    throw IllegalStateException(Some("unstable region during checkpoint replay"))
+                (prior, replay)
+            }
+        }
+        val count = result.fragment.lines.size
+        if (count == 0L || (start.lineOrdinal > 0L && count < policy.minAfter)) continue
+        val page = ColumnFragment(
+            index,
+            result.fragment,
+            whole.fragment.lines.size - count,
+            start,
+            result.next
+        )
+        val path = Some(Trail(page, dest.path))
+        val next = result.next ?: return Pagination(chronological(path), None, trials)
+        if (policy.keepTogether || count < policy.minBefore) continue
+        if (next.offset >
+            progress.offset ||
+            (next.offset == progress.offset && next.lineOrdinal > progress.lineOrdinal)
+        ) {
+            progress = next
+            best = path
+        }
+        if (!more) continue
+        if (count > policy.minBefore && (start.lineOrdinal == 0L || count > policy.minAfter))
+            queue.addLast(Trial.Shorten(dest, whole, count - 1L))
+        queue.addLast(Trial.Enter(Destination(index + 1L, next, path)))
+    }
+    return Pagination(chronological(best), Some(progress), trials)
+}

@@ -1,0 +1,69 @@
+package scoop.text.layout.host
+
+import scoop.text.layout.*
+
+/** A rectangle in region-local logical coordinates. Only its intersection with this region is used. */
+public struct Exclusion(
+    val inlineStart: Double,
+    val inlineEnd: Double,
+    val blockStart: Double,
+    val blockEnd: Double
+)
+
+private class Exclusions(private val width: Double, boxes: Array<Exclusion>) : BandSource {
+    private val sorted = ArrayList<Exclusion>()
+    init {
+        for (box in boxes) {
+            if (!box.inlineStart.isFinite() ||
+                !box.inlineEnd.isFinite() ||
+                !box.blockStart.isFinite() ||
+                !box.blockEnd.isFinite() ||
+                box.inlineEnd <=
+                box.inlineStart ||
+                box.blockEnd <=
+                box.blockStart
+            )
+                throw IllegalArgumentException(Some("invalid exclusion"))
+            if (box.inlineEnd <= 0.0 || box.inlineStart >= width) continue
+            var i = sorted.size
+            sorted.add(box)
+            while (i > 0L && sorted[i - 1L].inlineStart > box.inlineStart) {
+                sorted[i] = sorted[i - 1L]
+                i -= 1L
+            }
+            sorted[i] = box
+        }
+    }
+
+    public override fun available(query: BandQuery): BandAnswer {
+        if (width <= 0.0) return BandAnswer.End
+        var left = 0.0
+        var release = Double.MAX_VALUE
+        val intervals = ArrayList<Interval>()
+        for (box in sorted) {
+            if (box.blockStart >=
+                query.blockStart +
+                query.blockExtent ||
+                box.blockEnd <=
+                query.blockStart
+            )
+                continue
+            if (box.blockEnd < release) release = box.blockEnd
+            if (left < box.inlineStart) intervals.add(Interval(left, box.inlineStart))
+            if (left < box.inlineEnd) left = box.inlineEnd
+        }
+        if (left < width) intervals.add(Interval(left, width))
+        return if (intervals.size == 0L)
+            BandAnswer.SkipTo(release)
+        else
+            BandAnswer.Open(intervals.toArray())
+    }
+}
+
+/** Subtract the union of overlapping boxes for the entire measured band, including tall objects. */
+public fun wrappedRegion(
+    inlineExtent: Double,
+    blockLimit: Double?,
+    exclusions: Array<Exclusion>,
+    gridOrigin: Double = 0.0
+): Region = bandRegion(inlineExtent, blockLimit, gridOrigin, Exclusions(inlineExtent, exclusions))

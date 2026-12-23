@@ -1,0 +1,119 @@
+package scoop.text.layout.host
+
+import scoop.text.layout.*
+
+/** An absolute base size and an optional replacement paragraph line-height rule. */
+public struct TextSizeChoice(val size: Double, val lineHeight: LineHeight? = None)
+
+public enum BoxFailure {
+    Clip, Ellipsis(String), Expand
+}
+
+public enum BoxStatus {
+    Fits, Clipped, Expanded, NoSpace, Overflow
+}
+
+public struct TextBoxLayout(
+    val choice: TextSizeChoice,
+    val box: LogicalSize,
+    val flow: FlowResult,
+    val status: BoxStatus,
+    val trials: Long
+) {
+    public val fragment: ParagraphFragment get() = flow.fragment
+}
+
+private fun resized(style: RunStyle, factor: Double): RunStyle = style.{
+    font: style.font.{size: style.font.size * factor},
+    baselineShift: style.baselineShift * factor,
+    tracking: style.tracking * factor,
+    wordSpacing: style.wordSpacing * factor
+}
+
+/** Preserve the original source, paint, object metrics and fixed grid while scaling relative runs. */
+private fun candidate(input: ParagraphInput, choice: TextSizeChoice): ParagraphInput {
+    val scale = choice.size / input.base.font.size
+    val base = resized(input.base, scale)
+    val runs = Array<StyleRun>(input.runs.size) { i ->
+        val run = input.runs[i]
+        run.{style: resized(run.style, scale)}
+    }
+    val ruby = Array<RubySpan>(input.ruby.size) { i ->
+        val annotation = input.ruby[i]
+        annotation.{style: resized(annotation.style, scale)}
+    }
+    val format = input.style.{lineHeight: choice.lineHeight ?: input.style.lineHeight}
+    return resolvedParagraph(
+        input.stamp,
+        input.text,
+        base,
+        runs,
+        input.objects,
+        format,
+        ruby,
+        input.combined
+    )
+}
+
+private fun expand(
+    p: PreparedParagraph,
+    box: LogicalSize,
+    last: TextSizeChoice,
+    count: Long,
+    control: WorkControl?
+): TextBoxLayout {
+    val min = p.intrinsics().minimum
+    var width = if (min > box.inline) min else box.inline
+    var result = p.layout(width, control = control)
+    // A decimal field or fixed first-line indent may require more than the minimum.
+    if (result.stop != FlowStop.Complete || result.fragment.overflow) {
+        val natural = p.intrinsics().preferred
+        if (natural > width) {
+            width = natural
+            result = p.layout(width, control = control)
+        }
+    }
+    val used = result.fragment.usedBlock
+    val size = LogicalSize(width, if (box.block < used) used else box.block)
+    val status = if (result.stop == FlowStop.Complete && !result.fragment.overflow)
+        BoxStatus.Expanded
+    else
+        BoxStatus.Overflow
+    return TextBoxLayout(last, size, result, status, count)
+}
+
+/** Try the caller's preferred sizes in order. The last candidate is the explicit fallback.
+ * A fixed object or grid may break monotonicity, so a failed choice never prunes another.
+ */
+public fun fitTextBox(
+    engine: LayoutEngine,
+    input: ParagraphInput,
+    size: LogicalSize,
+    choices: Array<TextSizeChoice>,
+    failure: BoxFailure,
+    control: WorkControl? = None
+): TextBoxLayout {
+    if (choices.size == 0L) throw IllegalArgumentException(Some("no text size choices"))
+    val region = rectRegion(size.inline, Some(size.block))
+    for (i in 0L..<choices.size) {
+        val choice = choices[i]
+        val p = engine.prepare(candidate(input, choice), control)
+        val trial = p.flow(p.start, region, control = control)
+        if (trial.stop == FlowStop.Complete && !trial.fragment.overflow)
+            return TextBoxLayout(choice, size, trial, BoxStatus.Fits, i + 1L)
+        if (i + 1L < choices.size) continue
+        val action = when (failure) {
+            case Expand -> return expand(p, size, choice, choices.size, control)
+            case Clip -> LimitAction.Clip
+            case Ellipsis(val text) -> LimitAction.Ellipsis(text)
+        }
+        val final = p.flow(p.start, region, FlowOptions(onLimit = action), control)
+        val status = when (final.stop) {
+            case NoSpace(_) -> BoxStatus.NoSpace
+            case Truncated -> BoxStatus.Clipped
+            case _ -> BoxStatus.Overflow
+        }
+        return TextBoxLayout(choice, size, final, status, choices.size)
+    }
+    throw IllegalStateException(Some("empty text size selection"))
+}

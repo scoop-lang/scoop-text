@@ -1,0 +1,146 @@
+package scoop.text.layout.host
+
+import scoop.text.layout.*
+
+/** Set minimum and maximum equal for a fixed column. All values are logical distances. */
+public struct ColumnConstraint(val minimum: Double = 0.0, val maximum: Double? = None)
+
+public struct CellInsets(
+    val start: Double = 0.0,
+    val end: Double = 0.0,
+    val before: Double = 0.0,
+    val after: Double = 0.0
+)
+
+public struct CellInput(
+    val paragraph: PreparedParagraph,
+    val column: Long,
+    val span: Long = 1L,
+    val padding: CellInsets = CellInsets()
+) {
+    public fun update(
+        engine: LayoutEngine,
+        input: ParagraphInput,
+        changes: ChangeSet,
+        control: WorkControl? = None
+    ): CellInput = this.{paragraph: engine.update(paragraph, input, changes, control)}
+}
+
+/** Overflow preserves hard column minima. Unmet lists cell indices blocked by column maxima. */
+public struct ColumnSolution(
+    val minimum: Array<Double>,
+    val preferred: Array<Double>,
+    val widths: Array<Double>,
+    val width: Double,
+    val overflow: Double,
+    val unmet: Array<Long>
+)
+
+private fun length(x: Double): Boolean = x.isFinite() && x >= 0.0
+
+internal fun checkCell(cell: CellInput, count: Long) {
+    if (cell.column < 0L || cell.span <= 0L || cell.span > count - cell.column)
+        throw IllegalArgumentException(Some("cell span is outside columns"))
+    val pad = cell.padding
+    if (!length(pad.start) || !length(pad.end) || !length(pad.before) || !length(pad.after))
+        throw IllegalArgumentException(Some("invalid cell padding"))
+}
+
+private fun checked(value: Double): Double {
+    if (!value.isFinite())
+        throw LayoutException(LayoutError.LimitExceeded, "column length overflow")
+    return value
+}
+
+internal fun spanWidth(values: Array<Double>, start: Long, span: Long): Double {
+    var total = 0.0
+    for (i in start..<(start + span))
+        total += values[i]
+    return checked(total)
+}
+
+/** Water-fill a span. Each further pass removes at least one saturated column. */
+private fun grow(
+    sizes: ArrayList<Double>,
+    columns: Array<ColumnConstraint>,
+    start: Long,
+    span: Long,
+    target: Double
+) {
+    val end = start + span
+    for (_ in 0L..<span) {
+        var left = target
+        var free = 0L
+        for (i in start..<end) {
+            left -= sizes[i]
+            if (sizes[i] < (columns[i].maximum ?: Double.MAX_VALUE)) free += 1L
+        }
+        if (left <= 0.0 || free == 0L) break
+        val step = left / free.toDouble()
+        var capped = false
+        for (i in start..<end) {
+            val room = (columns[i].maximum ?: Double.MAX_VALUE) - sizes[i]
+            if (room <= 0.0) continue
+            if (room < step) capped = true
+            sizes[i] += if (step < room) step else room
+        }
+        if (!capped) break
+    }
+}
+
+private struct Request(val index: Long, val cell: CellInput, val min: Double, val preferred: Double)
+
+/** Resolve narrow spans first, then merged cells. Interpolate only between proven minima
+ * and preferred widths. Extra space is left to the host unless fill is requested.
+ */
+public fun solveColumns(
+    columns: Array<ColumnConstraint>,
+    cells: Array<CellInput>,
+    available: Double? = None,
+    fill: Boolean = false
+): ColumnSolution {
+    if (columns.size == 0L || !length(available ?: 0.0))
+        throw IllegalArgumentException(Some("missing columns or invalid available width"))
+    val sizes = ArrayList<Double>()
+    for (spec in columns) {
+        val max = spec.maximum ?: Double.MAX_VALUE
+        if (!length(spec.minimum) || !length(max) || spec.minimum > max)
+            throw IllegalArgumentException(Some("invalid column limits"))
+        sizes.add(spec.minimum)
+    }
+    val bySpan = Array<ArrayList<Request>>(columns.size + 1L) { _ -> ArrayList<Request>() }
+    for (i in 0L..<cells.size) {
+        val cell = cells[i]
+        checkCell(cell, columns.size)
+        val pad = cell.padding.start + cell.padding.end
+        val widths = cell.paragraph.intrinsics()
+        bySpan[cell.span]
+            .add(Request(i, cell, checked(pad + widths.minimum), checked(pad + widths.preferred)))
+    }
+    for (group in bySpan)
+        for (r in group)
+            grow(sizes, columns, r.cell.column, r.cell.span, r.min)
+    val minimum = sizes.toArray()
+    for (group in bySpan)
+        for (r in group)
+            grow(sizes, columns, r.cell.column, r.cell.span, r.preferred)
+    val preferred = sizes.toArray()
+    val low = spanWidth(minimum, 0L, columns.size)
+    val high = spanWidth(preferred, 0L, columns.size)
+    val limit = available ?: high
+    if (limit < high) {
+        val ratio = if (limit <= low) 0.0 else (limit - low) / (high - low)
+        for (i in 0L..<sizes.size)
+            sizes[i] = minimum[i] + (preferred[i] - minimum[i]) * ratio
+    } else if (fill) grow(sizes, columns, 0L, columns.size, limit)
+    val widths = sizes.toArray()
+    val total = spanWidth(widths, 0L, columns.size)
+    val unmet = ArrayList<Long>()
+    for (group in bySpan)
+        for (r in group)
+            if (spanWidth(widths, r.cell.column, r.cell.span) < r.min) unmet.add(r.index)
+    return ColumnSolution(
+        minimum, preferred, widths, total,
+        if (total > limit) total - limit else 0.0, unmet.toArray()
+    )
+}

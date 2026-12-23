@@ -1,0 +1,209 @@
+package scoop.text.layout.host
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.backend.*
+
+private class HostFont : LayoutBackend {
+    public override val environment = EnvironmentInfo(
+        FontDomain(),
+        "host fixture",
+        "fixed",
+        [Capability.Basic]
+    )
+    public override fun checkOwner() {}
+    public override fun close() {}
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis {
+        val n = index.graphemes.size - 1L
+        return Analysis(false, Array<Int>(n) { _ -> 0 }, Array<Boolean>(n) { _ -> true })
+    }
+    public override fun metrics(style: RunStyle): Metrics = Metrics(
+        style.font.size * 0.8,
+        style.font.size * 0.2
+    )
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
+        val g = request.index.graphemes
+        val width = request.style.font.size
+        return Array<ShapedCluster>(request.end - request.first) { i ->
+            val pos = i + request.first
+            ShapedCluster(
+                ByteRange(g[pos], g[pos + 1L]), FontKey(0L, "host"), metrics(request.style), width,
+                [ShapedGlyph(1, LayoutPoint(0.0, 0.0), width)]
+            )
+        }
+    }
+}
+
+private val style = RunStyle(FontRequest(["host"], 10.0))
+
+private val stamp = SourceStamp(1L, 1L)
+
+private fun office(last: String): ParagraphInput = paragraphInput(stamp, style) {
+    text("甲乙丙丁戊己庚")
+    objectItem(ObjectKey.Number(10L), "x²", LogicalSize(10.0, 20.0), ObjectAlignment.Start)
+    text("辛壬癸子丑寅卯" + last)
+}
+
+@Test
+private class HostTest {
+    @Test
+    fun obstacleAndWidowReplay() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                val left = wrappedRegion(50.0, Some(40.0), [Exclusion(0.0, 20.0, 20.0, 35.0)])
+                val right = rectRegion(40.0)
+                val full = paginate(engine.prepare(office("辰")), [left, right])
+                assertTrue(full.complete)
+                assertEquals(2L, full.pages.size)
+                assertEquals(33L, full.pages[0L].next!!.offset)
+                assertEquals(3L, full.pages[0L].fragment.lines.size)
+                val p = engine.prepare(office(""))
+                val corrected = paginate(p, [left, right])
+                assertTrue(corrected.complete)
+                assertEquals(1L, corrected.pages[0L].rolledBack)
+                assertEquals(24L, corrected.pages[0L].next!!.offset)
+                assertEquals(2L, corrected.pages[0L].fragment.lines.size)
+                assertEquals(2L, corrected.pages[1L].fragment.lines.size)
+                assertEquals(ByteRange(24L, 36L), corrected.pages[1L].fragment.lines[0L].range)
+                assertEquals(33L, p.flow(p.start, left).next!!.offset)
+                val single = paginate(p, [left, right], PagePolicy(keepTogether = true))
+                assertEquals(1L, single.pages.size)
+                assertEquals(1L, single.pages[0L].regionIndex)
+            }
+    }
+
+    @Test
+    fun exclusionUnionBudgetAndResume() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                val skip = wrappedRegion(
+                    20.0,
+                    Some(20.0),
+                    [Exclusion(8.0, 25.0, 0.0, 10.0), Exclusion(-2.0, 12.0, -3.0, 10.0)]
+                )
+                val p = engine.prepare(plainParagraph(stamp, "abcdef", style))
+                val policy = PagePolicy(minBefore = 1L, minAfter = 1L)
+                val first = paginate(p, [skip], policy)
+                assertEquals(false, first.complete)
+                assertEquals(10.0, first.pages[0L].fragment.lines[0L].rect.y)
+                assertEquals(2L, first.next!!.offset)
+                val rest = paginate(p, [rectRegion(20.0)], policy, first.next)
+                assertEquals(ByteRange(2L, 6L), rest.pages[0L].fragment.consumed)
+                assertFailsWith<LayoutException> {
+                    paginate(p, [skip, rectRegion(20.0)], policy.{maxTrials: 1L})
+                }
+            }
+    }
+
+    @Test
+    fun resizeWithNonMonotonicRulesAndExplicitFailure() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                val input = plainParagraph(stamp, "abcd", style)
+                val choices = [
+                    TextSizeChoice(10.0),
+                    TextSizeChoice(6.0, Some(LineHeight.Exact(20.0))),
+                    TextSizeChoice(8.0)
+                ]
+                val fitted = fitTextBox(
+                    engine,
+                    input,
+                    LogicalSize(32.0, 10.0),
+                    choices,
+                    BoxFailure.Clip
+                )
+                assertEquals(BoxStatus.Fits, fitted.status)
+                assertEquals(3L, fitted.trials)
+                assertEquals(8.0, fitted.choice.size)
+                assertEquals(10.0, input.base.font.size)
+                val small = LogicalSize(20.0, 10.0)
+                val clip = fitTextBox(engine, input, small, [choices[0L]], BoxFailure.Ellipsis("…"))
+                assertEquals(BoxStatus.Clipped, clip.status)
+                assertEquals(ByteRange(0L, 1L), clip.fragment.consumed)
+                val expanded = fitTextBox(engine, input, small, [choices[0L]], BoxFailure.Expand)
+                assertEquals(BoxStatus.Expanded, expanded.status)
+                assertEquals(LogicalSize(20.0, 20.0), expanded.box)
+            }
+    }
+
+    @Test
+    fun autoWidthRotationAndEdit() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                val a = CellInput(
+                    engine.prepare(plainParagraph(stamp, "abc", style)), 0L,
+                    padding = CellInsets(2.0, 2.0, 3.0, 1.0)
+                )
+                val b = CellInput(engine.prepare(plainParagraph(stamp, "xy", style)), 1L)
+                val specs = [ColumnConstraint(), ColumnConstraint()]
+                val cols = solveColumns(specs, [a, b], Some(39.0))
+                assertEquals(24.0, cols.widths[0L])
+                assertEquals(15.0, cols.widths[1L])
+                val v = layoutCell(
+                    a,
+                    cols,
+                    Some(44.0),
+                    CellAlignment.Center,
+                    CellRotation.Clockwise
+                )
+                assertEquals(LayoutPoint(2.0, 13.0), v.offset)
+                assertEquals(LayoutSize(44.0, 24.0), v.size)
+                val local = LayoutPoint(3.0, 5.0)
+                val point = v.toCell(local)
+                assertEquals(local, v.toFragment(point))
+                assertEquals(0L, v.hitTest(point)!!.position.offset)
+                assertEquals(None, v.hitTest(LayoutPoint(-1.0, -1.0)))
+                val input = plainParagraph(
+                    SourceStamp(1L, 2L),
+                    "abcdef",
+                    style,
+                    ParagraphFormat(wrap = Wrap.NoWrap)
+                )
+                val after = a
+                    .update(
+                        engine,
+                        input,
+                        ChangeSet([Change(ByteRange(3L, 3L), ByteRange(3L, 6L), ChangeKind.Text)])
+                    )
+                val merged = after.{span: 2L, padding: CellInsets()}
+                val table = solveColumns(
+                    [ColumnConstraint(maximum = Some(20.0)), ColumnConstraint()],
+                    [merged], Some(50.0)
+                )
+                assertEquals(20.0, table.widths[0L])
+                assertEquals(40.0, table.widths[1L])
+                assertEquals(10.0, table.overflow)
+                assertEquals("abc", v.fragment.copyText(v.fragment.consumed))
+                assertEquals(
+                    engine.prepare(input).layout(60.0).fragment.consumed,
+                    layoutCell(merged, table).fragment.consumed
+                )
+            }
+    }
+
+    @Test
+    fun dictionaryWordsAndLayoutUseTheSameEdges() {
+        val dictionary = WordDictionary("en", "2026.1", "fixture", ["a", "alpha", "beta"])
+        val settings = EngineOptions(
+            required = [Capability.DictionaryBreaks],
+            wordBreakers = [dictionary]
+        )
+        LayoutEngine(HostFont(), settings)
+            .use { engine ->
+                val input = plainParagraph(
+                    stamp, "alphabeta", style.{language: "en-US"},
+                    ParagraphFormat(breakPolicy = BreakPolicy.PreserveWords)
+                )
+                val p = engine.prepare(input)
+                assertEquals("2026.1", p.environment.dictionaries[0L].version)
+                assertEquals(ByteRange(0L, 5L), p.wordAt(Position(5L, Affinity.Upstream)))
+                assertEquals(ByteRange(5L, 9L), p.wordAt(Position(5L)))
+                assertEquals(3L, p.boundaries(ByteRange(0L, 9L), BoundaryUnit.Word).size)
+                assertEquals(ByteRange(0L, 5L), p.layout(40.0).fragment.lines[0L].range)
+                assertFailsWith<LayoutException> {
+                    engine.prepare(plainParagraph(stamp, "bonjour", style.{language: "fr"}))
+                }
+            }
+    }
+}

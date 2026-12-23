@@ -19,19 +19,19 @@ internal struct Axes(val mode: WritingMode, val extent: Double, val block: Doubl
 }
 
 /** UAX #9 L1 trailing whitespace and L2 reversal, applied separately in each available interval. */
-private fun visualOrder(p: PreparedParagraph, part: SegmentPlan): Array<Long> {
+internal fun visualOrder(items: Array<Item>, baseRtl: Boolean): Array<Long> {
     val result = ArrayList<Long>()
-    val base = if (p.baseRtl) 1 else 0
-    var tail = part.end
-    while (tail > part.first) {
-        val kind = p.items[tail - 1L].kind
+    val base = if (baseRtl) 1 else 0
+    var tail = items.size
+    while (tail > 0L) {
+        val kind = items[tail - 1L].kind
         if (kind != Kind.Space && kind != Kind.HardBreak && kind != Kind.Tab) break
         tail -= 1L
     }
     var highest = base
-    for (i in part.first..<part.end) {
+    for (i in 0L..<items.size) {
         result.add(i)
-        if (p.items[i].level > highest) highest = p.items[i].level
+        if (items[i].level > highest) highest = items[i].level
     }
     var level = highest
     while (level > 0) {
@@ -40,7 +40,7 @@ private fun visualOrder(p: PreparedParagraph, part: SegmentPlan): Array<Long> {
             val begin = j
             while (j < result.size) {
                 val id = result[j]
-                val value = if (id >= tail) base else p.items[id].level
+                val value = if (id >= tail) base else items[id].level
                 if (value < level) break
                 j += 1L
             }
@@ -236,7 +236,9 @@ private fun place(
         case Center -> slack / 2.0
         case _ -> 0.0
     }
-    val visual = visualOrder(p, part)
+    val local = Array<Item>(part.end-part.first) { i -> p.items[part.first+i] }
+    val order = visualOrder(local,p.baseRtl)
+    val visual = Array<Long>(order.size) { i -> part.first+order[i] }
     var gaps = 0L
     for (id in visual)
         if (p.items[id].kind == Kind.Space) gaps += 1L

@@ -10,6 +10,7 @@ internal fun query(region: Region, top: Double, extent: Double, budget: Budget):
         case SkipTo(val block) -> verify(positive(block) && block > top, "band skip must advance")
 
         case Open(val ranges) -> {
+            budget.checkIntervals(ranges.size)
             val merged = ArrayList<Interval>()
             for (r in ranges) {
                 verify(

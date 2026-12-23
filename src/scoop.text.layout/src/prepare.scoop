@@ -23,7 +23,8 @@ public struct EnvironmentInfo(
     val backend: String,
     val unicode: String,
     val capabilities: Array<Capability>,
-    val rulesVersion: Long = 1L
+    val rulesVersion: Long = 1L,
+    val dictionaries: Array<DictionaryIdentity> = []
 )
 
 public enum MissingGlyphPolicy {
@@ -35,25 +36,48 @@ public struct EngineOptions(
     val missingGlyph: MissingGlyphPolicy = MissingGlyphPolicy.Placeholder,
     val cacheBytes: Long? = None,
     val hyphenators: Array<Hyphenator> = [],
-    val allowDegradation: Boolean = false
+    val allowDegradation: Boolean = false,
+    val wordBreakers: Array<WordBreaker> = []
 )
 
 public class WorkControl public constructor(
     public val isCancelled: () -> Boolean = { false },
     public val maxCandidates: Long? = None,
-    public val maxBandQueries: Long? = None
+    public val maxBandQueries: Long? = None,
+    /** Bound a single host band before testing, sorting or allocating derived intervals. */
+    public val maxIntervals: Long = 65536L
 )
 
 internal class Budget(val control: WorkControl?, cache: LayoutCache) {
     val work = CacheWork(cache)
     init {
         verify(
-            ((control?.maxCandidates ?: Option<Long>.None) ?: 0L) >=
+            (control?.maxIntervals ?: 65536L) >=
+                0L &&
+                ((control?.maxCandidates ?: Option<Long>.None) ?: 0L) >=
                 0L &&
                 ((control?.maxBandQueries ?: Option<Long>.None) ?: 0L) >=
                 0L,
             "negative work limit"
         )
+    }
+    // A rejected candidate can read further than the segment ultimately placed.
+    // Zero means only a hard break proves the end of the dependency window.
+    private var furthest = 0L
+    private var uncertain = false
+    val readThrough: Long get() = if (uncertain) 0L else furthest
+    fun beginLine() {
+        furthest = 0L
+        uncertain = false
+    }
+    fun readUntil(end: Long, contextual: Boolean) {
+        if (end > furthest) furthest = end
+        if (contextual) uncertain = true
+    }
+    fun checkIntervals(count: Long) {
+        poll()
+        if (count > (control?.maxIntervals ?: 65536L))
+            throw LayoutException(LayoutError.LimitExceeded, "too many band intervals")
     }
     private var candidates = 0L
     private var queries = 0L
@@ -82,7 +106,7 @@ public class LayoutEngine public constructor(
     internal val backend: LayoutBackend,
     public val options: EngineOptions = EngineOptions()
 ) : Closeable {
-    public val environment: EnvironmentInfo = compositionEnvironment(backend.environment)
+    public val environment: EnvironmentInfo = compositionEnvironment(backend.environment, options)
     internal val cache = LayoutCache(options.cacheBytes ?: 8388608L)
     private var closed = false
     private var busy = false
@@ -298,6 +322,7 @@ internal fun prepareSource(
                 )
     }
     val kinds = Array<Kind>(count) { i ->
+        if (i % 1024L == 0L) budget.poll()
         classify(index.slice(ByteRange(edges[i], edges[i + 1L])))
     }
     var first = 0L

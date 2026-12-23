@@ -20,6 +20,7 @@ internal struct SavedLine(
     val serial: Long,
     val width: Double,
     val limit: Double?,
+    val gridOrigin: Double,
     val fit: FitPolicy,
     val pending: Boolean,
     val row: RowPlan
@@ -69,6 +70,8 @@ private fun sameFormat(a: ParagraphFormat, b: ParagraphFormat): Boolean {
         b.justification &&
         a.algorithm ==
         b.algorithm &&
+        a.optimal ==
+        b.optimal &&
         a.emphasisReserve ==
         b.emphasisReserve &&
         a.gridPhase ==
@@ -211,6 +214,8 @@ private fun savedLine(
                 region.inlineExtent ||
                 saved.limit !=
                 region.blockLimit ||
+                saved.gridOrigin !=
+                region.gridOrigin ||
                 saved.fit !=
                 fit
             )
@@ -336,16 +341,44 @@ private fun integral(x: Double): Boolean = x >=
     x.toLong().toDouble() ==
     x
 
+private fun itemCharge(item: Item): Long {
+    var total = 176L + styleCharge(item.style)
+    when (item.shaped) {
+        case Some(val cluster) -> total += clusterCharge(cluster)
+        case None -> Unit
+    }
+    when (item.inlineItem) {
+        case Some(val obj) -> {
+            total += 80L + obj.alternateText.byteLength
+            when (obj.key) {
+                case Text(val key) -> total += key.byteLength
+                case Number(_) -> Unit
+            }
+        }
+
+        case None -> Unit
+    }
+    return total
+}
+
+private fun patternCharge(pattern: Trailer): Long {
+    var total = 160L + pattern.index.utf8Length * 2L + pattern.index.scalarCount * 32L
+    for (item in pattern.items)
+        total += itemCharge(item)
+    return total
+}
+
 private fun rowCharge(row: RowPlan): Long {
     var total = 256L
     for (part in row.segments) {
         total += 192L + (part.widths.size + part.shifts.size) * 8L
-        for (item in part.content) {
-            total += 384L
-            when (item.shaped) {
-                case Some(val cluster) -> total += clusterCharge(cluster)
-                case None -> Unit
-            }
+        for (item in part.content)
+            total += itemCharge(item)
+        for (leader in part.leaders)
+            total += 32L + patternCharge(leader.pattern)
+        when (part.trailer) {
+            case Some(val pattern) -> total += patternCharge(pattern)
+            case None -> Unit
         }
     }
     return total
@@ -395,8 +428,15 @@ internal fun planLine(
         }
 
         case None -> {
-            work.plannedLines += 1L
-            composeLine(p, from, region, top, fit, budget)
+            budget.beginLine()
+            when (val planned = composeLine(p, from, region, top, fit, budget)) {
+                case Row(val row) -> {
+                    work.plannedLines += 1L
+                    Step.Row(row.{readThrough: budget.readThrough})
+                }
+
+                case _ -> planned
+            }
         }
     }
     budget.poll()
@@ -407,6 +447,7 @@ internal fun planLine(
                     p.serial,
                     region.inlineExtent,
                     region.blockLimit,
+                    region.gridOrigin,
                     fit,
                     from.pendingEmpty,
                     row

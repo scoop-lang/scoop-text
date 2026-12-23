@@ -54,6 +54,11 @@ internal fun candidates(
             previous = Some(item)
         }
         val cut = p.breaks.after[i]
+        budget
+            .readUntil(
+                i + 1L,
+                item.kind == Kind.Tab || atom.group || hyphen(cut) || sensitive(p, i)
+            )
         when (cut) {
             case Blocked -> Unit
             case Emergency ->

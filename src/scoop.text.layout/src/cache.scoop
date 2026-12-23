@@ -160,13 +160,16 @@ internal fun cacheAnalysis(
     budget.poll()
     val value = engine.backend.analyze(index, direction)
     budget.poll()
+    for (level in value.levels)
+        if (level < 0 || level > 126)
+            throw LayoutException(LayoutError.BackendFailure, "invalid bidi level")
     work.analyses += 1L
     val bytes = 160L + index.utf8Length + value.levels.size * 8L
     work.pending.put(key, Entry(Memo.Unicode(index.text, direction, value), bytes))
     return value
 }
 
-private fun styleCharge(style: RunStyle): Long {
+internal fun styleCharge(style: RunStyle): Long {
     var bytes = 256L + style.language.byteLength
     for (family in style.font.families)
         bytes += 24L + family.byteLength

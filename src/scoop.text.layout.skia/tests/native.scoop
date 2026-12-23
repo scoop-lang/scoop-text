@@ -131,7 +131,7 @@ private class NativeTest {
         engine.close()
         assertFailsWith<IllegalStateException> { engine.prepare(missing) }
         assertFailsWith<LayoutException> {
-            skiaEngine(fonts, EngineOptions(required = [Capability.Optimal]))
+            skiaEngine(fonts, EngineOptions(required = [Capability.SystemFonts]))
         }
         assertFailsWith<IllegalArgumentException> { fontPack([FontEntry("Body", [0, 1, 2])]) }
     }

@@ -275,6 +275,8 @@ int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t sta
     Buffer b(hb_buffer_create(), hb_buffer_destroy);
     auto buffer = b.get();
     auto font = c->entries[c->selected].font.get();
+    // Incremental shaping needs the stricter boundary guarantee as well as line safety.
+    hb_buffer_set_flags(buffer, HB_BUFFER_FLAG_PRODUCE_UNSAFE_TO_CONCAT);
     hb_buffer_set_cluster_level(buffer, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
     hb_buffer_add_utf8(buffer,text,static_cast<int>(length),static_cast<unsigned>(start),
                        static_cast<int>(end-start));
@@ -307,12 +309,28 @@ int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t sta
           vertical ? x : rotated ? -y : pen+x, vertical ? pen+y : rotated ? pen+x : y,
           advance,rotated ? -top-h : left,rotated ? left : top,rotated ? h : w,rotated ? w : h,
           static_cast<int32_t>(info[i].codepoint),
-          (hb_glyph_info_get_glyph_flags(info+i)&HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0});
+          (hb_glyph_info_get_glyph_flags(info+i) &
+              (HB_GLYPH_FLAG_UNSAFE_TO_BREAK | HB_GLYPH_FLAG_UNSAFE_TO_CONCAT)) != 0});
       pen += advance;
     }
     return n;
   } catch (...) { return -1; }
 }
+// Return one complete GDEF position, or a sentinel if this exact grapheme
+// partition is unavailable. Never keep pointers to Scoop arrays between calls.
+double scoop_tl_caret(Context* c, int32_t glyph, int32_t mode, int64_t i, int64_t expected) {
+  if (i < 0 || i >= expected || expected > INT_MAX || glyph < 0) return -1.0;
+  auto* font = c->entries[c->selected].font.get();
+  const auto direction = mode == 2 ? HB_DIRECTION_TTB :
+                         mode == 1 ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+  hb_position_t position = 0;
+  unsigned n = 1;
+  const unsigned total = hb_ot_layout_get_ligature_carets(
+      font, direction, glyph, static_cast<unsigned>(i), &n, &position);
+  if (n != 1 || total != static_cast<unsigned>(expected)) return -1.0;
+  return position * c->factor * (mode == 2 ? -1.0 : 1.0);
+}
+
 Glyph scoop_tl_glyph(Context* c, int64_t index) { return c->glyphs[index]; }
 
 int32_t scoop_tl_point(Context* c, int32_t id, double x, double y) {

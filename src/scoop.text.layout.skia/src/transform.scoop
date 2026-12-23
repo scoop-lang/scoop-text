@@ -1,0 +1,115 @@
+package scoop.text.layout.skia
+
+import scoop.charset.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.backend.*
+
+/** For every source grapheme remember its display-byte start. Case expansion
+ * can create several output clusters for a single editable grapheme. */
+private struct DisplayText(val index: TextIndex, val starts: Array<Long>)
+
+private fun transform(request: ShapeRequest): DisplayText {
+    val source = request.index
+    val operation = request.style.transform
+    val edges = source.graphemes
+    val text = StringBuilder()
+    val starts = ArrayList<Long>()
+    var bytes = 0L
+    for (i in request.first..<request.end) {
+        starts.add(bytes)
+        val value = source.slice(ByteRange(edges[i], edges[i + 1L]))
+        val piece = when (operation) {
+            case Original -> value
+            case Uppercase -> unicodeUppercase(value)
+            case Lowercase -> unicodeLowercase(value)
+
+            case Capitalize -> {
+                val word = source.wordAt(Position(edges[i]))
+                if (word?.start == Some(edges[i])) unicodeUppercase(value) else value
+            }
+        }
+        bytes += piece.byteLength
+        if (bytes > Int.MAX_VALUE.toLong())
+            throw LayoutException(
+                LayoutError.LimitExceeded,
+                "transformed text exceeds native index limit"
+            )
+        text.append(piece)
+    }
+    starts.add(bytes)
+    // Root-locale contextual lowercasing selects Greek final sigma. Both forms
+    // have the same UTF-8 length, so the independent boundary map remains valid.
+    val result = if (operation == TextTransform.Lowercase)
+        unicodeLowercase(source.slice(ByteRange(edges[request.first], edges[request.end])))
+    else
+        text.toString()
+    if (result.byteLength != bytes)
+        throw LayoutException(LayoutError.BackendFailure, "inconsistent Unicode case mapping")
+    return DisplayText(TextIndex(result), starts.toArray())
+}
+
+private fun mergeExpansion(
+    left: ShapedCluster,
+    right: ShapedCluster,
+    vertical: Boolean,
+    rtl: Boolean
+): ShapedCluster {
+    if (left.font.face != right.font.face)
+        throw LayoutException(LayoutError.FontMismatch, "case expansion spans incompatible faces")
+    val a = if (rtl) right else left
+    val b = if (rtl) left else right
+    val glyphs = Array<ShapedGlyph>(a.glyphs.size + b.glyphs.size) { i ->
+        if (i < a.glyphs.size)
+            a.glyphs[i]
+        else {
+            val g = b.glyphs[i - a.glyphs.size]
+            val origin = if (vertical)
+                LayoutPoint(g.origin.x, g.origin.y + a.advance)
+            else
+                LayoutPoint(g.origin.x + a.advance, g.origin.y)
+            g.{origin: origin}
+        }
+    }
+    return left.{
+        range: ByteRange(left.range.start, right.range.end),
+        glyphs: glyphs,
+        advance: a.advance + b.advance,
+        missing: a.missing || b.missing,
+        fallback: a.fallback || b.fallback,
+        unsafeBefore: true
+    }
+}
+
+internal fun shapeDisplay(request: ShapeRequest, pack: FontPack, context: Context): Array<
+    ShapedCluster
+> {
+    if (request.style.transform == TextTransform.Original) return shapeRuns(request, pack, context)
+    val display = transform(request)
+    val local = request.{index: display.index, first: 0L, end: display.index.graphemes.size - 1L}
+    val shaped = shapeRuns(local, pack, context)
+    val result = ArrayList<ShapedCluster>()
+    val edges = request.index.graphemes
+    val vertical = request.writingMode != WritingMode.HorizontalTb
+    var i = 0L
+    for (cluster in shaped) {
+        while (display.starts[i + 1L] <= cluster.range.start)
+            i += 1L
+        var j = i + 1L
+        while (display.starts[j] < cluster.range.end)
+            j += 1L
+        val range = ByteRange(edges[request.first + i], edges[request.first + j])
+        val mapped = cluster.{range: range}
+        val last = result.size - 1L
+        if (last >= 0L && result[last].range.end > range.start) {
+            result[last] = mergeExpansion(
+                result[last],
+                mapped,
+                vertical,
+                !vertical && request.level % 2 == 1
+            )
+        } else
+            result.add(mapped)
+    }
+    return result.toArray()
+}

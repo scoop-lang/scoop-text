@@ -4,25 +4,21 @@ import scoop.text.*
 import scoop.text.layout.*
 import scoop.text.layout.backend.*
 
-private struct Choice(val face: Long, val script: Int, val angle: Int, val missing: Boolean)
+private struct Choice(val face: Long, val script: Int, val form: VerticalForm, val missing: Boolean)
 
 private fun choose(
     context: Context,
     candidates: Array<Long>,
     text: String,
-    vertical: Boolean
+    vertical: Boolean,
+    orientation: Orientation
 ): Choice {
     val cp = text.toCharArray()[0L].code
     val script = scriptOf(cp)
-    val upright = (cp >= 0x2e80 && cp <= 0x9fff) ||
-        (cp >= 0xf900 && cp <= 0xfaff) ||
-        (cp >= 0xff01 && cp <= 0xff60) ||
-        (cp >= 0xac00 && cp <= 0xd7af) ||
-        (cp >= 0x1f000 && cp <= 0x323af)
-    val angle = if (vertical && !upright) 90 else 0
+    val form = if (vertical) verticalForm(cp, orientation) else VerticalForm.Upright
     for (candidate in candidates)
-        if (context.has(candidate, text)) return Choice(candidate, script, angle, false)
-    return Choice(candidates[0L], script, angle, true)
+        if (context.has(candidate, text)) return Choice(candidate, script, form, false)
+    return Choice(candidates[0L], script, form, true)
 }
 
 private fun sourceStart(index: TextIndex, glyph: NativeGlyph): Long {
@@ -37,8 +33,8 @@ private fun appendRun(
     request: ShapeRequest,
     pack: FontPack,
     context: Context,
-    first: Long,
-    end: Long,
+    firstGrapheme: Long,
+    endGrapheme: Long,
     choice: Choice,
     fallback: Boolean
 ) {
@@ -47,13 +43,31 @@ private fun appendRun(
     context.choose(choice.face, style.font.size, font.axes, style.features)
     val vertical = request.writingMode != WritingMode.HorizontalTb
     val rtl = request.level % 2 == 1 && !vertical
-    val mode = if (choice.angle == 90) 3 else if (vertical) 2 else if (rtl) 1 else 0
+    val mode = if (choice.form == VerticalForm.Sideways)
+        3
+    else if (vertical) 2 else if (rtl) 1 else 0
     val index = request.index
-    val glyphs = context.glyphs(index.text, first, end, style.language, choice.script, mode)
+    val first = index.graphemes[firstGrapheme]
+    val end = index.graphemes[endGrapheme]
+    val primary = context.glyphs(index.text, first, end, style.language, choice.script, mode)
+    val rotate = if (choice.form != VerticalForm.TryVertical)
+        mode == 3
+    else
+        !substituted(
+            context.glyphs(index.text, first, end, style.language, choice.script, 0),
+            primary
+        )
+    val glyphs = if (rotate && mode != 3)
+        context.glyphs(index.text, first, end, style.language, choice.script, 3)
+    else
+        primary
+    val angle = if (rotate) 90 else 0
     val metrics = if (vertical)
         Metrics(style.font.size * 0.5, style.font.size * 0.5)
     else
         context.measure()
+    val boundaries = index.graphemes
+    var boundary = firstGrapheme
     var offset = 0L
     var source = first
     while (offset < glyphs.size) {
@@ -85,14 +99,22 @@ private fun appendRun(
             if (g.id == 0) missing = true
             if (g.unsafeBefore != 0) unsafeBefore = true
             val box = LayoutRect(g.left, g.top, g.width, g.height)
-            ordered.add(ShapedGlyph(g.id, LayoutPoint(x, y), g.advance, choice.angle, Some(box)))
+            ordered.add(ShapedGlyph(g.id, LayoutPoint(x, y), g.advance, angle, Some(box)))
             advance += g.advance
         }
+        val initial = boundary
+        while (boundaries[boundary] < next)
+            boundary += 1L
+        val components = boundary - initial
+        val stops = if (components > 1L && ordered.size == 1L)
+            context.carets(ordered[0L].id, if (rotate) 3 else mode, components - 1L, advance)
+        else
+            []
         result
             .add(
                 ShapedCluster(
                     ByteRange(source, next), font, metrics, advance, ordered.toArray(),
-                    missing, fallback, unsafeBefore
+                    missing, fallback, unsafeBefore, stops
                 )
             )
         source = next
@@ -112,7 +134,7 @@ internal fun shapeRuns(request: ShapeRequest, pack: FontPack, context: Context):
             context,
             candidates,
             request.index.slice(ByteRange(edges[g], edges[g + 1L])),
-            vertical
+            vertical, request.style.orientation
         )
     }
     var start = 0L
@@ -124,8 +146,10 @@ internal fun shapeRuns(request: ShapeRequest, pack: FontPack, context: Context):
             val next = choices[end]
             if (next.face !=
                 chosen.face ||
-                next.angle !=
-                chosen.angle ||
+                chosen.form ==
+                VerticalForm.TryVertical ||
+                next.form !=
+                chosen.form ||
                 next.missing !=
                 chosen.missing
             )
@@ -135,9 +159,7 @@ internal fun shapeRuns(request: ShapeRequest, pack: FontPack, context: Context):
             end += 1L
         }
         appendRun(
-            result, request, pack, context, edges[request.first + start], edges[
-                request.first + end
-            ],
+            result, request, pack, context, request.first + start, request.first + end,
             chosen.{script: script}, chosen.face != candidates[0L]
         )
         start = end

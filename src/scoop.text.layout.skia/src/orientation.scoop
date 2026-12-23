@@ -1,0 +1,37 @@
+package scoop.text.layout.skia
+
+import scoop.text.layout.Orientation
+
+internal enum VerticalForm {
+    Upright, Sideways, TryVertical
+}
+
+/** UAX #50 applies to the first scalar of the grapheme, never to its individual marks. */
+internal fun verticalForm(cp: Int, overrideForm: Orientation): VerticalForm {
+    if (overrideForm == Orientation.Upright) return VerticalForm.Upright
+    if (overrideForm == Orientation.Sideways) return VerticalForm.Sideways
+    var low = 0L
+    var high = orientationRanges.size / 3L
+    while (low < high) {
+        val middle = low + (high - low) / 2L
+        val i = middle * 3L
+        if (cp < orientationRanges[i])
+            high = middle
+        else if (cp > orientationRanges[i + 1L])
+            low = middle + 1L
+        else
+            return if (orientationRanges[i + 2L] == 2)
+                VerticalForm.TryVertical
+            else
+                VerticalForm.Upright
+    }
+    return VerticalForm.Sideways
+}
+
+/** Tr first tries vertical substitution. An unchanged glyph sequence must rotate. */
+internal fun substituted(horizontal: Array<NativeGlyph>, vertical: Array<NativeGlyph>): Boolean {
+    if (horizontal.size != vertical.size) return true
+    for (i in 0L..<horizontal.size)
+        if (horizontal[i].id != vertical[i].id) return true
+    return false
+}

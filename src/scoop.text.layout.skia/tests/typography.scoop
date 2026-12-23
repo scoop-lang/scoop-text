@@ -1,0 +1,76 @@
+package scoop.text.layout.skia
+
+import scoop.compiler.includeBytes
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun typographyPack(): FontPack = fontPack(
+    [
+        FontEntry("Body", includeBytes("data/Roboto-Regular.ttf")),
+        FontEntry("Body", includeBytes("data/NotoSansCJK-VF-subset.otf.ttc"))
+    ]
+)
+
+private val body = RunStyle(FontRequest(["Body"], 20.0))
+
+private val annotation = RunStyle(FontRequest(["Body"], 10.0))
+
+private val sample = SourceStamp(2L, 1L)
+
+@Test
+private class Typography {
+    @Test fun rubyBoundaryAndOriginalText() {
+        val input = paragraphInput(sample, body) {
+            ruby("是是", "shishi", annotation, gap = 2.0, breaks = [RubyBoundary(3L, 3L)])
+        }
+        val page = skiaEngine(typographyPack())
+            .use { engine -> engine.prepare(input).layout(26.0).fragment }
+        assertEquals(input.text, page.copyText(page.consumed))
+        assertEquals(2L, page.lines.size)
+        assertEquals(ByteRange(0L, 3L), page.lines[0L].range)
+        assertTrue(page.lines[0L].rect.height >= 30.0)
+        assertTrue(page.glyphRuns().size >= 6L)
+        assertTrue(
+            page.glyphRuns()[0L].glyphs[0L].origin.y > page.glyphRuns()[1L].glyphs[0L].origin.y
+        )
+        assertEquals(ByteRange(0L, 0L), page.glyphRuns()[1L].source)
+        assertFailsWith<IllegalArgumentException> {
+            paragraphInput(sample, body) {
+                ruby("是是", "aa", annotation, breaks = [RubyBoundary(2L, 1L)])
+            }
+        }
+    }
+
+    @Test fun horizontalIslandInsideColumns() {
+        val format = paragraphFormat { writingMode = WritingMode.VerticalLr }
+        val input = paragraphInput(sample, body, format) {
+            text("是")
+            combine("12")
+            text("A")
+        }
+        val f = skiaEngine(typographyPack())
+            .use { engine -> engine.prepare(input).layout(100.0).fragment }
+        val runs = f.glyphRuns()
+        assertEquals(4L, runs.size)
+        assertTrue(!runs[1L].vertical)
+        assertTrue(runs[1L].glyphs[0L].origin.x < runs[2L].glyphs[0L].origin.x)
+        assertEquals(runs[1L].glyphs[0L].origin.y, runs[2L].glyphs[0L].origin.y)
+        assertEquals(90, runs[3L].glyphs[0L].rotation)
+        assertEquals(ByteRange(4L, 5L), runs[2L].source)
+        assertEquals("是12A", f.copyText(f.consumed))
+    }
+
+    @Test fun unicodeCaseMappingKeepsGraphemeIdentity() {
+        val upper = body.copy { transform = TextTransform.Uppercase }
+        val f = skiaEngine(typographyPack())
+            .use { engine ->
+                engine.prepare(plainParagraph(sample, "aßb", upper)).layout(150.0).fragment
+            }
+        val expanded = f.glyphRuns()[1L]
+        assertEquals(2L, expanded.glyphs.size)
+        assertEquals(ByteRange(1L, 3L), expanded.source)
+        assertEquals("aßb", f.copyText(f.consumed))
+        assertEquals(expanded.source, f.sourceOf(1L, 1L))
+    }
+}

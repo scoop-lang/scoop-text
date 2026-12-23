@@ -115,7 +115,13 @@ private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
     private val context = pack.create()
     public override val environment = EnvironmentInfo(
         pack.domain, "Skia + HarfBuzz", "SkUnicode platform / scoop.charset",
-        [Capability.Basic, Capability.Vertical]
+        [
+            Capability.Basic,
+            Capability.Vertical,
+            Capability.Ruby,
+            Capability.SafeConcat,
+            Capability.LigatureCarets
+        ]
     )
     public override fun checkOwner() {
         val _ = context.pointer()
@@ -161,7 +167,7 @@ private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
         context.choose(id, style.font.size, pack.key(id, style).axes, style.features)
         return context.measure()
     }
-    public override fun shape(request: ShapeRequest): Array<ShapedCluster> = shapeRuns(
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> = shapeDisplay(
         request,
         pack,
         context

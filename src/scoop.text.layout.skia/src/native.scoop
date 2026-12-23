@@ -77,6 +77,9 @@ private fun shape(
     mode: Int
 ): Long
 
+@Extern(name = "scoop_tl_caret")
+private fun glyphCaret(handle: Ptr<Unit>, id: Int, mode: Int, at: Long, expected: Long): Double
+
 @Extern(name = "scoop_tl_glyph")
 private fun glyph(handle: Ptr<Unit>, index: Long): NativeGlyph
 
@@ -189,6 +192,21 @@ internal class Context : Closeable {
             return Metrics(m.ascent, m.descent)
         }
     }
+    /** Invalid or partial font tables fall back to proportional editing stops. */
+    fun carets(id: Int, mode: Int, expected: Long, advance: Double): Array<Double> {
+        val stops = ArrayList<Double>()
+        var previous = 0.0
+        for (i in 0L..<expected) {
+            @Unsafe {
+                val point = glyphCaret(handle, id, mode, i, expected)
+                if (!point.isFinite() || point <= previous || point >= advance) return []
+                stops.add(point)
+                previous = point
+            }
+        }
+        return stops.toArray()
+    }
+
     fun glyphs(
         source: String,
         first: Long,

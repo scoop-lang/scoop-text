@@ -38,7 +38,9 @@ public struct ShapeRequest(
     val end: Long,
     val style: RunStyle,
     val level: Int,
-    val writingMode: WritingMode
+    val writingMode: WritingMode,
+    /** False if the first source grapheme continues an earlier word outside this request. */
+    val startsWord: Boolean = true
 )
 
 /** Exclusive engine-owned backend. Do not retain mutable buffers or expose native pointers. */
@@ -48,4 +50,9 @@ public interface LayoutBackend : Closeable {
     public fun analyze(index: TextIndex, direction: Direction): Analysis
     public fun metrics(style: RunStyle): Metrics
     public fun shape(request: ShapeRequest): Array<ShapedCluster>
+}
+
+internal fun startsWord(index: TextIndex, first: Long): Boolean {
+    val byte = index.graphemes[first]
+    return (index.wordAt(Position(byte))?.start ?: byte) == byte
 }

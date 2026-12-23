@@ -1,0 +1,294 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+public enum HitMode {
+    Strict, Nearest
+}
+
+public struct Hit(
+    val position: Position,
+    val line: Long,
+    val segment: Long,
+    val objectKey: ObjectKey?,
+    val inside: Boolean
+)
+
+public struct CaretGeometry(
+    val primary: LayoutRect,
+    val secondary: LayoutRect?,
+    val line: Long,
+    val rtl: Boolean
+)
+
+public enum SelectionMode {
+    Line, Tight
+}
+
+public struct SelectionBox(
+    val rect: LayoutRect,
+    val line: Long,
+    val segment: Long,
+    val rtl: Boolean
+)
+
+public enum Move {
+    Previous, Next, PreviousWord, NextWord, LineStart, LineEnd, ParagraphStart, ParagraphEnd,
+    Left, Right, Up, Down
+}
+
+public enum MoveResult {
+    Moved(Position, Double?), AtBoundary(Position, Double?), Unavailable
+}
+
+private fun LayoutRect.start(vertical: Boolean): Double = if (vertical) y else x
+
+private fun LayoutRect.extent(vertical: Boolean): Double = if (vertical) height else width
+
+private fun LayoutRect.end(vertical: Boolean): Double = start(vertical) + extent(vertical)
+
+public fun ParagraphFragment.snap(position: Position): Position? {
+    val result = input.index.snap(position)
+    if (result.offset < consumed.start || result.offset > consumed.end || lines.size == 0L)
+        return None
+    return Some(result)
+}
+
+private fun ParagraphFragment.checkCaret(position: Position) {
+    verify(input.index.isGrapheme(position.offset), "caret must be a grapheme boundary")
+}
+
+public fun ParagraphFragment.lineAt(position: Position): Long? {
+    checkCaret(position)
+    val offset = position.offset
+    if (lines.size == 0L || offset < consumed.start || offset > consumed.end) return None
+    if (offset ==
+        consumed.start &&
+        lines[0L].lineOrdinal >
+        0L &&
+        position.affinity ==
+        Affinity.Upstream
+    )
+        return None
+    if (offset ==
+        consumed.end &&
+        position.affinity ==
+        Affinity.Downstream &&
+        (offset < input.index.utf8Length || lines[lines.size - 1L].reason == BreakReason.Forced)
+    )
+        return None
+    var a = 0L
+    var b = lines.size
+    while (a < b) {
+        val i = a + (b - a) / 2L
+        val range = lines[i].range
+        if (offset <
+            range.start ||
+            (i > 0L && offset == range.start && position.affinity == Affinity.Upstream)
+        )
+            b = i
+        else if (offset >
+            range.end ||
+            (i + 1L < lines.size && offset == range.end && position.affinity == Affinity.Downstream)
+        )
+            a = i + 1L
+        else
+            return Some(i)
+    }
+    return None
+}
+
+private fun edge(cell: Cell, vertical: Boolean, start: Boolean, thickness: Double): LayoutRect {
+    val r = cell.rect
+    val x = if (start == cell.rtl) r.end(vertical) else r.start(vertical)
+    return if (vertical)
+        LayoutRect(r.x, x, r.width, thickness)
+    else
+        LayoutRect(x, r.y, thickness, r.height)
+}
+
+public fun ParagraphFragment.caret(position: Position, thickness: Double = 1.0): CaretGeometry? {
+    verify(valid(thickness), "invalid caret thickness")
+    val line = lineAt(position) ?: return None
+    val box = lines[line]
+    var before: LayoutRect? = None
+    var after: LayoutRect? = None
+    var rtl = baseRtl
+    for (cell in cells) {
+        if (cell.line != line || cell.source.start == cell.source.end) continue
+        if (cell.source.end == position.offset) {
+            before = Some(edge(cell, vertical, false, thickness))
+            if (position.affinity == Affinity.Upstream || position.offset == box.range.end)
+                rtl = cell.rtl
+        }
+        if (cell.source.start == position.offset) {
+            after = Some(edge(cell, vertical, true, thickness))
+            if (position.affinity == Affinity.Downstream || position.offset == box.range.start)
+                rtl = cell.rtl
+        }
+    }
+    val downstream = position.affinity == Affinity.Downstream
+    val candidate = if (downstream) after else before
+    val other = if (downstream) before else after
+    val empty = box.segments[0L].rect
+    val fallback = if (vertical) empty.{height: thickness} else empty.{width: thickness}
+    val primary = candidate ?: (other ?: fallback)
+    return Some(CaretGeometry(primary, if (other == Some(primary)) None else other, line, rtl))
+}
+
+private fun gap(v: Double, a: Double, b: Double): Double = if (v < a)
+    a - v
+else if (v > b) v - b else 0.0
+
+public fun ParagraphFragment.hitTest(point: LayoutPoint, mode: HitMode = HitMode.Nearest): Hit? {
+    verify(point.x.isFinite() && point.y.isFinite(), "invalid hit point")
+    var best: Hit? = None
+    var score = Double.MAX_VALUE
+    val coord = if (vertical) point.y else point.x
+    for (cell in cells) {
+        val r = cell.rect
+        val inside = r.contains(point)
+        if (mode == HitMode.Strict && !inside) continue
+        val dx = gap(point.x, r.x, r.x + r.width)
+        val dy = gap(point.y, r.y, r.y + r.height)
+        val distance = dx * dx + dy * dy
+        if (!inside && distance >= score) continue
+        val left = coord < (r.start(vertical) + r.end(vertical)) / 2.0
+        val pos = if (cell.source.start == cell.source.end)
+            Position(cell.source.start, Affinity.Upstream)
+        else if (left != cell.rtl || cell.hard)
+            Position(cell.source.start)
+        else
+            Position(cell.source.end, Affinity.Upstream)
+        val objectHit = if (cell.tight.contains(point)) cell.objectKey else None
+        best = Some(Hit(pos, cell.line, cell.segment, objectHit, inside))
+        if (inside) return best
+        score = distance
+    }
+    if (mode == HitMode.Nearest && lines.size > 0L) {
+        val line = lines[lines.size - 1L]
+        if (line.range.start == line.range.end) {
+            val r = line.segments[0L].rect
+            val dx = gap(point.x, r.x, r.x + r.width)
+            val dy = gap(point.y, r.y, r.y + r.height)
+            if (line.rect.contains(point) || dx * dx + dy * dy < score)
+                return Some(Hit(Position(line.range.start), lines.size - 1L, 0L, None, false))
+        }
+    }
+    return best
+}
+
+/** Intersect the requested range with this fragment. Never merge across an excluded band. */
+public fun ParagraphFragment.selection(
+    range: ByteRange,
+    mode: SelectionMode = SelectionMode.Line
+): Array<SelectionBox> {
+    input.index.check(range)
+    if (range.start == range.end) return []
+    val boxes = ArrayList<SelectionBox>()
+    for (cell in cells) {
+        if (cell.source.start == cell.source.end || !overlaps(cell.source, range)) continue
+        val rect = if (mode == SelectionMode.Line) cell.rect else cell.tight
+        if (rect.width == 0.0 || rect.height == 0.0) continue
+        if (boxes.size > 0L) {
+            val previous = boxes[boxes.size - 1L]
+            if (previous.line ==
+                cell.line &&
+                previous.segment ==
+                cell.segment &&
+                previous.rtl ==
+                cell.rtl &&
+                previous.rect.start(!vertical) ==
+                rect.start(!vertical) &&
+                previous.rect.extent(!vertical) ==
+                rect.extent(!vertical) &&
+                distance(previous.rect.end(vertical), rect.start(vertical)) <
+                0.000001
+            ) {
+                boxes[boxes.size - 1L] = previous.{rect: union(previous.rect, rect)}
+                continue
+            }
+        }
+        boxes.add(SelectionBox(rect, cell.line, cell.segment, cell.rtl))
+    }
+    return boxes.toArray()
+}
+
+private fun logical(edges: Array<Long>, offset: Long, next: Boolean): Long? {
+    if (next) {
+        for (x in edges)
+            if (x > offset) return Some(x)
+    } else {
+        var i = edges.size
+        while (i > 0L) {
+            i -= 1L
+            if (edges[i] < offset) return Some(edges[i])
+        }
+    }
+    return None
+}
+
+public fun ParagraphFragment.move(
+    position: Position,
+    command: Move,
+    preferredInline: Double? = None
+): MoveResult {
+    val line = lineAt(position) ?: return MoveResult.Unavailable
+    val box = lines[line]
+    val boundary = MoveResult.AtBoundary(position, preferredInline)
+    val next = command == Move.Next || command == Move.NextWord
+    val word = command == Move.PreviousWord || command == Move.NextWord
+    if (next || word || command == Move.Previous) {
+        val offsets = if (word) input.index.words else input.index.graphemes
+        val target = logical(offsets, position.offset, next) ?: return boundary
+        val result = Position(target, if (next) Affinity.Downstream else Affinity.Upstream)
+        if (lineAt(result) == None) return boundary
+        return MoveResult.Moved(result, None)
+    }
+    if (command == Move.LineStart) return MoveResult.Moved(Position(box.range.start), None)
+    if (command == Move.LineEnd)
+        return MoveResult.Moved(Position(box.content.end, Affinity.Upstream), None)
+    if (command == Move.ParagraphStart || command == Move.ParagraphEnd) {
+        val target = if (command == Move.ParagraphStart)
+            Position(0L)
+        else
+            Position(input.index.utf8Length)
+        if (lineAt(target) == None) return boundary
+        return MoveResult.Moved(target, None)
+    }
+    val current = caret(position) ?: return MoveResult.Unavailable
+    val increasing = command == Move.Right || command == Move.Down
+    val across = (command == Move.Left || command == Move.Right) == vertical
+    val coord = current.primary.start(vertical)
+    if (across) {
+        val forward = increasing != (input.style.writingMode == WritingMode.VerticalRl)
+        val target = if (forward) line + 1L else line - 1L
+        val column = preferredInline ?: coord
+        if (target < 0L || target >= lines.size)
+            return MoveResult.AtBoundary(position, Some(column))
+        val r = lines[target].rect
+        val mid = r.start(!vertical) + r.extent(!vertical) / 2.0
+        val point = if (vertical) LayoutPoint(mid, column) else LayoutPoint(column, mid)
+        val hit = hitTest(point) ?: return boundary
+        if (hit.line != target) return boundary
+        return MoveResult.Moved(hit.position, Some(column))
+    }
+    var best = Double.MAX_VALUE
+    var result = boundary
+    for (cell in cells) {
+        if (cell.line != line || cell.source.start == cell.source.end) continue
+        for (start in [true, false]) {
+            val x = edge(cell, vertical, start, 0.0).start(vertical)
+            val delta = if (increasing) x - coord else coord - x
+            if (delta > 0.0 && delta < best) {
+                best = delta
+                val target = if (start)
+                    Position(cell.source.start)
+                else
+                    Position(cell.source.end, Affinity.Upstream)
+                result = MoveResult.Moved(target, None)
+            }
+        }
+    }
+    return result
+}

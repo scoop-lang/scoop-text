@@ -1,0 +1,290 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.text.layout.backend.Metrics
+
+public struct Interval(val start: Double, val end: Double)
+
+public struct BandQuery(val blockStart: Double, val blockExtent: Double)
+
+public enum BandAnswer {
+    Open(Array<Interval>), SkipTo(Double), End
+}
+
+public interface BandSource {
+    public fun available(query: BandQuery): BandAnswer
+}
+
+public class Region internal constructor(
+    public val inlineExtent: Double,
+    public val blockLimit: Double?,
+    public val gridOrigin: Double,
+    internal val source: BandSource?
+) {
+    init {
+        verify(
+            valid(inlineExtent) && valid(blockLimit ?: 0.0) && gridOrigin.isFinite(),
+            "invalid region"
+        )
+    }
+}
+
+public fun rectRegion(inlineExtent: Double, blockLimit: Double? = None): Region = Region(
+    inlineExtent,
+    blockLimit,
+    0.0,
+    None
+)
+
+public fun bandRegion(
+    inlineExtent: Double,
+    blockLimit: Double?,
+    gridOrigin: Double,
+    source: BandSource
+): Region = Region(inlineExtent, blockLimit, gridOrigin, Some(source))
+
+public enum FitPolicy {
+    Defer, AllowFirstOverflow
+}
+
+public enum LimitAction {
+    Continue, Clip, Ellipsis(String)
+}
+
+public struct FlowOptions(
+    val fit: FitPolicy = FitPolicy.Defer,
+    val maxLines: Long? = None,
+    val onLimit: LimitAction = LimitAction.Continue
+)
+
+public enum NoSpaceReason {
+    Width, Height, Obstacle, Unbreakable
+}
+
+public enum FlowStop {
+    Complete, RegionFull, LineLimit, NoSpace(NoSpaceReason), Truncated
+}
+
+public enum LineStep {
+    Placed(ParagraphFragment, Double, LineCursor?), Advance(Double), NoSpace(NoSpaceReason, Double?)
+}
+
+public struct FlowResult(
+    val fragment: ParagraphFragment,
+    val stop: FlowStop,
+    val next: LineCursor?,
+    val checkpoints: Array<LineCursor>
+)
+
+public struct IntrinsicSizes(val minimum: Double, val preferred: Double, val largestItem: Double)
+
+public enum BoundaryUnit {
+    Scalar, Grapheme, Word, LogicalLine
+}
+
+public enum BreakReason {
+    End, Forced, Soft, Emergency
+}
+
+/** A cursor belongs to exactly one prepared input. Offsets alone cannot reconstruct it. */
+public class LineCursor internal constructor(
+    internal val owner: PreparedParagraph,
+    internal val item: Long,
+    public val offset: Long,
+    public val lineOrdinal: Long,
+    public val pendingEmpty: Boolean
+)
+
+public class PreparedParagraph internal constructor(
+    internal val engine: LayoutEngine,
+    public val input: ParagraphInput,
+    public val baseRtl: Boolean,
+    internal val base: Metrics,
+    internal val items: Array<Item>,
+    public val diagnostics: Array<Diagnostic>,
+    public val reusedItems: Long = 0L
+) {
+    public val environment: EnvironmentInfo = engine.environment
+    public val start: LineCursor get() = LineCursor(this, 0L, 0L, 0L, items.size == 0L)
+    internal fun at(i: Long): Long = if (i < items.size)
+        items[i].range.start
+    else
+        input.index.utf8Length
+    internal fun cursor(from: LineCursor, end: Long): LineCursor? {
+        val pending = end == items.size && end > from.item && items[end - 1L].kind == Kind.HardBreak
+        if (end == items.size && !pending) return None
+        return Some(LineCursor(this, end, at(end), from.lineOrdinal + 1L, pending))
+    }
+    private fun checkCursor(from: LineCursor) {
+        if (from.owner !== this)
+            throw IllegalStateException(Some("cursor belongs to another preparation"))
+    }
+    public fun boundaries(range: ByteRange, unit: BoundaryUnit): Array<Long> {
+        input.index.check(range)
+        val index = input.index
+        val edges = when (unit) {
+            case Scalar -> Array<Long>(index.scalarCount + 1L) { i -> index.byteAt(i) }
+            case Grapheme -> index.graphemes
+            case Word -> index.words
+
+            case LogicalLine -> {
+                val list = ArrayList<Long>()
+                list.add(0L)
+                for (item in items)
+                    if (item.kind == Kind.HardBreak) list.add(item.range.end)
+                if (list[list.size - 1L] != index.utf8Length) list.add(index.utf8Length)
+                list.toArray()
+            }
+        }
+        val result = ArrayList<Long>()
+        for (edge in edges)
+            if (edge >= range.start && edge <= range.end) result.add(edge)
+        return result.toArray()
+    }
+    public fun wordAt(position: Position): ByteRange = input.index.wordAt(position) ?:
+        ByteRange(0L, 0L)
+
+    public fun intrinsics(): IntrinsicSizes = engine.withEngine(None) { _ -> intrinsic(this) }
+    public fun natural(): ParagraphFragment {
+        val width = intrinsics().preferred
+        return layout(if (width > 0.0) width else 1.0).fragment
+    }
+    public fun layout(
+        inlineExtent: Double,
+        options: FlowOptions = FlowOptions(),
+        control: WorkControl? = None
+    ): FlowResult = flow(start, rectRegion(inlineExtent), options, control)
+
+    public fun nextLine(
+        from: LineCursor,
+        region: Region,
+        blockStart: Double,
+        fit: FitPolicy = FitPolicy.Defer,
+        control: WorkControl? = None
+    ): LineStep = engine
+        .withEngine(control) { budget ->
+            checkCursor(from)
+            verify(valid(blockStart), "negative or non-finite block start")
+            when (planLine(this, from, region, blockStart, fit, budget)) {
+                case Row(val line) ->
+                    LineStep
+                        .Placed(
+                            assemble(this, region, from.offset, [line], false),
+                            line.bottom,
+                            cursor(from, line.end)
+                        )
+                case Skip(val next) -> LineStep.Advance(next)
+                case Stop(val reason, val required) -> LineStep.NoSpace(reason, required)
+            }
+        }
+
+    public fun flow(
+        from: LineCursor,
+        region: Region,
+        options: FlowOptions = FlowOptions(),
+        control: WorkControl? = None
+    ): FlowResult = engine
+        .withEngine(control) { budget ->
+            checkCursor(from)
+            verify((options.maxLines ?: 1L) > 0L, "line limit must be positive")
+            collect(this, from, region, options, budget)
+        }
+}
+
+internal struct SegmentPlan(
+    val interval: Interval,
+    val first: Long,
+    val end: Long,
+    val widths: Array<Double>,
+    val used: Double,
+    val trailer: Trailer? = None
+)
+
+internal struct Trailer(val items: Array<Item>, val index: TextIndex, val width: Double)
+
+internal struct RowPlan(
+    val ordinal: Long,
+    val first: Long,
+    val end: Long,
+    val top: Double,
+    val baseline: Double,
+    val bottom: Double,
+    val segments: Array<SegmentPlan>,
+    val reason: BreakReason,
+    val overflow: Boolean
+)
+
+internal enum Step {
+    Row(RowPlan), Skip(Double), Stop(NoSpaceReason, Double?)
+}
+
+private fun collect(
+    p: PreparedParagraph,
+    from: LineCursor,
+    region: Region,
+    options: FlowOptions,
+    budget: Budget
+): FlowResult {
+    val rows = ArrayList<RowPlan>()
+    val checkpoints = ArrayList<LineCursor>()
+    var next: LineCursor? = Some(from)
+    var top = 0.0
+    var stop = FlowStop.Complete
+    var skips = 0L
+    while (true) {
+        val current = next ?: break
+        if (rows.size == (options.maxLines ?: Long.MAX_VALUE)) {
+            stop = FlowStop.LineLimit
+            break
+        }
+        when (planLine(p, current, region, top, options.fit, budget)) {
+            case Skip(val block) -> {
+                skips += 1L
+                if (skips > 65536L)
+                    throw LayoutException(
+                        LayoutError.LimitExceeded,
+                        "too many consecutive excluded bands"
+                    )
+                top = block
+            }
+
+            case Stop(val reason, _) -> {
+                stop = if (rows.size == 0L) FlowStop.NoSpace(reason) else FlowStop.RegionFull
+                break
+            }
+
+            case Row(val line) -> {
+                skips = 0L
+                checkpoints.add(current)
+                rows.add(line)
+                next = p.cursor(current, line.end)
+                top = line.bottom
+            }
+        }
+    }
+    val limited = rows.size >
+        0L &&
+        (
+            when (next) {
+                case Some(_) -> true;
+                case None -> false
+            }
+        ) &&
+        options.onLimit !=
+        LimitAction.Continue
+    if (limited) {
+        when (options.onLimit) {
+            case Ellipsis(val text) ->
+                rows[rows.size - 1L] = ellipsize(p, rows[rows.size - 1L], text, budget)
+            case _ -> Unit
+        }
+        stop = FlowStop.Truncated
+        next = None
+    }
+    return FlowResult(
+        assemble(p, region, from.offset, rows.toArray(), limited),
+        stop,
+        next,
+        checkpoints.toArray()
+    )
+}

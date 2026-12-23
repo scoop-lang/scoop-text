@@ -1,0 +1,353 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+private struct Axes(val mode: WritingMode, val extent: Double, val block: Double) {
+    fun rect(start: Double, top: Double, width: Double, height: Double): LayoutRect = when (mode) {
+        case HorizontalTb -> LayoutRect(start, top, width, height)
+        case VerticalLr -> LayoutRect(top, start, height, width)
+        case VerticalRl -> LayoutRect(block - top - height, start, height, width)
+    }
+    fun baseline(blockPos: Double): Double = if (mode == WritingMode.VerticalRl)
+        block - blockPos
+    else
+        blockPos
+    fun point(start: Double, top: Double): LayoutPoint = if (mode == WritingMode.HorizontalTb)
+        LayoutPoint(start, top)
+    else
+        LayoutPoint(baseline(top), start)
+}
+
+/** UAX #9 L1 trailing whitespace and L2 reversal, applied separately in each available interval. */
+private fun visualOrder(p: PreparedParagraph, part: SegmentPlan): Array<Long> {
+    val result = ArrayList<Long>()
+    val base = if (p.baseRtl) 1 else 0
+    var tail = part.end
+    while (tail > part.first) {
+        val kind = p.items[tail - 1L].kind
+        if (kind != Kind.Space && kind != Kind.HardBreak && kind != Kind.Tab) break
+        tail -= 1L
+    }
+    var highest = base
+    for (i in part.first..<part.end) {
+        result.add(i)
+        if (p.items[i].level > highest) highest = p.items[i].level
+    }
+    var level = highest
+    while (level > 0) {
+        var j = 0L
+        while (j < result.size) {
+            val begin = j
+            while (j < result.size) {
+                val id = result[j]
+                val value = if (id >= tail) base else p.items[id].level
+                if (value < level) break
+                j += 1L
+            }
+            var a = begin
+            var b = j - 1L
+            while (a < b) {
+                val value = result[a]
+                result[a] = result[b]
+                result[b] = value
+                a += 1L
+                b -= 1L
+            }
+            j += 1L
+        }
+        level -= 1
+    }
+    return result.toArray()
+}
+
+private fun emit(
+    p: PreparedParagraph,
+    output: Output,
+    axes: Axes,
+    row: RowPlan,
+    segment: Long,
+    item: Item,
+    start: Double,
+    advance: Double,
+    generated: String? = None,
+    anchor: Long = 0L
+) {
+    val actualSource = if (generated == None) item.range else ByteRange(anchor, anchor)
+    val line = output.lines.size
+    val rtl = item.level % 2 == 1
+    val h = row.bottom - row.top
+    val whole = axes.rect(start, row.top, advance, h)
+    val vertical = axes.mode != WritingMode.HorizontalTb
+    val baseline = row.baseline - item.style.baselineShift
+    var tight = axes
+        .rect(
+            start,
+            baseline - item.metrics.ascent,
+            advance,
+            item.metrics.ascent + item.metrics.descent
+        )
+    var key: ObjectKey? = None
+    var objectIndex: Long? = None
+    var runIndex: Long? = None
+    var kind = SourceKind.Control
+    when (item.inlineItem) {
+        case Some(val o) -> {
+            val b = when (o.alignment) {
+                case Above -> baseline - o.size.block
+                case Below -> baseline
+                case Baseline(val value) -> baseline - value
+                case Center -> row.top + (h - o.size.block) / 2.0
+                case Start -> row.top
+                case End -> row.bottom - o.size.block
+            }
+            tight = axes.rect(start, b, o.size.inline, o.size.block)
+            key = Some(o.key)
+            objectIndex = Some(output.objects.size)
+            kind = SourceKind.Object(o.key)
+            output
+                .objects
+                .add(ObjectPlacement(o.key, o.range, tight, axes.baseline(baseline), line, segment))
+        }
+
+        case None -> Unit
+    }
+    when (item.shaped) {
+        case Some(val cluster) -> {
+            val point = axes.point(start, baseline)
+            val scale = item.style.scaleInline
+            val sx = if (vertical) 1.0 else scale
+            val sy = if (vertical) scale else 1.0
+            val glyphs = Array<PlacedGlyph>(cluster.glyphs.size) { i ->
+                val g = cluster.glyphs[i]
+                val origin = LayoutPoint(point.x + sx * g.origin.x, point.y + sy * g.origin.y)
+                val ink: LayoutRect? = when (g.ink) {
+                    case Some(val box) ->
+                        Some(
+                            LayoutRect(
+                                origin.x + sx * box.x,
+                                origin.y + sy * box.y,
+                                sx * box.width,
+                                sy * box.height
+                            )
+                        )
+                    case None -> None
+                }
+                PlacedGlyph(g.id, origin, g.advance * scale, g.rotation, ink)
+            }
+            runIndex = Some(output.runs.size)
+            kind = if (generated == None) SourceKind.Text else SourceKind.Generated
+            output
+                .runs
+                .add(
+                    GlyphRun(
+                        cluster.font,
+                        item.style.font.size,
+                        scale,
+                        item.level,
+                        actualSource,
+                        glyphs,
+                        line,
+                        segment,
+                        vertical,
+                        generated
+                    )
+                )
+        }
+
+        case None -> Unit
+    }
+    output.map.add(SourceMapEntry(actualSource, kind, runIndex, whole))
+    if (generated != None) {
+        output
+            .cells
+            .add(
+                Cell(
+                    actualSource,
+                    whole,
+                    tight,
+                    line,
+                    segment,
+                    rtl,
+                    None,
+                    item.style.paintId,
+                    runIndex,
+                    None,
+                    false
+                )
+            )
+        return
+    }
+    val count = item.end - item.first
+    val edges = p.input.index.graphemes
+    for (i in 0L..<count) {
+        val g = if (rtl) item.end - i - 1L else item.first + i
+        val source = ByteRange(edges[g], edges[g + 1L])
+        val left = advance * i.toDouble() / count.toDouble()
+        val right = advance * (i + 1L).toDouble() / count.toDouble()
+        val r = axes.rect(start + left, row.top, right - left, h)
+        val t = if (count == 1L)
+            tight
+        else if (vertical)
+            LayoutRect(tight.x, r.y, tight.width, r.height)
+        else
+            LayoutRect(r.x, tight.y, r.width, tight.height)
+        output
+            .cells
+            .add(
+                Cell(
+                    source, r, t, line, segment, rtl, key, p.input.styleAt(source.start).paintId,
+                    runIndex, objectIndex, item.kind == Kind.HardBreak
+                )
+            )
+    }
+}
+
+private fun place(
+    p: PreparedParagraph,
+    output: Output,
+    axes: Axes,
+    row: RowPlan,
+    part: SegmentPlan,
+    segment: Long
+): LineSegment {
+    val format = p.input.style
+    val interval = part.interval
+    val capacity = interval.end - interval.start
+    val slack = larger(0.0, capacity - part.used)
+    val terminal = part.end ==
+        row.end &&
+        (row.reason == BreakReason.End || row.reason == BreakReason.Forced)
+    val alignment = if (terminal &&
+        (format.alignment == Alignment.Justify || format.alignment == Alignment.Distribute)
+    )
+        format.lastAlignment
+    else
+        format.alignment
+    val shift = when (alignment) {
+        case End -> slack
+        case Center -> slack / 2.0
+        case _ -> 0.0
+    }
+    val visual = visualOrder(p, part)
+    var gaps = 0L
+    for (id in visual)
+        if (p.items[id].kind == Kind.Space) gaps += 1L
+    val bySpace = alignment == Alignment.Justify && gaps > 0L
+    val expand = bySpace || (alignment == Alignment.Distribute && visual.size > 1L)
+    val total = if (expand) capacity else part.used
+    val physical = if (p.baseRtl)
+        axes.extent - interval.start - shift - total
+    else
+        interval.start + shift
+    var x = if (p.baseRtl) physical + (part.trailer?.width ?: 0.0) else physical
+    for (j in 0L..<visual.size) {
+        val i = visual[j]
+        val item = p.items[i]
+        var width = part.widths[i - part.first]
+        if (bySpace && item.kind == Kind.Space) width += slack / gaps.toDouble()
+        if (alignment == Alignment.Distribute && j + 1L < visual.size)
+            width += slack / (visual.size - 1L).toDouble()
+        emit(p, output, axes, row, segment, item, x, width)
+        x += width
+    }
+    when (part.trailer) {
+        case Some(val trailer) -> {
+            var cursor = if (p.baseRtl) physical else x
+            for (i in 0L..<trailer.items.size) {
+                val item = trailer.items[if (p.baseRtl) trailer.items.size - 1L - i else i]
+                emit(
+                    p,
+                    output,
+                    axes,
+                    row,
+                    segment,
+                    item,
+                    cursor,
+                    item.advance,
+                    Some(trailer.index.slice(item.range)),
+                    p.at(part.end)
+                )
+                cursor += item.advance
+            }
+        }
+
+        case None -> Unit
+    }
+    return LineSegment(
+        interval, ByteRange(p.at(part.first), p.at(part.end)),
+        axes.rect(physical, row.top, total, row.bottom - row.top), total
+    )
+}
+
+internal fun assemble(
+    p: PreparedParagraph,
+    region: Region,
+    offset: Long,
+    rows: Array<RowPlan>,
+    truncated: Boolean
+): ParagraphFragment {
+    val output = Output()
+    val usedBlock = if (rows.size == 0L) 0.0 else rows[rows.size - 1L].bottom
+    val axes = Axes(p.input.style.writingMode, region.inlineExtent, usedBlock)
+    var end = offset
+    for (row in rows) {
+        val start = p.at(row.first)
+        end = p.at(row.end)
+        val range = ByteRange(start, end)
+        val content = if (row.reason == BreakReason.Forced)
+            ByteRange(start, p.at(row.end - 1L))
+        else
+            range
+        val parts = Array<LineSegment>(row.segments.size) { i ->
+            place(p, output, axes, row, row.segments[i], i)
+        }
+        val rect = axes.rect(0.0, row.top, axes.extent, row.bottom - row.top)
+        output
+            .lines
+            .add(
+                LineBox(
+                    row.ordinal,
+                    range,
+                    content,
+                    rect,
+                    axes.baseline(row.baseline),
+                    row.reason,
+                    parts
+                )
+            )
+        if (row.overflow) {
+            output.overflow = true
+            output
+                .diagnostics
+                .add(Diagnostic(DiagnosticCode.Overflow, range, "line exceeds its bounds"))
+        }
+    }
+    val range = ByteRange(offset, end)
+    val hidden = if (truncated) Some(ByteRange(end, p.input.index.utf8Length)) else None
+    if (truncated)
+        output
+            .diagnostics
+            .add(
+                Diagnostic(
+                    DiagnosticCode.Clipped,
+                    ByteRange(end, p.input.index.utf8Length),
+                    "remaining source not displayed"
+                )
+            )
+    for (d in p.diagnostics)
+        if (overlaps(d.range, range)) output.diagnostics.add(d)
+    val size = if (axes.mode == WritingMode.HorizontalTb)
+        LayoutSize(axes.extent, usedBlock)
+    else
+        LayoutSize(usedBlock, axes.extent)
+    return ParagraphFragment(
+        p.input,
+        p.environment,
+        range,
+        hidden,
+        size,
+        usedBlock,
+        p.baseRtl,
+        output
+    )
+}

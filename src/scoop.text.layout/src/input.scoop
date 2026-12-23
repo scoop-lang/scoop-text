@@ -1,0 +1,206 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** Immutable source. Runs are resolved, ordered and non-overlapping. */
+public class ParagraphInput internal constructor(
+    public val stamp: SourceStamp,
+    public val text: String,
+    public val base: RunStyle,
+    public val runs: Array<StyleRun>,
+    public val objects: Array<InlineItem>,
+    public val style: ParagraphFormat,
+    public val index: TextIndex
+) {
+    /** Effective style at the first byte of a character. At EOF use the base style. */
+    public fun styleAt(offset: Long): RunStyle {
+        verify(index.isBoundary(offset), "style position is not a scalar boundary")
+        var a = 0L
+        var b = runs.size
+        while (a < b) {
+            val mid = a + (b - a) / 2L
+            val r = runs[mid]
+            if (offset < r.range.start)
+                b = mid
+            else if (offset >= r.range.end) a = mid + 1L else return r.style
+        }
+        return base
+    }
+}
+
+/** A builder records only its own U+FFFC markers as objects. */
+public class ParagraphBuilder internal constructor(private val base: RunStyle) {
+    private var current = base
+    private val buffer = StringBuilder()
+    private val styled = ArrayList<StyleRun>()
+    private val items = ArrayList<InlineItem>()
+    private var offset = 0L
+    private var sealed = false
+    private fun checkOpen() {
+        if (sealed) throw IllegalStateException(Some("paragraph builder closed"))
+    }
+    public fun text(value: String) {
+        checkOpen()
+        if (value.byteLength == 0L) return
+        val end = offset + value.byteLength
+        if (end < offset) throw LayoutException(LayoutError.LimitExceeded, "text too long")
+        styled.add(StyleRun(ByteRange(offset, end), current))
+        buffer.append(value)
+        offset = end
+    }
+
+    public fun span(style: RunStyle, children: ParagraphBuilder.() -> Unit) {
+        checkOpen()
+        val previous = current
+        current = style
+        try {
+            this.children()
+        } finally {
+            current = previous
+        }
+    }
+
+    public fun objectItem(
+        key: ObjectKey,
+        alternateText: String,
+        size: LogicalSize,
+        alignment: ObjectAlignment = ObjectAlignment.Above
+    ) {
+        val start = offset
+        text("\u{fffc}")
+        items.add(InlineItem(key, ByteRange(start, offset), alternateText, size, alignment))
+    }
+
+    internal fun finish(stamp: SourceStamp, format: ParagraphFormat): ParagraphInput =
+        resolvedParagraph(stamp, buffer.toString(), base, styled.toArray(), items.toArray(), format)
+    internal fun seal() {
+        sealed = true
+    }
+}
+
+public fun paragraphInput(
+    stamp: SourceStamp,
+    base: RunStyle,
+    style: ParagraphFormat = paragraphFormat(),
+    build: ParagraphBuilder.() -> Unit
+): ParagraphInput {
+    val builder = ParagraphBuilder(base)
+    try {
+        builder.build()
+        return builder.finish(stamp, style)
+    } finally {
+        builder.seal()
+    }
+}
+
+public fun plainParagraph(
+    stamp: SourceStamp,
+    text: String,
+    base: RunStyle,
+    style: ParagraphFormat = paragraphFormat()
+): ParagraphInput = resolvedParagraph(stamp, text, base, [], [], style)
+
+private fun tag(name: String) {
+    verify(name.byteLength == 4L, "expected a four-byte OpenType tag")
+    for (ch in name)
+        verify(ch.code >= 32 && ch.code <= 126, "non-printable OpenType tag")
+}
+
+private fun validate(style: RunStyle) {
+    val f = style.font
+    verify(positive(f.size) && f.families.size > 0L, "font size or family list")
+    for (name in f.families)
+        verify(name.byteLength > 0L, "empty family name")
+    verify(f.weight >= 1 && f.weight <= 1000 && f.width >= 1 && f.width <= 9, "font range")
+    for (i in 0L..<f.axes.size) {
+        val a = f.axes[i]
+        tag(a.tag)
+        verify(a.value.isFinite(), "invalid axis")
+        for (j in 0L..<i)
+            verify(a.tag != f.axes[j].tag, "duplicate axis")
+    }
+    for (i in 0L..<style.features.size) {
+        val a = style.features[i]
+        tag(a.tag)
+        verify(a.value >= 0, "invalid feature")
+        for (j in 0L..<i)
+            verify(a.tag != style.features[j].tag, "duplicate feature")
+    }
+    verify(positive(style.heightFactor ?: 1.0) && positive(style.scaleInline), "invalid scale")
+    verify(
+        style.tracking.isFinite() && style.wordSpacing.isFinite() && style.baselineShift.isFinite(),
+        "invalid spacing"
+    )
+    for (ch in style.language)
+        verify(ch.code > 0 && ch.code < 128, "invalid language")
+}
+
+private fun validate(format: ParagraphFormat) {
+    verify(
+        valid(format.startIndent) && valid(format.endIndent) && format.firstLineDelta.isFinite(),
+        "invalid indent"
+    )
+    verify(
+        positive(format.defaultTab ?: 1.0) && positive(format.baselineGrid ?: 1.0),
+        "invalid tab or grid"
+    )
+    verify(valid(format.hanLatinSpacing), "invalid Han-Latin spacing")
+    var tab = 0.0
+    for (stop in format.tabs) {
+        verify(positive(stop.distance) && stop.distance > tab, "unordered tab stops")
+        tab = stop.distance
+    }
+    val height = when (format.lineHeight) {
+        case Natural -> 1.0
+        case Multiple(val value) -> value
+        case AtLeast(val value) -> value
+        case Exact(val value) -> value
+    }
+    verify(positive(height), "invalid line height")
+}
+
+public fun resolvedParagraph(
+    stamp: SourceStamp,
+    text: String,
+    base: RunStyle,
+    runs: Array<StyleRun> = [],
+    objects: Array<InlineItem> = [],
+    style: ParagraphFormat = paragraphFormat()
+): ParagraphInput {
+    val index = TextIndex(text)
+    validate(base)
+    validate(style)
+    var end = 0L
+    for (run in runs) {
+        index.check(run.range)
+        verify(
+            run.range.start >= end && run.range.end > run.range.start,
+            "overlapping or empty style run"
+        )
+        validate(run.style)
+        end = run.range.end
+    }
+    end = 0L
+    for (i in 0L..<objects.size) {
+        val item = objects[i]
+        val range = item.range
+        verify(
+            range.start >= end && index.slice(range) == "\u{fffc}",
+            "invalid inline object marker"
+        )
+        verify(
+            index.isGrapheme(range.start) && index.isGrapheme(range.end),
+            "object splits a grapheme"
+        )
+        verify(valid(item.size.inline) && valid(item.size.block), "invalid inline object size")
+        when (item.alignment) {
+            case Baseline(val b) ->
+                verify(valid(b) && b <= item.size.block, "invalid object baseline")
+            case _ -> Unit
+        }
+        for (j in 0L..<i)
+            verify(item.key != objects[j].key, "duplicate inline object key")
+        end = range.end
+    }
+    return ParagraphInput(stamp, text, base, runs, objects, style, index)
+}

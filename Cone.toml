@@ -3,6 +3,7 @@ schema = 1
 [workspace]
 members = [
     "src/scoop.text",
+    "src/scoop.text.layout",
 ]
 
 [registry]

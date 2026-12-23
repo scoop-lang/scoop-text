@@ -1,0 +1,312 @@
+package scoop.text.layout
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+/** The worked fixture in docs/06-validation.md uses a ten-unit em. */
+private class Fixture : LayoutBackend {
+    public override val environment = EnvironmentInfo(
+        FontDomain(),
+        "fixture",
+        "test",
+        [Capability.Basic, Capability.Vertical]
+    )
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis {
+        val count = index.graphemes.size - 1L
+        val rtl = direction == Direction.Rtl
+        return Analysis(
+            rtl,
+            Array<Int>(count) { _ -> if (rtl) 1 else 0 },
+            Array<Boolean>(count) { _ -> true }
+        )
+    }
+    public override fun checkOwner() {}
+    public override fun close() {}
+    public override fun metrics(style: RunStyle): Metrics = Metrics(8.0, 2.0)
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
+        val g = request.index.graphemes
+        return Array<ShapedCluster>(request.end - request.first) { i ->
+            val j = i + request.first
+            ShapedCluster(
+                ByteRange(g[j], g[j + 1L]), FontKey(0L, "test"), metrics(request.style), 10.0,
+                [ShapedGlyph(42, LayoutPoint(0.0, 0.0), 10.0)]
+            )
+        }
+    }
+}
+
+private class FloatBand : BandSource {
+    public override fun available(query: BandQuery): BandAnswer {
+        val inset = if (query.blockStart < 35.0 && query.blockStart + query.blockExtent > 20.0)
+            20.0
+        else
+            0.0
+        return BandAnswer.Open([Interval(inset, 50.0)])
+    }
+}
+
+private class SplitBand : BandSource {
+    public override fun available(query: BandQuery): BandAnswer = BandAnswer
+        .Open([Interval(0.0, 20.0), Interval(40.0, 70.0)])
+}
+
+private class BadBand : BandSource {
+    public override fun available(query: BandQuery): BandAnswer = BandAnswer
+        .SkipTo(query.blockStart)
+}
+
+private val face = RunStyle(FontRequest(["test"], 10.0))
+
+private val stamp = SourceStamp(3L, 7L)
+
+private val formula = ObjectKey.Number(5L)
+
+private fun sample(): ParagraphInput = paragraphInput(stamp, face) {
+    text("甲乙丙丁戊己庚")
+    objectItem(formula, "x²", LogicalSize(10.0, 20.0), ObjectAlignment.Start)
+    text("辛壬癸子丑寅卯辰")
+}
+
+@Test
+private class ParagraphTest {
+    @Test
+    fun wrappedObjectAcrossColumns() {
+        val engine = LayoutEngine(Fixture())
+        val p = engine.prepare(sample())
+        val region = bandRegion(50.0, Some(40.0), 0.0, FloatBand())
+        val page = p.flow(p.start, region)
+        val f = page.fragment
+        assertEquals(FlowStop.RegionFull, page.stop)
+        assertEquals(3L, f.lines.size)
+        assertEquals(ByteRange(0L, 15L), f.lines[0L].range)
+        assertEquals(ByteRange(15L, 24L), f.lines[1L].range)
+        assertEquals(ByteRange(24L, 33L), f.lines[2L].range)
+        assertEquals(33L, page.next!!.offset)
+        assertEquals(3L, page.next!!.lineOrdinal)
+        assertEquals(40.0, f.usedBlock)
+        assertEquals(LayoutRect(40.0, 10.0, 10.0, 20.0), f.objectAt(formula)!!.rect)
+        assertEquals(Some(formula), f.hitTest(LayoutPoint(45.0, 20.0), HitMode.Strict)!!.objectKey)
+        assertEquals(None, f.hitTest(LayoutPoint(5.0, 15.0), HitMode.Strict))
+        val select = ByteRange(18L, 27L)
+        assertEquals("庚x²辛", f.copyText(select))
+        assertEquals(2L, f.selection(select).size)
+        val page2 = p.flow(page.next!!, rectRegion(40.0))
+        assertEquals(FlowStop.Complete, page2.stop)
+        assertEquals(ByteRange(33L, 45L), page2.fragment.lines[0L].range)
+        assertEquals(ByteRange(45L, 48L), page2.fragment.lines[1L].range)
+        assertEquals(None, f.lineAt(Position(33L)))
+        assertEquals(Some(2L), f.lineAt(Position(33L, Affinity.Upstream)))
+        assertEquals(Some(0L), page2.fragment.lineAt(Position(33L)))
+        val retry = p.flow(page.checkpoints[2L], rectRegion(40.0))
+        assertEquals(ByteRange(24L, 36L), retry.fragment.lines[0L].range)
+        for (i in 0L..<page.checkpoints.size) {
+            when (p.nextLine(page.checkpoints[i], region, f.lines[i].rect.y)) {
+                case Placed(val row, val bottom, _) -> {
+                    assertEquals(f.lines[i].range, row.consumed)
+                    assertEquals(f.lines[i].rect.y + f.lines[i].rect.height, bottom)
+                }
+
+                case _ -> fail(Some("expected placed line"))
+            }
+        }
+        engine.close()
+        engine.close()
+        assertEquals("庚x²辛", f.copyText(select))
+        assertEquals(10.0, f.caret(Position(18L))!!.primary.y)
+        assertFailsWith<IllegalStateException> { p.layout(20.0) }
+    }
+
+    @Test
+    fun splitIntervalsAndBidi() {
+        LayoutEngine(Fixture())
+            .use { engine ->
+                val p = engine.prepare(plainParagraph(stamp, "甲乙丙丁戊", face))
+                val f = p.flow(p.start, bandRegion(70.0, None, 0.0, SplitBand())).fragment
+                assertEquals(1L, f.lines.size)
+                assertEquals(2L, f.lines[0L].segments.size)
+                val boxes = f.selection(f.consumed)
+                assertEquals(2L, boxes.size)
+                assertEquals(LayoutRect(0.0, 0.0, 20.0, 10.0), boxes[0L].rect)
+                assertEquals(LayoutRect(40.0, 0.0, 30.0, 10.0), boxes[1L].rect)
+                assertEquals(None, f.hitTest(LayoutPoint(33.0, 5.0), HitMode.Strict))
+                val rtl = engine
+                    .prepare(
+                        plainParagraph(
+                            stamp,
+                            "אב",
+                            face,
+                            paragraphFormat { baseDirection = Direction.Rtl }
+                        )
+                    )
+                val other = rtl.layout(50.0).fragment
+                assertEquals(50.0, other.caret(Position(0L))!!.primary.x)
+                assertEquals(0L, other.hitTest(LayoutPoint(49.0, 3.0))!!.position.offset)
+                assertEquals("אב", other.copyText(other.consumed))
+            }
+    }
+
+    @Test
+    fun emptyAndFinalHardBreak() {
+        LayoutEngine(Fixture())
+            .use { engine ->
+                val empty = engine.prepare(plainParagraph(stamp, "", face)).layout(20.0)
+                assertEquals(FlowStop.Complete, empty.stop)
+                assertEquals(1L, empty.fragment.lines.size)
+                val p = engine.prepare(plainParagraph(stamp, "A\r\n", face))
+                val one = p.layout(10.0, FlowOptions(maxLines = Some(1L)))
+                assertEquals(FlowStop.LineLimit, one.stop)
+                assertTrue(one.next!!.pendingEmpty)
+                assertEquals(ByteRange(0L, 3L), one.fragment.consumed)
+                assertEquals(ByteRange(0L, 1L), one.fragment.lines[0L].content)
+                val rest = p.flow(one.next!!, rectRegion(80.0))
+                assertEquals(FlowStop.Complete, rest.stop)
+                assertEquals(ByteRange(3L, 3L), rest.fragment.consumed)
+                assertEquals(1L, rest.fragment.lines.size)
+                val clipped = p
+                    .layout(10.0, FlowOptions(maxLines = Some(1L), onLimit = LimitAction.Clip))
+                assertEquals(FlowStop.Truncated, clipped.stop)
+                assertEquals(Some(ByteRange(3L, 3L)), clipped.fragment.hidden)
+            }
+    }
+
+    @Test
+    fun validationAndBudgets() {
+        val input = sample()
+        assertFailsWith<IllegalArgumentException> {
+            paragraphInput(stamp, face) {
+                objectItem(formula, "", LogicalSize(0.0, 0.0))
+                objectItem(formula, "", LogicalSize(0.0, 0.0))
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            resolvedParagraph(stamp, "是", face, [StyleRun(ByteRange(0L, 1L), face)])
+        }
+        LayoutEngine(Fixture())
+            .use { engine ->
+                val p = engine.prepare(input)
+                val other = engine.prepare(input)
+                assertFailsWith<IllegalStateException> { p.flow(other.start, rectRegion(30.0)) }
+                assertFailsWith<IllegalArgumentException> {
+                    p.flow(p.start, bandRegion(40.0, None, 0.0, BadBand()))
+                }
+                assertFailsWith<LayoutException> {
+                    p.layout(20.0, control = Some(WorkControl(maxBandQueries = Some(0L))))
+                }
+                assertFailsWith<LayoutException> {
+                    engine.prepare(input, Some(WorkControl(isCancelled = { true })))
+                }
+                assertEquals(FlowStop.NoSpace(NoSpaceReason.Width), p.layout(0.0).stop)
+                val tiny = rectRegion(100.0, Some(10.0))
+                assertEquals(FlowStop.NoSpace(NoSpaceReason.Height), p.flow(p.start, tiny).stop)
+                assertTrue(
+                    p
+                        .flow(p.start, tiny, FlowOptions(fit = FitPolicy.AllowFirstOverflow))
+                        .fragment
+                        .overflow
+                )
+            }
+    }
+
+    @Test
+    fun editingAndVerticalGeometry() {
+        LayoutEngine(Fixture())
+            .use { engine ->
+                val p = engine
+                    .prepare(
+                        plainParagraph(
+                            stamp,
+                            "Aé中",
+                            face,
+                            paragraphFormat { writingMode = WritingMode.VerticalRl }
+                        )
+                    )
+                val f = p.layout(20.0).fragment
+                assertEquals(LayoutSize(20.0, 20.0), f.size)
+                assertEquals(LayoutRect(10.0, 0.0, 10.0, 20.0), f.lines[0L].rect)
+                assertEquals(Position(4L), f.snap(Position(2L))!!)
+                assertEquals("e", f.copyText(ByteRange(1L, 2L)))
+                assertEquals(10.0, f.selection(ByteRange(1L, 2L))[0L].rect.height)
+                assertFailsWith<IllegalArgumentException> { f.caret(Position(2L)) }
+                assertEquals(ByteRange(1L, 4L), f.sourceOf(1L, 0L))
+                assertEquals(30.0, p.intrinsics().preferred)
+                assertEquals(1L, p.natural().lines.size)
+            }
+    }
+
+    @Test
+    fun ellipsisAndSourceMap() {
+        LayoutEngine(Fixture())
+            .use { engine ->
+                val p = engine.prepare(plainParagraph(stamp, "abcdef", face))
+                val result = p
+                    .layout(
+                        30.0,
+                        FlowOptions(maxLines = Some(1L), onLimit = LimitAction.Ellipsis("…"))
+                    )
+                assertEquals(FlowStop.Truncated, result.stop)
+                val f = result.fragment
+                assertEquals(ByteRange(0L, 2L), f.consumed)
+                assertEquals(Some(ByteRange(2L, 6L)), f.hidden)
+                assertEquals("ab", f.copyText(f.consumed))
+                assertEquals(Some("…"), f.glyphRuns()[2L].generated)
+                assertEquals(SourceKind.Generated, f.sourceMap[2L].kind)
+                assertEquals(ByteRange(2L, 2L), f.sourceMap[2L].source)
+                assertEquals(0L, f.selection(ByteRange(2L, 6L)).size)
+                val tooWide = p
+                    .layout(
+                        20.0,
+                        FlowOptions(maxLines = Some(1L), onLimit = LimitAction.Ellipsis("..."))
+                    )
+                assertEquals(FlowStop.Truncated, tooWide.stop)
+                assertEquals(2L, tooWide.fragment.glyphRuns().size)
+            }
+    }
+
+    @Test
+    fun editsDoNotTrustHints() {
+        LayoutEngine(Fixture())
+            .use { engine ->
+                val old = engine.prepare(plainParagraph(stamp, "abc", face))
+                val reflow = plainParagraph(
+                    SourceStamp(3L, 8L), "abc", face.{paintId: 11L},
+                    paragraphFormat { alignment = Alignment.End }
+                )
+                val next = engine.update(old, reflow, ChangeSet([]))
+                assertEquals(3L, next.reusedItems)
+                assertEquals(20.0, next.layout(50.0).fragment.lines[0L].segments[0L].rect.x)
+                assertFailsWith<IllegalStateException> { next.flow(old.start, rectRegion(30.0)) }
+                val edit = plainParagraph(SourceStamp(3L, 9L), "abc中", face)
+                val changed = engine.update(next, edit, ChangeSet([]))
+                assertEquals(0L, changed.reusedItems)
+                assertEquals(40.0, changed.intrinsics().preferred)
+                assertFailsWith<IllegalArgumentException> {
+                    engine
+                        .update(
+                            old,
+                            edit,
+                            ChangeSet(
+                                [Change(ByteRange(0L, 1L), ByteRange(0L, 4L), ChangeKind.Text)]
+                            )
+                        )
+                }
+            }
+    }
+
+    @Test
+    fun tabsGridAndIndent() {
+        val format = paragraphFormat {
+            firstLineDelta = 5.0
+            baselineGrid = Some(10.0)
+            tabs = [TabStop(40.0, TabAlignment.Decimal)]
+        }
+        LayoutEngine(Fixture())
+            .use { engine ->
+                val p = engine.prepare(plainParagraph(stamp, "A\t12.3", face, format))
+                val fragment = p.layout(100.0).fragment
+                assertEquals(10.0, fragment.lines[0L].baseline)
+                assertEquals(45.0, fragment.caret(Position(4L))!!.primary.x)
+                assertEquals("A\t12.3", fragment.copyText(fragment.consumed))
+            }
+    }
+}

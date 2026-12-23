@@ -1,0 +1,224 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** Identity of an immutable input, allocated by its host document. */
+public struct SourceStamp(val paragraphId: Long, val revision: Long)
+
+public enum ObjectKey {
+    Number(Long), Text(String)
+}
+
+public struct LayoutPoint(val x: Double, val y: Double)
+
+public struct LayoutSize(val width: Double, val height: Double)
+
+public struct LogicalSize(val inline: Double, val block: Double)
+
+public struct LayoutRect(val x: Double, val y: Double, val width: Double, val height: Double) {
+    public fun contains(point: LayoutPoint): Boolean = point.x >=
+        x &&
+        point.x <
+        x +
+        width &&
+        point.y >=
+        y &&
+        point.y <
+        y +
+        height
+}
+
+public struct Axis(val tag: String, val value: Double)
+
+public struct Feature(val tag: String, val value: Int = 1)
+
+public enum Slant {
+    Upright, Italic, Oblique
+}
+
+public struct FontRequest(
+    val families: Array<String>,
+    val size: Double,
+    val weight: Int = 400,
+    val width: Int = 5,
+    val slant: Slant = Slant.Upright,
+    val axes: Array<Axis> = []
+)
+
+public struct RunStyle(
+    val font: FontRequest,
+    val language: String = "und",
+    val features: Array<Feature> = [],
+    val tracking: Double = 0.0,
+    val wordSpacing: Double = 0.0,
+    val baselineShift: Double = 0.0,
+    val scaleInline: Double = 1.0,
+    val heightFactor: Double? = None,
+    val paintId: Long = 0L
+) {
+    public fun copy(configure: RunStyleBuilder.() -> Unit): RunStyle {
+        val builder = RunStyleBuilder(this)
+        builder.configure()
+        return builder.snapshot()
+    }
+}
+
+public class RunStyleBuilder internal constructor(style: RunStyle) {
+    public var font = style.font
+    public var language = style.language
+    public var features = style.features
+    public var tracking = style.tracking
+    public var wordSpacing = style.wordSpacing
+    public var baselineShift = style.baselineShift
+    public var scaleInline = style.scaleInline
+    public var heightFactor = style.heightFactor
+    public var paintId = style.paintId
+    internal fun snapshot(): RunStyle = RunStyle(
+        font, language, features, tracking, wordSpacing,
+        baselineShift, scaleInline, heightFactor, paintId
+    )
+}
+
+public fun runStyle(font: FontRequest, configure: RunStyleBuilder.() -> Unit = {}): RunStyle =
+    RunStyle(font).copy(configure)
+
+public enum Direction {
+    Auto, Ltr, Rtl
+}
+
+public enum WritingMode {
+    HorizontalTb, VerticalRl, VerticalLr
+}
+
+public enum Alignment {
+    Start, End, Center, Justify, Distribute
+}
+
+public enum LineHeight {
+    Natural, Multiple(Double), AtLeast(Double), Exact(Double)
+}
+
+public enum Wrap {
+    Wrap, NoWrap
+}
+
+public enum BreakPolicy {
+    EmergencyGrapheme, PreserveWords
+}
+
+public enum TabAlignment {
+    Start, Center, End, Decimal
+}
+
+public struct TabStop(
+    val distance: Double,
+    val alignment: TabAlignment = TabAlignment.Start,
+    val decimal: Char = '.'
+)
+
+public struct ParagraphFormat(
+    val writingMode: WritingMode = WritingMode.HorizontalTb,
+    val baseDirection: Direction = Direction.Auto,
+    val alignment: Alignment = Alignment.Start,
+    val lastAlignment: Alignment = Alignment.Start,
+    val startIndent: Double = 0.0,
+    val endIndent: Double = 0.0,
+    val firstLineDelta: Double = 0.0,
+    val lineHeight: LineHeight = LineHeight.Natural,
+    val tabs: Array<TabStop> = [],
+    val defaultTab: Double? = None,
+    val wrap: Wrap = Wrap.Wrap,
+    val breakPolicy: BreakPolicy = BreakPolicy.EmergencyGrapheme,
+    val baselineGrid: Double? = None,
+    val hanLatinSpacing: Double = 0.0
+)
+
+public class ParagraphFormatBuilder internal constructor() {
+    public var writingMode = WritingMode.HorizontalTb
+    public var baseDirection = Direction.Auto
+    public var alignment = Alignment.Start
+    public var lastAlignment = Alignment.Start
+    public var startIndent = 0.0
+    public var endIndent = 0.0
+    public var firstLineDelta = 0.0
+    public var lineHeight = LineHeight.Natural
+    public var tabs: Array<TabStop> = []
+    public var defaultTab: Double? = None
+    public var wrap = Wrap.Wrap
+    public var breakPolicy = BreakPolicy.EmergencyGrapheme
+    public var baselineGrid: Double? = None
+    public var hanLatinSpacing = 0.0
+    internal fun snapshot(): ParagraphFormat = ParagraphFormat(
+        writingMode, baseDirection, alignment, lastAlignment,
+        startIndent, endIndent, firstLineDelta, lineHeight, tabs, defaultTab, wrap,
+        breakPolicy, baselineGrid, hanLatinSpacing
+    )
+}
+
+public fun paragraphFormat(configure: ParagraphFormatBuilder.() -> Unit = {}): ParagraphFormat {
+    val builder = ParagraphFormatBuilder()
+    builder.configure()
+    return builder.snapshot()
+}
+
+public struct StyleRun(val range: ByteRange, val style: RunStyle)
+
+public enum ObjectAlignment {
+    Start, Center, End, Baseline(Double), Above, Below
+}
+
+public struct InlineItem(
+    val key: ObjectKey,
+    val range: ByteRange,
+    val alternateText: String,
+    val size: LogicalSize,
+    val alignment: ObjectAlignment = ObjectAlignment.Above
+)
+
+public enum LayoutError {
+    BackendFailure, Unsupported, FontMismatch, MissingGlyph, Cancelled, LimitExceeded
+}
+
+public class LayoutException public constructor(public val kind: LayoutError, message: String) :
+    Exception(Some(message))
+
+public enum DiagnosticCode {
+    StyleBoundaryAdjusted, MissingGlyph, FontFallback, Overflow, ApproximateCaret, Clipped
+}
+
+public struct Diagnostic(val code: DiagnosticCode, val range: ByteRange, val detail: String)
+
+internal fun verify(ok: Boolean, message: String) {
+    if (!ok) throw IllegalArgumentException(Some(message))
+}
+
+internal fun measure(value: Double): Double {
+    if (!value.isFinite())
+        throw LayoutException(LayoutError.LimitExceeded, "layout distance overflow")
+    return value
+}
+
+internal fun positive(value: Double): Boolean = value.isFinite() && value > 0.0
+
+internal fun valid(value: Double): Boolean = value.isFinite() && value >= 0.0
+
+internal fun smaller(x: Double, y: Double): Double = if (x < y) x else y
+
+internal fun larger(x: Double, y: Double): Double = if (x > y) x else y
+
+internal fun distance(x: Double, y: Double): Double = if (x > y) x - y else y - x
+
+internal fun overlaps(a: ByteRange, b: ByteRange): Boolean = a.start < b.end && b.start < a.end
+
+internal fun hardBreak(s: String): Boolean = s ==
+    "\r" ||
+    s ==
+    "\n" ||
+    s ==
+    "\r\n" ||
+    s ==
+    "\u{85}" ||
+    s ==
+    "\u{2028}" ||
+    s ==
+    "\u{2029}"

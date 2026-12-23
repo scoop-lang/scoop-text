@@ -1,0 +1,49 @@
+package scoop.text.layout.backend
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Protocol v1. Levels and break flags cover the source graphemes in logical order. */
+public struct Analysis(val baseRtl: Boolean, val levels: Array<Int>, val breakAfter: Array<Boolean>)
+
+public struct Metrics(val ascent: Double, val descent: Double)
+
+/** Origin in the cluster's local coordinates, relative to the baseline, with Y increasing downwards. */
+public struct ShapedGlyph(
+    val id: Int,
+    val origin: LayoutPoint,
+    val advance: Double,
+    val rotation: Int = 0,
+    val ink: LayoutRect? = None
+)
+
+/** One indivisible glyph cluster. Glyphs within it are already in visual order. */
+public struct ShapedCluster(
+    val range: ByteRange,
+    val font: FontKey,
+    val metrics: Metrics,
+    val advance: Double,
+    val glyphs: Array<ShapedGlyph>,
+    val missing: Boolean = false,
+    val fallback: Boolean = false,
+    val unsafeBefore: Boolean = false
+)
+
+/** The range [first,end) is in graphemes in the complete paragraph, excluding tabs, objects and hard breaks. */
+public struct ShapeRequest(
+    val index: TextIndex,
+    val first: Long,
+    val end: Long,
+    val style: RunStyle,
+    val level: Int,
+    val writingMode: WritingMode
+)
+
+/** Exclusive engine-owned backend. Do not retain mutable buffers or expose native pointers. */
+public interface LayoutBackend : Closeable {
+    public val environment: EnvironmentInfo
+    public fun checkOwner()
+    public fun analyze(index: TextIndex, direction: Direction): Analysis
+    public fun metrics(style: RunStyle): Metrics
+    public fun shape(request: ShapeRequest): Array<ShapedCluster>
+}

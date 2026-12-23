@@ -1,0 +1,122 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+public enum ChangeKind {
+    Text, Style, ObjectMetrics, Paragraph
+}
+
+public struct Change(val oldRange: ByteRange, val newRange: ByteRange, val kind: ChangeKind)
+
+public struct ChangeSet(val edits: Array<Change>)
+
+private fun canReuse(old: ParagraphInput, current: ParagraphInput): Boolean {
+    if (old.text !=
+        current.text ||
+        old.style.baseDirection !=
+        current.style.baseDirection ||
+        old.style.writingMode !=
+        current.style.writingMode ||
+        old.objects.size !=
+        current.objects.size ||
+        !sameShape(old.base, current.base) ||
+        old.runs.size !=
+        current.runs.size
+    )
+        return false
+    for (i in 0L..<old.objects.size)
+        if (old.objects[i] != current.objects[i]) return false
+    for (i in 0L..<old.runs.size) {
+        if (old.runs[i].range !=
+            current.runs[i].range ||
+            !sameShape(old.runs[i].style, current.runs[i].style)
+        )
+            return false
+    }
+    return true
+}
+
+internal fun updateSource(
+    engine: LayoutEngine,
+    previous: PreparedParagraph,
+    input: ParagraphInput,
+    changes: ChangeSet,
+    budget: Budget
+): PreparedParagraph {
+    if (previous.engine !== engine) throw IllegalStateException(Some("foreign preparation"))
+    verify(
+        previous.input.stamp.paragraphId == input.stamp.paragraphId,
+        "paragraph identity changed"
+    )
+    var oldEnd = 0L
+    var newEnd = 0L
+    for (change in changes.edits) {
+        previous.input.index.check(change.oldRange)
+        input.index.check(change.newRange)
+        verify(
+            change.oldRange.start >= oldEnd && change.newRange.start >= newEnd,
+            "overlapping edits"
+        )
+        oldEnd = change.oldRange.end
+        newEnd = change.newRange.end
+    }
+    if (!canReuse(previous.input, input)) return prepareSource(engine, input, budget)
+    val items = Array<Item>(previous.items.size) { i ->
+        budget.poll()
+        val item = previous.items[i]
+        item.{style: input.styleAt(item.range.start)}
+    }
+    return PreparedParagraph(
+        engine,
+        input,
+        previous.baseRtl,
+        previous.base,
+        items,
+        previous.diagnostics,
+        items.size
+    )
+}
+
+/** Keep generated text out of the source index. Only the last visible band can be shortened. */
+internal fun ellipsize(p: PreparedParagraph, row: RowPlan, text: String, budget: Budget): RowPlan {
+    verify(text.byteLength > 0L, "empty ellipsis")
+    val last = row.segments[row.segments.size - 1L]
+    val style = if (last.end > last.first) p.items[last.end - 1L].style else p.input.base
+    val input = plainParagraph(
+        p.input.stamp,
+        text,
+        style,
+        ParagraphFormat(
+            writingMode = p.input.style.writingMode, baseDirection = if (p.baseRtl)
+                Direction.Rtl
+            else
+                Direction.Ltr
+        )
+    )
+    val shaped = prepareSource(p.engine, input, budget)
+    var width = 0.0
+    for (item in shaped.items) {
+        verify(item.kind == Kind.Text || item.kind == Kind.Space, "invalid ellipsis control")
+        width = measure(width + item.advance)
+    }
+    val capacity = last.interval.end - last.interval.start
+    if (width > capacity) return row
+    var end = last.end
+    var used = last.used
+    while (
+        end > last.first && (used + width > capacity || p.items[end - 1L].kind == Kind.HardBreak)
+    ) {
+        end -= 1L
+        used -= last.widths[end - last.first]
+    }
+    val adjusted = SegmentPlan(
+        last.interval, last.first, end,
+        Array<Double>(end - last.first) { i -> last.widths[i] }, used + width, Some(
+            Trailer(shaped.items, input.index, width)
+        )
+    )
+    val parts = Array<SegmentPlan>(row.segments.size) { i ->
+        if (i + 1L == row.segments.size) adjusted else row.segments[i]
+    }
+    return row.{end: end, segments: parts, reason: BreakReason.End}
+}

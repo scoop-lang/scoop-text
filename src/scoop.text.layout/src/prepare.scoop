@@ -1,0 +1,359 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+/** Identity shared by a font pack, its layout engines and its renderers. */
+public class FontDomain public constructor()
+
+public struct FontKey(
+    val face: Long,
+    val family: String,
+    val collectionIndex: Int = 0,
+    val axes: Array<Axis> = []
+)
+
+public enum Capability {
+    Basic, Vertical, LigatureCarets, SafeConcat, DictionaryBreaks, Hyphenation, Ruby, Optimal, SystemFonts
+}
+
+public struct EnvironmentInfo(
+    val domain: FontDomain,
+    val backend: String,
+    val unicode: String,
+    val capabilities: Array<Capability>,
+    val rulesVersion: Long = 1L
+)
+
+public enum MissingGlyphPolicy {
+    Placeholder, Fail
+}
+
+public struct EngineOptions(
+    val required: Array<Capability> = [Capability.Basic],
+    val missingGlyph: MissingGlyphPolicy = MissingGlyphPolicy.Placeholder
+)
+
+public class WorkControl public constructor(
+    public val isCancelled: () -> Boolean = { false },
+    public val maxCandidates: Long? = None,
+    public val maxBandQueries: Long? = None
+)
+
+internal class Budget(val control: WorkControl?) {
+    private var candidates = 0L
+    private var queries = 0L
+    fun poll() {
+        when (control) {
+            case Some(val value) ->
+                if (value.isCancelled()) throw LayoutException(LayoutError.Cancelled, "cancelled")
+            case None -> Unit
+        }
+    }
+    fun candidate() {
+        poll()
+        candidates += 1L
+        if (candidates > ((control?.maxCandidates ?: Option<Long>.None) ?: Long.MAX_VALUE))
+            throw LayoutException(LayoutError.LimitExceeded, "candidate limit exceeded")
+    }
+    fun query() {
+        poll()
+        queries += 1L
+        if (queries > ((control?.maxBandQueries ?: Option<Long>.None) ?: Long.MAX_VALUE))
+            throw LayoutException(LayoutError.LimitExceeded, "band query limit exceeded")
+    }
+}
+
+public class LayoutEngine public constructor(
+    internal val backend: LayoutBackend,
+    public val options: EngineOptions = EngineOptions()
+) : Closeable {
+    public val environment: EnvironmentInfo = backend.environment
+    private var closed = false
+    private var busy = false
+    public val isClosed: Boolean get() = closed
+    init {
+        try {
+            for (c in options.required)
+                requireCapability(c)
+        } catch (error: Throwable) {
+            backend.close()
+            throw error
+        }
+    }
+    internal fun requireCapability(requested: Capability) {
+        for (item in environment.capabilities) {
+            if (item == requested) return
+        }
+        throw LayoutException(LayoutError.Unsupported, "required layout capability unavailable")
+    }
+    internal fun <T> withEngine(control: WorkControl?, work: (Budget) -> T): T {
+        if (closed || busy) throw IllegalStateException(Some("layout engine is closed or in use"))
+        backend.checkOwner()
+        busy = true
+        try {
+            val budget = Budget(control)
+            budget.poll()
+            val result = work(budget)
+            budget.poll()
+            return result
+        } finally {
+            busy = false
+        }
+    }
+    public fun prepare(input: ParagraphInput, control: WorkControl? = None): PreparedParagraph =
+        withEngine(control) { budget -> prepareSource(this, input, budget) }
+    /** Validate the edit hints. Reuse unchanged shaping only after a full input comparison. */
+    public fun update(
+        previous: PreparedParagraph,
+        input: ParagraphInput,
+        changes: ChangeSet,
+        control: WorkControl? = None
+    ): PreparedParagraph = withEngine(control) { budget ->
+        updateSource(this, previous, input, changes, budget)
+    }
+    public override fun close() {
+        if (closed) return
+        backend.checkOwner()
+        if (busy) throw IllegalStateException(Some("cannot close an active layout engine"))
+        closed = true
+        backend.close()
+    }
+}
+
+internal enum Kind {
+    Text, Space, Tab, HardBreak, Object, Control
+}
+
+internal struct Item(
+    val range: ByteRange,
+    val first: Long,
+    val end: Long,
+    val style: RunStyle,
+    val level: Int,
+    val kind: Kind,
+    val canBreak: Boolean,
+    val advance: Double,
+    val metrics: Metrics,
+    val shaped: ShapedCluster?,
+    val inlineItem: InlineItem?
+)
+
+internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
+    val x = a.font
+    val y = b.font
+    if (x.size !=
+        y.size ||
+        x.slant !=
+        y.slant ||
+        x.weight !=
+        y.weight ||
+        x.width !=
+        y.width ||
+        x.families.size !=
+        y.families.size ||
+        x.axes.size !=
+        y.axes.size ||
+        a.features.size !=
+        b.features.size
+    )
+        return false
+    for (i in 0L..<x.families.size)
+        if (x.families[i] != y.families[i]) return false
+    for (i in 0L..<x.axes.size)
+        if (x.axes[i] != y.axes[i]) return false
+    for (i in 0L..<a.features.size)
+        if (a.features[i] != b.features[i]) return false
+    return a.language ==
+        b.language &&
+        a.tracking ==
+        b.tracking &&
+        a.wordSpacing ==
+        b.wordSpacing &&
+        a.baselineShift ==
+        b.baselineShift &&
+        a.scaleInline ==
+        b.scaleInline &&
+        a.heightFactor ==
+        b.heightFactor
+}
+
+private fun classify(s: String): Kind {
+    if (hardBreak(s)) return Kind.HardBreak
+    if (s == "\t") return Kind.Tab
+    if (s ==
+        "\u{200b}" ||
+        s ==
+        "\u{ad}" ||
+        s ==
+        "\u{200e}" ||
+        s ==
+        "\u{200f}" ||
+        s ==
+        "\u{2066}" ||
+        s ==
+        "\u{2067}" ||
+        s ==
+        "\u{2068}" ||
+        s ==
+        "\u{2069}" ||
+        s ==
+        "\u{202a}" ||
+        s ==
+        "\u{202b}" ||
+        s ==
+        "\u{202c}" ||
+        s ==
+        "\u{202d}" ||
+        s ==
+        "\u{202e}"
+    )
+        return Kind.Control
+    return if (s == " " || s == "\u{3000}") Kind.Space else Kind.Text
+}
+
+private fun checkMetrics(value: Metrics) {
+    if (!valid(value.ascent) || !valid(value.descent) || !positive(value.ascent + value.descent))
+        throw LayoutException(LayoutError.BackendFailure, "invalid font metrics")
+}
+
+internal fun prepareSource(
+    engine: LayoutEngine,
+    input: ParagraphInput,
+    budget: Budget
+): PreparedParagraph {
+    if (input.style.writingMode != WritingMode.HorizontalTb)
+        engine.requireCapability(Capability.Vertical)
+    val backend = engine.backend
+    val index = input.index
+    val edges = index.graphemes
+    val count = edges.size - 1L
+    val analysis = backend.analyze(index, input.style.baseDirection)
+    if (analysis.levels.size != count || analysis.breakAfter.size != count)
+        throw LayoutException(LayoutError.BackendFailure, "incomplete grapheme analysis")
+    val ordinary = backend.metrics(input.base)
+    checkMetrics(ordinary)
+    val items = ArrayList<Item>()
+    val diagnostics = ArrayList<Diagnostic>()
+    for (run in input.runs) {
+        if (!index.isGrapheme(run.range.start) || !index.isGrapheme(run.range.end))
+            diagnostics
+                .add(
+                    Diagnostic(
+                        DiagnosticCode.StyleBoundaryAdjusted,
+                        run.range,
+                        "style uses first scalar of grapheme"
+                    )
+                )
+    }
+    val kinds = Array<Kind>(count) { i ->
+        classify(index.slice(ByteRange(edges[i], edges[i + 1L])))
+    }
+    var first = 0L
+    var obj = 0L
+    while (first < count) {
+        budget.poll()
+        val a = edges[first]
+        val level = analysis.levels[first]
+        val style = input.styleAt(a)
+        val objectItem = if (obj < input.objects.size && input.objects[obj].range.start == a)
+            Some(input.objects[obj])
+        else
+            None
+        val kind = if (objectItem == None) kinds[first] else Kind.Object
+        if (kind != Kind.Text && kind != Kind.Space) {
+            val range = ByteRange(a, edges[first + 1L])
+            val advance = when (objectItem) {
+                case Some(val item) -> {
+                    obj += 1L;
+                    item.size.inline
+                }
+
+                case None -> 0.0
+            }
+            val metrics = backend.metrics(style)
+            checkMetrics(metrics)
+            items
+                .add(
+                    Item(
+                        range, first, first + 1L, style, level, kind,
+                        analysis.breakAfter[first] || kind == Kind.HardBreak, advance, metrics,
+                        None, objectItem
+                    )
+                )
+            first += 1L
+            continue
+        }
+        var end = first + 1L
+        while (
+            end <
+                count &&
+                (kinds[end] == Kind.Text || kinds[end] == Kind.Space) &&
+                (obj >= input.objects.size || input.objects[obj].range.start != edges[end]) &&
+                analysis.levels[end] ==
+                level &&
+                sameShape(input.styleAt(edges[end]), style)
+        )
+            end += 1L
+        val result = backend
+            .shape(ShapeRequest(index, first, end, style, level, input.style.writingMode))
+        var i = first
+        for (cluster in result) {
+            budget.candidate()
+            val range = cluster.range
+            var j = i + 1L
+            while (j < end && edges[j] < range.end)
+                j += 1L
+            if (j >
+                end ||
+                range.start !=
+                edges[i] ||
+                edges[j] !=
+                range.end ||
+                !valid(cluster.advance)
+            )
+                throw LayoutException(LayoutError.BackendFailure, "non-contiguous shape output")
+            checkMetrics(cluster.metrics)
+            if (cluster.missing) {
+                if (engine.options.missingGlyph == MissingGlyphPolicy.Fail)
+                    throw LayoutException(
+                        LayoutError.MissingGlyph,
+                        "no font covers the complete cluster"
+                    )
+                diagnostics.add(Diagnostic(DiagnosticCode.MissingGlyph, range, "missing glyph"))
+            }
+            if (cluster.fallback)
+                diagnostics.add(Diagnostic(DiagnosticCode.FontFallback, range, cluster.font.family))
+            if (j - i > 1L)
+                diagnostics
+                    .add(
+                        Diagnostic(
+                            DiagnosticCode.ApproximateCaret,
+                            range,
+                            "proportional ligature stops"
+                        )
+                    )
+            val space = if (kinds[i] == Kind.Space) style.wordSpacing else 0.0
+            val advance = measure(cluster.advance * style.scaleInline + style.tracking + space)
+            items
+                .add(
+                    Item(
+                        range, i, j, input.styleAt(range.start), level, kinds[i], analysis
+                            .breakAfter[j - 1L],
+                        larger(0.0, advance), cluster.metrics, Some(cluster), None
+                    )
+                )
+            i = j
+        }
+        if (i != end) throw LayoutException(LayoutError.BackendFailure, "shaping lost source text")
+        first = end
+    }
+    return PreparedParagraph(
+        engine,
+        input,
+        analysis.baseRtl,
+        ordinary,
+        items.toArray(),
+        diagnostics.toArray()
+    )
+}

@@ -1,0 +1,190 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+public struct PlacedGlyph(
+    val id: Int,
+    val origin: LayoutPoint,
+    val advance: Double,
+    val rotation: Int,
+    val ink: LayoutRect?
+)
+
+public struct GlyphRun(
+    val font: FontKey,
+    val size: Double,
+    val scaleInline: Double,
+    val level: Int,
+    val source: ByteRange,
+    val glyphs: Array<PlacedGlyph>,
+    val line: Long,
+    val segment: Long,
+    val vertical: Boolean,
+    val generated: String? = None
+)
+
+public enum SourceKind {
+    Text, Object(ObjectKey), Control, Generated
+}
+
+public struct SourceMapEntry(
+    val source: ByteRange,
+    val kind: SourceKind,
+    val run: Long?,
+    val rect: LayoutRect
+)
+
+public struct ObjectPlacement(
+    val key: ObjectKey,
+    val source: ByteRange,
+    val rect: LayoutRect,
+    val baseline: Double,
+    val line: Long,
+    val segment: Long
+)
+
+public struct LineSegment(
+    val interval: Interval,
+    val range: ByteRange,
+    val rect: LayoutRect,
+    val used: Double
+)
+
+public struct LineBox(
+    val lineOrdinal: Long,
+    val range: ByteRange,
+    val content: ByteRange,
+    val rect: LayoutRect,
+    val baseline: Double,
+    val reason: BreakReason,
+    val segments: Array<LineSegment>
+)
+
+public interface PaintVisitor {
+    public fun background(range: ByteRange, rect: LayoutRect, paintId: Long)
+    public fun glyphs(run: GlyphRun, paintId: Long, clip: LayoutRect?)
+    public fun objectItem(placement: ObjectPlacement)
+    public fun decoration(range: ByteRange, baseline: Double, bounds: LayoutRect, paintId: Long)
+}
+
+internal struct Cell(
+    val source: ByteRange,
+    val rect: LayoutRect,
+    val tight: LayoutRect,
+    val line: Long,
+    val segment: Long,
+    val rtl: Boolean,
+    val objectKey: ObjectKey?,
+    val paint: Long,
+    val run: Long?,
+    val objectIndex: Long?,
+    val hard: Boolean
+)
+
+internal class Output {
+    val runs = ArrayList<GlyphRun>()
+    val objects = ArrayList<ObjectPlacement>()
+    val cells = ArrayList<Cell>()
+    val lines = ArrayList<LineBox>()
+    val map = ArrayList<SourceMapEntry>()
+    val diagnostics = ArrayList<Diagnostic>()
+    var overflow = false
+}
+
+/** Immutable result. All resources required by geometry and copying are owned values. */
+public class ParagraphFragment internal constructor(
+    public val input: ParagraphInput,
+    public val environment: EnvironmentInfo,
+    public val consumed: ByteRange,
+    public val hidden: ByteRange?,
+    public val size: LayoutSize,
+    public val usedBlock: Double,
+    internal val baseRtl: Boolean,
+    output: Output
+) {
+    public val stamp: SourceStamp get() = input.stamp
+    public val overflow = output.overflow
+    public val lines = output.lines.toArray()
+    public val objects = output.objects.toArray()
+    public val sourceMap = output.map.toArray()
+    public val diagnostics = output.diagnostics.toArray()
+    internal val cells = output.cells.toArray()
+    internal val vertical = input.style.writingMode != WritingMode.HorizontalTb
+    private val runs = output.runs.toArray()
+    public fun glyphRuns(): Array<GlyphRun> = runs
+    public fun sourceOf(itemIndex: Long, glyphIndex: Long): ByteRange {
+        verify(itemIndex >= 0L && itemIndex < runs.size, "invalid glyph run")
+        val run = runs[itemIndex]
+        verify(glyphIndex >= 0L && glyphIndex < run.glyphs.size, "invalid glyph")
+        return run.source
+    }
+
+    /** A multicolour ligature has one canonical run and several clipped paint passes. */
+    public fun visit(visitor: PaintVisitor) {
+        for (cell in cells)
+            visitor.background(cell.source, cell.rect, cell.paint)
+        var i = 0L
+        while (i < cells.size) {
+            val cell = cells[i]
+            when (cell.objectIndex) {
+                case Some(val index) -> visitor.objectItem(objects[index])
+                case None -> Unit
+            }
+            when (cell.run) {
+                case Some(val id) -> {
+                    var j = i + 1L
+                    while (
+                        j < cells.size && cells[j].run == Some(id) && cells[j].paint == cell.paint
+                    )
+                        j += 1L
+                    val whole = (i == 0L || cells[i - 1L].run != Some(id)) &&
+                        (j == cells.size || cells[j].run != Some(id))
+                    val clip = if (whole) None else Some(union(cell.rect, cells[j - 1L].rect))
+                    visitor.glyphs(runs[id], cell.paint, clip)
+                    i = j
+                }
+
+                case None -> i += 1L
+            }
+        }
+        for (cell in cells)
+            visitor.decoration(cell.source, lines[cell.line].baseline, cell.rect, cell.paint)
+    }
+
+    public fun objectAt(key: ObjectKey): ObjectPlacement? {
+        for (o in objects)
+            if (o.key == key) return Some(o)
+        return None
+    }
+
+    /** Returns logical text, replacing only enrolled object markers with their alternative. */
+    public fun copyText(range: ByteRange): String {
+        input.index.check(range)
+        verify(
+            range.start >= consumed.start && range.end <= consumed.end,
+            "copy range outside fragment"
+        )
+        val result = StringBuilder()
+        var start = range.start
+        for (o in input.objects) {
+            if (o.range.start < range.start) continue
+            if (o.range.end > range.end) break
+            result.append(input.index.slice(ByteRange(start, o.range.start)))
+            result.append(o.alternateText)
+            start = o.range.end
+        }
+        result.append(input.index.slice(ByteRange(start, range.end)))
+        return result.toString()
+    }
+}
+
+internal fun union(a: LayoutRect, b: LayoutRect): LayoutRect {
+    val x = smaller(a.x, b.x)
+    val y = smaller(a.y, b.y)
+    return LayoutRect(
+        x,
+        y,
+        larger(a.x + a.width, b.x + b.width) - x,
+        larger(a.y + a.height, b.y + b.height) - y
+    )
+}

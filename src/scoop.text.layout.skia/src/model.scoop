@@ -15,7 +15,8 @@ public struct FontEntry(
 /** A read-only collection. Each engine or renderer opens its own native context. */
 public class FontPack internal constructor(
     public val entries: Array<FontEntry>,
-    internal val info: Array<FaceInfo>
+    internal val info: Array<FaceInfo>,
+    public val mode: FontMode
 ) {
     public val domain = FontDomain()
     internal fun create(): Context {
@@ -80,7 +81,14 @@ public class FontPack internal constructor(
     }
 }
 
-public fun fontPack(entries: Array<FontEntry>): FontPack {
+public fun fontPack(entries: Array<FontEntry>): FontPack = snapshot(entries, FontMode.Pinned)
+
+internal fun platformSnapshot(entries: Array<FontEntry>): FontPack = snapshot(
+    entries,
+    FontMode.Platform
+)
+
+private fun snapshot(entries: Array<FontEntry>, mode: FontMode): FontPack {
     if (entries.size == 0L) throw IllegalArgumentException(Some("empty font pack"))
     return Context()
         .use { context ->
@@ -103,7 +111,7 @@ public fun fontPack(entries: Array<FontEntry>): FontPack {
                 context.choose(i, 12.0, entry.axes, [])
                 face
             }
-            FontPack(entries, info)
+            FontPack(entries, info, mode)
         }
 }
 
@@ -111,17 +119,22 @@ public fun fontPack(entries: Array<FontEntry>): FontPack {
 public fun skiaEngine(pack: FontPack, options: EngineOptions = EngineOptions()): LayoutEngine =
     LayoutEngine(SkiaBackend(pack), options)
 
+private fun capabilities(mode: FontMode): Array<Capability> {
+    val result = ArrayList<Capability>()
+    result.add(Capability.Basic)
+    result.add(Capability.Vertical)
+    result.add(Capability.Ruby)
+    result.add(Capability.SafeConcat)
+    result.add(Capability.LigatureCarets)
+    if (mode == FontMode.Platform) result.add(Capability.SystemFonts)
+    return result.toArray()
+}
+
 private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
     private val context = pack.create()
     public override val environment = EnvironmentInfo(
         pack.domain, "Skia + HarfBuzz", "SkUnicode platform / scoop.charset",
-        [
-            Capability.Basic,
-            Capability.Vertical,
-            Capability.Ruby,
-            Capability.SafeConcat,
-            Capability.LigatureCarets
-        ]
+        capabilities(pack.mode), fontMode = pack.mode
     )
     public override fun checkOwner() {
         val _ = context.pointer()

@@ -1,0 +1,94 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** The language tables are explicit. No locale or font installed on the host changes these rules. */
+internal fun cjkLocale(rules: EastAsianRules, language: String): CjkLocale {
+    if (rules.locale != CjkLocale.FromLanguage) return rules.locale
+    val tag = language.lowercaseAscii()
+    if (tag == "ja" || tag.startsWith("ja-")) return CjkLocale.Japanese
+    if (tag == "ko" || tag.startsWith("ko-")) return CjkLocale.Korean
+    if (tag.startsWith("zh-hant") || tag == "zh-tw" || tag == "zh-hk" || tag == "zh-mo")
+        return CjkLocale.TraditionalChinese
+    return CjkLocale.SimplifiedChinese
+}
+
+internal fun ideographic(c: Char): Boolean {
+    val n = c.code
+    return (n >= 0x2e80 && n <= 0x2fff) ||
+        (n >= 0x3040 && n <= 0x30ff) ||
+        (n >= 0x3100 && n <= 0x312f) ||
+        (n >= 0x3400 && n <= 0x9fff) ||
+        (n >= 0xac00 && n <= 0xd7af) ||
+        (n >= 0xf900 && n <= 0xfaff) ||
+        (n >= 0x20000 && n <= 0x323af)
+}
+
+internal fun digit(c: Char): Boolean = c.code >= 48 && c.code <= 57
+
+internal fun latin(c: Char): Boolean = (c.code >= 65 && c.code <= 90) ||
+    (c.code >= 97 && c.code <= 122) ||
+    (c.code >= 0xc0 && c.code <= 0x24f)
+
+internal fun joining(c: Char): Boolean {
+    val n = c.code
+    return (n >= 0x600 && n <= 0x8ff) ||
+        (n >= 0x1800 && n <= 0x18af) ||
+        (n >= 0xfb50 && n <= 0xfdff) ||
+        (n >= 0xfe70 && n <= 0xfeff)
+}
+
+private val openMarks = "（［｛〈《「『【〔〖〘〚‘“"
+
+private val closingMarks = "）］｝〉》」』】〕〗〙〛’”"
+
+private val stops = "、。，．：；！？"
+
+private val smallKana = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶー々ゝゞヽヾ"
+
+internal fun opening(c: Char): Boolean = openMarks.contains(c)
+
+internal fun compressible(c: Char): Boolean = opening(c) ||
+    closingMarks.contains(c) ||
+    stops.contains(c) ||
+    c ==
+    '・' ||
+    c ==
+    '·'
+
+internal fun avoidStart(c: Char, locale: CjkLocale, rules: EastAsianRules): Boolean {
+    if (rules.kinsoku == Kinsoku.Off) return false
+    if (closingMarks.contains(c) || stops.contains(c) || rules.extraForbiddenStart.contains(c))
+        return true
+    if (rules.kinsoku != Kinsoku.Strict) return false
+    if (")]}!?.,:;%‰°℃".contains(c)) return true
+    return when (locale) {
+        case Japanese -> smallKana.contains(c) || "・゛゜".contains(c)
+        case Korean -> "ㆍ·".contains(c)
+        case TraditionalChinese -> "·‧﹐﹑﹒﹔﹕﹖﹗".contains(c)
+        case _ -> "·".contains(c)
+    }
+}
+
+internal fun avoidEnd(c: Char, rules: EastAsianRules): Boolean {
+    if (rules.kinsoku == Kinsoku.Off) return false
+    return opening(c) ||
+        rules.extraForbiddenEnd.contains(c) ||
+        (rules.kinsoku == Kinsoku.Strict && "([{￥＄£¥".contains(c))
+}
+
+internal fun mayHang(c: Char, locale: CjkLocale, rules: EastAsianRules): Boolean {
+    if (rules.extraHanging.contains(c)) return true
+    return when (locale) {
+        case Japanese -> "、。，．".contains(c)
+        case Korean -> "、。,.".contains(c)
+        case TraditionalChinese -> "，。、；：﹐﹑﹒".contains(c)
+        case _ -> "，。、；：".contains(c)
+    }
+}
+
+internal fun inseparable(a: Char, b: Char, rules: EastAsianRules): Boolean = rules.kinsoku !=
+    Kinsoku.Off &&
+    a ==
+    b &&
+    "…—‥".contains(a)

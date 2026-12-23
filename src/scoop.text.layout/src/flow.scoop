@@ -83,7 +83,7 @@ public enum BoundaryUnit {
 }
 
 public enum BreakReason {
-    End, Forced, Soft, Emergency
+    End, Forced, Soft, Emergency, ManualHyphen, DictionaryHyphen
 }
 
 /** A cursor belongs to exactly one prepared input. Offsets alone cannot reconstruct it. */

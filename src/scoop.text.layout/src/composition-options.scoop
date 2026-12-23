@@ -1,0 +1,108 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** Collapse preserves hard breaks and explicit tabs. TrimEnd keeps editable trailing space. */
+public enum Whitespace {
+    Preserve, TrimEnd, Collapse
+}
+
+public enum Hyphenation {
+    Off, Manual, Dictionary
+}
+
+public struct HyphenRules(
+    val minWord: Long = 5L,
+    val before: Long = 2L,
+    val after: Long = 2L,
+    val mark: String = "-"
+)
+
+public enum LineAlgorithm {
+    Greedy, Balanced, Optimal
+}
+
+/** Costs are in units of squared unused line fraction. */
+public struct OptimalOptions(
+    val maxEdges: Long = 16384L,
+    val hyphen: Double = 0.04,
+    val successiveHyphens: Double = 0.12,
+    val isolated: Double = 0.4,
+    val shortLast: Double = 0.15,
+    val compression: Double = 1.0
+)
+
+public enum Kinsoku {
+    Off, Normal, Strict
+}
+
+public enum CjkLocale {
+    FromLanguage, SimplifiedChinese, TraditionalChinese, Japanese, Korean
+}
+
+/** Compression and hanging are fractions of the affected punctuation advance. */
+public struct EastAsianRules(
+    val locale: CjkLocale = CjkLocale.FromLanguage,
+    val kinsoku: Kinsoku = Kinsoku.Normal,
+    val compression: Double = 0.0,
+    val hanging: Double = 0.0,
+    val extraForbiddenStart: String = "",
+    val extraForbiddenEnd: String = "",
+    val extraHanging: String = ""
+)
+
+/** Limits per eligible gap in logical distance. None means unbounded. */
+public struct Justification(
+    val word: Double? = None,
+    val ideographic: Double? = None,
+    val punctuation: Double? = Some(0.0),
+    val letter: Double? = Some(0.0),
+    val shrinkSpace: Double = 0.0
+)
+
+internal fun validateComposition(f: ParagraphFormat) {
+    verify(
+        valid(f.hanDigitSpacing ?: 0.0) && valid(f.emphasisReserve),
+        "invalid reserve or spacing"
+    )
+    verify(positive(f.characterGrid ?: 1.0) && f.gridPhase.isFinite(), "invalid grid")
+    val h = f.hyphens
+    verify(h.minWord >= 2L && h.before > 0L && h.after > 0L, "invalid hyphenation limits")
+    verify(h.mark.byteLength > 0L, "empty hyphen")
+    val j = f.justification
+    for (n in [j.word, j.ideographic, j.punctuation, j.letter])
+        verify(valid(n ?: 0.0), "negative justification limit")
+    for (ratio in [j.shrinkSpace, f.eastAsian.compression, f.eastAsian.hanging])
+        verify(valid(ratio) && ratio <= 1.0, "invalid spacing ratio")
+    val o = f.optimal
+    verify(o.maxEdges > 0L, "empty optimal break budget")
+    for (cost in [o.hyphen, o.successiveHyphens, o.isolated, o.shortLast, o.compression])
+        verify(valid(cost), "invalid line cost")
+    for (stop in f.tabs)
+        for (ch in stop.leader)
+            verify(ch != '\t' && !hardBreak(ch.toString()), "invalid tab leader")
+}
+
+internal fun validateHyphenators(options: EngineOptions) {
+    for (i in 0L..<options.hyphenators.size) {
+        val d = options.hyphenators[i]
+        verify(
+            d.language.byteLength > 0L && d.version.byteLength > 0L && d.source.byteLength > 0L,
+            "missing hyphenation resource identity"
+        )
+        for (j in 0L..<i)
+            verify(
+                options.hyphenators[j].language.lowercaseAscii() != d.language.lowercaseAscii(),
+                "duplicate hyphenator language"
+            )
+    }
+}
+
+internal fun compositionEnvironment(info: EnvironmentInfo): EnvironmentInfo {
+    val flags = ArrayList<Capability>()
+    for (cap in info.capabilities)
+        if (cap != Capability.Optimal && cap != Capability.Hyphenation) flags.add(cap)
+    flags.add(Capability.Optimal)
+    flags.add(Capability.Hyphenation)
+    return info.{capabilities: flags.toArray()}
+}

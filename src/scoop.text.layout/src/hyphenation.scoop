@@ -1,0 +1,131 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.collections.HashMap
+
+/** Providers return increasing local UTF-8 offsets strictly inside a single original word. */
+public interface Hyphenator {
+    public val language: String
+    public val version: String
+    public val source: String
+    public fun positions(word: TextIndex): Array<Long>
+}
+
+public struct HyphenatedWord(val text: String, val positions: Array<Long>)
+
+/** An immutable, exact-spelling dictionary. Other dictionary formats can implement Hyphenator. */
+public class HyphenDictionary public constructor(
+    public override val language: String,
+    public override val version: String,
+    public override val source: String,
+    words: Array<HyphenatedWord>
+) : Hyphenator {
+    private val entries = HashMap<String, Array<Long>>()
+    init {
+        verify(
+            language.byteLength > 0L && version.byteLength > 0L && source.byteLength > 0L,
+            "dictionary requires language, version and source"
+        )
+        for (entry in words) {
+            val word = TextIndex(entry.text)
+            validatePositions(word, entry.positions)
+            when (entries.put(entry.text, entry.positions)) {
+                case Some(_) -> throw IllegalArgumentException(Some("duplicate dictionary entry"))
+                case None -> Unit
+            }
+        }
+    }
+    public override fun positions(word: TextIndex): Array<Long> = entries[word.text] ?: []
+}
+
+private fun validatePositions(word: TextIndex, positions: Array<Long>) {
+    verify(word.utf8Length > 0L, "empty dictionary entry")
+    var last = 0L
+    for (point in positions) {
+        verify(
+            point > last && point < word.utf8Length && word.isGrapheme(point),
+            "hyphen position is not an internal grapheme boundary"
+        )
+        last = point
+    }
+}
+
+private fun provider(options: EngineOptions, language: String): Hyphenator? {
+    val tag = language.lowercaseAscii()
+    var base: Hyphenator? = None
+    for (item in options.hyphenators) {
+        val name = item.language.lowercaseAscii()
+        if (tag == name) return Some(item)
+        if (tag.startsWith(name + "-") && name.byteLength > (base?.language?.byteLength ?: 0L))
+            base = Some(item)
+    }
+    return base
+}
+
+/** Dictionary offsets never create cuts inside a source grapheme, object or annotation. */
+internal fun automaticBreaks(
+    p: PreparedParagraph,
+    atoms: Array<Atom>,
+    notes: ArrayList<Diagnostic>
+): Array<Boolean> {
+    val f = p.input.style
+    val out = ArrayList<Boolean>()
+    for (_ in 0L..<atoms.size)
+        out.add(false)
+    if (f.hyphenation != Hyphenation.Dictionary || f.wrap == Wrap.NoWrap) return out.toArray()
+    val index = p.input.index
+    val rules = f.hyphens
+    var first = 0L
+    for (i in 1L..<index.words.size) {
+        val a = index.words[i - 1L]
+        val b = index.words[i]
+        while (first < atoms.size && index.graphemes[first] < a)
+            first += 1L
+        var end = first
+        while (end < atoms.size && index.graphemes[end] < b)
+            end += 1L
+        if (end - first < rules.minWord || index.graphemes[first] != a || index.graphemes[end] != b)
+            continue
+        val language = atoms[first].item.style.language
+        var ok = true
+        for (g in first..<end) {
+            val atom = atoms[g]
+            if (atom.group ||
+                atom.item.kind !=
+                Kind.Text ||
+                atom.item.style.language !=
+                language ||
+                ideographic(atom.ch) ||
+                digit(atom.ch)
+            )
+                ok = false
+        }
+        if (!ok) continue
+        val range = ByteRange(a, b)
+        when (provider(p.engine.options, language)) {
+            case None -> {
+                val detail = "no hyphenation dictionary for " + language
+                if (!p.engine.options.allowDegradation)
+                    throw LayoutException(LayoutError.Unsupported, detail)
+                notes.add(Diagnostic(DiagnosticCode.MissingDictionary, range, detail))
+            }
+
+            case Some(val found) -> {
+                val word = TextIndex(index.slice(range))
+                val points = found.positions(word)
+                validatePositions(word, points)
+                var k = first
+                for (position in points) {
+                    while (k < end && index.graphemes[k] < a + position)
+                        k += 1L
+                    verify(
+                        index.graphemes[k] == a + position,
+                        "dictionary point splits source grapheme"
+                    )
+                    if (k - first >= rules.before && end - k >= rules.after) out[k - 1L] = true
+                }
+            }
+        }
+    }
+    return out.toArray()
+}

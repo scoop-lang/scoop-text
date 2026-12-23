@@ -2,7 +2,7 @@ package scoop.text.layout
 
 import scoop.text.*
 
-private struct Axes(val mode: WritingMode, val extent: Double, val block: Double) {
+internal struct Axes(val mode: WritingMode, val extent: Double, val block: Double) {
     fun rect(start: Double, top: Double, width: Double, height: Double): LayoutRect = when (mode) {
         case HorizontalTb -> LayoutRect(start, top, width, height)
         case VerticalLr -> LayoutRect(top, start, height, width)
@@ -60,7 +60,7 @@ private fun visualOrder(p: PreparedParagraph, part: SegmentPlan): Array<Long> {
     return result.toArray()
 }
 
-private fun emit(
+internal fun emit(
     p: PreparedParagraph,
     output: Output,
     axes: Axes,
@@ -72,6 +72,13 @@ private fun emit(
     generated: String? = None,
     anchor: Long = 0L
 ) {
+    when (item.group) {
+        case Some(val group) -> {
+            emitGroup(p, output, axes, row, segment, item, group, start, advance)
+            return
+        }
+        case None -> Unit
+    }
     val actualSource = if (generated == None) item.range else ByteRange(anchor, anchor)
     val line = output.lines.size
     val rtl = item.level % 2 == 1
@@ -196,7 +203,8 @@ private fun emit(
             .add(
                 Cell(
                     source, r, t, line, segment, rtl, key, p.input.styleAt(source.start).paintId,
-                    runIndex, objectIndex, item.kind == Kind.HardBreak
+                    runIndex, objectIndex, item.kind == Kind.HardBreak,
+                    axes.mode == WritingMode.HorizontalTb && p.input.style.writingMode != WritingMode.HorizontalTb
                 )
             )
     }

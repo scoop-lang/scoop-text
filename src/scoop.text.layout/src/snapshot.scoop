@@ -47,7 +47,12 @@ public struct LineSegment(
     val interval: Interval,
     val range: ByteRange,
     val rect: LayoutRect,
-    val used: Double
+    val used: Double,
+    val withTrailing: Double = 0.0,
+    val compression: Double = 0.0,
+    val hanging: Double = 0.0,
+    val remaining: Double = 0.0,
+    val reason: BreakReason = BreakReason.End
 )
 
 public struct LineBox(
@@ -78,7 +83,8 @@ internal struct Cell(
     val paint: Long,
     val run: Long?,
     val objectIndex: Long?,
-    val hard: Boolean
+    val hard: Boolean,
+    val horizontal: Boolean = false
 )
 
 internal class Output {

@@ -32,7 +32,9 @@ public enum MissingGlyphPolicy {
 public struct EngineOptions(
     val required: Array<Capability> = [Capability.Basic],
     val missingGlyph: MissingGlyphPolicy = MissingGlyphPolicy.Placeholder,
-    val cacheBytes: Long? = None
+    val cacheBytes: Long? = None,
+    val hyphenators: Array<Hyphenator> = [],
+    val allowDegradation: Boolean = false
 )
 
 public class WorkControl public constructor(
@@ -69,12 +71,13 @@ public class LayoutEngine public constructor(
     internal val backend: LayoutBackend,
     public val options: EngineOptions = EngineOptions()
 ) : Closeable {
-    public val environment: EnvironmentInfo = backend.environment
+    public val environment: EnvironmentInfo = compositionEnvironment(backend.environment)
     private var closed = false
     private var busy = false
     public val isClosed: Boolean get() = closed
     init {
         try {
+            validateHyphenators(options)
             for (c in options.required)
                 requireCapability(c)
         } catch (error: Throwable) {
@@ -178,14 +181,20 @@ internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
         b.scaleInline &&
         a.heightFactor ==
         b.heightFactor &&
-        a.orientation == b.orientation &&
-        a.transform == b.transform
+        a.orientation ==
+        b.orientation &&
+        a.transform ==
+        b.transform
 }
 
 private fun classify(s: String): Kind {
     if (hardBreak(s)) return Kind.HardBreak
     if (s == "\t") return Kind.Tab
     if (s ==
+        "\u{2060}" ||
+        s ==
+        "\u{feff}" ||
+        s ==
         "\u{200b}" ||
         s ==
         "\u{ad}" ||
@@ -219,6 +228,11 @@ private fun classify(s: String): Kind {
 private fun checkMetrics(value: Metrics) {
     if (!valid(value.ascent) || !valid(value.descent) || !positive(value.ascent + value.descent))
         throw LayoutException(LayoutError.BackendFailure, "invalid font metrics")
+}
+
+internal fun noGroup(input: ParagraphInput, offset: Long): Boolean = when (input.groupAt(offset)) {
+    case Some(_) -> false
+    case None -> true
 }
 
 internal fun prepareSource(
@@ -264,6 +278,7 @@ internal fun prepareSource(
                 first = atom.end
                 continue
             }
+
             case None -> Unit
         }
         val a = edges[first]
@@ -305,7 +320,7 @@ internal fun prepareSource(
                 (obj >= input.objects.size || input.objects[obj].range.start != edges[end]) &&
                 analysis.levels[end] ==
                 level &&
-                input.groupAt(edges[end]) == None &&
+                noGroup(input, edges[end]) &&
                 sameShape(input.styleAt(edges[end]), style)
         )
             end += 1L

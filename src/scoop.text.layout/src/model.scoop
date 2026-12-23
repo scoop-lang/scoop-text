@@ -64,7 +64,8 @@ public struct RunStyle(
     val heightFactor: Double? = None,
     val paintId: Long = 0L,
     val orientation: Orientation = Orientation.Mixed,
-    val transform: TextTransform = TextTransform.Original
+    val transform: TextTransform = TextTransform.Original,
+    val noBreak: Boolean = false
 ) {
     public fun copy(configure: RunStyleBuilder.() -> Unit): RunStyle {
         val builder = RunStyleBuilder(this)
@@ -85,9 +86,10 @@ public class RunStyleBuilder internal constructor(style: RunStyle) {
     public var paintId = style.paintId
     public var orientation = style.orientation
     public var transform = style.transform
+    public var noBreak = style.noBreak
     internal fun snapshot(): RunStyle = RunStyle(
         font, language, features, tracking, wordSpacing,
-        baselineShift, scaleInline, heightFactor, paintId, orientation, transform
+        baselineShift, scaleInline, heightFactor, paintId, orientation, transform, noBreak
     )
 }
 
@@ -125,7 +127,8 @@ public enum TabAlignment {
 public struct TabStop(
     val distance: Double,
     val alignment: TabAlignment = TabAlignment.Start,
-    val decimal: Char = '.'
+    val decimal: Char = '.',
+    val leader: String = ""
 )
 
 public struct ParagraphFormat(
@@ -142,7 +145,18 @@ public struct ParagraphFormat(
     val wrap: Wrap = Wrap.Wrap,
     val breakPolicy: BreakPolicy = BreakPolicy.EmergencyGrapheme,
     val baselineGrid: Double? = None,
-    val hanLatinSpacing: Double = 0.0
+    val hanLatinSpacing: Double = 0.0,
+    val hanDigitSpacing: Double? = None,
+    val whitespace: Whitespace = Whitespace.Preserve,
+    val hyphenation: Hyphenation = Hyphenation.Manual,
+    val hyphens: HyphenRules = HyphenRules(),
+    val eastAsian: EastAsianRules = EastAsianRules(),
+    val justification: Justification = Justification(),
+    val algorithm: LineAlgorithm = LineAlgorithm.Greedy,
+    val optimal: OptimalOptions = OptimalOptions(),
+    val emphasisReserve: Double = 0.0,
+    val gridPhase: Double = 0.0,
+    val characterGrid: Double? = None
 )
 
 public class ParagraphFormatBuilder internal constructor() {
@@ -160,10 +174,23 @@ public class ParagraphFormatBuilder internal constructor() {
     public var breakPolicy = BreakPolicy.EmergencyGrapheme
     public var baselineGrid: Double? = None
     public var hanLatinSpacing = 0.0
+    public var hanDigitSpacing: Double? = None
+    public var whitespace = Whitespace.Preserve
+    public var hyphenation = Hyphenation.Manual
+    public var hyphens = HyphenRules()
+    public var eastAsian = EastAsianRules()
+    public var justification = Justification()
+    public var algorithm = LineAlgorithm.Greedy
+    public var optimal = OptimalOptions()
+    public var emphasisReserve = 0.0
+    public var gridPhase = 0.0
+    public var characterGrid: Double? = None
     internal fun snapshot(): ParagraphFormat = ParagraphFormat(
         writingMode, baseDirection, alignment, lastAlignment,
         startIndent, endIndent, firstLineDelta, lineHeight, tabs, defaultTab, wrap,
-        breakPolicy, baselineGrid, hanLatinSpacing
+        breakPolicy, baselineGrid, hanLatinSpacing, hanDigitSpacing, whitespace,
+        hyphenation, hyphens, eastAsian, justification, algorithm, optimal, emphasisReserve,
+        gridPhase, characterGrid
     )
 }
 
@@ -195,7 +222,8 @@ public class LayoutException public constructor(public val kind: LayoutError, me
     Exception(Some(message))
 
 public enum DiagnosticCode {
-    StyleBoundaryAdjusted, MissingGlyph, FontFallback, Overflow, ApproximateCaret, Clipped
+    StyleBoundaryAdjusted, MissingGlyph, FontFallback, Overflow, ApproximateCaret, Clipped,
+    MissingDictionary, GreedyFallback, UnfilledJustification, GridIgnored, Reshaped
 }
 
 public struct Diagnostic(val code: DiagnosticCode, val range: ByteRange, val detail: String)

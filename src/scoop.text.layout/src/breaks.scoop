@@ -1,0 +1,117 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** One entry per source grapheme. A ligature can be split only by re-shaping its source. */
+internal struct Atom(
+    val item: Item,
+    val ch: Char,
+    val protectedSpan: Boolean,
+    val locale: CjkLocale,
+    val group: Boolean
+)
+
+internal enum Cut {
+    Blocked, Emergency, Ordinary, Mandatory, Manual, Dictionary, Final
+}
+
+internal fun hyphen(cut: Cut): Boolean = cut == Cut.Manual || cut == Cut.Dictionary
+
+internal fun reasonOf(cut: Cut): BreakReason = when (cut) {
+    case Mandatory -> BreakReason.Forced
+    case Final -> BreakReason.End
+    case Manual -> BreakReason.ManualHyphen
+    case Dictionary -> BreakReason.DictionaryHyphen
+    case Ordinary -> BreakReason.Soft
+    case _ -> BreakReason.Emergency
+}
+
+internal struct BreakTable(
+    val atoms: Array<Atom>,
+    val after: Array<Cut>,
+    val notes: Array<Diagnostic>
+)
+
+private fun glue(c: Char): Boolean = c ==
+    '\u{a0}' ||
+    c ==
+    '\u{202f}' ||
+    c ==
+    '\u{2060}' ||
+    c ==
+    '\u{feff}' ||
+    c ==
+    '\u{2011}'
+
+private fun opportunity(atoms: Array<Atom>, i: Long, f: ParagraphFormat, dictionary: Boolean): Cut {
+    val a = atoms[i]
+    val end = i + 1L
+    if (end == a.item.end && a.item.kind == Kind.HardBreak) return Cut.Mandatory
+    if (end == atoms.size) return Cut.Final
+    if (f.wrap == Wrap.NoWrap || (a.group && end < a.item.end)) return Cut.Blocked
+    val b = atoms[end]
+    if (b.item.kind ==
+        Kind.HardBreak ||
+        glue(a.ch) ||
+        glue(b.ch) ||
+        (a.protectedSpan && b.protectedSpan) ||
+        b.ch ==
+        '\u{ad}' ||
+        b.ch ==
+        '\u{200b}'
+    )
+        return Cut.Blocked
+    val rules = f.eastAsian
+    if (avoidStart(b.ch, b.locale, rules) || avoidEnd(a.ch, rules) || inseparable(a.ch, b.ch, rules)
+    )
+        return Cut.Blocked
+    if (a.ch == '\u{ad}') return if (f.hyphenation == Hyphenation.Off) Cut.Blocked else Cut.Manual
+    if (a.ch == '\u{200b}') return Cut.Ordinary
+    if (dictionary) return Cut.Dictionary
+    if (end ==
+        a.item.end &&
+        (
+            a.item.canBreak ||
+                a.item.kind ==
+                Kind.Space ||
+                a.item.kind ==
+                Kind.Object ||
+                b.item.kind ==
+                Kind.Object
+        )
+    )
+        return Cut.Ordinary
+    return Cut.Emergency
+}
+
+internal fun breakTable(p: PreparedParagraph): BreakTable {
+    val index = p.input.index
+    val chars = index.text.toCharArray()
+    val format = p.input.style
+    val list = ArrayList<Atom>()
+    for (item in p.items) {
+        val group = when (item.group) {
+            case Some(_) -> true;
+            case None -> false
+        }
+        val locale = cjkLocale(format.eastAsian, item.style.language)
+        for (i in item.first..<item.end) {
+            val byte = index.graphemes[i]
+            list
+                .add(
+                    Atom(
+                        item,
+                        chars[index.scalarAt(byte)],
+                        p.input.styleAt(byte).noBreak,
+                        locale,
+                        group
+                    )
+                )
+        }
+    }
+    val atoms = list.toArray()
+    val notes = ArrayList<Diagnostic>()
+    val dictionary = automaticBreaks(p, atoms, notes)
+    val after = Array<Cut>(atoms.size) { i -> opportunity(atoms, i, format, dictionary[i]) }
+    return BreakTable(atoms, after, notes.toArray())
+}

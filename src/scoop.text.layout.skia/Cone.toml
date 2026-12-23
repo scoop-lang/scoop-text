@@ -59,3 +59,10 @@ when = { os = ["darwin", "ios"] }
 [[native.libraries]]
 name = "dwrite"
 when = { os = "windows" }
+
+# GTK imports HarfBuzz from a shared provider. Keep that provider on the
+# final ELF link line even when Skia has already supplied its hidden symbols.
+[[native.libraries]]
+name = "harfbuzz"
+kind = "dynamic"
+when = { os = "linux", env = "gnu" }

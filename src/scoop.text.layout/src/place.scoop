@@ -18,16 +18,21 @@ internal struct Axes(val mode: WritingMode, val extent: Double, val block: Doubl
         LayoutPoint(baseline(top), start)
 }
 
-/** UAX #9 L1 trailing whitespace and L2 reversal, applied separately in each available interval. */
-internal fun visualOrder(items: Array<Item>, baseRtl: Boolean): Array<Long> {
-    val result = ArrayList<Long>()
-    val base = if (baseRtl) 1 else 0
+private fun bidiTail(items: Array<Item>): Long {
     var tail = items.size
     while (tail > 0L) {
         val kind = items[tail - 1L].kind
         if (kind != Kind.Space && kind != Kind.HardBreak && kind != Kind.Tab) break
         tail -= 1L
     }
+    return tail
+}
+
+/** UAX #9 L1 trailing whitespace and L2 reversal, applied separately in each available interval. */
+internal fun visualOrder(items: Array<Item>, baseRtl: Boolean): Array<Long> {
+    val result = ArrayList<Long>()
+    val base = if (baseRtl) 1 else 0
+    val tail = bidiTail(items)
     var highest = base
     for (i in 0L..<items.size) {
         result.add(i)
@@ -71,7 +76,8 @@ internal fun emit(
     advance: Double,
     generated: String? = None,
     anchor: Long = 0L,
-    shift: Double = 0.0
+    shift: Double = 0.0,
+    annotation: ByteRange? = None
 ) {
     when (item.group) {
         case Some(val group) -> {
@@ -81,7 +87,9 @@ internal fun emit(
 
         case None -> Unit
     }
-    val actualSource = if (generated == None) item.range else ByteRange(anchor, anchor)
+    // Ruby maps to the complete base range. Only the base has editable cells.
+    val actualSource = annotation ?:
+        (if (generated == None) item.range else ByteRange(anchor, anchor))
     val line = output.lines.size
     val rtl = item.level % 2 == 1
     val h = row.bottom - row.top
@@ -98,7 +106,10 @@ internal fun emit(
     var key: ObjectKey? = None
     var objectIndex: Long? = None
     var runIndex: Long? = None
-    var kind = SourceKind.Control
+    var kind = if (item.kind == Kind.Space || item.kind == Kind.Control)
+        SourceKind.Suppressed
+    else
+        SourceKind.Control
     when (item.inlineItem) {
         case Some(val o) -> {
             val b = when (o.alignment) {
@@ -144,7 +155,14 @@ internal fun emit(
                 PlacedGlyph(g.id, origin, g.advance * scale, g.rotation, ink)
             }
             runIndex = Some(output.runs.size)
-            kind = if (generated == None) SourceKind.Text else SourceKind.Generated
+            kind = if (annotation != None)
+                SourceKind.Annotation
+            else if (generated != None)
+                SourceKind.Generated
+            else if (item.style.transform != TextTransform.Original)
+                SourceKind.Transformed
+            else
+                SourceKind.Text
             output
                 .runs
                 .add(
@@ -165,13 +183,13 @@ internal fun emit(
 
         case None -> Unit
     }
-    output.map.add(SourceMapEntry(actualSource, kind, runIndex, whole))
+    output.map.add(SourceMapEntry(actualSource, kind, runIndex, whole, line, segment))
     if (generated != None) {
         output
             .cells
             .add(
                 Cell(
-                    actualSource,
+                    ByteRange(anchor, anchor),
                     whole,
                     tight,
                     line,
@@ -210,7 +228,8 @@ internal fun emit(
                     axes.mode ==
                         WritingMode.HorizontalTb &&
                         p.input.style.writingMode !=
-                        WritingMode.HorizontalTb
+                        WritingMode.HorizontalTb,
+                    item.level
                 )
             )
     }
@@ -253,8 +272,12 @@ internal fun place(
     val full = part.withTrailing + (total - part.used)
     val origin = if (p.baseRtl) physical - (full - total) else physical
     var x = if (p.baseRtl) origin + (part.trailer?.width ?: 0.0) else origin
+    val trailing = bidiTail(part.content)
+    val base = if (p.baseRtl) 1 else 0
     for (i in visual) {
-        val item = part.content[i]
+        val original = part.content[i]
+        // The caret's direction must agree with the L1 reset used to order this line.
+        val item = if (i < trailing) original else original.{level: base}
         val width = adjusted.widths[i]
         emit(p, output, axes, row, segment, item, x, width, shift = part.shifts[i])
         if (item.kind == Kind.Tab) {

@@ -1,0 +1,168 @@
+package scoop.text.layout
+
+import scoop.collections.sortedBy
+import scoop.text.*
+
+internal fun LayoutRect.start(vertical: Boolean): Double = if (vertical) y else x
+
+internal fun LayoutRect.extent(vertical: Boolean): Double = if (vertical) height else width
+
+internal fun LayoutRect.end(vertical: Boolean): Double = start(vertical) + extent(vertical)
+
+internal fun Cell.position(start: Boolean): Position = if (start)
+    Position(source.start)
+else
+    Position(source.end, Affinity.Upstream)
+
+/** A combined upright number in a vertical line has its own horizontal caret axis. */
+internal fun Cell.edge(vertical: Boolean, start: Boolean, thickness: Double): LayoutRect {
+    val down = vertical && !horizontal
+    val x = if (start == rtl) rect.end(down) else rect.start(down)
+    return if (down)
+        LayoutRect(rect.x, x, rect.width, thickness)
+    else
+        LayoutRect(x, rect.y, thickness, rect.height)
+}
+
+internal struct CellWindow(val first: Long, val end: Long)
+
+/** Index by source and by physical inline coordinate separately. Neither implies the other. */
+internal class LineIndex(
+    private val cells: Array<Cell>,
+    val first: Long,
+    val end: Long,
+    private val vertical: Boolean
+) {
+    private val logical = sourceOrder()
+    private val visual = physicalOrder()
+    private val monotone = orderedCells()
+
+    // Ordinary lines are disjoint cells in physical order. Overlaid ruby, leaders and
+    // combined numbers need their own hit priority and are examined within this line only.
+    private fun orderedCells(): Boolean {
+        for (i in first..<end) {
+            val cell = cells[i]
+            if (cell.horizontal || cell.source.start == cell.source.end) return false
+            if (i > first && cell.rect.start(vertical) < cells[i - 1L].rect.end(vertical))
+                return false
+        }
+        return true
+    }
+
+    /** At an interval gap only the two neighbouring cells can win. */
+    fun hitCandidates(at: Double): CellWindow {
+        if (!monotone) return CellWindow(first, end)
+        var a = first
+        var b = end
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            if (cells[m].rect.end(vertical) <= at) a = m + 1L else b = m
+        }
+        return CellWindow(if (a > first) a - 1L else a, if (a < end) a + 1L else end)
+    }
+
+    private fun sourceOrder(): Array<Long> {
+        val source = ArrayList<Long>()
+        for (i in first..<end) {
+            val cell = cells[i]
+            if (cell.source.start == cell.source.end) continue
+            source.add(i)
+        }
+        return source.sortedBy<Long, Long> { i -> cells[i].source.start }.toArray()
+    }
+    private fun physicalOrder(): Array<Long> {
+        val stops = ArrayList<Long>()
+        for (i in logical) {
+            stops.add(2L * i)
+            if (!cells[i].hard) stops.add(2L * i + 1L)
+        }
+        return stops.sortedBy<Long, Double> { id -> coordinate(id) }.toArray()
+    }
+
+    fun adjacent(position: Position, after: Boolean): Cell? {
+        var a = 0L
+        var b = logical.size
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            if (cells[logical[m]].source.start < position.offset) a = m + 1L else b = m
+        }
+        val i = if (after) a else a - 1L
+        if (i < 0L || i >= logical.size) return None
+        val cell = cells[logical[i]]
+        return if (cell.position(after).offset == position.offset) Some(cell) else None
+    }
+
+    // Even ids encode the start of a source cell, odd ids its end. Keep both affinities.
+    val stopCount: Long get() = visual.size
+    fun stopCell(i: Long): Cell = cells[visual[i] / 2L]
+    fun atStart(i: Long): Boolean = visual[i] % 2L == 0L
+    fun stopPosition(i: Long): Position = stopCell(i).position(atStart(i))
+
+    private fun coordinate(id: Long): Double {
+        val cell = cells[id / 2L]
+        val start = id % 2L == 0L
+        return if (start == cell.rtl) cell.rect.end(vertical) else cell.rect.start(vertical)
+    }
+
+    /** A physical move skips coincident stops (controls and bidi boundaries). */
+    fun nextStop(x: Double, increasing: Boolean): Position? {
+        var a = 0L
+        var b = visual.size
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            val at = coordinate(visual[m])
+            if (at < x || (increasing && at == x)) a = m + 1L else b = m
+        }
+        val i = if (increasing) a else a - 1L
+        if (i < 0L || i >= visual.size) return None
+        return Some(stopPosition(i))
+    }
+}
+
+internal class GeometryIndex(
+    private val lines: Array<LineBox>,
+    cells: Array<Cell>,
+    private val vertical: Boolean
+) {
+    val rows = indexLines(cells)
+
+    private fun indexLines(cells: Array<Cell>): Array<LineIndex> {
+        val indices = ArrayList<LineIndex>()
+        var next = 0L
+        for (i in 0L..<lines.size) {
+            val first = next
+            while (next < cells.size && cells[next].line == i)
+                next += 1L
+            indices.add(LineIndex(cells, first, next, vertical))
+        }
+        return indices.toArray()
+    }
+
+    /** The target block is chosen before comparing inline distances, also for short lines. */
+    fun nearestLine(point: LayoutPoint, reverse: Boolean): Long? {
+        if (lines.size == 0L) return None
+        val coordinate = if (vertical) point.x else point.y
+        var a = 0L
+        var b = lines.size
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            val r = lines[m].rect
+            val passed = if (reverse)
+                coordinate < r.start(!vertical)
+            else
+                coordinate >= r.end(!vertical)
+            if (passed) a = m + 1L else b = m
+        }
+        return Some(if (a < lines.size) a else lines.size - 1L)
+    }
+
+    fun firstIntersecting(offset: Long): Long {
+        var a = 0L
+        var b = lines.size
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            if (lines[m].range.end <= offset) a = m + 1L else b = m
+        }
+        return a
+    }
+}

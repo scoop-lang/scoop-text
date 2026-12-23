@@ -1,0 +1,114 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+private fun TextIndex.adjacent(p: Position, next: Boolean, word: Boolean): Position? {
+    val side = if (next) Affinity.Downstream else Affinity.Upstream
+    val from = p.{affinity: side}
+    val segment = if (word) wordAt(from) else graphemeAt(from)
+    val range = segment ?: return None
+    val offset = if (next) range.end else range.start
+    if (offset == p.offset) return None
+    return Some(snap(Position(offset, side)))
+}
+
+/** Resolve arrow keys within a horizontal number before moving between vertical columns. */
+private fun ParagraphFragment.withinCombined(
+    row: LineIndex,
+    active: Cell,
+    x: Double,
+    increasing: Boolean
+): Position? {
+    var best = Double.MAX_VALUE
+    var result: Position? = None
+    for (i in row.first..<row.end) {
+        val cell = cells[i]
+        if (!cell.horizontal || cell.rect.y != active.rect.y || cell.segment != active.segment)
+            continue
+        for (start in [true, false]) {
+            val coord = cell.edge(false, start, 0.0).x
+            val delta = if (increasing) coord - x else x - coord
+            if (delta > 0.0 && delta < best) {
+                best = delta
+                result = Some(cell.position(start))
+            }
+        }
+    }
+    return result
+}
+
+public fun ParagraphFragment.move(
+    position: Position,
+    command: Move,
+    preferredInline: Double? = None
+): MoveResult {
+    verify((preferredInline ?: 0.0).isFinite(), "invalid preferred coordinate")
+    val line = lineAt(position) ?: return MoveResult.Unavailable
+    val box = lines[line]
+    val row = geometry.rows[line]
+    val boundary = MoveResult.AtBoundary(position, preferredInline, command)
+    val next = command == Move.Next || command == Move.NextWord
+    val word = command == Move.PreviousWord || command == Move.NextWord
+    if (next || word || command == Move.Previous) {
+        val result = input.index.adjacent(position, next, word) ?: return boundary
+        if (lineAt(result) == None) return boundary
+        return MoveResult.Moved(result, None)
+    }
+    if (command == Move.LineStart) return MoveResult.Moved(Position(box.range.start), None)
+    if (command == Move.LineEnd) {
+        val side = if (box.content.start == box.content.end)
+            Affinity.Downstream
+        else
+            Affinity.Upstream
+        return MoveResult.Moved(Position(box.content.end, side), None)
+    }
+    if (command == Move.VisualLineStart || command == Move.VisualLineEnd) {
+        if (row.stopCount == 0L) return MoveResult.Moved(Position(box.range.start), None)
+        val index = if (command == Move.VisualLineStart) 0L else row.stopCount - 1L
+        return MoveResult.Moved(row.stopPosition(index), None)
+    }
+    if (command == Move.ParagraphStart || command == Move.ParagraphEnd) {
+        val target = Position(if (command == Move.ParagraphStart) 0L else input.index.utf8Length)
+        if (lineAt(target) == None) return boundary
+        return MoveResult.Moved(target, None)
+    }
+
+    val current = caret(position) ?: return MoveResult.Unavailable
+    val increasing = command == Move.Right || command == Move.Down
+    val across = (command == Move.Left || command == Move.Right) == vertical
+    var coord = current.primary.start(vertical)
+    if (vertical) {
+        val downstream = position.affinity == Affinity.Downstream
+        val active = when (val primary = row.adjacent(position, downstream)) {
+            case Some(_) -> primary
+            case None -> row.adjacent(position, !downstream)
+        }
+        when (active) {
+            case Some(val cell) ->
+                if (cell.horizontal) {
+                    if (across) {
+                        when (withinCombined(row, cell, current.primary.x, increasing)) {
+                            case Some(val target) -> return MoveResult.Moved(target, None)
+                            case None -> Unit
+                        }
+                    }
+                    coord = cell.rect.y + cell.rect.height / 2.0
+                }
+            case None -> Unit
+        }
+    }
+    if (!across) {
+        val result = row.nextStop(coord, increasing) ?: return boundary
+        return MoveResult.Moved(result, None)
+    }
+    val forward = increasing != (input.style.writingMode == WritingMode.VerticalRl)
+    val target = if (forward) line + 1L else line - 1L
+    val column = preferredInline ?: coord
+    if (target < 0L || target >= lines.size)
+        return MoveResult.AtBoundary(position, Some(column), command)
+    val r = lines[target].rect
+    val mid = r.start(!vertical) + r.extent(!vertical) / 2.0
+    val point = if (vertical) LayoutPoint(mid, column) else LayoutPoint(column, mid)
+    val hit = hitInLine(target, point, HitMode.Nearest) ?: return boundary
+    return MoveResult.Moved(hit.position, Some(column))
+}

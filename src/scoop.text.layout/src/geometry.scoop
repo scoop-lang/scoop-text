@@ -34,24 +34,25 @@ public struct SelectionBox(
 
 public enum Move {
     Previous, Next, PreviousWord, NextWord, LineStart, LineEnd, ParagraphStart, ParagraphEnd,
-    Left, Right, Up, Down
+    VisualLineStart, VisualLineEnd, Left, Right, Up, Down
 }
 
 public enum MoveResult {
-    Moved(Position, Double?), AtBoundary(Position, Double?), Unavailable
+    Moved(Position, Double?), AtBoundary(Position, Double?, Move), Unavailable
 }
 
-private fun LayoutRect.start(vertical: Boolean): Double = if (vertical) y else x
-
-private fun LayoutRect.extent(vertical: Boolean): Double = if (vertical) height else width
-
-private fun LayoutRect.end(vertical: Boolean): Double = start(vertical) + extent(vertical)
+public struct CaretStop(
+    val position: Position,
+    val lineOrdinal: Long,
+    val segment: Long,
+    val level: Int,
+    val rect: LayoutRect,
+    val vertical: Boolean
+)
 
 public fun ParagraphFragment.snap(position: Position): Position? {
     val result = input.index.snap(position)
-    if (result.offset < consumed.start || result.offset > consumed.end || lines.size == 0L)
-        return None
-    return Some(result)
+    return if (lineAt(result) == None) None else Some(result)
 }
 
 private fun ParagraphFragment.checkCaret(position: Position) {
@@ -98,41 +99,43 @@ public fun ParagraphFragment.lineAt(position: Position): Long? {
     return None
 }
 
-private fun edge(cell: Cell, vertical: Boolean, start: Boolean, thickness: Double): LayoutRect {
-    val r = cell.rect
-    val x = if (start == cell.rtl) r.end(vertical) else r.start(vertical)
-    return if (vertical)
-        LayoutRect(r.x, x, r.width, thickness)
-    else
-        LayoutRect(x, r.y, thickness, r.height)
+private fun ParagraphFragment.fallback(box: LineBox, thickness: Double): LayoutRect {
+    val rect = box.segments[0L].rect
+    return if (vertical) rect.{height: thickness} else rect.{width: thickness}
+}
+
+/** Local line index in, paragraph ordinal out. Coincident bidi stops keep both affinities. */
+public fun ParagraphFragment.caretStops(line: Long): Array<CaretStop> {
+    verify(line >= 0L && line < lines.size, "invalid line index")
+    val box = lines[line]
+    val row = geometry.rows[line]
+    if (row.stopCount == 0L)
+        return [
+            CaretStop(
+                Position(box.range.start), box.lineOrdinal, 0L, if (baseRtl) 1 else 0,
+                fallback(box, 0.0), vertical
+            )
+        ]
+    return Array<CaretStop>(row.stopCount) { i ->
+        val cell = row.stopCell(i)
+        CaretStop(
+            row.stopPosition(i), box.lineOrdinal, cell.segment, cell.level,
+            cell.edge(vertical, row.atStart(i), 0.0), vertical && !cell.horizontal
+        )
+    }
 }
 
 public fun ParagraphFragment.caret(position: Position, thickness: Double = 1.0): CaretGeometry? {
     verify(valid(thickness), "invalid caret thickness")
     val line = lineAt(position) ?: return None
-    val box = lines[line]
-    var before: LayoutRect? = None
-    var after: LayoutRect? = None
-    var rtl = baseRtl
-    for (cell in cells) {
-        if (cell.line != line || cell.source.start == cell.source.end) continue
-        if (cell.source.end == position.offset) {
-            before = Some(edge(cell, vertical, false, thickness))
-            if (position.affinity == Affinity.Upstream || position.offset == box.range.end)
-                rtl = cell.rtl
-        }
-        if (cell.source.start == position.offset) {
-            after = Some(edge(cell, vertical, true, thickness))
-            if (position.affinity == Affinity.Downstream || position.offset == box.range.start)
-                rtl = cell.rtl
-        }
-    }
-    val downstream = position.affinity == Affinity.Downstream
-    val candidate = if (downstream) after else before
-    val other = if (downstream) before else after
-    val empty = box.segments[0L].rect
-    val fallback = if (vertical) empty.{height: thickness} else empty.{width: thickness}
-    val primary = candidate ?: (other ?: fallback)
+    val row = geometry.rows[line]
+    val after = position.affinity == Affinity.Downstream
+    val preferred = row.adjacent(position, after)
+    val alternate = row.adjacent(position, !after)
+    val other = alternate?.edge(vertical, !after, thickness)
+    val primary = preferred?.edge(vertical, after, thickness) ?:
+        (other ?: fallback(lines[line], thickness))
+    val rtl = preferred?.rtl ?: (alternate?.rtl ?: baseRtl)
     return Some(CaretGeometry(primary, if (other == Some(primary)) None else other, line, rtl))
 }
 
@@ -142,39 +145,50 @@ else if (v > b) v - b else 0.0
 
 public fun ParagraphFragment.hitTest(point: LayoutPoint, mode: HitMode = HitMode.Nearest): Hit? {
     verify(point.x.isFinite() && point.y.isFinite(), "invalid hit point")
+    val line = geometry.nearestLine(point, input.style.writingMode == WritingMode.VerticalRl) ?:
+        return None
+    return hitInLine(line, point, mode)
+}
+
+internal fun ParagraphFragment.hitInLine(line: Long, point: LayoutPoint, mode: HitMode): Hit? {
+    val row = geometry.rows[line]
+    val inline = if (vertical) point.y else point.x
+    val window = row.hitCandidates(inline)
+    val box = lines[line]
     var best: Hit? = None
     var score = Double.MAX_VALUE
-    val coord = if (vertical) point.y else point.x
-    for (cell in cells) {
+    for (i in window.first..<window.end) {
+        val cell = cells[i]
         val r = cell.rect
-        val inside = r.contains(point)
+        val span = box.segments[cell.segment].interval
+        val start = if (baseRtl) box.rect.extent(vertical) - span.end else span.start
+        val end = if (baseRtl) box.rect.extent(vertical) - span.start else span.end
+        val inside = inline >= start && inline < end && r.contains(point)
         if (mode == HitMode.Strict && !inside) continue
         val dx = gap(point.x, r.x, r.x + r.width)
         val dy = gap(point.y, r.y, r.y + r.height)
         val distance = dx * dx + dy * dy
-        if (!inside && distance >= score) continue
-        val left = coord < (r.start(vertical) + r.end(vertical)) / 2.0
-        val pos = if (cell.source.start == cell.source.end)
-            Position(cell.source.start, Affinity.Upstream)
-        else if (left != cell.rtl || cell.hard)
-            Position(cell.source.start)
-        else
-            Position(cell.source.end, Affinity.Upstream)
-        val objectHit = if (cell.tight.contains(point)) cell.objectKey else None
-        best = Some(Hit(pos, cell.line, cell.segment, objectHit, inside))
-        if (inside) return best
+        if (!inside && best != None && distance >= score) continue
+        val down = vertical && !cell.horizontal
+        val coord = if (down) point.y else point.x
+        val left = coord < r.start(down) + r.extent(down) / 2.0
+        val generated = cell.source.start == cell.source.end
+        val pos = if (generated) {
+            val affinity = if (cell.source.start == lines[line].range.start)
+                Affinity.Downstream
+            else
+                Affinity.Upstream
+            Position(cell.source.start, affinity)
+        } else
+            cell.position(left != cell.rtl || cell.hard)
+        val objectHit = if (inside && cell.tight.contains(point)) cell.objectKey else None
+        best = Some(Hit(pos, line, cell.segment, objectHit, inside))
+        // A tab or ruby base takes priority over generated leaders and annotations.
+        if (inside && !generated) return best
         score = distance
     }
-    if (mode == HitMode.Nearest && lines.size > 0L) {
-        val line = lines[lines.size - 1L]
-        if (line.range.start == line.range.end) {
-            val r = line.segments[0L].rect
-            val dx = gap(point.x, r.x, r.x + r.width)
-            val dy = gap(point.y, r.y, r.y + r.height)
-            if (line.rect.contains(point) || dx * dx + dy * dy < score)
-                return Some(Hit(Position(line.range.start), lines.size - 1L, 0L, None, false))
-        }
-    }
+    if (mode == HitMode.Nearest && box.range.start == box.range.end && row.first == row.end)
+        return Some(Hit(Position(box.range.start), line, 0L, None, false))
     return best
 }
 
@@ -186,8 +200,13 @@ public fun ParagraphFragment.selection(
     input.index.check(range)
     if (range.start == range.end) return []
     val boxes = ArrayList<SelectionBox>()
-    for (cell in cells) {
+    val first = geometry.firstIntersecting(range.start)
+    if (first == lines.size) return []
+    for (i in geometry.rows[first].first..<cells.size) {
+        val cell = cells[i]
+        if (lines[cell.line].range.start >= range.end) break
         if (cell.source.start == cell.source.end || !overlaps(cell.source, range)) continue
+        val down = vertical && !cell.horizontal
         val rect = if (mode == SelectionMode.Line) cell.rect else cell.tight
         if (rect.width == 0.0 || rect.height == 0.0) continue
         if (boxes.size > 0L) {
@@ -198,11 +217,11 @@ public fun ParagraphFragment.selection(
                 cell.segment &&
                 previous.rtl ==
                 cell.rtl &&
-                previous.rect.start(!vertical) ==
-                rect.start(!vertical) &&
-                previous.rect.extent(!vertical) ==
-                rect.extent(!vertical) &&
-                distance(previous.rect.end(vertical), rect.start(vertical)) <
+                previous.rect.start(!down) ==
+                rect.start(!down) &&
+                previous.rect.extent(!down) ==
+                rect.extent(!down) &&
+                distance(previous.rect.end(down), rect.start(down)) <
                 0.000001
             ) {
                 boxes[boxes.size - 1L] = previous.{rect: union(previous.rect, rect)}
@@ -214,81 +233,26 @@ public fun ParagraphFragment.selection(
     return boxes.toArray()
 }
 
-private fun logical(edges: Array<Long>, offset: Long, next: Boolean): Long? {
-    if (next) {
-        for (x in edges)
-            if (x > offset) return Some(x)
-    } else {
-        var i = edges.size
-        while (i > 0L) {
-            i -= 1L
-            if (edges[i] < offset) return Some(edges[i])
-        }
+/** Entries in visual order. An empty range selects only generated runs with that exact anchor. */
+public fun ParagraphFragment.targets(range: ByteRange): Array<SourceMapEntry> {
+    input.index.check(range)
+    val result = ArrayList<SourceMapEntry>()
+    // An empty anchor at a soft wrap may belong to the preceding or the following line.
+    val first = geometry
+        .firstIntersecting(if (range.start == range.end) range.start - 1L else range.start)
+    var a = 0L
+    var b = sourceMap.size
+    while (a < b) {
+        val mid = a + (b - a) / 2L
+        if (sourceMap[mid].line < first) a = mid + 1L else b = mid
     }
-    return None
-}
-
-public fun ParagraphFragment.move(
-    position: Position,
-    command: Move,
-    preferredInline: Double? = None
-): MoveResult {
-    val line = lineAt(position) ?: return MoveResult.Unavailable
-    val box = lines[line]
-    val boundary = MoveResult.AtBoundary(position, preferredInline)
-    val next = command == Move.Next || command == Move.NextWord
-    val word = command == Move.PreviousWord || command == Move.NextWord
-    if (next || word || command == Move.Previous) {
-        val offsets = if (word) input.index.words else input.index.graphemes
-        val target = logical(offsets, position.offset, next) ?: return boundary
-        val result = Position(target, if (next) Affinity.Downstream else Affinity.Upstream)
-        if (lineAt(result) == None) return boundary
-        return MoveResult.Moved(result, None)
+    for (i in a..<sourceMap.size) {
+        val entry = sourceMap[i]
+        if (lines[entry.line].range.start > range.end) break
+        val source = entry.source
+        if (source.start == source.end) {
+            if (range == source) result.add(entry)
+        } else if (range.start < range.end && overlaps(source, range)) result.add(entry)
     }
-    if (command == Move.LineStart) return MoveResult.Moved(Position(box.range.start), None)
-    if (command == Move.LineEnd)
-        return MoveResult.Moved(Position(box.content.end, Affinity.Upstream), None)
-    if (command == Move.ParagraphStart || command == Move.ParagraphEnd) {
-        val target = if (command == Move.ParagraphStart)
-            Position(0L)
-        else
-            Position(input.index.utf8Length)
-        if (lineAt(target) == None) return boundary
-        return MoveResult.Moved(target, None)
-    }
-    val current = caret(position) ?: return MoveResult.Unavailable
-    val increasing = command == Move.Right || command == Move.Down
-    val across = (command == Move.Left || command == Move.Right) == vertical
-    val coord = current.primary.start(vertical)
-    if (across) {
-        val forward = increasing != (input.style.writingMode == WritingMode.VerticalRl)
-        val target = if (forward) line + 1L else line - 1L
-        val column = preferredInline ?: coord
-        if (target < 0L || target >= lines.size)
-            return MoveResult.AtBoundary(position, Some(column))
-        val r = lines[target].rect
-        val mid = r.start(!vertical) + r.extent(!vertical) / 2.0
-        val point = if (vertical) LayoutPoint(mid, column) else LayoutPoint(column, mid)
-        val hit = hitTest(point) ?: return boundary
-        if (hit.line != target) return boundary
-        return MoveResult.Moved(hit.position, Some(column))
-    }
-    var best = Double.MAX_VALUE
-    var result = boundary
-    for (cell in cells) {
-        if (cell.line != line || cell.source.start == cell.source.end) continue
-        for (start in [true, false]) {
-            val x = edge(cell, vertical, start, 0.0).start(vertical)
-            val delta = if (increasing) x - coord else coord - x
-            if (delta > 0.0 && delta < best) {
-                best = delta
-                val target = if (start)
-                    Position(cell.source.start)
-                else
-                    Position(cell.source.end, Affinity.Upstream)
-                result = MoveResult.Moved(target, None)
-            }
-        }
-    }
-    return result
+    return result.toArray()
 }

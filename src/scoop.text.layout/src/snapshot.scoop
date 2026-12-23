@@ -24,14 +24,16 @@ public struct GlyphRun(
 )
 
 public enum SourceKind {
-    Text, Object(ObjectKey), Control, Generated
+    Text, Transformed, Object(ObjectKey), Control, Suppressed, Generated, Annotation
 }
 
 public struct SourceMapEntry(
     val source: ByteRange,
     val kind: SourceKind,
     val run: Long?,
-    val rect: LayoutRect
+    val rect: LayoutRect,
+    val line: Long = 0L,
+    val segment: Long = 0L
 )
 
 public struct ObjectPlacement(
@@ -84,7 +86,8 @@ internal struct Cell(
     val run: Long?,
     val objectIndex: Long?,
     val hard: Boolean,
-    val horizontal: Boolean = false
+    val horizontal: Boolean = false,
+    val level: Int = 0
 )
 
 internal class Output {
@@ -116,6 +119,7 @@ public class ParagraphFragment internal constructor(
     public val diagnostics = output.diagnostics.toArray()
     internal val cells = output.cells.toArray()
     internal val vertical = input.style.writingMode != WritingMode.HorizontalTb
+    internal val geometry = GeometryIndex(lines, cells, vertical)
     private val runs = output.runs.toArray()
     public fun glyphRuns(): Array<GlyphRun> = runs
     public fun sourceOf(itemIndex: Long, glyphIndex: Long): ByteRange {

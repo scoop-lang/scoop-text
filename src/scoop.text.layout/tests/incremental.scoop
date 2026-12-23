@@ -1,0 +1,217 @@
+package scoop.text.layout
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+private val testStyle = RunStyle(FontRequest(["probe"], 10.0))
+
+private fun document(value: String): ParagraphInput = plainParagraph(
+    SourceStamp(7L, 1L),
+    value,
+    testStyle
+)
+
+/** Each source grapheme becomes a visible ten-unit cell. A request can be interrupted on return. */
+private class Probe(val unsafe: Boolean = false) : LayoutBackend {
+    var calls = 0L
+    public override val environment = EnvironmentInfo(
+        FontDomain(), "probe", "fixture",
+        [Capability.Basic, Capability.SafeConcat, Capability.Vertical, Capability.Ruby]
+    )
+    public override fun checkOwner() {}
+    public override fun close() {}
+    public override fun metrics(style: RunStyle): Metrics = Metrics(8.0, 2.0)
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis {
+        val n = index.graphemes.size - 1L
+        val rtl = direction == Direction.Rtl
+        return Analysis(
+            rtl,
+            Array<Int>(n) { _ -> if (rtl) 1 else 0 },
+            Array<Boolean>(n) { _ -> true }
+        )
+    }
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
+        calls += 1L
+        val edges = request.index.graphemes
+        return Array<ShapedCluster>(request.end - request.first) { i ->
+            val start = i + request.first
+            val range = ByteRange(edges[start], edges[start + 1L])
+            val id = request.index.slice(range).hash().toInt()
+            ShapedCluster(
+                range, FontKey(1L, "probe"), metrics(request.style), 10.0,
+                [ShapedGlyph(id, LayoutPoint(0.0, 0.0), 10.0)], unsafeBefore = unsafe
+            )
+        }
+    }
+}
+
+/** A cold engine provides an independent source, glyph and physical geometry reference. */
+private fun sameAsCold(actual: ParagraphFragment) {
+    LayoutEngine(Probe(), EngineOptions(cacheBytes = Some(0L)))
+        .use { engine ->
+            val expected = engine.prepare(actual.input).layout(20.0).fragment
+            assertEquals(expected.lines.size, actual.lines.size)
+            for (i in 0L..<actual.lines.size) {
+                assertEquals(expected.lines[i].range, actual.lines[i].range)
+                assertEquals(expected.lines[i].rect, actual.lines[i].rect)
+                assertEquals(expected.lines[i].reason, actual.lines[i].reason)
+                assertEquals(expected.lines[i].baseline, actual.lines[i].baseline)
+            }
+            assertEquals(expected.sourceMap.size, actual.sourceMap.size)
+            for (i in 0L..<actual.sourceMap.size)
+                assertEquals(expected.sourceMap[i], actual.sourceMap[i])
+            for (i in 0L..<actual.glyphRuns().size)
+                assertEquals(expected.glyphRuns()[i].glyphs[0L], actual.glyphRuns()[i].glyphs[0L])
+            assertEquals(0L, engine.cacheStats().managedBytes)
+        }
+}
+
+@Test
+private class IncrementalTest {
+    @Test
+    fun localShapeAndShiftedSuffix() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val original = engine.prepare(document("abcdefghijklmnop"))
+                original.layout(20.0)
+                val edits = ChangeSet(
+                    [Change(ByteRange(4L, 4L), ByteRange(4L, 6L), ChangeKind.Text)]
+                )
+                val changed = engine.update(original, document("abcdXYefghijklmnop"), edits)
+                val update = engine.cacheStats().last
+                assertEquals(4L, update.shapedGraphemes)
+                assertEquals(14L, update.reusedClusters)
+                val page = changed.layout(20.0).fragment
+                assertTrue(engine.cacheStats().last.reusedLines > 0L)
+                sameAsCold(page)
+                changed.layout(20.0)
+                assertEquals(page.lines.size, engine.cacheStats().last.reusedLines)
+                assertTrue(engine.cacheStats([page]).activeSnapshotBytes > 0L)
+                assertEquals(0L, engine.trimCaches(0L).managedBytes)
+                assertEquals("abcdXYefghijklmnop", page.copyText(page.consumed))
+            }
+    }
+
+    @Test
+    fun noUnsafeSpliceOrStaleHardBreak() {
+        LayoutEngine(Probe(true))
+            .use { engine ->
+                val old = engine.prepare(document("abcdefghij"))
+                val edits = ChangeSet(
+                    [Change(ByteRange(3L, 4L), ByteRange(3L, 4L), ChangeKind.Text)]
+                )
+                engine.update(old, document("abcXefghij"), edits)
+                assertEquals(10L, engine.cacheStats().last.shapedGraphemes)
+                assertEquals(Some(ReflowFallback.UnsafeJoin), engine.cacheStats().last.fallback)
+            }
+        LayoutEngine(Probe())
+            .use { engine ->
+                val old = engine.prepare(document("ab\ncdefgh"))
+                old.layout(20.0)
+                val edits = ChangeSet(
+                    [Change(ByteRange(2L, 3L), ByteRange(2L, 2L), ChangeKind.Text)]
+                )
+                sameAsCold(engine.update(old, document("abcdefgh"), edits).layout(20.0).fragment)
+            }
+    }
+
+    @Test
+    fun cancelledWorkDoesNotPromoteOrPublish() {
+        val backend = Probe()
+        LayoutEngine(backend)
+            .use { engine ->
+                val original = engine.prepare(document("abcdef"))
+                original.layout(20.0)
+                val before = engine.cacheStats()
+                val stopAfterShape = WorkControl(isCancelled = { backend.calls > 1L })
+                assertFailsWith<LayoutException> {
+                    engine.prepare(document("ghijkl"), Some(stopAfterShape))
+                }
+                assertEquals(before, engine.cacheStats())
+                val limited = WorkControl(maxCandidates = Some(1L))
+                assertFailsWith<LayoutException> { original.layout(30.0, control = Some(limited)) }
+                assertEquals(before, engine.cacheStats())
+                original.layout(20.0)
+                assertEquals(3L, engine.cacheStats().last.reusedLines)
+            }
+    }
+
+    @Test
+    fun mapBeforeVisualSnap() {
+        val old = TextIndex("ab")
+        val current = TextIndex("a\u{301}Zb")
+        val map = ChangeSet(
+            [
+                Change(ByteRange(1L, 1L), ByteRange(1L, 3L), ChangeKind.Text),
+                Change(ByteRange(1L, 1L), ByteRange(3L, 4L), ChangeKind.Text)
+            ]
+        )
+            .positionMap(old, current)!!
+        val left = map.forward(Position(1L, Affinity.Upstream))
+        assertEquals(1L, left.offset)
+        assertEquals(0L, current.snap(left).offset)
+        assertEquals(4L, map.forward(Position(1L)).offset)
+        assertEquals(1L, map.backward(Position(3L)).offset)
+        assertTrue(
+            when (ChangeSet([]).positionMap(old, current)) {
+                case Some(_) -> false;
+                case None -> true
+            }
+        )
+    }
+
+    @Test
+    fun logicalAndVisualMovement() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val rtl = paragraphFormat { baseDirection = Direction.Rtl }
+                val input = plainParagraph(SourceStamp(1L, 1L), "אב", testStyle, rtl)
+                val f = engine.prepare(input).layout(30.0).fragment
+                val left = Position(4L, Affinity.Upstream)
+                assertEquals(
+                    MoveResult.Moved(left, None),
+                    f.move(Position(0L), Move.VisualLineStart)
+                )
+                assertEquals(MoveResult.Moved(Position(0L), None), f.move(left, Move.LineStart))
+                assertEquals(MoveResult.AtBoundary(left, None, Move.Left), f.move(left, Move.Left))
+                assertEquals(1, f.caretStops(0L)[0L].level)
+                val page = engine
+                    .prepare(document("abcd"))
+                    .layout(20.0, FlowOptions(maxLines = Some(1L)))
+                    .fragment
+                assertEquals(None, page.snap(Position(2L)))
+                assertEquals(
+                    Some(Position(2L, Affinity.Upstream)),
+                    page.snap(Position(2L, Affinity.Upstream))
+                )
+                assertEquals(
+                    MoveResult.AtBoundary(Position(0L), Some(0.0), Move.Down),
+                    page.move(Position(0L), Move.Down)
+                )
+            }
+    }
+
+    @Test
+    fun queryOnIntendedLineAndAxis() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val short = engine.prepare(document("a\nbcdefg")).layout(80.0).fragment
+                assertEquals(0L, short.hitTest(LayoutPoint(64.0, 4.0))!!.line)
+                val stamp = SourceStamp(9L, 1L)
+                val vertical = paragraphFormat { writingMode = WritingMode.VerticalRl }
+                val input = paragraphInput(stamp, testStyle, vertical) { combine("12") }
+                val column = engine.prepare(input).layout(30.0).fragment
+                val rect = column.sourceMap[0L].rect
+                val point = LayoutPoint(rect.x + rect.width * 0.8, rect.y + 1.0)
+                assertEquals(Position(1L, Affinity.Upstream), column.hitTest(point)!!.position)
+                assertEquals(rect.x + rect.width, column.caret(Position(1L))!!.primary.x)
+                val ruby = paragraphInput(stamp, testStyle) { ruby("字", "zi", testStyle) }
+                val row = engine.prepare(ruby).layout(30.0).fragment
+                val note = row.targets(ByteRange(0L, 3L))[1L]
+                assertEquals(SourceKind.Annotation, note.kind)
+                assertEquals(ByteRange(0L, 3L), row.sourceOf(note.run!!, 0L))
+                assertEquals("字", row.copyText(row.consumed))
+            }
+    }
+}

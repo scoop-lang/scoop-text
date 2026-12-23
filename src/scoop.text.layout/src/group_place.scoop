@@ -98,7 +98,10 @@ private fun emitRubyRun(
             case Some(val index) -> Some(index.slice(child.range))
             case None -> None
         }
-        emit(p, output, axes, row, segment, child, cursor, width, generated, owner.range.start)
+        emit(
+            p, output, axes, row, segment, child, cursor, width, generated, owner.range.start,
+            annotation = if (annotation) Some(owner.range) else None
+        )
         cursor += width
     }
 }

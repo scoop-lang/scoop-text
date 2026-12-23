@@ -117,8 +117,9 @@ private class MigrationTest {
             alignment: InlineAlignment.AboveBaseline(TextBaseline.Ideographic)
         }
         when (convertResolvedContent(stamp, content, [], inlineMetrics = [ideographic])) {
-            case Unsupported(_) -> Unit
-            case _ -> fail(Some("ideographic metrics cannot be silently replaced"))
+            case Exact(val result) ->
+                assertEquals(ObjectAlignment.AboveIdeographic, result.input.objects[0L].alignment)
+            case _ -> fail(Some("ideographic object alignment must survive conversion"))
         }
     }
 

@@ -1,5 +1,6 @@
 package scoop.text.layout.skia
 
+import scoop.collections.sortedBy
 import scoop.text.*
 import scoop.text.layout.*
 import scoop.text.layout.backend.*
@@ -9,7 +10,11 @@ public struct FontEntry(
     val family: String,
     val data: Array<Byte>,
     val collectionIndex: Int = 0,
-    val axes: Array<Axis> = []
+    val axes: Array<Axis> = [],
+    /** Only considered after every requested primary family has been tried. */
+    val fallback: Boolean = false,
+    /** Actual family when the registration name is an alias. */
+    val resolvedFamily: String? = None
 )
 
 /** A read-only collection. Each engine or renderer opens its own native context. */
@@ -38,28 +43,24 @@ public class FontPack internal constructor(
             case Italic -> 1
             case Oblique -> 2
         }
-        for (family in request.families) {
-            val start = order.size
-            val scores = ArrayList<Int>()
-            for (i in 0L..<entries.size) {
-                if (entries[i].family != family) continue
-                val item = info[i]
-                val weight = item.weight - request.weight
-                val width = item.width - request.width
-                val score = (if (item.slant == desired) 0 else 100000) +
-                    (if (width > 0) width else -width) *
-                    1000 +
-                    (if (weight > 0) weight else -weight)
-                var j = scores.size
-                scores.add(score)
-                order.add(i)
-                while (j > 0L && score < scores[j - 1L]) {
-                    scores[j] = scores[j - 1L]
-                    order[start + j] = order[start + j - 1L]
-                    j -= 1L
-                }
-                scores[j] = score
-                order[start + j] = i
+        for (fallback in [false, true]) {
+            for (family in request.families) {
+                val matches = ArrayList<Long>()
+                for (i in 0L..<entries.size)
+                    if (entries[i].family == family && entries[i].fallback == fallback)
+                        matches.add(i)
+                // Stable ordering inside each family, preserving registration ties.
+                val ranked = matches
+                    .sortedBy<Long, Int> { i ->
+                        val item = info[i]
+                        val weight = item.weight - request.weight
+                        val width = item.width - request.width
+                        val slantCost = if (item.slant == desired) 0 else 100000
+                        val widthCost = (if (width > 0) width else -width) * 1000
+                        slantCost + widthCost + (if (weight > 0) weight else -weight)
+                    }
+                for (i in ranked)
+                    order.add(i)
             }
         }
         if (order.size == 0L)
@@ -77,7 +78,13 @@ public class FontPack internal constructor(
         }
         for (axis in style.font.axes)
             axes.add(axis)
-        return FontKey(id, face.family, face.collectionIndex, axes.toArray(), style.font.synthesis)
+        return FontKey(
+            id,
+            face.resolvedFamily ?: face.family,
+            face.collectionIndex,
+            axes.toArray(),
+            style.font.synthesis
+        )
     }
 }
 
@@ -102,6 +109,8 @@ private fun snapshot(entries: Array<FontEntry>, mode: FontMode): FontPack {
                     0
                 )
                     throw IllegalArgumentException(Some("invalid font entry"))
+                if (entry.resolvedFamily?.byteLength == Some(0L))
+                    throw IllegalArgumentException(Some("empty resolved font family"))
                 for (a in 0L..<entry.axes.size) {
                     for (b in 0L..<a)
                         if (entry.axes[a].tag == entry.axes[b].tag)

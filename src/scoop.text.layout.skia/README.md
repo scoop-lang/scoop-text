@@ -22,13 +22,20 @@ skiaRenderer(pack).use { renderer ->
 
 ## 字体与绘制
 
-- `FontEntry(family, data, collectionIndex, axes)` 支持单字体或集合字面。选择顺序先看请求的家族顺序，同名按倾斜、宽度、字重及登记顺序匹配，再按整个字素覆盖情况回退。不启用系统补字。缺字默认产生诊断，`EngineOptions(missingGlyph = MissingGlyphPolicy.Fail)` 可改为失败。
+- `FontEntry(family, data, collectionIndex, axes)` 支持单字体或集合字面。选择顺序先看请求的家族顺序，同名按倾斜、宽度、字重及登记顺序匹配，再按整个字素覆盖情况回退。显式字体包不启用系统补字。缺字默认产生诊断，`EngineOptions(missingGlyph = MissingGlyphPolicy.Fail)` 可改为失败。
 - `Feature` 和 `Axis` 分别控制 OpenType 特性与变轴。请求轴覆盖字体包内同名轴，越界值直接拒绝。Skia 与 HarfBuzz 使用相同源、集合下标与变轴。
-- `Palette.resolve` 提供前景、背景、下划线、删除线。若片段有对象，`ObjectPainter.draw` 必须绘制宿主内容，画布已做片段平移。`paintBounds` 合并字形轮廓范围、背景、装饰和对象的声明尺寸，宿主自行追加对象溢出范围。
+- `Palette.resolve` 提供前景、背景、下划线、删除线、着重号、描边和阴影。若片段有对象，`ObjectPainter.draw` 必须绘制宿主内容，画布已做片段平移。`paintBounds` 合并字形轮廓范围、背景、装饰和对象的声明尺寸，宿主自行追加对象溢出范围。
 - 对同一连字内的分色，规范字形序列只记录一次，按可见范围裁剪重绘。PDF 是否能精确复制取决于最终文件及提取器。复杂字形缺失、分色和重叠区域需要独立回读。
+
+## 字形效果与导出
+
+- 字体请求中的合成参数进入字面键。塑形和绘制同时设置合成粗体与倾斜，下一次选择普通字面时重置。大小写映射只作用于显示字符串，大小写展开仍对应原字素。
+- `PaintStyle` 可带 `TextStroke`、`TextShadow` 和 `Emphasis`。宽度、偏移、模糊标准差均用布局单位。阴影与描边先于填充。着重号在非空白字素旁绘制，排版时用 `emphasisReserve` 为其预留空间。墨迹范围保守计入三倍模糊标准差和对象声明框。
+- `GlyphOutput.Source` 保持所有文字绘制。`Canonical` 只为带源字形的首次裁剪绘制附上源字节，后续分色、注音和自动生成文字画轮廓。`Outlines` 全部画轮廓。需要轮廓但字体只有位图时抛错，不能保证任意提取器还原逻辑顺序。
+- 竖排按 Unicode 竖排方向与字体替代能力选择直立、替代或旋转。注音和纵中横的子布局保留自己的度量及基文范围。详见[静态审查](../../docs/review-typography.md)。
 
 ## 验证范围
 
-使用 `scoop.charset` 的字素边界、平台 SkUnicode 的双向级别和断行候选。自动方向根据首个有方向的文字 Script 或方向标志决定，混合方向建议显式指定。竖排对汉字、假名和主要全角区间启用 TTB，其他文字按横排后顺时针旋转。本版没有宣称通过完整 Unicode 双向、竖排朝向、词典断词和连字光标标准测试。
+使用 `scoop.charset` 的字素边界、平台 SkUnicode 的双向级别和断行候选。完整的一致性取决于所选后端和数据版本。
 
 开发者从源码编译时需要匹配 `scoop.graphics 0.1.8` 的 `include/skia` 头文件，包含其 HarfBuzz 目录。CI 读取图形库发布归档，最终应用从 registry 使用目标包。工作区执行 `scoop test src/scoop.text.layout.skia --release`。测试字体及许可见 [tests/data](tests/data/README.md)。

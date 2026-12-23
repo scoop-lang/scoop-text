@@ -59,7 +59,13 @@ private fun begin(handle: Ptr<Unit>)
 private fun setOption(handle: Ptr<Unit>, tag: Ptr<UInt8>, value: Double, axis: Boolean): Int
 
 @Extern(name = "scoop_tl_select")
-private fun select(handle: Ptr<Unit>, face: Long, size: Double): Int
+private fun select(
+    handle: Ptr<Unit>,
+    face: Long,
+    size: Double,
+    bold: Boolean,
+    oblique: Boolean
+): Int
 
 @Extern(name = "scoop_tl_metrics")
 private fun metrics(handle: Ptr<Unit>): Measure
@@ -94,7 +100,10 @@ private fun paint(
     length: Long,
     scale: Double,
     mode: Int,
-    color: Color
+    color: Color,
+    stroke: Double,
+    blur: Double,
+    paths: Boolean
 ): Int
 
 internal fun checkNative(status: Int, message: String) {
@@ -174,7 +183,15 @@ internal class Context : Closeable {
                 }
         }
     }
-    fun choose(face: Long, size: Double, axes: Array<Axis>, features: Array<Feature>) {
+    fun choose(
+        face: Long,
+        size: Double,
+        axes: Array<Axis>,
+        features: Array<Feature>,
+        synthesis: FontSynthesis = FontSynthesis.Off
+    ) {
+        val bold = synthesis == FontSynthesis.Bold || synthesis == FontSynthesis.BoldOblique
+        val oblique = synthesis == FontSynthesis.Oblique || synthesis == FontSynthesis.BoldOblique
         @Unsafe {
             begin(handle)
         }
@@ -183,7 +200,10 @@ internal class Context : Closeable {
         for (f in features)
             option(f.tag, f.value.toDouble(), false)
         @Unsafe {
-            checkNative(select(handle, face, size), "invalid size, face or variation coordinate")
+            checkNative(
+                select(handle, face, size, bold, oblique),
+                "invalid size, face or variation coordinate"
+            )
         }
     }
     fun measure(): Metrics {
@@ -245,7 +265,15 @@ internal class Context : Closeable {
             }
         }
     }
-    fun draw(canvas: Ptr<Unit>, source: String, run: GlyphRun, color: Color) {
+    fun draw(
+        canvas: Ptr<Unit>,
+        source: String,
+        run: GlyphRun,
+        color: Color,
+        stroke: Double = 0.0,
+        blur: Double = 0.0,
+        paths: Boolean = false
+    ) {
         val mode = if (run.glyphs[0L].rotation == 90) 3 else if (run.vertical) 2 else 0
         @Unsafe {
             for (g in run.glyphs)
@@ -254,7 +282,18 @@ internal class Context : Closeable {
                 .withUtf8Bytes { text, length ->
                     @Unsafe {
                         checkNative(
-                            paint(handle, canvas, text, length, run.scaleInline, mode, color),
+                            paint(
+                                handle,
+                                canvas,
+                                text,
+                                length,
+                                run.scaleInline,
+                                mode,
+                                color,
+                                stroke,
+                                blur,
+                                paths
+                            ),
                             "draw positioned glyphs"
                         )
                     }

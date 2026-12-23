@@ -1,0 +1,152 @@
+package scoop.text.layout.skia
+
+import scoop.graphics.*
+import scoop.text.ByteRange
+import scoop.text.trim
+import scoop.text.layout.*
+
+public struct TextStroke(val width: Double, val color: Color)
+
+public struct TextShadow(val offset: Point, val blur: Double, val color: Color)
+
+public enum EmphasisShape {
+    Dot, Circle, Sesame
+}
+
+public struct Emphasis(
+    val shape: EmphasisShape,
+    val size: Double,
+    val gap: Double = 0.0,
+    val color: Color? = None,
+    val after: Boolean = false
+)
+
+/** Canonical sends one source-bearing glyph sequence per mapped run. Decorative
+ * passes, annotations and clipped repetitions use paths. Outlines sends no text. */
+public enum GlyphOutput {
+    Source, Canonical, Outlines
+}
+
+internal fun validatePaint(style: PaintStyle) {
+    validColor(style.foreground)
+    when (style.background) {
+        case Some(val c) -> validColor(c)
+        case None -> Unit
+    }
+    when (style.stroke) {
+        case Some(val s) -> {
+            validColor(s.color)
+            if (!s.width.toFloat().isFinite() || s.width <= 0.0)
+                throw IllegalArgumentException(Some("invalid outline width"))
+        }
+
+        case None -> Unit
+    }
+    when (style.shadow) {
+        case Some(val s) -> {
+            validColor(s.color)
+            if (!s.offset.x.toFloat().isFinite() ||
+                !s.offset.y.toFloat().isFinite() ||
+                !s.blur.toFloat().isFinite() ||
+                s.blur <
+                0.0
+            )
+                throw IllegalArgumentException(Some("invalid shadow"))
+        }
+
+        case None -> Unit
+    }
+    when (style.emphasis) {
+        case Some(val e) -> {
+            validColor(e.color ?: style.foreground)
+            if (!e.size.toFloat().isFinite() ||
+                e.size <=
+                0.0 ||
+                !e.gap.toFloat().isFinite() ||
+                e.gap <
+                0.0
+            )
+                throw IllegalArgumentException(Some("invalid emphasis mark"))
+        }
+
+        case None -> Unit
+    }
+}
+
+internal fun emphasisBox(bounds: LayoutRect, mark: Emphasis, mode: WritingMode): LayoutRect {
+    val d = mark.size
+    if (mode == WritingMode.HorizontalTb) {
+        val y = if (mark.after) bounds.y + bounds.height + mark.gap else bounds.y - mark.gap - d
+        return LayoutRect(bounds.x + (bounds.width - d) / 2.0, y, d, d)
+    }
+    val right = (mode == WritingMode.VerticalRl) != mark.after
+    val x = if (right) bounds.x + bounds.width + mark.gap else bounds.x - mark.gap - d
+    return LayoutRect(x, bounds.y + (bounds.height - d) / 2.0, d, d)
+}
+
+internal fun paintEmphasis(canvas: Canvas, rect: LayoutRect, mark: Emphasis, color: Color) {
+    val box = Rect(rect.x, rect.y, rect.width, rect.height)
+    val ink = mark.color ?: color
+    when (mark.shape) {
+        case Dot -> canvas.drawOval(box, Paint(ink))
+
+        case Circle -> {
+            val width = mark.size * 0.15
+            canvas
+                .drawOval(
+                    Rect(
+                        rect.x + width / 2.0,
+                        rect.y + width / 2.0,
+                        rect.width - width,
+                        rect.height - width
+                    ),
+                    Paint(ink, PaintingStyle.Stroke, width)
+                )
+        }
+
+        case Sesame ->
+            canvas
+                .drawOval(
+                    Rect(rect.x, rect.y + rect.height * 0.25, rect.width, rect.height * 0.5),
+                    Paint(ink)
+                )
+    }
+}
+
+/** Geometry is computed once for both visitors. A whitespace or generated
+ * cell never acquires a mark merely because it has advance. */
+internal fun markFor(
+    fragment: ParagraphFragment,
+    range: ByteRange,
+    bounds: LayoutRect,
+    style: PaintStyle
+): LayoutRect? {
+    val mark = style.emphasis ?: return None
+    if (range.start == range.end || bounds.width <= 0.0 || bounds.height <= 0.0) return None
+    if (fragment.input.index.slice(range).trim().byteLength == 0L) return None
+    return Some(emphasisBox(bounds, mark, fragment.input.style.writingMode))
+}
+
+internal fun decorationRects(
+    mode: WritingMode,
+    baseline: Double,
+    bounds: LayoutRect,
+    style: PaintStyle,
+    emit: (LayoutRect) -> Unit
+) {
+    if (!style.strike && !style.underline) return
+    val t = style.thickness
+    if (!t.toFloat().isFinite() || t < 0.0)
+        throw IllegalArgumentException(Some("invalid decoration thickness"))
+    if (t == 0.0) return
+    if (mode == WritingMode.HorizontalTb) {
+        if (style.underline) emit(LayoutRect(bounds.x, baseline + t, bounds.width, t))
+        if (style.strike)
+            emit(LayoutRect(bounds.x, bounds.y + bounds.height / 2.0, bounds.width, t))
+    } else {
+        if (style.underline)
+            emit(LayoutRect(bounds.x + bounds.width - t, bounds.y, t, bounds.height))
+        if (style.strike)
+            emit(LayoutRect(bounds.x + bounds.width / 2.0, bounds.y, t, bounds.height))
+    }
+}

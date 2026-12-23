@@ -12,12 +12,13 @@ public fun SkiaRenderer.paintBounds(
     if (isClosed) throw IllegalStateException(Some("renderer closed"))
     if (fragment.environment.domain !== pack.domain)
         throw LayoutException(LayoutError.FontMismatch, "fragment uses another font pack")
-    val visitor = Bounds(palette, fragment.input.style.writingMode != WritingMode.HorizontalTb)
+    val visitor = Bounds(palette, fragment)
     fragment.visit(visitor)
     return visitor.rect ?: LayoutRect(0.0, 0.0, 0.0, 0.0)
 }
 
-private class Bounds(private val palette: Palette, private val vertical: Boolean) : PaintVisitor {
+private class Bounds(private val palette: Palette, private val fragment: ParagraphFragment) :
+    PaintVisitor {
     var rect: LayoutRect? = None
     private fun include(box: LayoutRect) {
         if (box.width <= 0.0 || box.height <= 0.0) return
@@ -41,9 +42,37 @@ private class Bounds(private val palette: Palette, private val vertical: Boolean
         include(placement.rect)
     }
     public override fun glyphs(run: GlyphRun, paintId: Long, clip: LayoutRect?) {
+        val style = palette.resolve(paintId)
+        validatePaint(style)
+        val outset = (style.stroke?.width ?: 0.0) * 0.5
         for (glyph in run.glyphs) {
             when (glyph.ink) {
-                case Some(val box) -> include(box)
+                case Some(val box) -> {
+                    include(
+                        LayoutRect(
+                            box.x - outset,
+                            box.y - outset,
+                            box.width + 2.0 * outset,
+                            box.height + 2.0 * outset
+                        )
+                    )
+                    when (style.shadow) {
+                        case Some(val shadow) -> {
+                            val feather = shadow.blur * 3.0
+                            include(
+                                LayoutRect(
+                                    box.x + shadow.offset.x - feather, box.y +
+                                        shadow.offset.y -
+                                        feather,
+                                    box.width + 2.0 * feather, box.height + 2.0 * feather
+                                )
+                            )
+                        }
+
+                        case None -> Unit
+                    }
+                }
+
                 case None -> Unit
             }
         }
@@ -55,19 +84,13 @@ private class Bounds(private val palette: Palette, private val vertical: Boolean
         paintId: Long
     ) {
         val style = palette.resolve(paintId)
-        val t = style.thickness
-        if (!style.strike && !style.underline) return
-        if (!t.isFinite() || t < 0.0)
-            throw IllegalArgumentException(Some("invalid decoration thickness"))
-        if (!vertical) {
-            if (style.underline) include(LayoutRect(bounds.x, baseline + t, bounds.width, t))
-            if (style.strike)
-                include(LayoutRect(bounds.x, bounds.y + bounds.height / 2.0, bounds.width, t))
-        } else {
-            if (style.underline)
-                include(LayoutRect(bounds.x + bounds.width - t, bounds.y, t, bounds.height))
-            if (style.strike)
-                include(LayoutRect(bounds.x + bounds.width / 2.0, bounds.y, t, bounds.height))
+        validatePaint(style)
+        when (markFor(fragment, range, bounds, style)) {
+            case Some(val box) -> include(box)
+            case None -> Unit
+        }
+        decorationRects(fragment.input.style.writingMode, baseline, bounds, style) { box ->
+            include(box)
         }
     }
 }

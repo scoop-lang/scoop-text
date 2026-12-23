@@ -1,6 +1,7 @@
 package scoop.text.layout.skia
 
 import scoop.compiler.includeBytes
+import scoop.graphics.*
 import scoop.test.*
 import scoop.text.*
 import scoop.text.layout.*
@@ -34,7 +35,10 @@ private class Typography {
         assertTrue(
             page.glyphRuns()[0L].glyphs[0L].origin.y > page.glyphRuns()[1L].glyphs[0L].origin.y
         )
-        assertEquals(ByteRange(0L, 0L), page.glyphRuns()[1L].source)
+        // Ruby carries the entire base range for hit testing; it is not a second editable source.
+        assertEquals(SourceKind.Annotation, page.sourceMap[1L].kind)
+        assertEquals(ByteRange(0L, 3L), page.glyphRuns()[1L].source)
+        assertTrue(page.glyphRuns()[1L].generated != None)
         assertFailsWith<IllegalArgumentException> {
             paragraphInput(sample, body) {
                 ruby("是是", "aa", annotation, breaks = [RubyBoundary(2L, 1L)])
@@ -72,5 +76,61 @@ private class Typography {
         assertEquals(ByteRange(1L, 3L), expanded.source)
         assertEquals("aßb", f.copyText(f.consumed))
         assertEquals(expanded.source, f.sourceOf(1L, 1L))
+    }
+
+    @Test fun decoratedOutlineLeavesLaterRunsUnchanged() {
+        val pack = typographyPack()
+        val bold = body.copy { font = body.font.{synthesis: FontSynthesis.BoldOblique} }
+        val page = skiaEngine(pack)
+            .use { e ->
+                e
+                    .prepare(
+                        paragraphInput(sample, body) {
+                            span(bold) { text("office") }
+                            text(" regular")
+                        }
+                    )
+                    .layout(180.0)
+                    .fragment
+            }
+        val ink = uniformPalette(
+            PaintStyle(
+                foreground = Color.Black, stroke = Some(TextStroke(0.75, Color.Black)),
+                shadow = Some(TextShadow(Point(2.0, 2.0), 1.0, Color.Black)),
+                emphasis = Some(Emphasis(EmphasisShape.Circle, 3.0))
+            )
+        )
+        skiaRenderer(pack)
+            .use { renderer ->
+                val simple = renderer.paintBounds(page)
+                val decorated = renderer.paintBounds(page, ink)
+                assertTrue(decorated.height > simple.height)
+                RasterSurface(230, 80)
+                    .use { surface ->
+                        surface
+                            .draw { canvas ->
+                                canvas.clear(Color.White)
+                                renderer
+                                    .draw(
+                                        canvas,
+                                        page,
+                                        Point(10.0, 10.0),
+                                        ink,
+                                        output = GlyphOutput.Canonical
+                                    )
+                                renderer
+                                    .draw(
+                                        canvas,
+                                        page,
+                                        Point(10.0, 42.0),
+                                        output = GlyphOutput.Outlines
+                                    )
+                            }
+                        var changed = 0L
+                        for (byte in surface.readPixels())
+                            if ((byte.toInt() and 255) != 255) changed += 1L
+                        assertTrue(changed > 150L)
+                    }
+            }
     }
 }

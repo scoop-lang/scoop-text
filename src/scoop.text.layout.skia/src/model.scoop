@@ -76,7 +76,7 @@ public class FontPack internal constructor(
         }
         for (axis in style.font.axes)
             axes.add(axis)
-        return FontKey(id, face.family, face.collectionIndex, axes.toArray())
+        return FontKey(id, face.family, face.collectionIndex, axes.toArray(), style.font.synthesis)
     }
 }
 
@@ -164,7 +164,14 @@ private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
     }
     public override fun metrics(style: RunStyle): Metrics {
         val id = pack.candidates(style.font)[0L]
-        context.choose(id, style.font.size, pack.key(id, style).axes, style.features)
+        context
+            .choose(
+                id,
+                style.font.size,
+                pack.key(id, style).axes,
+                style.features,
+                style.font.synthesis
+            )
         return context.measure()
     }
     public override fun shape(request: ShapeRequest): Array<ShapedCluster> = shapeDisplay(

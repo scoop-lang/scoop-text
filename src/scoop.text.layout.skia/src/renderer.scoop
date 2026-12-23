@@ -10,7 +10,10 @@ public struct PaintStyle(
     val background: Color? = None,
     val underline: Boolean = false,
     val strike: Boolean = false,
-    val thickness: Double = 1.0
+    val thickness: Double = 1.0,
+    val stroke: TextStroke? = None,
+    val shadow: TextShadow? = None,
+    val emphasis: Emphasis? = None
 )
 
 public interface Palette {
@@ -39,7 +42,8 @@ public class SkiaRenderer internal constructor(public val pack: FontPack) : Clos
         fragment: ParagraphFragment,
         origin: Point = Point(0.0, 0.0),
         palette: Palette = uniformPalette(),
-        objects: ObjectPainter? = None
+        objects: ObjectPainter? = None,
+        output: GlyphOutput = GlyphOutput.Source
     ) {
         val _ = context.pointer()
         if (drawing) throw IllegalStateException(Some("renderer is already drawing"))
@@ -54,7 +58,7 @@ public class SkiaRenderer internal constructor(public val pack: FontPack) : Clos
             canvas
                 .withState { target ->
                     target.translate(origin.x, origin.y)
-                    fragment.visit(Painter(target, fragment, context, palette, objects))
+                    fragment.visit(Painter(target, fragment, context, palette, objects, output))
                 }
         } finally {
             drawing = false
@@ -69,7 +73,7 @@ public class SkiaRenderer internal constructor(public val pack: FontPack) : Clos
 
 private fun LayoutRect.toRect(): Rect = Rect(x, y, width, height)
 
-private fun validColor(color: Color) {
+internal fun validColor(color: Color) {
     for (component in [color.red, color.green, color.blue, color.alpha])
         if (!component.isFinite() || component < 0.0 || component > 1.0)
             throw IllegalArgumentException(Some("invalid text color"))
@@ -80,10 +84,13 @@ private class Painter(
     private val fragment: ParagraphFragment,
     private val context: Context,
     private val palette: Palette,
-    private val objects: ObjectPainter?
+    private val objects: ObjectPainter?,
+    private val output: GlyphOutput
 ) : PaintVisitor {
+    private var previous: ByteRange? = None
     public override fun background(range: ByteRange, rect: LayoutRect, paintId: Long) {
         val color = palette.resolve(paintId).background ?: return
+        validColor(color)
         target.drawRect(rect.toRect(), Paint(color))
     }
     public override fun objectItem(placement: ObjectPlacement) {
@@ -93,20 +100,65 @@ private class Painter(
     }
     public override fun glyphs(run: GlyphRun, paintId: Long, clip: LayoutRect?) {
         if (run.glyphs.size == 0L) return
-        val color = palette.resolve(paintId).foreground
-        validColor(color)
+        val style = palette.resolve(paintId)
+        validatePaint(style)
         val source = run.generated ?: fragment.input.index.slice(run.source)
-        context.choose(run.font.face, run.size, run.font.axes, [])
+        // A multicolour ligature is emitted through adjacent clips. Only one
+        // pass is allowed to attach the original bytes in a canonical export.
+        val repeated = clip != None && previous == Some(run.source)
+        val generated = run.generated != None
+        val outline = output ==
+            GlyphOutput.Outlines ||
+            (output == GlyphOutput.Canonical && (generated || repeated))
+        previous = if (generated || clip == None) None else Some(run.source)
         target
             .withState { canvas ->
                 when (clip) {
                     case Some(val bounds) -> canvas.clipRect(bounds.toRect(), false)
                     case None -> Unit
                 }
-                @Unsafe {
-                    canvas.withSkiaCanvas { native -> context.draw(native, source, run, color) }
+                when (style.shadow) {
+                    case Some(val shadow) ->
+                        canvas
+                            .withState { shadowLayer ->
+                                shadowLayer.translate(shadow.offset.x, shadow.offset.y)
+                                drawRun(
+                                    shadowLayer,
+                                    source,
+                                    run,
+                                    shadow.color,
+                                    0.0,
+                                    shadow.blur,
+                                    true
+                                )
+                            }
+                    case None -> Unit
                 }
+                when (style.stroke) {
+                    case Some(val stroke) ->
+                        drawRun(canvas, source, run, stroke.color, stroke.width, 0.0, true)
+                    case None -> Unit
+                }
+                drawRun(canvas, source, run, style.foreground, 0.0, 0.0, outline)
             }
+    }
+
+    private fun drawRun(
+        canvas: Canvas,
+        source: String,
+        run: GlyphRun,
+        color: Color,
+        stroke: Double,
+        blur: Double,
+        outlines: Boolean
+    ) {
+        context.choose(run.font.face, run.size, run.font.axes, [], run.font.synthesis)
+        @Unsafe {
+            canvas
+                .withSkiaCanvas { native ->
+                    context.draw(native, source, run, color, stroke, blur, outlines)
+                }
+        }
     }
     public override fun decoration(
         range: ByteRange,
@@ -115,31 +167,19 @@ private class Painter(
         paintId: Long
     ) {
         val style = palette.resolve(paintId)
-        if (!style.strike && !style.underline) return
-        val t = style.thickness
-        if (!t.isFinite() || t < 0.0)
-            throw IllegalArgumentException(Some("invalid decoration thickness"))
-        if (t == 0.0) return
-        val paint = Paint(style.foreground)
-        if (fragment.input.style.writingMode == WritingMode.HorizontalTb) {
-            if (style.underline)
-                target.drawRect(Rect(bounds.x, baseline + t, bounds.width, t), paint)
-            if (style.strike)
-                target
-                    .drawRect(
-                        Rect(bounds.x, bounds.y + bounds.height / 2.0, bounds.width, t),
-                        paint
-                    )
-        } else {
-            if (style.underline)
-                target
-                    .drawRect(Rect(bounds.x + bounds.width - t, bounds.y, t, bounds.height), paint)
-            if (style.strike)
-                target
-                    .drawRect(
-                        Rect(bounds.x + bounds.width / 2.0, bounds.y, t, bounds.height),
-                        paint
-                    )
+        validatePaint(style)
+        when (style.emphasis) {
+            case Some(val mark) -> {
+                when (markFor(fragment, range, bounds, style)) {
+                    case Some(val box) -> paintEmphasis(target, box, mark, style.foreground)
+                    case None -> Unit
+                }
+            }
+
+            case None -> Unit
+        }
+        decorationRects(fragment.input.style.writingMode, baseline, bounds, style) { box ->
+            target.drawRect(box.toRect(), Paint(style.foreground))
         }
     }
 }

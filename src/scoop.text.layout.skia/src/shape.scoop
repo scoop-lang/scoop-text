@@ -40,7 +40,7 @@ private fun appendRun(
 ) {
     val style = request.style
     val font = pack.key(choice.face, style)
-    context.choose(choice.face, style.font.size, font.axes, style.features)
+    context.choose(choice.face, style.font.size, font.axes, style.features, font.synthesis)
     val vertical = request.writingMode != WritingMode.HorizontalTb
     val rtl = request.level % 2 == 1 && !vertical
     val mode = if (choice.form == VerticalForm.Sideways)

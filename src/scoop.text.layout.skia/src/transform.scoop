@@ -26,7 +26,10 @@ private fun transform(request: ShapeRequest): DisplayText {
 
             case Capitalize -> {
                 val word = source.wordAt(Position(edges[i]))
-                if (word?.start == Some(edges[i])) unicodeUppercase(value) else value
+                if ((i > request.first || request.startsWord) && word?.start == Some(edges[i]))
+                    unicodeUppercase(value)
+                else
+                    value
             }
         }
         bytes += piece.byteLength

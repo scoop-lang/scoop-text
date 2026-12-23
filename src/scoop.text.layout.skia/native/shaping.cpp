@@ -9,6 +9,9 @@
 #include "include/core/SkFontArguments.h"
 #include "include/core/SkFontMgr.h"
 #include "include/core/SkPaint.h"
+#include "include/core/SkBlurTypes.h"
+#include "include/core/SkMaskFilter.h"
+#include "include/core/SkPath.h"
 #include "include/core/SkStream.h"
 #include "include/core/SkTextBlob.h"
 #include "include/core/SkTypeface.h"
@@ -80,6 +83,8 @@ struct Context {
   double size = 0;
   int64_t selected = -1;
   double factor = 0;
+  bool bold = false;
+  bool oblique = false;
 };
 
 sk_sp<SkTypeface> decode(sk_sp<SkData> data, int index, hb_face_t* face) {
@@ -230,7 +235,7 @@ int32_t scoop_tl_option(Context* c, const char* bytes, double value, bool axis) 
     return 1;
   } catch (...) { return 0; }
 }
-int32_t scoop_tl_select(Context* c, int64_t index, double size) {
+int32_t scoop_tl_select(Context* c, int64_t index, double size, bool bold, bool oblique) {
   try {
     if (index < 0 || static_cast<size_t>(index) >= c->entries.size() || size <= 0 ||
         !std::isfinite(static_cast<float>(size))) return -1;
@@ -254,6 +259,12 @@ int32_t scoop_tl_select(Context* c, int64_t index, double size) {
     const int scale = static_cast<int>(upem) * 32;
     hb_font_set_scale(entry.font.get(), scale, scale);
     hb_font_set_variations(entry.font.get(), c->axes.data(), static_cast<unsigned>(c->axes.size()));
+    // Reused faces must reset both synthetic parameters even on the normal path.
+    const float strength = bold ? 1.0f / 24.0f : 0.0f;
+    hb_font_set_synthetic_bold(entry.font.get(), strength, strength, true);
+    hb_font_set_synthetic_slant(entry.font.get(), oblique ? 0.25f : 0.0f);
+    c->bold = bold;
+    c->oblique = oblique;
     c->size = size;
     c->factor = size / scale;
     c->selected = index;
@@ -343,7 +354,8 @@ int32_t scoop_tl_point(Context* c, int32_t id, double x, double y) {
   } catch (...) { return 0; }
 }
 int32_t scoop_tl_draw(Context* c, SkCanvas* canvas, const char* text, int64_t length,
-                      double scale, int32_t mode, Color color) {
+                      double scale, int32_t mode, Color color, double stroke, double blur,
+                      bool paths) {
   try {
     if (length <= 0 || length > INT_MAX || c->ids.empty() || c->ids.size() > INT_MAX ||
         !std::isfinite(static_cast<float>(scale))) return -1;
@@ -353,12 +365,38 @@ int32_t scoop_tl_draw(Context* c, SkCanvas* canvas, const char* text, int64_t le
                       static_cast<float>(color.blue),static_cast<float>(color.alpha)});
     SkFont font(c->current,static_cast<float>(c->size));
     font.setSubpixel(true);
+    font.setEmbolden(c->bold);
+    if (c->oblique) font.setSkewX(-0.25f);
+    if (stroke > 0) {
+      paint.setStyle(SkPaint::kStroke_Style);
+      paint.setStrokeWidth(static_cast<float>(stroke));
+      paint.setStrokeJoin(SkPaint::kRound_Join);
+    }
+    if (blur > 0)
+      paint.setMaskFilter(SkMaskFilter::MakeBlur(kNormal_SkBlurStyle, static_cast<float>(blur)));
     font.setHinting(SkFontHinting::kNone);
     const bool rotated = mode == 3;
     if (mode == 0 || rotated) font.setScaleX(static_cast<float>(scale));
     SkAutoCanvasRestore restore(canvas,true);
     if (rotated) canvas->rotate(90.0f);
     if (mode == 2) canvas->scale(1.0f,static_cast<float>(scale));
+    // Outlines carry no second text payload into a PDF. This also keeps
+    // decorative passes and generated annotations out of extracted text.
+    if (paths) {
+      for (size_t i = 0; i < c->ids.size(); ++i) {
+        auto path = font.getPath(c->ids[i]);
+        if (!path) {
+          if (!font.getBounds(c->ids[i], nullptr).isEmpty()) return 0;
+          continue;
+        }
+        SkAutoCanvasRestore scoped(canvas,true);
+        const auto p = c->points[i];
+        if (rotated) canvas->translate(p.y(), -p.x());
+        else canvas->translate(p.x(), mode == 2 ? static_cast<float>(p.y()/scale) : p.y());
+        canvas->drawPath(*path,paint);
+      }
+      return 1;
+    }
     SkTextBlobBuilder builder;
     auto& b = builder.allocRunTextPos(font, static_cast<int>(c->ids.size()),static_cast<int>(length));
     std::memcpy(b.utf8text,text,static_cast<size_t>(length));

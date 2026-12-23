@@ -64,7 +64,13 @@ public struct LineBox(
     val rect: LayoutRect,
     val baseline: Double,
     val reason: BreakReason,
-    val segments: Array<LineSegment>
+    val segments: Array<LineSegment>,
+    /** Displayed source in logical order, including objects, preserved spaces and tabs.
+     * Excludes suppressed controls/whitespace, hard breaks and all generated text. */
+    val visibleRanges: Array<ByteRange> = [],
+    /** Logical block distances, independent of the physical writing direction. */
+    val ascent: Double = 0.0,
+    val descent: Double = 0.0
 )
 
 public interface PaintVisitor {

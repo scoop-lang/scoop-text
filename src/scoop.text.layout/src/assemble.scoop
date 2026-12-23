@@ -52,7 +52,10 @@ internal fun assemble(
                     rect,
                     axes.baseline(row.baseline),
                     row.reason,
-                    parts
+                    parts,
+                    visibleRanges(row),
+                    row.baseline - row.top,
+                    row.bottom - row.baseline
                 )
             )
         val overflow = when (p.input.style.lineHeight) {
@@ -95,6 +98,32 @@ internal fun assemble(
         output,
         p.breaks.words
     )
+}
+
+/** Use logical content before bidi reordering. Group children occupy their owner's
+ * source range exactly once, and neither tab leaders nor annotations consume source. */
+private fun visibleRanges(row: RowPlan): Array<ByteRange> {
+    val result = ArrayList<ByteRange>()
+    var start = -1L
+    var end = -1L
+    for (part in row.segments) {
+        for (item in part.content) {
+            if (item.kind == Kind.HardBreak || item.kind == Kind.Control) continue
+            if (item.kind == Kind.Space) {
+                when (item.shaped) {
+                    case None -> continue
+                    case Some(_) -> Unit
+                }
+            }
+            if (item.range.start != end) {
+                if (start >= 0L) result.add(ByteRange(start, end))
+                start = item.range.start
+            }
+            end = item.range.end
+        }
+    }
+    if (start >= 0L) result.add(ByteRange(start, end))
+    return result.toArray()
 }
 
 private fun inkBeyond(

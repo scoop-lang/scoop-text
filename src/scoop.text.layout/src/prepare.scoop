@@ -325,7 +325,11 @@ private fun classify(s: String): Kind {
 }
 
 private fun checkMetrics(value: Metrics) {
-    if (!valid(value.ascent) || !valid(value.descent) || !positive(value.ascent + value.descent))
+    if (!valid(value.ascent) ||
+        !valid(value.descent) ||
+        !positive(value.ascent + value.descent) ||
+        !(value.ideographicOffset ?: 0.0).isFinite()
+    )
         throw LayoutException(LayoutError.BackendFailure, "invalid font metrics")
 }
 

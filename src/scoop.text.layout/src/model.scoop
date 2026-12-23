@@ -36,13 +36,18 @@ public enum Slant {
     Upright, Italic, Oblique
 }
 
+public enum FontSynthesis {
+    Off, Bold, Oblique, BoldOblique
+}
+
 public struct FontRequest(
     val families: Array<String>,
     val size: Double,
     val weight: Int = 400,
     val width: Int = 5,
     val slant: Slant = Slant.Upright,
-    val axes: Array<Axis> = []
+    val axes: Array<Axis> = [],
+    val synthesis: FontSynthesis = FontSynthesis.Off
 )
 
 public enum Orientation {

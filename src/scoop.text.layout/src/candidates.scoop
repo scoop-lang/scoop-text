@@ -21,8 +21,38 @@ private fun floorAdvance(
             case Some(val prev) -> item.advance - rubyOverhang(p.input, prev, item)
             case None -> item.advance
         }
-    if (compressible(atom.ch)) return item.advance * (1.0 - f.eastAsian.compression)
-    return item.advance
+    val local = f.eastAsian.adjustment(atom.locale)
+    val squeeze = if (compressible(atom.ch)) local.compression ?: f.eastAsian.compression else 0.0
+    val hang = if (mayHang(atom.ch, atom.locale, f.eastAsian))
+        local.hanging ?: f.eastAsian.hanging
+    else
+        0.0
+    return item.advance * (1.0 - squeeze) * (1.0 - hang)
+}
+
+/** Only commit a width lower bound once both ends of that shape run are stable.
+ * A re-shaped first word, hanging marks, shrinkable spaces and trailing whitespace
+ * must never cause a legal later break to be pruned. */
+internal class WidthFloor(private val p: PreparedParagraph, private val first: Long) {
+    private var stable = 0.0
+    private var pending = 0.0
+    private var previous: Item? = None
+    private var changed = sensitive(p, first)
+    fun include(i: Long): Double {
+        val item = p.breaks.atoms[i].item
+        if (i == item.first && i > first && !sensitive(p, i)) {
+            if (!changed) stable = measure(stable + pending)
+            pending = 0.0
+            changed = false
+        }
+        if (i + 1L == item.end) {
+            pending = measure(
+                pending + floorAdvance(p, p.breaks.atoms[item.first], previous, first)
+            )
+            previous = Some(item)
+        }
+        return stable
+    }
 }
 
 internal fun candidates(
@@ -34,25 +64,12 @@ internal fun candidates(
     val ordinary = ArrayList<Long>()
     val emergency = ArrayList<Long>()
     val f = p.input.style
-    var stable = 0.0
-    var pending = 0.0
-    var previous: Item? = None
-    // A context-sensitive word can change width at either edge. Commit its lower bound only
-    // after a stable shaping boundary. Negative tracking is already clamped at the cluster.
-    var changed = sensitive(p, first)
+    val floor = WidthFloor(p, first)
     for (i in first..<p.count) {
         budget.candidate()
         val atom = p.breaks.atoms[i]
         val item = atom.item
-        if (i == item.first && i > first && !sensitive(p, i)) {
-            if (!changed) stable += pending
-            pending = 0.0
-            changed = false
-        }
-        if (i + 1L == item.end) {
-            pending += floorAdvance(p, p.breaks.atoms[item.first], previous, first)
-            previous = Some(item)
-        }
+        val stable = floor.include(i)
         val cut = p.breaks.after[i]
         budget
             .readUntil(
@@ -84,12 +101,24 @@ internal fun segment(
     val choices = candidates(p, first, width, budget)
     var earliest: SegmentPlan? = None
     for (ends in [choices.normal, choices.emergency]) {
+        var adjusted: SegmentPlan? = None
         var n = ends.size
         while (n > 0L) {
             n -= 1L
             val plan = measureSegment(p, first, ends[n], interval, mayHang, budget)
-            if (plan.used <= width) return Some(plan)
+            if (plan.used <= width) {
+                // Preserve the furthest natural break, then allow a discretionary hyphen.
+                if (!hyphen(p.breaks.after[plan.end - 1L])) return Some(plan)
+                when (adjusted) {
+                    case None -> adjusted = Some(plan)
+                    case Some(_) -> Unit
+                }
+            }
             if (plan.end < (earliest?.end ?: Long.MAX_VALUE)) earliest = Some(plan)
+        }
+        when (adjusted) {
+            case Some(_) -> return adjusted
+            case None -> Unit
         }
     }
     return if (force) earliest else None
@@ -125,8 +154,18 @@ internal fun intrinsic(p: PreparedParagraph, budget: Budget): IntrinsicSizes {
                 budget
             )
             preferred = larger(preferred, measure(leading + line.used + f.endIndent))
-            for (advance in line.widths)
-                largest = larger(largest, advance)
+            var joined = 0.0
+            for (k in 0L..<line.content.size) {
+                joined = measure(joined + line.widths[k])
+                val kind = p.breaks.after[line.content[k].end - 1L]
+                if (kind ==
+                    Cut.Blocked ||
+                    (kind == Cut.Emergency && f.breakPolicy == BreakPolicy.PreserveWords)
+                )
+                    continue
+                largest = larger(largest, joined)
+                joined = 0.0
+            }
             first = i + 1L
         }
     }

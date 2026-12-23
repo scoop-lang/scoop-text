@@ -8,7 +8,8 @@ internal fun assemble(
     offset: Long,
     rows: Array<RowPlan>,
     truncated: Boolean,
-    notes: Array<Diagnostic> = []
+    notes: Array<Diagnostic> = [],
+    ellipsisClipped: Boolean = false
 ): ParagraphFragment {
     val output = Output()
     for (d in notes)
@@ -89,6 +90,15 @@ internal fun assemble(
     }
     val range = ByteRange(offset, end)
     val hidden = if (truncated) Some(ByteRange(end, p.input.index.utf8Length)) else None
+    if (ellipsisClipped)
+        output
+            .diagnostics
+            .add(
+                Diagnostic(
+                    DiagnosticCode.EllipsisClipped, ByteRange(end, end),
+                    "ellipsis does not fit, clipping the line"
+                )
+            )
     if (truncated)
         output
             .diagnostics

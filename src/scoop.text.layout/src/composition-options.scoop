@@ -40,6 +40,20 @@ public enum CjkLocale {
     FromLanguage, SimplifiedChinese, TraditionalChinese, Japanese, Korean
 }
 
+/** Apply these settings only to runs of the specified language family. Missing values
+ * inherit paragraph-wide settings. Extra exclusions are additive. */
+public struct CjkAdjustment(
+    val kinsoku: Kinsoku? = None,
+    val forbiddenStart: String = "",
+    val forbiddenEnd: String = "",
+    val inseparableRepeats: String = "…—‥",
+    val extraHanging: String = "",
+    val compression: Double? = None,
+    val hanging: Double? = None,
+    val latinSpacing: Double? = None,
+    val digitSpacing: Double? = None
+)
+
 /** Compression and hanging are fractions of the affected punctuation advance. */
 public struct EastAsianRules(
     val locale: CjkLocale = CjkLocale.FromLanguage,
@@ -48,7 +62,11 @@ public struct EastAsianRules(
     val hanging: Double = 0.0,
     val extraForbiddenStart: String = "",
     val extraForbiddenEnd: String = "",
-    val extraHanging: String = ""
+    val extraHanging: String = "",
+    val simplifiedChinese: CjkAdjustment? = None,
+    val traditionalChinese: CjkAdjustment? = None,
+    val japanese: CjkAdjustment? = None,
+    val korean: CjkAdjustment? = None
 )
 
 /** Limits per eligible gap in logical distance. None means unbounded. */
@@ -74,6 +92,21 @@ internal fun validateComposition(f: ParagraphFormat) {
         verify(valid(n ?: 0.0), "negative justification limit")
     for (ratio in [j.shrinkSpace, f.eastAsian.compression, f.eastAsian.hanging])
         verify(valid(ratio) && ratio <= 1.0, "invalid spacing ratio")
+    val rules = f.eastAsian
+    for (
+        entry in [rules.simplifiedChinese, rules.traditionalChinese, rules.japanese, rules.korean]
+    ) {
+        val adjustment = entry ?: continue
+        for (ratio in [adjustment.compression, adjustment.hanging])
+            verify(
+                valid(ratio ?: 0.0) && (ratio ?: 0.0) <= 1.0,
+                "invalid regional punctuation ratio"
+            )
+        verify(
+            valid(adjustment.latinSpacing ?: 0.0) && valid(adjustment.digitSpacing ?: 0.0),
+            "invalid regional spacing"
+        )
+    }
     val o = f.optimal
     verify(o.maxEdges > 0L, "empty optimal break budget")
     for (cost in [o.hyphen, o.successiveHyphens, o.isolated, o.shortLast, o.compression])

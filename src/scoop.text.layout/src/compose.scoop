@@ -45,24 +45,25 @@ internal fun composeLine(
 
             case None -> {
                 var end = from.item
+                // Retain an overfull trial from the first widest interval. A later
+                // interval can still fit through different tab alignment or hanging.
                 var widest = available[0L]
-                for (r in available) {
+                for (r in available)
                     if (r.end - r.start > widest.end - widest.start) widest = r
-                    val part = segment(p, end, r, r.end == outerEdge, budget, false) ?: continue
+                var overfull: SegmentPlan? = None
+                for (r in available) {
+                    val retain = pieces.size == 0L && r == widest
+                    val part = segment(p, end, r, r.end == outerEdge, budget, retain) ?: continue
+                    if (part.used > r.end - r.start) {
+                        overfull = Some(part)
+                        continue
+                    }
                     end = part.end
                     pieces.add(part)
                     if (end == p.count || part.reason == BreakReason.Forced) break
                 }
                 if (pieces.size == 0L) {
-                    val over = segment(
-                        p,
-                        from.item,
-                        widest,
-                        widest.end == outerEdge,
-                        budget,
-                        true
-                    ) ?:
-                        return Step.Stop(NoSpaceReason.Unbreakable, None)
+                    val over = overfull ?: return Step.Stop(NoSpaceReason.Unbreakable, None)
                     pieces.add(over)
                 }
             }

@@ -9,6 +9,7 @@ internal fun sensitive(p: PreparedParagraph, edge: Long): Boolean {
     val right = p.breaks.atoms[edge]
     if (left.group || right.group) return false
     if (right.item.first < edge || hyphen(p.breaks.after[edge - 1L])) return true
+    if (right.ch == '\u{ad}' && hyphen(p.breaks.after[edge])) return true
     if (joining(left.ch) && joining(right.ch)) return true
     return right.item.shaped?.unsafeBefore ?: false
 }

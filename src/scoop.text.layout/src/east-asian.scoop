@@ -8,9 +8,18 @@ internal fun cjkLocale(rules: EastAsianRules, language: String): CjkLocale {
     val tag = language.lowercaseAscii()
     if (tag == "ja" || tag.startsWith("ja-")) return CjkLocale.Japanese
     if (tag == "ko" || tag.startsWith("ko-")) return CjkLocale.Korean
-    if (tag.startsWith("zh-hant") || tag == "zh-tw" || tag == "zh-hk" || tag == "zh-mo")
-        return CjkLocale.TraditionalChinese
+    for (prefix in ["zh-hant", "zh-tw", "zh-hk", "zh-mo", "yue"])
+        if (tag == prefix || tag.startsWith(prefix + "-")) return CjkLocale.TraditionalChinese
     return CjkLocale.SimplifiedChinese
+}
+
+private val shared = CjkAdjustment()
+
+internal fun EastAsianRules.adjustment(locale: CjkLocale): CjkAdjustment = when (locale) {
+    case Japanese -> japanese ?: shared
+    case Korean -> korean ?: shared
+    case TraditionalChinese -> traditionalChinese ?: shared
+    case _ -> simplifiedChinese ?: shared
 }
 
 internal fun ideographic(c: Char): Boolean {
@@ -28,7 +37,14 @@ internal fun digit(c: Char): Boolean = c.code >= 48 && c.code <= 57
 
 internal fun latin(c: Char): Boolean = (c.code >= 65 && c.code <= 90) ||
     (c.code >= 97 && c.code <= 122) ||
-    (c.code >= 0xc0 && c.code <= 0x24f)
+    (c.code >= 0xc0 && c.code <= 0x24f && c.code != 0xd7 && c.code != 0xf7) ||
+    (c.code >= 0x1e00 && c.code <= 0x1eff)
+
+/** Other non-joining alphabetic runs can share Western grid cells and allow distribution. */
+internal fun western(c: Char): Boolean = latin(c) ||
+    digit(c) ||
+    (c.code >= 0x370 && c.code <= 0x52f) ||
+    (c.code >= 0x1f00 && c.code <= 0x1fff)
 
 internal fun joining(c: Char): Boolean {
     val n = c.code
@@ -57,10 +73,16 @@ internal fun compressible(c: Char): Boolean = opening(c) ||
     '·'
 
 internal fun avoidStart(c: Char, locale: CjkLocale, rules: EastAsianRules): Boolean {
-    if (rules.kinsoku == Kinsoku.Off) return false
-    if (closingMarks.contains(c) || stops.contains(c) || rules.extraForbiddenStart.contains(c))
+    val local = rules.adjustment(locale)
+    val level = local.kinsoku ?: rules.kinsoku
+    if (level == Kinsoku.Off) return false
+    if (closingMarks.contains(c) ||
+        stops.contains(c) ||
+        rules.extraForbiddenStart.contains(c) ||
+        local.forbiddenStart.contains(c)
+    )
         return true
-    if (rules.kinsoku != Kinsoku.Strict) return false
+    if (level != Kinsoku.Strict) return false
     if (")]}!?.,:;%‰°℃".contains(c)) return true
     return when (locale) {
         case Japanese -> smallKana.contains(c) || "・゛゜".contains(c)
@@ -70,15 +92,19 @@ internal fun avoidStart(c: Char, locale: CjkLocale, rules: EastAsianRules): Bool
     }
 }
 
-internal fun avoidEnd(c: Char, rules: EastAsianRules): Boolean {
-    if (rules.kinsoku == Kinsoku.Off) return false
+internal fun avoidEnd(c: Char, locale: CjkLocale, rules: EastAsianRules): Boolean {
+    val local = rules.adjustment(locale)
+    val level = local.kinsoku ?: rules.kinsoku
+    if (level == Kinsoku.Off) return false
     return opening(c) ||
         rules.extraForbiddenEnd.contains(c) ||
-        (rules.kinsoku == Kinsoku.Strict && "([{￥＄£¥".contains(c))
+        local.forbiddenEnd.contains(c) ||
+        (level == Kinsoku.Strict && "([{￥＄£¥".contains(c))
 }
 
 internal fun mayHang(c: Char, locale: CjkLocale, rules: EastAsianRules): Boolean {
-    if (rules.extraHanging.contains(c)) return true
+    if (rules.extraHanging.contains(c) || rules.adjustment(locale).extraHanging.contains(c))
+        return true
     return when (locale) {
         case Japanese -> "、。，．".contains(c)
         case Korean -> "、。,.".contains(c)
@@ -87,8 +113,22 @@ internal fun mayHang(c: Char, locale: CjkLocale, rules: EastAsianRules): Boolean
     }
 }
 
-internal fun inseparable(a: Char, b: Char, rules: EastAsianRules): Boolean = rules.kinsoku !=
-    Kinsoku.Off &&
-    a ==
-    b &&
-    "…—‥".contains(a)
+internal fun inseparable(a: Char, b: Char, locale: CjkLocale, rules: EastAsianRules): Boolean {
+    if (a != b) return false
+    val local = rules.adjustment(locale)
+    return (local.kinsoku ?: rules.kinsoku) != Kinsoku.Off && local.inseparableRepeats.contains(a)
+}
+
+/** Opening marks lose their leading side bearing. Centered marks share both sides.
+ * Mirrored runs exchange physical sides after bidi reordering. */
+internal fun punctuationShift(atom: Atom, amount: Double): Double {
+    val c = atom.ch
+    val centered = c ==
+        '·' ||
+        c ==
+        '・' ||
+        (atom.locale == CjkLocale.TraditionalChinese && stops.contains(c))
+    if (centered) return -0.5 * amount
+    val left = opening(c) != (atom.item.level % 2 == 1)
+    return if (left) -amount else 0.0
+}

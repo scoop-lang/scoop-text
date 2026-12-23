@@ -1,0 +1,251 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.test.*
+
+@Test
+private class TypographyTest {
+    @Test
+    fun kinsokuLocalePairsAndPunctuation() {
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val opening = e.paragraph("甲（乙）丙").layout(30.0).fragment
+                assertEquals(ByteRange(0L, 3L), opening.lines[0L].range)
+                assertEquals(ByteRange(3L, 12L), opening.lines[1L].range)
+                val pair = e.paragraph("甲……乙").layout(20.0).fragment
+                assertEquals(ByteRange(0L, 3L), pair.lines[0L].range)
+                assertEquals(ByteRange(3L, 9L), pair.lines[1L].range)
+                val strict = EastAsianRules(locale = CjkLocale.Japanese, kinsoku = Kinsoku.Strict)
+                val ja = e
+                    .paragraph("アァイ", ParagraphFormat(eastAsian = strict))
+                    .layout(10.0)
+                    .fragment
+                assertEquals(ByteRange(0L, 6L), ja.lines[0L].range)
+                val custom = strict.{extraForbiddenStart: "乙"}
+                val zh = e
+                    .paragraph("甲乙丙", ParagraphFormat(eastAsian = custom))
+                    .layout(10.0)
+                    .fragment
+                assertEquals(ByteRange(0L, 6L), zh.lines[0L].range)
+            }
+    }
+
+    @Test
+    fun compressionHangingAndObstacle() {
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val shrink = ParagraphFormat(eastAsian = EastAsianRules(compression = 0.5))
+                val a = e.paragraph("甲，乙", shrink).layout(15.0).fragment.lines[0L].segments[0L]
+                assertEquals(ByteRange(0L, 6L), a.range)
+                assertEquals(5.0, a.compression)
+                assertEquals(15.0, a.used)
+                val hang = ParagraphFormat(eastAsian = EastAsianRules(hanging = 0.5))
+                val p = e.paragraph("甲，", hang)
+                val b = p.layout(15.0).fragment.lines[0L].segments[0L]
+                assertEquals(5.0, b.hanging)
+                assertEquals(15.0, b.used)
+                assertEquals(20.0, b.withTrailing)
+                val obstacle = p.flow(p.start, bandRegion(50.0, None, 0.0, Hole())).fragment
+                assertEquals(30.0, obstacle.lines[0L].segments[0L].rect.x)
+                assertEquals(0.0, obstacle.lines[0L].segments[0L].hanging)
+            }
+    }
+
+    @Test
+    fun spacingGridAndJustificationLimits() {
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val f = ParagraphFormat(hanLatinSpacing = 2.0, hanDigitSpacing = Some(4.0))
+                assertEquals(48.0, e.paragraph("甲A乙1", f).intrinsics().preferred)
+                val grid = ParagraphFormat(characterGrid = Some(16.0), emphasisReserve = 3.0)
+                assertEquals(48.0, e.paragraph("甲ABC", grid).intrinsics().preferred)
+                assertEquals(13.0, e.paragraph("甲ABC", grid).layout(48.0).fragment.usedBlock)
+                val justify = ParagraphFormat(
+                    alignment = Alignment.Justify, lastAlignment = Alignment.Justify,
+                    justification = Justification(word = Some(8.0))
+                )
+                val v = e.paragraph("a b", justify).layout(50.0).fragment
+                assertEquals(38.0, v.lines[0L].segments[0L].used)
+                assertEquals(12.0, v.lines[0L].segments[0L].remaining)
+                assertTrue(v.note(DiagnosticCode.UnfilledJustification))
+                val cn = e.paragraph("甲乙丙", justify).layout(40.0).fragment
+                assertEquals(15.0, cn.caret(Position(3L))!!.primary.x)
+                val ar = e.paragraph("اب", justify).layout(40.0).fragment
+                assertEquals(20.0, ar.lines[0L].segments[0L].remaining)
+            }
+    }
+}
+
+private fun objectSource(reverse: Boolean, format: ParagraphFormat): ParagraphInput =
+    paragraphInput(SourceStamp(3L, 1L), probeStyle, format) {
+        if (reverse)
+            objectItem(ObjectKey.Text("bottom"), "", LogicalSize(4.0, 6.0), ObjectAlignment.Below)
+        span(probeStyle.{baselineShift: 2.0}) {
+            objectItem(
+                ObjectKey.Text("above"),
+                "",
+                LogicalSize(4.0, 12.0),
+                ObjectAlignment.AboveIdeographic
+            )
+        }
+        if (!reverse)
+            objectItem(ObjectKey.Text("bottom"), "", LogicalSize(4.0, 6.0), ObjectAlignment.Below)
+    }
+
+@Test
+private class BaselineTest {
+    @Test
+    fun objectOrderAndSignedBaseline() {
+        LayoutEngine(Probe(ideographic = Some(1.0)))
+            .use { engine ->
+                val normal = engine.prepare(objectSource(false, ParagraphFormat())).natural()
+                val reverse = engine.prepare(objectSource(true, ParagraphFormat())).natural()
+                val row = normal.lines[0L]
+                assertEquals(13.0, row.baseline)
+                assertEquals(14.0, row.ideographicBaseline)
+                assertEquals(19.0, row.rect.height)
+                assertEquals(row.baseline, reverse.lines[0L].baseline)
+                assertEquals(row.rect.height, reverse.lines[0L].rect.height)
+                assertEquals(0.0, normal.objectAt(ObjectKey.Text("above"))!!.rect.y)
+                assertEquals(13.0, normal.objectAt(ObjectKey.Text("bottom"))!!.rect.y)
+                assertTrue(!normal.note(DiagnosticCode.BaselineFallback))
+            }
+        LayoutEngine(Probe())
+            .use { engine ->
+                val fallback = engine.prepare(objectSource(false, ParagraphFormat())).natural()
+                assertTrue(fallback.note(DiagnosticCode.BaselineFallback))
+                assertEquals(12.0, fallback.lines[0L].baseline)
+            }
+    }
+
+    @Test
+    fun naturalMultipleMinimumExactAndGrid() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val short = engine
+                    .paragraph("A", ParagraphFormat(lineHeight = LineHeight.Multiple(0.8)))
+                    .natural()
+                assertEquals(8.0, short.usedBlock)
+                assertEquals(-2.0, short.lines[0L].leading)
+                assertTrue(short.inkOverflow && !short.boxOverflow)
+                val fixed = engine
+                    .paragraph(
+                        "A",
+                        ParagraphFormat(
+                            lineHeight = LineHeight.Exact(6.0),
+                            baselineGrid = Some(12.0)
+                        )
+                    )
+                    .natural()
+                assertTrue(fixed.inkOverflow && fixed.boxOverflow)
+                assertEquals(6.0, fixed.usedBlock)
+                assertEquals(Some(LayoutRect(-1.0, -2.0, 10.0, 10.0)), fixed.inkBounds)
+                assertTrue(fixed.note(DiagnosticCode.GridIgnored))
+                val format = ParagraphFormat(lineHeight = LineHeight.AtLeast(30.0))
+                val input = paragraphInput(SourceStamp(7L, 3L), probeStyle, format) {
+                    span(probeStyle.{font: FontRequest(["fixed"], 20.0), baselineShift: 2.0}) {
+                        text("A")
+                    }
+                    span(probeStyle.{baselineShift: -6.0}) { text("B") }
+                }
+                val row = engine.prepare(input).natural().lines[0L]
+                assertEquals(20.0, row.baseline)
+                assertEquals(30.0, row.rect.height)
+                assertEquals(4.0, row.leading)
+                val grid = engine
+                    .paragraph("A", ParagraphFormat(baselineGrid = Some(12.0), gridPhase = 2.0))
+                val snapped = grid
+                    .flow(grid.start, rectRegion(25.0, gridOrigin = 7.0))
+                    .fragment
+                    .lines[0L]
+                assertEquals(9.0, snapped.baseline)
+                assertEquals(1.0, snapped.leading)
+            }
+    }
+}
+
+@Test
+private class RegionalTest {
+    @Test
+    fun oneParagraphCanUseIndependentLocaleRules() {
+        LayoutEngine(Probe(true))
+            .use { engine ->
+                val ja = CjkAdjustment(
+                    kinsoku = Some(Kinsoku.Strict), latinSpacing = Some(3.0),
+                    digitSpacing = Some(6.0), compression = Some(0.5)
+                )
+                val zh = CjkAdjustment(latinSpacing = Some(1.0), hanging = Some(0.5))
+                val local = EastAsianRules(japanese = Some(ja), traditionalChinese = Some(zh))
+                val format = ParagraphFormat(eastAsian = local)
+                val japanese = probeStyle.{language: "ja-JP"}
+                val traditional = probeStyle.{language: "zh-Hant-TW"}
+                val input = paragraphInput(SourceStamp(1L, 1L), probeStyle, format) {
+                    span(traditional) { text("甲A") }
+                    span(japanese) { text("乙1") }
+                }
+                assertEquals(50.0, engine.prepare(input).intrinsics().preferred)
+                val jaLine = engine.paragraph("アァイ", format, japanese).layout(10.0).fragment
+                assertEquals(ByteRange(0L, 6L), jaLine.lines[0L].range)
+                val a = engine.paragraph("甲，", format, japanese).layout(15.0).fragment
+                assertEquals(5.0, a.lines[0L].segments[0L].compression)
+                assertTrue(a.note(DiagnosticCode.Compressed))
+                val b = engine
+                    .paragraph("甲，  ", format.{whitespace: Whitespace.TrimEnd}, traditional)
+                    .layout(15.0)
+                    .fragment
+                assertEquals(1L, b.lines.size)
+                assertEquals(5.0, b.lines[0L].segments[0L].hanging)
+                assertEquals(40.0, b.lines[0L].segments[0L].withTrailing)
+                assertTrue(b.note(DiagnosticCode.HangingPunctuation))
+            }
+    }
+
+    @Test
+    fun protectJoiningRunsAndRtlExpansion() {
+        val distribute = ParagraphFormat(
+            alignment = Alignment.Distribute,
+            lastAlignment = Alignment.Distribute
+        )
+        LayoutEngine(Probe())
+            .use { engine ->
+                val protected = engine
+                    .paragraph("a b", distribute, probeStyle.{noBreak: true})
+                    .layout(40.0)
+                    .fragment
+                assertEquals(10.0, protected.lines[0L].segments[0L].remaining)
+                val greek = engine.paragraph("αβ", distribute).layout(40.0).fragment
+                assertEquals(30.0, greek.glyphRuns()[1L].glyphs[0L].origin.x)
+                val rtl = engine
+                    .paragraph("甲乙", distribute.{baseDirection: Direction.Rtl})
+                    .layout(40.0)
+                    .fragment
+                assertEquals(0.0, rtl.glyphRuns()[0L].glyphs[0L].origin.x)
+                assertEquals(30.0, rtl.glyphRuns()[1L].glyphs[0L].origin.x)
+                val ar = engine.paragraph("سلام", distribute).layout(50.0).fragment
+                assertEquals(10.0, ar.lines[0L].segments[0L].remaining)
+            }
+    }
+
+    @Test
+    fun longClipAndSentenceNavigation() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val p = engine.paragraph("a".repeat(1024L), ParagraphFormat(wrap = Wrap.NoWrap))
+                val short = p
+                    .layout(
+                        25.0, FlowOptions(onLimit = LimitAction.Ellipsis("…")),
+                        Some(WorkControl(maxCandidates = Some(1200L)))
+                    )
+                assertEquals(ByteRange(0L, 1L), short.fragment.consumed)
+                val sentences = engine.paragraph("One. Two!")
+                val boundaries = sentences.boundaries(ByteRange(0L, 9L), BoundaryUnit.Sentence)
+                assertEquals(3L, boundaries.size)
+                assertEquals(5L, boundaries[1L])
+                assertEquals(
+                    Some(ByteRange(0L, 5L)),
+                    sentences.sentenceAt(Position(5L, Affinity.Upstream))
+                )
+                assertEquals(Some(ByteRange(5L, 9L)), sentences.sentenceAt(Position(5L)))
+            }
+    }
+}

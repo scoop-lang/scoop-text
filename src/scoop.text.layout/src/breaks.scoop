@@ -70,7 +70,9 @@ private fun opportunity(
     )
         return Cut.Blocked
     val rules = f.eastAsian
-    if (avoidStart(b.ch, b.locale, rules) || avoidEnd(a.ch, rules) || inseparable(a.ch, b.ch, rules)
+    if (avoidStart(b.ch, b.locale, rules) ||
+        avoidEnd(a.ch, a.locale, rules) ||
+        inseparable(a.ch, b.ch, a.locale, rules)
     )
         return Cut.Blocked
     if (a.ch == '\u{ad}') return if (f.hyphenation == Hyphenation.Off) Cut.Blocked else Cut.Manual

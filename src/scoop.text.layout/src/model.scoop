@@ -229,7 +229,7 @@ public class LayoutException public constructor(public val kind: LayoutError, me
 
 public enum DiagnosticCode {
     StyleBoundaryAdjusted, MissingGlyph, FontFallback, Overflow, ApproximateCaret, Clipped,
-    MissingDictionary, GreedyFallback, UnfilledJustification, GridIgnored, Reshaped, BaselineFallback, InkOverflow, EllipsisClipped
+    MissingDictionary, GreedyFallback, UnfilledJustification, GridIgnored, Reshaped, BaselineFallback, InkOverflow, EllipsisClipped, Compressed, HangingPunctuation
 }
 
 public struct Diagnostic(val code: DiagnosticCode, val range: ByteRange, val detail: String)

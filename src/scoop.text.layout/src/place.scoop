@@ -288,7 +288,8 @@ internal fun place(
         // The caret's direction must agree with the L1 reset used to order this line.
         val item = if (i < trailing) original else original.{level: base}
         val width = adjusted.widths[i]
-        emit(p, output, axes, row, segment, item, x, width, shift = part.shifts[i])
+        val expansion = if (item.level % 2 == 1) width - part.widths[i] else 0.0
+        emit(p, output, axes, row, segment, item, x, width, shift = part.shifts[i] + expansion)
         if (item.kind == Kind.Tab) {
             for (lead in part.leaders) {
                 if (lead.index != i) continue
@@ -320,6 +321,14 @@ internal fun place(
                     "available expansion exhausted"
                 )
             )
+    if (part.compression > 0.0)
+        output
+            .diagnostics
+            .add(Diagnostic(DiagnosticCode.Compressed, range, "punctuation or space compressed"))
+    if (part.hanging > 0.0)
+        output
+            .diagnostics
+            .add(Diagnostic(DiagnosticCode.HangingPunctuation, range, "hanging punctuation"))
     if (part.reshaped)
         output
             .diagnostics

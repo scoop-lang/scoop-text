@@ -161,6 +161,7 @@ private fun optimize(p: PreparedParagraph, right: Double, budget: Budget): Strat
         if (starts > f.optimal.maxEdges)
             return fallback(p, LayoutError.LimitExceeded, "too many possible line starts")
     }
+    budget.reserve(p.count + 1L, 48L)
     val nodes = Array<Routes>(p.count + 1L) { _ -> Routes() }
     var tested = 0L
     var first = p.count

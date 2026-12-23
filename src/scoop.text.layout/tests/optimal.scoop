@@ -1,0 +1,129 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.test.*
+
+/** Independent exhaustive enumeration of all partitions of uniform text, no DP or caches. */
+private fun exhaustive(remaining: Long, width: Long): Double {
+    if (remaining == 0L) return 0.0
+    var best = Double.MAX_VALUE
+    var n = 1L
+    while (n <= remaining && n <= width) {
+        val fraction = n.toDouble() / width.toDouble()
+        val terminal = n == remaining
+        var score = if (terminal) 0.0 else (1.0 - fraction) * (1.0 - fraction)
+        if (n == 1L) score += 0.4
+        if (terminal && fraction < 0.25) score += 0.15
+        score += exhaustive(remaining - n, width)
+        if (score < best) best = score
+        n += 1L
+    }
+    return best
+}
+
+@Test
+private class OptimalTest {
+    @Test
+    fun compareEverySmallPartition() {
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val f = ParagraphFormat(algorithm = LineAlgorithm.Optimal)
+                for (n in 1L..9L) {
+                    val p = e.paragraph("a".repeat(n), f)
+                    for (w in 2L..5L) {
+                        val result = p.layout(w.toDouble() * 10.0)
+                        assertEquals(FlowStop.Complete, result.stop)
+                        assertEquals(LineAlgorithm.Optimal, result.algorithm)
+                        assertEquals(exhaustive(n, w), result.cost!!)
+                    }
+                }
+                val p = e.paragraph("abcdefg", f)
+                val first = p.layout(30.0).fragment
+                assertEquals(ByteRange(0L, 2L), first.lines[0L].range)
+                assertEquals(ByteRange(2L, 5L), first.lines[1L].range)
+                assertEquals(ByteRange(5L, 7L), first.lines[2L].range)
+                val balanced = e
+                    .paragraph("abcdefg", f.{algorithm: LineAlgorithm.Balanced})
+                    .layout(30.0)
+                    .fragment
+                assertEquals(ByteRange(0L, 2L), balanced.lines[0L].range)
+                assertEquals(ByteRange(2L, 4L), balanced.lines[1L].range)
+                assertEquals(ByteRange(4L, 7L), balanced.lines[2L].range)
+            }
+    }
+
+    @Test
+    fun strictAndDeclaredFallback() {
+        val f = ParagraphFormat(algorithm = LineAlgorithm.Optimal)
+        val tiny = f.{optimal: OptimalOptions(maxEdges = 1L)}
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val p = e.paragraph("abcdefg", f)
+                assertFailsWith<LayoutException> { p.nextLine(p.start, rectRegion(30.0), 0.0) }
+                assertFailsWith<LayoutException> {
+                    p.flow(p.start, bandRegion(50.0, None, 0.0, Hole()))
+                }
+                assertFailsWith<LayoutException> { e.paragraph("abc", tiny).layout(20.0) }
+                val hard = e.paragraph("ab\r\n", f).layout(30.0).fragment
+                assertEquals(2L, hard.lines.size)
+                assertEquals(ByteRange(4L, 4L), hard.lines[1L].range)
+            }
+        LayoutEngine(Probe(true), EngineOptions(allowDegradation = true))
+            .use { e ->
+                val p = e.paragraph("abcdefg", f)
+                val first = p.layout(30.0, FlowOptions(maxLines = Some(1L)))
+                assertEquals(LineAlgorithm.Greedy, first.algorithm)
+                assertEquals(3L, first.next!!.offset)
+                assertTrue(first.fragment.note(DiagnosticCode.GreedyFallback))
+                val result = e.paragraph("abc", tiny).layout(20.0)
+                assertEquals(LineAlgorithm.Greedy, result.algorithm)
+                assertTrue(result.fragment.note(DiagnosticCode.GreedyFallback))
+            }
+    }
+}
+
+/** The discretionary graph contains only even internal boundaries and a single terminal.
+ * Enumerate complete legal paths independently of the engine's edge search. */
+private fun allHyphens(letters: Long, width: Long, previous: Boolean): Double {
+    if (letters <= width) return 0.0
+    var n = 2L
+    var best = Double.MAX_VALUE
+    while (n + 1L <= width && n < letters) {
+        val unused = 1.0 - (n + 1L).toDouble() / width.toDouble()
+        var value = unused * unused + 0.04
+        value += allHyphens(letters - n, width, true)
+        if (previous) value += 0.12
+        if (value < best) best = value
+        n += 2L
+    }
+    return best
+}
+
+@Test
+private class HyphenCostTest {
+    @Test
+    fun previousBreakChangesTheSuffixCost() {
+        val word = "abcdefghijkl"
+        val dictionary = HyphenDictionary(
+            "en",
+            "1",
+            "fixture",
+            [HyphenatedWord(word, [2L, 4L, 6L, 8L, 10L])]
+        )
+        LayoutEngine(Probe(), EngineOptions(hyphenators = [dictionary]))
+            .use { engine ->
+                val format = ParagraphFormat(
+                    algorithm = LineAlgorithm.Optimal, hyphenation = Hyphenation.Dictionary,
+                    breakPolicy = BreakPolicy.PreserveWords, optimal = OptimalOptions(
+                        shortLast = 0.0
+                    )
+                )
+                val p = engine.paragraph(word, format)
+                for (width in 3L..8L) {
+                    val flow = p.layout(10.0 * width.toDouble())
+                    assertEquals(FlowStop.Complete, flow.stop)
+                    assertEquals(allHyphens(word.byteLength, width, false), flow.cost!!)
+                }
+            }
+    }
+}

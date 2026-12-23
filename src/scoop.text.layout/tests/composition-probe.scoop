@@ -1,0 +1,78 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+/** Ten-unit graphemes, except an indivisible 16-unit fi ligature. */
+internal class Probe(
+    internal val anywhere: Boolean = false,
+    internal val ideographic: Double? = None
+) : LayoutBackend {
+    public override val environment = EnvironmentInfo(
+        FontDomain(),
+        "probe",
+        "fixed",
+        [Capability.Basic]
+    )
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis {
+        val count = index.graphemes.size - 1L
+        val rtl = direction == Direction.Rtl
+        return Analysis(
+            rtl, Array<Int>(count) { _ -> if (rtl) 1 else 0 },
+            Array<Boolean>(count) { _ -> anywhere }
+        )
+    }
+    public override fun metrics(style: RunStyle): Metrics {
+        val scale = style.font.size / 10.0
+        return Metrics(8.0 * scale, 2.0 * scale, ideographic)
+    }
+    public override fun checkOwner() {}
+    public override fun close() {}
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
+        val result = ArrayList<ShapedCluster>()
+        val index = request.index
+        val g = index.graphemes
+        var i = request.first
+        while (i < request.end) {
+            val ligature = i + 1L < request.end && index.slice(ByteRange(g[i], g[i + 2L])) == "fi"
+            val end = if (ligature) i + 2L else i + 1L
+            val w = if (ligature) 16.0 else 10.0
+            val id = if (ligature) 999 else 1
+            result
+                .add(
+                    ShapedCluster(
+                        ByteRange(g[i], g[end]), FontKey(0L, "fixed"), metrics(request.style),
+                        w, [
+                            ShapedGlyph(
+                                id,
+                                LayoutPoint(0.0, 0.0),
+                                w,
+                                ink = Some(LayoutRect(-1.0, -8.0, w, 10.0))
+                            )
+                        ]
+                    )
+                )
+            i = end
+        }
+        return result.toArray()
+    }
+}
+
+internal val probeStyle = RunStyle(FontRequest(["fixed"], 10.0), language = "en-US")
+
+internal fun LayoutEngine.paragraph(
+    text: String,
+    f: ParagraphFormat = ParagraphFormat(),
+    style: RunStyle = probeStyle
+): PreparedParagraph = prepare(plainParagraph(SourceStamp(10L, 5L), text, style, f))
+
+internal fun ParagraphFragment.note(code: DiagnosticCode): Boolean {
+    for (d in diagnostics)
+        if (d.code == code) return true
+    return false
+}
+
+internal class Hole : BandSource {
+    public override fun available(query: BandQuery): BandAnswer = BandAnswer
+        .Open([Interval(0.0, 15.0), Interval(30.0, 50.0)])
+}

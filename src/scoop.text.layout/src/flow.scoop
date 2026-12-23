@@ -85,7 +85,7 @@ public struct FlowResult(
 public struct IntrinsicSizes(val minimum: Double, val preferred: Double, val largestItem: Double)
 
 public enum BoundaryUnit {
-    Scalar, Grapheme, Word, LogicalLine
+    Scalar, Grapheme, Word, Sentence, LogicalLine
 }
 
 public enum BreakReason {
@@ -137,6 +137,7 @@ public class PreparedParagraph internal constructor(
             case Scalar -> Array<Long>(index.scalarCount + 1L) { i -> index.byteAt(i) }
             case Grapheme -> index.graphemes
             case Word -> breaks.words
+            case Sentence -> index.sentences
 
             case LogicalLine -> {
                 val list = ArrayList<Long>()
@@ -157,6 +158,8 @@ public class PreparedParagraph internal constructor(
         breaks.words,
         position
     )
+
+    public fun sentenceAt(position: Position): ByteRange? = input.index.sentenceAt(position)
 
     public fun intrinsics(): IntrinsicSizes = engine
         .withEngine(None) { budget -> intrinsic(this, budget) }
@@ -326,14 +329,20 @@ internal fun collect(
         (inlineLimit || pending) &&
         options.onLimit !=
         LimitAction.Continue
+    var droppedMarker = false
     if (limited) {
         val final = rows.size - 1L
-        rows[final] = truncate(p, rows[final], options.onLimit, budget)
+        val result = truncate(p, rows[final], options.onLimit, region, budget)
+        rows[final] = result.row
+        droppedMarker = result.droppedMarker
         stop = FlowStop.Truncated
         next = None
     }
     return FlowResult(
-        assemble(p, region, from.offset, rows.toArray(), limited, strategy.diagnostics),
+        assemble(
+            p, region, from.offset, rows.toArray(), limited, strategy.diagnostics,
+            droppedMarker
+        ),
         stop,
         next,
         checkpoints.toArray(), strategy.algorithm, strategy.cost

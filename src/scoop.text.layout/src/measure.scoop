@@ -15,17 +15,20 @@ private fun spacing(p: PreparedParagraph, item: Item, previous: Item?): Double {
     val prior = previous ?: return 0.0
     if (item.kind != Kind.Text || prior.kind != Kind.Text) return 0.0
     val f = p.input.style
-    val a = p.breaks.atoms[prior.end - 1L].ch
-    val b = p.breaks.atoms[item.first].ch
-    if ((ideographic(a) && digit(b)) || (digit(a) && ideographic(b)))
-        return f.hanDigitSpacing ?: f.hanLatinSpacing
-    if ((ideographic(a) && latin(b)) || (latin(a) && ideographic(b))) return f.hanLatinSpacing
-    return 0.0
+    val a = p.breaks.atoms[prior.end - 1L]
+    val b = p.breaks.atoms[item.first]
+    val side = if (ideographic(a.ch)) a else b
+    val adjacent = if (ideographic(a.ch)) b.ch else a.ch
+    if (!ideographic(side.ch)) return 0.0
+    val local = f.eastAsian.adjustment(side.locale)
+    val latinGap = local.latinSpacing ?: f.hanLatinSpacing
+    if (digit(adjacent)) return local.digitSpacing ?: f.hanDigitSpacing ?: latinGap
+    return if (latin(adjacent)) latinGap else 0.0
 }
 
 /** Western text occupies whole grid cells as a run, never one cell per letter. */
 private class Ruler(private val p: PreparedParagraph) {
-    private var western = 0.0
+    private var wordExtent = 0.0
     private var previous: Item? = None
     var shift = 0.0
     fun add(item: Item, next: Long, end: Long): Double {
@@ -41,14 +44,14 @@ private class Ruler(private val p: PreparedParagraph) {
         val step = f.characterGrid ?: return raw
         if (item.kind != Kind.Text) return raw
         val ch = p.breaks.atoms[item.first].ch
-        if (latin(ch) || digit(ch)) {
-            western += raw
+        if (western(ch)) {
+            wordExtent = measure(wordExtent + raw)
             if (next < end) {
                 val after = p.breaks.atoms[next]
-                if (after.item.kind == Kind.Text && (latin(after.ch) || digit(after.ch))) return raw
+                if (after.item.kind == Kind.Text && western(after.ch)) return raw
             }
-            val pad = gridLine(western, step, false) - western
-            western = 0.0
+            val pad = gridLine(wordExtent, step, false) - wordExtent
+            wordExtent = 0.0
             return raw + pad
         }
         val extent = gridLine(raw, step, false)
@@ -98,7 +101,7 @@ internal fun trailingStart(items: Array<Item>): Long {
     var end = items.size
     while (end > 0L) {
         val kind = items[end - 1L].kind
-        if (kind != Kind.Space && kind != Kind.HardBreak) break
+        if (kind != Kind.Space && kind != Kind.HardBreak && kind != Kind.Control) break
         end -= 1L
     }
     return end
@@ -173,12 +176,12 @@ private class SegmentMeasure(
             val atom = p.breaks.atoms[item.first]
             if (atom.group) continue
             val amount = if (punctuation && item.kind == Kind.Text && compressible(atom.ch))
-                f.eastAsian.compression
+                f.eastAsian.adjustment(atom.locale).compression ?: f.eastAsian.compression
             else if (!punctuation && item.kind == Kind.Space) f.justification.shrinkSpace else 0.0
             val delta = smaller(remaining, widths[i] * amount)
             if (delta <= 0.0) continue
             widths[i] -= delta
-            if (punctuation && opening(atom.ch)) shifts[i] -= delta
+            if (punctuation) shifts[i] += punctuationShift(atom, delta)
             remaining -= delta
             compressed += delta
         }
@@ -196,11 +199,12 @@ private class SegmentMeasure(
         val capacity = interval.end - interval.start
         val raw = measure(used + (mark?.width ?: 0.0))
         val excess = compress(compress(raw - trailing - capacity, true), false)
-        if (allowHang && excess > 0.0 && trail > 0L && f.eastAsian.hanging > 0.0) {
+        if (allowHang && excess > 0.0 && trail > 0L) {
             val item = items[trail - 1L]
             val atom = p.breaks.atoms[item.first]
-            if (!atom.group && mayHang(atom.ch, atom.locale, f.eastAsian))
-                hang = smaller(excess, widths[trail - 1L] * f.eastAsian.hanging)
+            val rate = f.eastAsian.adjustment(atom.locale).hanging ?: f.eastAsian.hanging
+            if (!atom.group && rate > 0.0 && mayHang(atom.ch, atom.locale, f.eastAsian))
+                hang = smaller(excess, widths[trail - 1L] * rate)
         }
         val visible = larger(0.0, raw - trailing - compressed - hang)
         return SegmentPlan(

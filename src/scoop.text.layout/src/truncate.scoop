@@ -12,17 +12,68 @@ private fun canTruncate(p: PreparedParagraph, end: Long): Boolean {
     return end == p.count || !atom.protectedSpan || !p.breaks.atoms[end].protectedSpan
 }
 
+internal struct Truncation(val row: RowPlan, val droppedMarker: Boolean)
+
+/** Recompute line metrics after removing an object or changing the terminal style.
+ * An arbitrary band is valid only for the queried height. Never let an ellipsis expand
+ * that interval into unqueried space or exceed the region's remaining block capacity. */
+private fun retainedRow(
+    p: PreparedParagraph,
+    row: RowPlan,
+    edge: SegmentPlan,
+    region: Region
+): RowPlan? {
+    val parts = Array<SegmentPlan>(row.segments.size) { i ->
+        if (i + 1L == row.segments.size) edge else row.segments[i]
+    }
+    val h = height(p, parts, row.top, region.gridOrigin)
+    val bottom = measure(row.top + h.advance)
+    val limit = region.blockLimit ?: Double.MAX_VALUE
+    if (bottom > row.bottom) {
+        if (bottom > limit) return None
+        when (region.source) {
+            case Some(_) -> return None
+            case None -> Unit
+        }
+    }
+    return Some(
+        row.{
+            end: edge.end,
+            segments: parts,
+            reason: BreakReason.End,
+            baseline: measure(row.top + h.baseline),
+            bottom: bottom,
+            overflow: h.overflow || bottom > limit,
+            leading: h.leading
+        }
+    )
+}
+
 /** Keep a logical prefix. Retry each source boundary with real shaping and the local style.
  * A failed ellipsis retries clipping with the full original width.
  */
 private fun prefix(
     p: PreparedParagraph,
-    last: SegmentPlan,
+    row: RowPlan,
     mark: String?,
+    region: Region,
     budget: Budget
-): SegmentPlan? {
+): RowPlan? {
+    val last = row.segments[row.segments.size - 1L]
     val capacity = last.interval.end - last.interval.start
     var end = last.end
+    if (last.used > capacity) {
+        // A single NoWrap segment can contain the entire chapter. Discard the definitely
+        // overfull tail in one forward pass before re-shaping real prefix candidates.
+        val floor = WidthFloor(p, last.first)
+        for (i in last.first..<last.end) {
+            budget.poll()
+            if (floor.include(i) > capacity) {
+                end = i
+                break
+            }
+        }
+    }
     while (end >= last.first) {
         budget.candidate()
         if (end == last.first || canTruncate(p, end)) {
@@ -41,7 +92,13 @@ private fun prefix(
                 marker,
                 true
             )
-            if (edge.used <= capacity) return Some(edge.{reason: BreakReason.End})
+            if (edge.used <= capacity) {
+                val fitted = retainedRow(p, row, edge.{reason: BreakReason.End}, region)
+                when (fitted) {
+                    case Some(_) -> return fitted
+                    case None -> Unit
+                }
+            }
         }
         end -= 1L
     }
@@ -52,27 +109,23 @@ internal fun truncate(
     p: PreparedParagraph,
     row: RowPlan,
     action: LimitAction,
+    region: Region,
     budget: Budget
-): RowPlan {
-    val last = row.segments[row.segments.size - 1L]
-    val marker = when (action) {
-        case Ellipsis(val text) -> Some(text)
-        case _ -> None
-    }
-    // A normal block-height Clip keeps the exact row, including an explicit hard break.
-    if (marker == None && !tooWide(row)) return row
-    val trial = prefix(p, last, marker, budget)
-    val edge = when (trial) {
-        case Some(val retained) -> retained
-
-        case None -> {
-            if (!tooWide(row)) return row
-            prefix(p, last, None, budget) ?:
-                throw LayoutException(LayoutError.BackendFailure, "cannot fit an empty prefix")
+): Truncation {
+    var dropped = false
+    when (action) {
+        case Ellipsis(val text) -> {
+            when (prefix(p, row, Some(text), region, budget)) {
+                case Some(val result) -> return Truncation(result, false)
+                case None -> dropped = true
+            }
         }
+
+        case _ -> Unit
     }
-    val parts = Array<SegmentPlan>(row.segments.size) { i ->
-        if (i + 1L == row.segments.size) edge else row.segments[i]
-    }
-    return row.{end: edge.end, segments: parts, reason: BreakReason.End}
+    // Block clipping preserves an already fitting row, including a hard break and pending empty.
+    if (!tooWide(row)) return Truncation(row, dropped)
+    val clipped = prefix(p, row, None, region, budget) ?:
+        throw LayoutException(LayoutError.BackendFailure, "cannot fit an empty prefix")
+    return Truncation(clipped, dropped)
 }

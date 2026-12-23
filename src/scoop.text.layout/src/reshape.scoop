@@ -45,7 +45,7 @@ private fun reshape(
         style,
         source.level,
         p.input.style.writingMode,
-        startsWord(p.input.index,first)
+        startsWord(p.input.index, first)
     )
     val clusters = cacheShape(p.engine, request, budget)
     var i = first
@@ -107,7 +107,7 @@ internal fun materialize(
         !atoms[first].group
     ) {
         head += 1L
-        while (head < tail && compatible(atoms[first], atoms[head]))
+        while (head < tail && sensitive(p, head) && compatible(atoms[first], atoms[head]))
             head += 1L
     }
     if (head <
@@ -118,7 +118,7 @@ internal fun materialize(
         !atoms[tail - 1L].group
     ) {
         tail -= 1L
-        while (tail > head && compatible(atoms[tail - 1L], atoms[stop - 1L]))
+        while (tail > head && sensitive(p, tail) && compatible(atoms[tail - 1L], atoms[stop - 1L]))
             tail -= 1L
     }
     reshape(p, first, head, budget, out)

@@ -85,16 +85,22 @@ internal fun composeLine(
     val left = indent(f, from.lineOrdinal == 0L)
     val right = region.inlineExtent - f.endIndent
     val empty = from.pendingEmpty && right == left
+    val rectangular = when (region.source) {
+        case Some(_) -> false;
+        case None -> true
+    }
+    // Conservative at an obstacle. A positive end indent is not proof of open space.
+    val outerEdge = if (rectangular) right else region.inlineExtent
     if (right < left || (right == left && !empty)) return Step.Stop(NoSpaceReason.Width, None)
     var available = [Interval(left, right)]
     var extent = height(p, [], top, region.gridOrigin).advance
     for (_ in 0..<32) {
         if (top + extent > limit && !allow) return Step.Stop(NoSpaceReason.Height, Some(extent))
-        if (!empty) {
+        if (!empty || !rectangular) {
             when (query(region, top, extent, budget)) {
                 case SkipTo(val block) -> return Step.Skip(block)
                 case End -> return Step.Stop(NoSpaceReason.Obstacle, None)
-                case Open(val intervals) -> available = narrow(available, intervals)
+                case Open(val intervals) -> if (!empty) available = narrow(available, intervals)
             }
         }
         if (available.size == 0L) return Step.Stop(NoSpaceReason.Obstacle, None)
@@ -107,13 +113,20 @@ internal fun composeLine(
                 var widest = available[0L]
                 for (r in available) {
                     if (r.end - r.start > widest.end - widest.start) widest = r
-                    val part = segment(p, end, r, r.end == right, budget, false) ?: continue
+                    val part = segment(p, end, r, r.end == outerEdge, budget, false) ?: continue
                     end = part.end
                     pieces.add(part)
                     if (end == p.count || part.reason == BreakReason.Forced) break
                 }
                 if (pieces.size == 0L) {
-                    val over = segment(p, from.item, widest, widest.end == right, budget, true) ?:
+                    val over = segment(
+                        p,
+                        from.item,
+                        widest,
+                        widest.end == outerEdge,
+                        budget,
+                        true
+                    ) ?:
                         return Step.Stop(NoSpaceReason.Unbreakable, None)
                     pieces.add(over)
                 }

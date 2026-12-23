@@ -73,7 +73,9 @@ public struct FlowResult(
     val fragment: ParagraphFragment,
     val stop: FlowStop,
     val next: LineCursor?,
-    val checkpoints: Array<LineCursor>
+    val checkpoints: Array<LineCursor>,
+    val algorithm: LineAlgorithm = LineAlgorithm.Greedy,
+    val cost: Double? = None
 )
 
 public struct IntrinsicSizes(val minimum: Double, val preferred: Double, val largestItem: Double)
@@ -171,11 +173,25 @@ public class PreparedParagraph internal constructor(
         .withEngine(control) { budget ->
             checkCursor(from)
             verify(valid(blockStart), "negative or non-finite block start")
-            when (planLine(this, from, region, blockStart, fit, budget)) {
+            val strategy = chooseStrategy(
+                this,
+                from,
+                region,
+                FlowOptions(maxLines = Some(1L)),
+                budget
+            )
+            when (strategy.row(this, from, region, blockStart, fit, budget)) {
                 case Row(val line) ->
                     LineStep
                         .Placed(
-                            assemble(this, region, from.offset, [line], false),
+                            assemble(
+                                this,
+                                region,
+                                from.offset,
+                                [line],
+                                false,
+                                strategy.diagnostics
+                            ),
                             line.bottom,
                             cursor(from, line.end)
                         )
@@ -243,19 +259,21 @@ private fun collect(
     options: FlowOptions,
     budget: Budget
 ): FlowResult {
+    val strategy = chooseStrategy(p, from, region, options, budget)
     val rows = ArrayList<RowPlan>()
     val checkpoints = ArrayList<LineCursor>()
     var next: LineCursor? = Some(from)
     var top = 0.0
     var stop = FlowStop.Complete
     var skips = 0L
+    var inlineLimit = false
     while (true) {
         val current = next ?: break
         if (rows.size == (options.maxLines ?: Long.MAX_VALUE)) {
             stop = FlowStop.LineLimit
             break
         }
-        when (planLine(p, current, region, top, options.fit, budget)) {
+        when (strategy.row(p, current, region, top, options.fit, budget)) {
             case Skip(val block) -> {
                 skips += 1L
                 if (skips > 65536L)
@@ -277,32 +295,32 @@ private fun collect(
                 rows.add(line)
                 next = p.cursor(current, line.end)
                 top = line.bottom
+                if (options.onLimit != LimitAction.Continue && tooWide(line)) {
+                    inlineLimit = true
+                    break
+                }
             }
         }
     }
+    val pending = when (next) {
+        case Some(_) -> true;
+        case None -> false
+    }
     val limited = rows.size >
         0L &&
-        (
-            when (next) {
-                case Some(_) -> true;
-                case None -> false
-            }
-        ) &&
+        (inlineLimit || pending) &&
         options.onLimit !=
         LimitAction.Continue
     if (limited) {
-        when (options.onLimit) {
-            case Ellipsis(val text) ->
-                rows[rows.size - 1L] = ellipsize(p, rows[rows.size - 1L], text, budget)
-            case _ -> Unit
-        }
+        val final = rows.size - 1L
+        rows[final] = truncate(p, rows[final], options.onLimit, budget)
         stop = FlowStop.Truncated
         next = None
     }
     return FlowResult(
-        assemble(p, region, from.offset, rows.toArray(), limited),
+        assemble(p, region, from.offset, rows.toArray(), limited, strategy.diagnostics),
         stop,
         next,
-        checkpoints.toArray()
+        checkpoints.toArray(), strategy.algorithm, strategy.cost
     )
 }

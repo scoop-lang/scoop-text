@@ -48,7 +48,8 @@ private fun opportunity(atoms: Array<Atom>, i: Long, f: ParagraphFormat, diction
     val end = i + 1L
     if (end == a.item.end && a.item.kind == Kind.HardBreak) return Cut.Mandatory
     if (end == atoms.size) return Cut.Final
-    if (f.wrap == Wrap.NoWrap || (a.group && end < a.item.end)) return Cut.Blocked
+    if (f.wrap == Wrap.NoWrap || ((a.group || a.item.kind != Kind.Text) && end < a.item.end))
+        return Cut.Blocked
     val b = atoms[end]
     if (b.item.kind ==
         Kind.HardBreak ||

@@ -1,35 +1,78 @@
 package scoop.text.layout
 
-/** Retry every retained source boundary with its own shaping. There is never both a hyphen
- * and an ellipsis, and the hidden range cannot start in the middle of an atomic group.
+internal fun tooWide(row: RowPlan): Boolean {
+    for (part in row.segments)
+        if (part.used > part.interval.end - part.interval.start) return true
+    return false
+}
+
+private fun canTruncate(p: PreparedParagraph, end: Long): Boolean {
+    val atom = p.breaks.atoms[end - 1L]
+    if (atom.item.kind == Kind.HardBreak || (atom.group && atom.item.end > end)) return false
+    return end == p.count || !atom.protectedSpan || !p.breaks.atoms[end].protectedSpan
+}
+
+/** Keep a logical prefix. Retry each source boundary with real shaping and the local style.
+ * A failed ellipsis retries clipping with the full original width.
  */
-internal fun ellipsize(p: PreparedParagraph, row: RowPlan, text: String, budget: Budget): RowPlan {
-    val last = row.segments[row.segments.size - 1L]
+private fun prefix(
+    p: PreparedParagraph,
+    last: SegmentPlan,
+    mark: String?,
+    budget: Budget
+): SegmentPlan? {
     val capacity = last.interval.end - last.interval.start
     var end = last.end
     while (end >= last.first) {
         budget.candidate()
-        if (end > last.first) {
-            val atom = p.breaks.atoms[end - 1L]
-            if (atom.item.kind ==
-                Kind.HardBreak ||
-                (atom.group && atom.item.end > end) ||
-                (end < p.count && atom.protectedSpan && p.breaks.atoms[end].protectedSpan)
-            ) {
-                end -= 1L
-                continue
+        if (end == last.first || canTruncate(p, end)) {
+            val style = if (end > last.first) p.input.styleAt(p.at(end - 1L)) else p.input.base
+            val marker = when (mark) {
+                case Some(val text) -> Some(generatedText(p, text, style, budget))
+                case None -> None
             }
-        }
-        val style = if (end > last.first) p.input.styleAt(p.at(end - 1L)) else p.input.base
-        val marker = generatedText(p, text, style, budget)
-        val edge = measureSegment(p, last.first, end, last.interval, false, budget, Some(marker))
-        if (edge.used <= capacity) {
-            val parts = Array<SegmentPlan>(row.segments.size) { i ->
-                if (i + 1L == row.segments.size) edge.{reason: BreakReason.End} else row.segments[i]
-            }
-            return row.{end: end, segments: parts, reason: BreakReason.End}
+            val edge = measureSegment(
+                p,
+                last.first,
+                end,
+                last.interval,
+                false,
+                budget,
+                marker,
+                true
+            )
+            if (edge.used <= capacity) return Some(edge.{reason: BreakReason.End})
         }
         end -= 1L
     }
-    return row
+    return None
+}
+
+internal fun truncate(
+    p: PreparedParagraph,
+    row: RowPlan,
+    action: LimitAction,
+    budget: Budget
+): RowPlan {
+    val last = row.segments[row.segments.size - 1L]
+    val marker = when (action) {
+        case Ellipsis(val text) -> Some(text)
+        case _ -> None
+    }
+    // A normal block-height Clip keeps the exact row, including an explicit hard break.
+    if (marker == None && !tooWide(row)) return row
+    val trial = prefix(p, last, marker, budget)
+    val edge = when (trial) {
+        case Some(val retained) -> retained
+
+        case None -> {
+            if (!tooWide(row)) return row
+            prefix(p, last, None, budget) ?:
+                throw LayoutException(LayoutError.BackendFailure, "cannot fit an empty prefix")
+        }
+    }
+    val parts = Array<SegmentPlan>(row.segments.size) { i ->
+        if (i + 1L == row.segments.size) edge else row.segments[i]
+    }
+    return row.{end: edge.end, segments: parts, reason: BreakReason.End}
 }

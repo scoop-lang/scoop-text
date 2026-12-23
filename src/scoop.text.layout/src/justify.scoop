@@ -11,7 +11,7 @@ private fun classifyGap(p: PreparedParagraph, part: SegmentPlan, i: Long, tail: 
     if (i + 1L >= tail) return Gap.Locked
     val item = part.content[i]
     val next = part.content[i + 1L]
-    if (item.kind == Kind.Space && part.widths[i] > 0.0) return Gap.Word
+    if (item.kind == Kind.Space && part.widths[i] > 0.0 && i > 0L) return Gap.Word
     if (item.kind != Kind.Text || next.kind != Kind.Text) return Gap.Locked
     val a = p.breaks.atoms[item.end - 1L]
     val b = p.breaks.atoms[next.first]
@@ -19,8 +19,8 @@ private fun classifyGap(p: PreparedParagraph, part: SegmentPlan, i: Long, tail: 
         b.group ||
         joining(a.ch) ||
         joining(b.ch) ||
-        p.breaks.after[item.end - 1L] ==
-        Cut.Blocked ||
+        (a.protectedSpan && b.protectedSpan) ||
+        inseparable(a.ch, b.ch, p.input.style.eastAsian) ||
         item.level !=
         next.level
     )

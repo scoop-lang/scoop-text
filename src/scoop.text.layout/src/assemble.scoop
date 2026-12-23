@@ -7,9 +7,12 @@ internal fun assemble(
     region: Region,
     offset: Long,
     rows: Array<RowPlan>,
-    truncated: Boolean
+    truncated: Boolean,
+    notes: Array<Diagnostic> = []
 ): ParagraphFragment {
     val output = Output()
+    for (d in notes)
+        output.diagnostics.add(d)
     when (p.input.style.lineHeight) {
         case Exact(_) ->
             if (p.input.style.baselineGrid != None)
@@ -34,6 +37,7 @@ internal fun assemble(
             ByteRange(start, p.at(row.end - 1L))
         else
             range
+        val firstRun = output.runs.size
         val parts = Array<LineSegment>(row.segments.size) { i ->
             place(p, output, axes, row, row.segments[i], i)
         }
@@ -51,7 +55,11 @@ internal fun assemble(
                     parts
                 )
             )
-        if (row.overflow) {
+        val overflow = when (p.input.style.lineHeight) {
+            case Exact(_) -> inkBeyond(output, firstRun, rect, axes.mode)
+            case _ -> false
+        }
+        if (row.overflow || overflow) {
             output.overflow = true
             output
                 .diagnostics
@@ -86,4 +94,21 @@ internal fun assemble(
         p.baseRtl,
         output
     )
+}
+
+private fun inkBeyond(
+    output: Output,
+    first: Long,
+    line: LayoutRect,
+    mode: WritingMode
+): Boolean {
+    for (i in first..<output.runs.size) {
+        for (glyph in output.runs[i].glyphs) {
+            val ink = glyph.ink ?: continue
+            if (mode == WritingMode.HorizontalTb) {
+                if (ink.y < line.y || ink.y + ink.height > line.y + line.height) return true
+            } else if (ink.x < line.x || ink.x + ink.width > line.x + line.width) return true
+        }
+    }
+    return false
 }

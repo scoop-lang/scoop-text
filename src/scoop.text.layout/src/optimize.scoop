@@ -1,0 +1,201 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** A fixed-width solution contains the exact measured edges. Placement never guesses a
+ * break from a nominal width or combines this path with a greedy suffix.
+ */
+internal struct Strategy(
+    val algorithm: LineAlgorithm,
+    val edges: Array<SegmentPlan> = [],
+    val cost: Double? = None,
+    val diagnostics: Array<Diagnostic> = []
+) {
+    fun row(
+        p: PreparedParagraph,
+        cursor: LineCursor,
+        region: Region,
+        top: Double,
+        fit: FitPolicy,
+        budget: Budget
+    ): Step {
+        if (algorithm == LineAlgorithm.Greedy) return planLine(p, cursor, region, top, fit, budget)
+        if (cursor.pendingEmpty || edges.size == 0L)
+            return composeLine(p, cursor, region, top, fit, budget)
+        val edge = edges[cursor.lineOrdinal]
+        if (edge.first != cursor.item) throw IllegalStateException(Some("inconsistent line path"))
+        return composeLine(p, cursor, region, top, fit, budget, Some(edge))
+    }
+}
+
+private fun fallback(p: PreparedParagraph, code: LayoutError, detail: String): Strategy {
+    if (!p.engine.options.allowDegradation) throw LayoutException(code, detail)
+    val range = ByteRange(0L, p.input.index.utf8Length)
+    return Strategy(
+        LineAlgorithm.Greedy,
+        diagnostics = [Diagnostic(DiagnosticCode.GreedyFallback, range, detail)]
+    )
+}
+
+internal fun chooseStrategy(
+    p: PreparedParagraph,
+    from: LineCursor,
+    region: Region,
+    options: FlowOptions,
+    budget: Budget
+): Strategy {
+    val f = p.input.style
+    if (f.algorithm == LineAlgorithm.Greedy) return Strategy(LineAlgorithm.Greedy)
+    val rectangular = when (region.source) {
+        case None -> true;
+        case Some(_) -> false
+    }
+    if (!rectangular ||
+        options.maxLines !=
+        None ||
+        region.blockLimit !=
+        None ||
+        from.lineOrdinal !=
+        0L ||
+        from.item !=
+        0L
+    )
+        return fallback(
+            p,
+            LayoutError.Unsupported,
+            "paragraph optimization requires a complete rectangle"
+        )
+    val width = region.inlineExtent - f.endIndent
+    if (p.count == 0L || width <= indent(f, true)) return Strategy(f.algorithm, cost = Some(0.0))
+    if (width <= indent(f, false))
+        return fallback(p, LayoutError.Unsupported, "insufficient width after the first line")
+    return optimize(p, width, budget)
+}
+
+/** At each source boundary the preceding hyphen is the only history needed by the score. */
+private class Route(
+    val edge: SegmentPlan,
+    val rest: Route?,
+    val cost: Double,
+    val lines: Long
+)
+
+private class Routes {
+    var plain: Route? = None
+    var followingHyphen: Route? = None
+}
+
+private fun better(balanced: Boolean, proposal: Route, previous: Route?): Boolean {
+    val old = previous ?: return true
+    if (balanced && proposal.lines != old.lines) return proposal.lines < old.lines
+    if (proposal.cost != old.cost) return proposal.cost < old.cost
+    // At a tie the first different break is the one in this node, since its suffix
+    // has already been minimized with the correct preceding-hyphen state.
+    return proposal.edge.end < old.edge.end
+}
+
+private fun score(p: PreparedParagraph, edge: SegmentPlan): Double {
+    val balanced = p.input.style.algorithm == LineAlgorithm.Balanced
+    val options = p.input.style.optimal
+    val width = edge.interval.end - edge.interval.start
+    val fraction = edge.used / width
+    val slack = 1.0 - fraction
+    val terminal = edge.reason == BreakReason.End || edge.reason == BreakReason.Forced
+    val shrink = edge.compression / width
+    var value = if (terminal && !balanced) 0.0 else slack * slack
+    value += options.compression * shrink * shrink
+    if (hyphen(p.breaks.after[edge.end - 1L])) value += options.hyphen
+    if (edge.reason == BreakReason.Emergency) value += 1.0
+    if (edge.used > width) value += 1.0 + (fraction - 1.0) * (fraction - 1.0)
+    if (!balanced) {
+        val size = edge.end - edge.first - (if (edge.reason == BreakReason.Forced) 1L else 0L)
+        if (size == 1L) value += options.isolated
+        if (terminal && fraction < 0.25) value += options.shortLast
+    }
+    return measure(value)
+}
+
+private fun relax(p: PreparedParagraph, nodes: Array<Routes>, edge: SegmentPlan) {
+    val balanced = p.input.style.algorithm == LineAlgorithm.Balanced
+    val mark = hyphen(p.breaks.after[edge.end - 1L])
+    val next = nodes[edge.end]
+    val rest = if (mark) next.followingHyphen else next.plain
+    val total = score(p, edge) + (rest?.cost ?: 0.0)
+    val count = 1L + (rest?.lines ?: 0L)
+    val current = nodes[edge.first]
+    val ordinary = Route(edge, rest, measure(total), count)
+    if (better(balanced, ordinary, current.plain)) current.plain = Some(ordinary)
+    val after = if (mark)
+        Route(edge, rest, measure(total + p.input.style.optimal.successiveHyphens), count)
+    else
+        ordinary
+    if (better(balanced, after, current.followingHyphen)) current.followingHyphen = Some(after)
+}
+
+private fun optimize(p: PreparedParagraph, right: Double, budget: Budget): Strategy {
+    val f = p.input.style
+    // Every eligible start has at least one outgoing edge. Reject an impossible budget
+    // before reserving the dynamic-programming table for a long document.
+    var starts = 1L
+    for (i in 1L..<p.count) {
+        budget.poll()
+        val cut = p.breaks.after[i - 1L]
+        if (cut ==
+            Cut.Blocked ||
+            (cut == Cut.Emergency && f.breakPolicy == BreakPolicy.PreserveWords)
+        )
+            continue
+        starts += 1L
+        if (starts > f.optimal.maxEdges)
+            return fallback(p, LayoutError.LimitExceeded, "too many possible line starts")
+    }
+    val nodes = Array<Routes>(p.count + 1L) { _ -> Routes() }
+    var tested = 0L
+    var first = p.count
+    while (first > 0L) {
+        first -= 1L
+        if (first > 0L) {
+            val cut = p.breaks.after[first - 1L]
+            if (cut ==
+                Cut.Blocked ||
+                (cut == Cut.Emergency && f.breakPolicy == BreakPolicy.PreserveWords)
+            )
+                continue
+        }
+        val left = indent(f, first == 0L)
+        val interval = Interval(left, right)
+        val window = candidates(p, first, right - left, budget)
+        var fitted = false
+        var earliest: SegmentPlan? = None
+        for (ends in [window.normal, window.emergency]) {
+            for (end in ends) {
+                tested += 1L
+                if (tested > f.optimal.maxEdges)
+                    return fallback(
+                        p,
+                        LayoutError.LimitExceeded,
+                        "paragraph optimization exceeded edge budget"
+                    )
+                val edge = measureSegment(p, first, end, interval, true, budget)
+                if (end < (earliest?.end ?: Long.MAX_VALUE)) earliest = Some(edge)
+                if (edge.used > right - left) continue
+                relax(p, nodes, edge)
+                fitted = true
+            }
+            if (fitted) break
+        }
+        if (!fitted) {
+            val forced = earliest ?:
+                throw LayoutException(LayoutError.BackendFailure, "no legal break")
+            relax(p, nodes, forced)
+        }
+    }
+    val path = ArrayList<SegmentPlan>()
+    var next = nodes[0L].plain
+    while (true) {
+        val step = next ?: break
+        path.add(step.edge)
+        next = step.rest
+    }
+    return Strategy(f.algorithm, path.toArray(), Some(nodes[0L].plain!!.cost))
+}

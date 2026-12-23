@@ -124,7 +124,7 @@ private class SegmentMeasure(
     private var compressed = 0.0
 
     private fun baseWidths(end: Long) {
-        val ruler = Ruler(p)
+        var ruler = Ruler(p)
         var space = true
         for (i in 0L..<items.size) {
             val item = items[i]
@@ -138,6 +138,7 @@ private class SegmentMeasure(
             if (item.kind == Kind.Tab) {
                 val value = tab(p, item.end, interval.start + used, budget)
                 width = value.advance
+                ruler = Ruler(p)
                 if (value.readThrough > through) through = value.readThrough
                 if (value.leader.byteLength > 0L) {
                     val pattern = generatedText(p, value.leader, item.style, budget)
@@ -217,14 +218,15 @@ internal fun measureSegment(
     interval: Interval,
     mayHang: Boolean,
     budget: Budget,
-    ellipsis: Trailer? = None
+    ellipsis: Trailer? = None,
+    clipped: Boolean = false
 ): SegmentPlan {
     val shaped = materialize(p, first, end, budget)
     val cut = if (end == first) Cut.Final else p.breaks.after[end - 1L]
     val marker = when (ellipsis) {
         case Some(val text) -> Some(text)
         case None ->
-            if (hyphen(cut))
+            if (!clipped && hyphen(cut))
                 Some(
                     generatedText(
                         p, p.input.style.hyphens.mark,

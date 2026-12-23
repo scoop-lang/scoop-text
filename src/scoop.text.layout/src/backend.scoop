@@ -6,7 +6,12 @@ import scoop.text.layout.*
 /** Protocol v1. Levels and break flags cover the source graphemes in logical order. */
 public struct Analysis(val baseRtl: Boolean, val levels: Array<Int>, val breakAfter: Array<Boolean>)
 
-public struct Metrics(val ascent: Double, val descent: Double)
+public struct Metrics(
+    val ascent: Double,
+    val descent: Double,
+    /** Signed distance from the roman to the ideographic baseline along the block axis. */
+    val ideographicOffset: Double? = None
+)
 
 /** Origin in the cluster's local coordinates, relative to the baseline, with Y increasing downwards. */
 public struct ShapedGlyph(

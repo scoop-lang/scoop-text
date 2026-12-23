@@ -1,0 +1,150 @@
+package scoop.text.layout
+
+/** The backend's reported BASE offset describes a horizontal face. The vertical
+ * fallback remains in logical block units until the final physical axis conversion. */
+internal fun ideographicOffset(p: PreparedParagraph): Double? = if (p.input.style.writingMode ==
+    WritingMode.HorizontalTb
+)
+    p.base.ideographicOffset
+else
+    None
+
+/** Signed offset from the line's roman baseline and distance from the object's top.
+ * The same transformation is used to size the line and to position its objects. */
+internal struct ObjectReference(val offset: Double, val distance: Double, val fallback: Boolean)
+
+internal fun objectReference(o: InlineItem, p: PreparedParagraph, shift: Double): ObjectReference {
+    val ideographic = when (o.alignment) {
+        case Ideographic(_) -> true
+        case AboveIdeographic -> true
+        case BelowIdeographic -> true
+        case _ -> false
+    }
+    val distance = when (o.alignment) {
+        case Baseline(val b) -> b
+        case Ideographic(val b) -> b
+        case Above -> o.size.block
+        case AboveIdeographic -> o.size.block
+        case _ -> 0.0
+    }
+    val actual = ideographicOffset(p)
+    val anchor = if (ideographic) actual ?: p.base.descent else 0.0
+    return ObjectReference(
+        measure(anchor - shift),
+        distance,
+        ideographic && actual == None
+    )
+}
+
+internal struct Height(
+    val baseline: Double,
+    val advance: Double,
+    val overflow: Boolean,
+    val leading: Double
+)
+
+/** Collect independent constraints above and below the baseline. Top/center/bottom-aligned
+ * objects provide only a height constraint, so changing object order cannot move the baseline. */
+private class Envelope(private val p: PreparedParagraph) {
+    private val base = p.base
+    private val line = measure(base.ascent + base.descent)
+    private val half = measure(((p.input.base.heightFactor ?: 1.0) - 1.0) * line / 2.0)
+    private var ascent = base.ascent + half
+    private var descent = base.descent + half
+    private var before: Double? = None
+    private var after: Double? = None
+    private var objectHeight = 0.0
+
+    private fun includeObject(o: InlineItem, shift: Double) {
+        when (o.alignment) {
+            case Start -> objectHeight = larger(objectHeight, o.size.block)
+            case Center -> objectHeight = larger(objectHeight, o.size.block)
+            case End -> objectHeight = larger(objectHeight, o.size.block)
+
+            case _ -> {
+                val ref = objectReference(o, p, shift)
+                val a = measure(ref.distance - ref.offset)
+                val d = measure(o.size.block - a)
+                before = Some(larger(before ?: a, a))
+                after = Some(larger(after ?: d, d))
+            }
+        }
+    }
+
+    fun add(item: Item) {
+        val shift = item.style.baselineShift
+        when (item.inlineItem) {
+            case Some(val o) -> includeObject(o, shift)
+
+            case None -> {
+                val m = item.metrics
+                val factor = item.style.heightFactor ?: 1.0
+                val extra = measure((factor - 1.0) * (m.ascent + m.descent) / 2.0)
+                ascent = larger(ascent, measure(m.ascent + extra + shift))
+                descent = larger(descent, measure(m.descent + extra - shift))
+            }
+        }
+    }
+
+    fun solve(top: Double, origin: Double): Height {
+        val format = p.input.style
+        val reserve = format.emphasisReserve
+        val high = larger(ascent, before ?: ascent)
+        val low = larger(descent, after ?: descent)
+        val natural = measure(larger(high + low + reserve, objectHeight))
+        // Multiple scales the base line rather than imposing another minimum. Preserve added
+        // space for superscripts and compound runs, then include object constraints once.
+        val leading = when (format.lineHeight) {
+            case Multiple(val scale) -> measure((scale - 1.0) * (line + 2.0 * half) / 2.0)
+            case _ -> 0.0
+        }
+        val a = measure(larger(ascent + leading, before ?: (ascent + leading)) + reserve)
+        val d = measure(larger(descent + leading, after ?: (descent + leading)))
+        val nominal = when (format.lineHeight) {
+            case Natural -> natural
+            case Multiple(_) -> measure(larger(a + d, objectHeight))
+            case AtLeast(val value) -> larger(value, natural)
+            case Exact(val value) -> value
+        }
+        if (nominal <= 0.0)
+            throw LayoutException(LayoutError.LimitExceeded, "line spacing cannot advance")
+        val baseline = measure(a + (nominal - a - d) / 2.0)
+        val fit = when (format.baselineGrid) {
+            case None -> 0.0
+
+            case Some(val grid) -> {
+                val relative = measure(top + baseline - origin - format.gridPhase)
+                when (format.lineHeight) {
+                    case Exact(_) -> 0.0
+                    case _ -> gridLine(relative, grid, false) - relative
+                }
+            }
+        }
+        val advance = measure(nominal + fit)
+        val overflow = when (format.lineHeight) {
+            case Exact(_) -> nominal < natural
+            case _ -> false
+        }
+        return Height(measure(baseline + fit), advance, overflow, advance - natural)
+    }
+}
+
+internal fun height(
+    p: PreparedParagraph,
+    parts: Array<SegmentPlan>,
+    top: Double,
+    origin: Double
+): Height {
+    val envelope = Envelope(p)
+    for (part in parts) {
+        for (item in part.content)
+            envelope.add(item)
+        val tail = part.trailer?.items ?: []
+        for (item in tail)
+            envelope.add(item)
+        for (leader in part.leaders)
+            for (item in leader.pattern.items)
+                envelope.add(item)
+    }
+    return envelope.solve(top, origin)
+}

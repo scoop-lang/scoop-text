@@ -5,7 +5,10 @@ import scoop.test.*
 import scoop.text.layout.backend.*
 
 /** Ten-unit graphemes, except an indivisible 16-unit fi ligature. */
-private class Probe(private val anywhere: Boolean = false) : LayoutBackend {
+private class Probe(
+    private val anywhere: Boolean = false,
+    private val ideographic: Double? = None
+) : LayoutBackend {
     public override val environment = EnvironmentInfo(
         FontDomain(),
         "probe",
@@ -20,7 +23,10 @@ private class Probe(private val anywhere: Boolean = false) : LayoutBackend {
             Array<Boolean>(count) { _ -> anywhere }
         )
     }
-    public override fun metrics(style: RunStyle): Metrics = Metrics(8.0, 2.0)
+    public override fun metrics(style: RunStyle): Metrics {
+        val scale = style.font.size / 10.0
+        return Metrics(8.0 * scale, 2.0 * scale, ideographic)
+    }
     public override fun checkOwner() {}
     public override fun close() {}
     public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
@@ -37,7 +43,14 @@ private class Probe(private val anywhere: Boolean = false) : LayoutBackend {
                 .add(
                     ShapedCluster(
                         ByteRange(g[i], g[end]), FontKey(0L, "fixed"), metrics(request.style),
-                        w, [ShapedGlyph(id, LayoutPoint(0.0, 0.0), w)]
+                        w, [
+                            ShapedGlyph(
+                                id,
+                                LayoutPoint(0.0, 0.0),
+                                w,
+                                ink = Some(LayoutRect(-1.0, -8.0, w, 10.0))
+                            )
+                        ]
                     )
                 )
             i = end
@@ -389,6 +402,94 @@ private class OptimalTest {
                 val result = e.paragraph("abc", tiny).layout(20.0)
                 assertEquals(LineAlgorithm.Greedy, result.algorithm)
                 assertTrue(result.fragment.note(DiagnosticCode.GreedyFallback))
+            }
+    }
+}
+
+private fun objectSource(reverse: Boolean, format: ParagraphFormat): ParagraphInput =
+    paragraphInput(SourceStamp(3L, 1L), probeStyle, format) {
+        if (reverse)
+            objectItem(ObjectKey.Text("bottom"), "", LogicalSize(4.0, 6.0), ObjectAlignment.Below)
+        span(probeStyle.{baselineShift: 2.0}) {
+            objectItem(
+                ObjectKey.Text("above"),
+                "",
+                LogicalSize(4.0, 12.0),
+                ObjectAlignment.AboveIdeographic
+            )
+        }
+        if (!reverse)
+            objectItem(ObjectKey.Text("bottom"), "", LogicalSize(4.0, 6.0), ObjectAlignment.Below)
+    }
+
+@Test
+private class BaselineTest {
+    @Test
+    fun objectOrderAndSignedBaseline() {
+        LayoutEngine(Probe(ideographic = Some(1.0)))
+            .use { engine ->
+                val normal = engine.prepare(objectSource(false, ParagraphFormat())).natural()
+                val reverse = engine.prepare(objectSource(true, ParagraphFormat())).natural()
+                val row = normal.lines[0L]
+                assertEquals(13.0, row.baseline)
+                assertEquals(14.0, row.ideographicBaseline)
+                assertEquals(19.0, row.rect.height)
+                assertEquals(row.baseline, reverse.lines[0L].baseline)
+                assertEquals(row.rect.height, reverse.lines[0L].rect.height)
+                assertEquals(0.0, normal.objectAt(ObjectKey.Text("above"))!!.rect.y)
+                assertEquals(13.0, normal.objectAt(ObjectKey.Text("bottom"))!!.rect.y)
+                assertTrue(!normal.note(DiagnosticCode.BaselineFallback))
+            }
+        LayoutEngine(Probe())
+            .use { engine ->
+                val fallback = engine.prepare(objectSource(false, ParagraphFormat())).natural()
+                assertTrue(fallback.note(DiagnosticCode.BaselineFallback))
+                assertEquals(12.0, fallback.lines[0L].baseline)
+            }
+    }
+
+    @Test
+    fun naturalMultipleMinimumExactAndGrid() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val short = engine
+                    .paragraph("A", ParagraphFormat(lineHeight = LineHeight.Multiple(0.8)))
+                    .natural()
+                assertEquals(8.0, short.usedBlock)
+                assertEquals(-2.0, short.lines[0L].leading)
+                assertTrue(short.inkOverflow && !short.boxOverflow)
+                val fixed = engine
+                    .paragraph(
+                        "A",
+                        ParagraphFormat(
+                            lineHeight = LineHeight.Exact(6.0),
+                            baselineGrid = Some(12.0)
+                        )
+                    )
+                    .natural()
+                assertTrue(fixed.inkOverflow && fixed.boxOverflow)
+                assertEquals(6.0, fixed.usedBlock)
+                assertEquals(Some(LayoutRect(-1.0, -2.0, 10.0, 10.0)), fixed.inkBounds)
+                assertTrue(fixed.note(DiagnosticCode.GridIgnored))
+                val format = ParagraphFormat(lineHeight = LineHeight.AtLeast(30.0))
+                val input = paragraphInput(SourceStamp(7L, 3L), probeStyle, format) {
+                    span(probeStyle.{font: FontRequest(["fixed"], 20.0), baselineShift: 2.0}) {
+                        text("A")
+                    }
+                    span(probeStyle.{baselineShift: -6.0}) { text("B") }
+                }
+                val row = engine.prepare(input).natural().lines[0L]
+                assertEquals(20.0, row.baseline)
+                assertEquals(30.0, row.rect.height)
+                assertEquals(4.0, row.leading)
+                val grid = engine
+                    .paragraph("A", ParagraphFormat(baselineGrid = Some(12.0), gridPhase = 2.0))
+                val snapped = grid
+                    .flow(grid.start, rectRegion(25.0, gridOrigin = 7.0))
+                    .fragment
+                    .lines[0L]
+                assertEquals(9.0, snapped.baseline)
+                assertEquals(1.0, snapped.leading)
             }
     }
 }

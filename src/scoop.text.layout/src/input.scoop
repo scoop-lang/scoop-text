@@ -248,6 +248,8 @@ public fun resolvedParagraph(
         when (item.alignment) {
             case Baseline(val b) ->
                 verify(valid(b) && b <= item.size.block, "invalid object baseline")
+            case Ideographic(val b) ->
+                verify(valid(b) && b <= item.size.block, "invalid object ideographic baseline")
             case _ -> Unit
         }
         for (j in 0L..<i)

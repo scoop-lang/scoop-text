@@ -105,6 +105,9 @@ private class ParagraphTest {
                 case Placed(val row, val bottom, _) -> {
                     assertEquals(f.lines[i].range, row.consumed)
                     assertEquals(f.lines[i].rect.y + f.lines[i].rect.height, bottom)
+                    assertEquals(0.0, row.lines[0L].rect.y)
+                    assertEquals(f.lines[i].rect.height, row.size.height)
+                    assertEquals(f.lines[i].baseline - f.lines[i].rect.y, row.lines[0L].baseline)
                 }
 
                 case _ -> fail(Some("expected placed line"))

@@ -112,13 +112,22 @@ internal fun emit(
         SourceKind.Control
     when (item.inlineItem) {
         case Some(val o) -> {
+            val reference = objectReference(o, p, item.style.baselineShift)
+            val target = measure(row.baseline + reference.offset)
+            if (reference.fallback)
+                output
+                    .diagnostics
+                    .add(
+                        Diagnostic(
+                            DiagnosticCode.BaselineFallback, o.range,
+                            "no ideographic baseline for this axis, using base face descent"
+                        )
+                    )
             val b = when (o.alignment) {
-                case Above -> baseline - o.size.block
-                case Below -> baseline
-                case Baseline(val value) -> baseline - value
                 case Center -> row.top + (h - o.size.block) / 2.0
                 case Start -> row.top
                 case End -> row.bottom - o.size.block
+                case _ -> measure(target - reference.distance)
             }
             tight = axes.rect(start, b, o.size.inline, o.size.block)
             key = Some(o.key)
@@ -126,7 +135,7 @@ internal fun emit(
             kind = SourceKind.Object(o.key)
             output
                 .objects
-                .add(ObjectPlacement(o.key, o.range, tight, axes.baseline(baseline), line, segment))
+                .add(ObjectPlacement(o.key, o.range, tight, axes.baseline(target), line, segment))
         }
 
         case None -> Unit

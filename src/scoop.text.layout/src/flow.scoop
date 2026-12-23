@@ -29,10 +29,14 @@ public class Region internal constructor(
     }
 }
 
-public fun rectRegion(inlineExtent: Double, blockLimit: Double? = None): Region = Region(
+public fun rectRegion(
+    inlineExtent: Double,
+    blockLimit: Double? = None,
+    gridOrigin: Double = 0.0
+): Region = Region(
     inlineExtent,
     blockLimit,
-    0.0,
+    gridOrigin,
     None
 )
 
@@ -191,7 +195,13 @@ public class PreparedParagraph internal constructor(
                                 this,
                                 region,
                                 from.offset,
-                                [line],
+                                [
+                                    line.{
+                                        top: 0.0,
+                                        bottom: line.bottom - line.top,
+                                        baseline: line.baseline - line.top
+                                    }
+                                ],
                                 false,
                                 strategy.diagnostics
                             ),
@@ -248,7 +258,8 @@ internal struct RowPlan(
     val segments: Array<SegmentPlan>,
     val reason: BreakReason,
     val overflow: Boolean,
-    val readThrough: Long = 0L
+    val readThrough: Long = 0L,
+    val leading: Double = 0.0
 )
 
 internal enum Step {

@@ -70,7 +70,11 @@ public struct LineBox(
     val visibleRanges: Array<ByteRange> = [],
     /** Logical block distances, independent of the physical writing direction. */
     val ascent: Double = 0.0,
-    val descent: Double = 0.0
+    val descent: Double = 0.0,
+    /** Physical block coordinate. The base face's descent is used when BASE is absent. */
+    val ideographicBaseline: Double = baseline,
+    /** Signed space added to the text and object envelope by line spacing and grid fit. */
+    val leading: Double = 0.0
 )
 
 public interface PaintVisitor {
@@ -104,6 +108,9 @@ internal class Output {
     val map = ArrayList<SourceMapEntry>()
     val diagnostics = ArrayList<Diagnostic>()
     var overflow = false
+    var boxOverflow = false
+    var inkOverflow = false
+    var ink: LayoutRect? = None
 }
 
 /** Immutable result. All resources required by geometry and copying are owned values. */
@@ -120,6 +127,10 @@ public class ParagraphFragment internal constructor(
 ) {
     public val stamp: SourceStamp get() = input.stamp
     public val overflow = output.overflow
+    public val boxOverflow = output.boxOverflow
+    public val inkOverflow = output.inkOverflow
+    /** Union of reported glyph ink, before palette effects. Objects are painted by the host. */
+    public val inkBounds = output.ink
     public val lines = output.lines.toArray()
     public val objects = output.objects.toArray()
     public val sourceMap = output.map.toArray()

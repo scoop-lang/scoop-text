@@ -55,14 +55,32 @@ internal fun assemble(
                     parts,
                     visibleRanges(row),
                     row.baseline - row.top,
-                    row.bottom - row.baseline
+                    row.bottom - row.baseline,
+                    axes
+                        .baseline(
+                            measure(row.baseline + (ideographicOffset(p) ?: p.base.descent))
+                        ),
+                    row.leading
                 )
             )
-        val overflow = when (p.input.style.lineHeight) {
-            case Exact(_) -> inkBeyond(output, firstRun, rect, axes.mode)
+        val beyond = collectInk(output, firstRun, rect, axes.mode, parts)
+        if (beyond.block || beyond.inline) {
+            output.inkOverflow = true
+            output
+                .diagnostics
+                .add(
+                    Diagnostic(
+                        DiagnosticCode.InkOverflow, range,
+                        "glyph ink crosses a line or interval edge"
+                    )
+                )
+        }
+        val constrained = when (p.input.style.lineHeight) {
+            case Exact(_) -> beyond.block
             case _ -> false
         }
-        if (row.overflow || overflow) {
+        if (row.overflow) output.boxOverflow = true
+        if (row.overflow || constrained) {
             output.overflow = true
             output
                 .diagnostics
@@ -126,19 +144,38 @@ private fun visibleRanges(row: RowPlan): Array<ByteRange> {
     return result.toArray()
 }
 
-private fun inkBeyond(
+private struct Beyond(val block: Boolean, val inline: Boolean)
+
+/** Include actual glyph outlines, not side bearings or character cells. A slanted
+ * glyph overhanging horizontally is distinct from an overfull line. */
+private fun collectInk(
     output: Output,
     first: Long,
     line: LayoutRect,
-    mode: WritingMode
-): Boolean {
+    mode: WritingMode,
+    parts: Array<LineSegment>
+): Beyond {
+    val horizontal = mode == WritingMode.HorizontalTb
+    var block = false
+    var inline = false
     for (i in first..<output.runs.size) {
-        for (glyph in output.runs[i].glyphs) {
+        val run = output.runs[i]
+        val box = parts[run.segment].rect
+        for (glyph in run.glyphs) {
             val ink = glyph.ink ?: continue
-            if (mode == WritingMode.HorizontalTb) {
-                if (ink.y < line.y || ink.y + ink.height > line.y + line.height) return true
-            } else if (ink.x < line.x || ink.x + ink.width > line.x + line.width) return true
+            if (ink.width == 0.0 || ink.height == 0.0) continue
+            output.ink = when (output.ink) {
+                case Some(val old) -> Some(union(old, ink))
+                case None -> Some(ink)
+            }
+            if (horizontal) {
+                if (ink.y < line.y || ink.y + ink.height > line.y + line.height) block = true
+                if (ink.x < box.x || ink.x + ink.width > box.x + box.width) inline = true
+            } else {
+                if (ink.x < line.x || ink.x + ink.width > line.x + line.width) block = true
+                if (ink.y < box.y || ink.y + ink.height > box.y + box.height) inline = true
+            }
         }
     }
-    return false
+    return Beyond(block, inline)
 }

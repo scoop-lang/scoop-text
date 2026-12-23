@@ -2,71 +2,6 @@ package scoop.text.layout
 
 import scoop.text.*
 
-private struct Height(val baseline: Double, val advance: Double, val overflow: Boolean)
-
-private fun height(
-    p: PreparedParagraph,
-    parts: Array<SegmentPlan>,
-    top: Double,
-    origin: Double
-): Height {
-    val format = p.input.style
-    var ascent = p.base.ascent
-    var descent = p.base.descent
-    var objectHeight = 0.0
-    for (part in parts) {
-        val tail = part.trailer?.items ?: []
-        for (a in [part.content, tail])
-            for (item in a) {
-                when (item.inlineItem) {
-                    case Some(val o) -> {
-                        val h = o.size.block
-                        when (o.alignment) {
-                            case Above -> ascent = larger(ascent, h)
-                            case Below -> descent = larger(descent, h)
-
-                            case Baseline(val b) -> {
-                                ascent = larger(ascent, b)
-                                descent = larger(descent, h - b)
-                            }
-
-                            case _ -> objectHeight = larger(objectHeight, h)
-                        }
-                    }
-
-                    case None -> {
-                        val m = item.metrics
-                        val factor = item.style.heightFactor ?: 1.0
-                        val extra = (factor - 1.0) * (m.ascent + m.descent) / 2.0
-                        ascent = larger(ascent, m.ascent + extra + item.style.baselineShift)
-                        descent = larger(descent, m.descent + extra - item.style.baselineShift)
-                    }
-                }
-            }
-    }
-    ascent = measure(ascent + format.emphasisReserve)
-    val natural = measure(larger(ascent + descent, objectHeight))
-    val nominal = when (format.lineHeight) {
-        case Natural -> natural
-        case Multiple(val scale) -> larger(natural, (p.base.ascent + p.base.descent) * scale)
-        case AtLeast(val value) -> larger(value, natural)
-        case Exact(val value) -> value
-    }
-    val baseline = measure(ascent + (nominal - ascent - descent) / 2.0)
-    val extra = when (format.baselineGrid) {
-        case None -> 0.0
-
-        case Some(val grid) -> {
-            val relative = top + baseline - origin - format.gridPhase
-            when (format.lineHeight) {
-                case Exact(_) -> 0.0
-                case _ -> gridLine(relative, grid, false) - relative
-            }
-        }
-    }
-    return Height(baseline + extra, measure(nominal + extra), nominal < natural)
-}
-
 /** A row is tentative until a band accepts its complete height. If it grows, retain all
  * previously seen exclusions and the largest height. Never advance the caller's cursor here.
  */
@@ -149,7 +84,7 @@ internal fun composeLine(
             .Row(
                 RowPlan(
                     from.lineOrdinal, from.item, last.end, top, baseline, bottom,
-                    parts, last.reason, overflow
+                    parts, last.reason, overflow, leading = h.leading + (extent - h.advance)
                 )
             )
     }

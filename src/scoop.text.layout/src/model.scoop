@@ -208,7 +208,8 @@ public fun paragraphFormat(configure: ParagraphFormatBuilder.() -> Unit = {}): P
 public struct StyleRun(val range: ByteRange, val style: RunStyle)
 
 public enum ObjectAlignment {
-    Start, Center, End, Baseline(Double), Above, Below
+    Start, Center, End, Baseline(Double), Above, Below,
+    Ideographic(Double), AboveIdeographic, BelowIdeographic
 }
 
 public struct InlineItem(
@@ -228,7 +229,7 @@ public class LayoutException public constructor(public val kind: LayoutError, me
 
 public enum DiagnosticCode {
     StyleBoundaryAdjusted, MissingGlyph, FontFallback, Overflow, ApproximateCaret, Clipped,
-    MissingDictionary, GreedyFallback, UnfilledJustification, GridIgnored, Reshaped
+    MissingDictionary, GreedyFallback, UnfilledJustification, GridIgnored, Reshaped, BaselineFallback, InkOverflow, EllipsisClipped
 }
 
 public struct Diagnostic(val code: DiagnosticCode, val range: ByteRange, val detail: String)

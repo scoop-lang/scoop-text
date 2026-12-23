@@ -1,0 +1,158 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+internal fun sensitive(p: PreparedParagraph, edge: Long): Boolean {
+    if (edge == 0L || edge == p.count) return false
+    val left = p.breaks.atoms[edge - 1L]
+    val right = p.breaks.atoms[edge]
+    if (left.group || right.group) return false
+    if (right.item.first < edge || hyphen(p.breaks.after[edge - 1L])) return true
+    if (joining(left.ch) && joining(right.ch)) return true
+    return right.item.shaped?.unsafeBefore ?: false
+}
+
+private fun compatible(a: Atom, b: Atom): Boolean = !a.group &&
+    !b.group &&
+    a.item.kind ==
+    Kind.Text &&
+    b.item.kind ==
+    Kind.Text &&
+    a.item.level ==
+    b.item.level &&
+    sameShape(a.item.style, b.item.style)
+
+/** Replace a line-edge run with an isolated shaping request. No context from the next line
+ * can leak into the result. Convert byte offsets as well as cluster grapheme indices back.
+ */
+private fun reshape(
+    p: PreparedParagraph,
+    first: Long,
+    end: Long,
+    budget: Budget,
+    out: ArrayList<Item>
+) {
+    if (first == end) return
+    val anchor = p.at(first)
+    val local = TextIndex(p.input.index.slice(ByteRange(anchor, p.at(end))))
+    val source = p.breaks.atoms[first].item
+    val style = p.input.styleAt(anchor)
+    val request = ShapeRequest(
+        local,
+        0L,
+        end - first,
+        style,
+        source.level,
+        p.input.style.writingMode,
+        startsWord(p.input.index,first)
+    )
+    val clusters = cacheShape(p.engine, request, budget)
+    var i = first
+    for (part in clusters) {
+        budget.poll()
+        val range = ByteRange(anchor + part.range.start, anchor + part.range.end)
+        var j = i + 1L
+        while (j < end && p.at(j) < range.end)
+            j += 1L
+        if (j >
+            end ||
+            range.start !=
+            p.at(i) ||
+            range.end !=
+            p.at(j) ||
+            !valid(part.advance) ||
+            !valid(part.metrics.ascent) ||
+            !valid(part.metrics.descent) ||
+            !positive(part.metrics.ascent + part.metrics.descent)
+        )
+            throw LayoutException(LayoutError.BackendFailure, "invalid boundary shaping result")
+        if (part.missing && p.engine.options.missingGlyph == MissingGlyphPolicy.Fail)
+            throw LayoutException(LayoutError.MissingGlyph, "missing glyph at line boundary")
+        val advance = larger(0.0, measure(part.advance * style.scaleInline + style.tracking))
+        out
+            .add(
+                Item(
+                    range, i, j, p.input.styleAt(range.start), source.level, Kind.Text,
+                    p.breaks.after[j - 1L] == Cut.Ordinary, advance, part.metrics, Some(
+                        part.{range: range}
+                    ), None
+                )
+            )
+        i = j
+    }
+    if (i != end) throw LayoutException(LayoutError.BackendFailure, "lost text at line boundary")
+}
+
+internal struct Materialized(val items: Array<Item>, val changed: Boolean)
+
+internal fun materialize(
+    p: PreparedParagraph,
+    first: Long,
+    end: Long,
+    budget: Budget
+): Materialized {
+    val out = ArrayList<Item>()
+    val atoms = p.breaks.atoms
+    var head = first
+    var tail = end
+    // SHY is a zero-width source item. The run before it receives the new line end.
+    if (end > first && atoms[end - 1L].ch == '\u{ad}' && !atoms[end - 1L].group) tail -= 1L
+    val stop = tail
+    if (head <
+        tail &&
+        sensitive(p, first) &&
+        atoms[first].item.kind ==
+        Kind.Text &&
+        !atoms[first].group
+    ) {
+        head += 1L
+        while (head < tail && compatible(atoms[first], atoms[head]))
+            head += 1L
+    }
+    if (head <
+        tail &&
+        sensitive(p, end) &&
+        atoms[tail - 1L].item.kind ==
+        Kind.Text &&
+        !atoms[tail - 1L].group
+    ) {
+        tail -= 1L
+        while (tail > head && compatible(atoms[tail - 1L], atoms[stop - 1L]))
+            tail -= 1L
+    }
+    reshape(p, first, head, budget, out)
+    var pos = head
+    while (pos < tail) {
+        val item = atoms[pos].item
+        if (item.first != pos || item.end > tail)
+            throw LayoutException(LayoutError.BackendFailure, "attempted to split a shaped cluster")
+        out.add(item)
+        pos = item.end
+    }
+    reshape(p, tail, stop, budget, out)
+    if (stop < end) out.add(atoms[stop].item)
+    return Materialized(out.toArray(), first < head || tail < stop)
+}
+
+/** Generated content never inserts bytes into the paragraph's source index. */
+internal fun generatedText(
+    p: PreparedParagraph,
+    text: String,
+    style: RunStyle,
+    budget: Budget
+): Trailer {
+    verify(text.byteLength > 0L, "empty generated text")
+    val format = ParagraphFormat(
+        writingMode = p.input.style.writingMode,
+        baseDirection = if (p.baseRtl) Direction.Rtl else Direction.Ltr
+    )
+    val input = plainParagraph(p.input.stamp, text, style, format)
+    val shaped = prepareSource(p.engine, input, budget)
+    var width = 0.0
+    for (item in shaped.items) {
+        verify(item.kind == Kind.Text || item.kind == Kind.Space, "invalid generated control")
+        width = measure(width + item.advance)
+    }
+    return Trailer(shaped.items, input.index, width)
+}

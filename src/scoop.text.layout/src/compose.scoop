@@ -2,97 +2,11 @@ package scoop.text.layout
 
 import scoop.text.*
 
-private fun han(code: Int): Boolean = (code >= 0x3400 && code <= 0x9fff) ||
-    (code >= 0x20000 && code <= 0x323af)
-
-private fun latin(code: Int): Boolean = (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122)
-
-private fun hanGap(p: PreparedParagraph, i: Long, first: Long): Double {
-    val gap = p.input.style.hanLatinSpacing
-    if (gap == 0.0 || i <= first) return 0.0
-    val a = p.input.index.slice(p.items[i - 1L].range).toCharArray()[0L].code
-    val b = p.input.index.slice(p.items[i].range).toCharArray()[0L].code
-    return if ((han(a) && latin(b)) || (latin(a) && han(b))) gap else 0.0
-}
-
-private fun tabWidth(p: PreparedParagraph, i: Long, used: Double): Double {
-    val format = p.input.style
-    for (stop in format.tabs) {
-        if (stop.distance <= used) continue
-        var field = 0.0
-        if (stop.alignment != TabAlignment.Start) {
-            var j = i + 1L
-            while (j < p.items.size) {
-                val item = p.items[j]
-                if (item.kind == Kind.Tab || item.kind == Kind.HardBreak) break
-                if (stop.alignment ==
-                    TabAlignment.Decimal &&
-                    p.input.index.slice(item.range) ==
-                    stop.decimal.toString()
-                )
-                    break
-                field = measure(field + item.advance)
-                j += 1L
-            }
-            if (stop.alignment == TabAlignment.Center) field /= 2.0
-        }
-        val delta = stop.distance - field - used
-        if (delta > 0.0) return delta
-    }
-    val step = measure(format.defaultTab ?: (4.0 * p.input.base.font.size))
-    return positiveMultiple(used, step) - used
-}
-
-private fun positiveMultiple(value: Double, step: Double): Double {
-    val ratio = value / step
-    if (ratio >= 4503599627370496.0 || ratio <= -4503599627370496.0)
-        throw LayoutException(LayoutError.LimitExceeded, "tab or grid precision exceeded")
-    val lower = ratio.toLong().toDouble() * step
-    return if (lower > value) lower else measure(lower + step)
-}
-
-private fun width(p: PreparedParagraph, i: Long, first: Long, used: Double): Double {
-    val item = p.items[i]
-    if (item.kind == Kind.Tab) return tabWidth(p, i, used)
-    return measure(item.advance + hanGap(p, i, first))
-}
-
-internal fun intrinsic(p: PreparedParagraph): IntrinsicSizes {
-    var minimum = 0.0
-    var preferred = 0.0
-    var largest = 0.0
-    var line = 0.0
-    var word = 0.0
-    var first = 0L
-    val format = p.input.style
-    val indent = measure(format.startIndent + format.endIndent + larger(0.0, format.firstLineDelta))
-    for (i in 0L..<p.items.size) {
-        val item = p.items[i]
-        val value = width(p, i, first, line)
-        largest = larger(largest, value)
-        word = measure(word + value)
-        line = measure(line + value)
-        if (item.canBreak || i + 1L == p.items.size) {
-            minimum = larger(minimum, word)
-            word = 0.0
-        }
-        if (item.kind == Kind.HardBreak || i + 1L == p.items.size) {
-            preferred = larger(preferred, line)
-            first = i + 1L
-            line = 0.0
-        }
-    }
-    return IntrinsicSizes(measure(minimum + indent), measure(preferred + indent), largest)
-}
-
 private struct Height(val baseline: Double, val advance: Double, val overflow: Boolean)
 
 private fun height(
     p: PreparedParagraph,
-    first: Long,
-    end: Long,
+    parts: Array<SegmentPlan>,
     top: Double,
     origin: Double
 ): Height {
@@ -100,37 +14,41 @@ private fun height(
     var ascent = p.base.ascent
     var descent = p.base.descent
     var objectHeight = 0.0
-    for (i in first..<end) {
-        val item = p.items[i]
-        when (item.inlineItem) {
-            case Some(val o) -> {
-                val h = o.size.block
-                when (o.alignment) {
-                    case Above -> ascent = larger(ascent, h)
-                    case Below -> descent = larger(descent, h)
+    for (part in parts) {
+        val tail = part.trailer?.items ?: []
+        for (a in [part.content, tail])
+            for (item in a) {
+                when (item.inlineItem) {
+                    case Some(val o) -> {
+                        val h = o.size.block
+                        when (o.alignment) {
+                            case Above -> ascent = larger(ascent, h)
+                            case Below -> descent = larger(descent, h)
 
-                    case Baseline(val b) -> {
-                        ascent = larger(ascent, b)
-                        descent = larger(descent, h - b)
+                            case Baseline(val b) -> {
+                                ascent = larger(ascent, b)
+                                descent = larger(descent, h - b)
+                            }
+
+                            case _ -> objectHeight = larger(objectHeight, h)
+                        }
                     }
 
-                    case _ -> objectHeight = larger(objectHeight, h)
+                    case None -> {
+                        val m = item.metrics
+                        val factor = item.style.heightFactor ?: 1.0
+                        val extra = (factor - 1.0) * (m.ascent + m.descent) / 2.0
+                        ascent = larger(ascent, m.ascent + extra + item.style.baselineShift)
+                        descent = larger(descent, m.descent + extra - item.style.baselineShift)
+                    }
                 }
             }
-
-            case None -> {
-                val m = item.metrics
-                val factor = item.style.heightFactor ?: 1.0
-                val extra = (factor - 1.0) * (m.ascent + m.descent) / 2.0
-                ascent = larger(ascent, m.ascent + extra + item.style.baselineShift)
-                descent = larger(descent, m.descent + extra - item.style.baselineShift)
-            }
-        }
     }
+    ascent = measure(ascent + format.emphasisReserve)
     val natural = measure(larger(ascent + descent, objectHeight))
     val nominal = when (format.lineHeight) {
         case Natural -> natural
-        case Multiple(val scale) -> natural * scale
+        case Multiple(val scale) -> larger(natural, (p.base.ascent + p.base.descent) * scale)
         case AtLeast(val value) -> larger(value, natural)
         case Exact(val value) -> value
     }
@@ -139,156 +57,86 @@ private fun height(
         case None -> 0.0
 
         case Some(val grid) -> {
-            val relative = top + baseline - origin
-            val exact = (relative / grid).toLong().toDouble() * grid
-            if (exact == relative) 0.0 else positiveMultiple(relative, grid) - relative
+            val relative = top + baseline - origin - format.gridPhase
+            when (format.lineHeight) {
+                case Exact(_) -> 0.0
+                case _ -> gridLine(relative, grid, false) - relative
+            }
         }
     }
     return Height(baseline + extra, measure(nominal + extra), nominal < natural)
 }
 
-private fun query(region: Region, top: Double, extent: Double, budget: Budget): BandAnswer {
-    budget.query()
-    val result = when (region.source) {
-        case None -> BandAnswer.Open([Interval(0.0, region.inlineExtent)])
-        case Some(val source) -> source.available(BandQuery(top, extent))
-    }
-    when (result) {
-        case SkipTo(val block) -> verify(positive(block) && block > top, "band skip must advance")
-
-        case Open(val ranges) -> {
-            val merged = ArrayList<Interval>()
-            for (r in ranges) {
-                verify(
-                    valid(r.start) && r.start < r.end && r.end <= region.inlineExtent,
-                    "band outside region"
-                )
-                if (merged.size > 0L) {
-                    val previous = merged[merged.size - 1L]
-                    verify(previous.end <= r.start, "band intervals must be ordered and disjoint")
-                    if (previous.end == r.start) {
-                        merged[merged.size - 1L] = Interval(previous.start, r.end)
-                        continue
-                    }
-                }
-                merged.add(r)
-            }
-            verify(merged.size > 0L, "empty open band")
-            return BandAnswer.Open(merged.toArray())
-        }
-
-        case End -> Unit
-    }
-    return result
-}
-
-private fun narrow(first: Array<Interval>, second: Array<Interval>): Array<Interval> {
-    val result = ArrayList<Interval>()
-    var i = 0L
-    var j = 0L
-    while (i < first.size && j < second.size) {
-        val a = first[i]
-        val b = second[j]
-        val lo = larger(a.start, b.start)
-        val hi = smaller(a.end, b.end)
-        if (lo < hi) result.add(Interval(lo, hi))
-        if (a.end <= b.end) i += 1L else j += 1L
-    }
-    return result.toArray()
-}
-
-private fun segment(
-    p: PreparedParagraph,
-    first: Long,
-    interval: Interval,
-    budget: Budget
-): SegmentPlan {
-    val widths = ArrayList<Double>()
-    val available = interval.end - interval.start
-    val format = p.input.style
-    var end = first
-    var used = 0.0
-    var safe = first
-    var safeWidth = 0.0
-    while (end < p.items.size) {
-        val item = p.items[end]
-        budget.candidate()
-        val advance = width(p, end, first, used)
-        val next = measure(used + advance)
-        if (item.kind != Kind.HardBreak && next > available && format.wrap == Wrap.Wrap) {
-            if (safe > first || format.breakPolicy == BreakPolicy.PreserveWords) {
-                end = safe
-                used = safeWidth
-            }
-            break
-        }
-        widths.add(advance)
-        used = next
-        end += 1L
-        if (item.kind == Kind.HardBreak) break
-        if (item.canBreak) {
-            safe = end
-            safeWidth = used
-        }
-    }
-    return SegmentPlan(interval, first, end, Array<Double>(end - first) { i -> widths[i] }, used)
-}
-
-internal fun planLine(
+/** A row is tentative until a band accepts its complete height. If it grows, retain all
+ * previously seen exclusions and the largest height. Never advance the caller's cursor here.
+ */
+internal fun composeLine(
     p: PreparedParagraph,
     from: LineCursor,
     region: Region,
     top: Double,
     fit: FitPolicy,
-    budget: Budget
+    budget: Budget,
+    planned: SegmentPlan? = None
 ): Step {
-    val format = p.input.style
+    val f = p.input.style
     val limit = region.blockLimit ?: Double.MAX_VALUE
     val allow = fit == FitPolicy.AllowFirstOverflow && top == 0.0
-    val delta = if (from.lineOrdinal == 0L) format.firstLineDelta else 0.0
-    val left = larger(0.0, measure(format.startIndent + delta))
-    val right = region.inlineExtent - format.endIndent
-    if (right <= left) return Step.Stop(NoSpaceReason.Width, None)
+    val left = indent(f, from.lineOrdinal == 0L)
+    val right = region.inlineExtent - f.endIndent
+    val empty = from.pendingEmpty && right == left
+    if (right < left || (right == left && !empty)) return Step.Stop(NoSpaceReason.Width, None)
     var available = [Interval(left, right)]
-    var extent = height(p, from.item, from.item, top, region.gridOrigin).advance
+    var extent = height(p, [], top, region.gridOrigin).advance
     for (_ in 0..<32) {
         if (top + extent > limit && !allow) return Step.Stop(NoSpaceReason.Height, Some(extent))
-        when (query(region, top, extent, budget)) {
-            case SkipTo(val block) -> return Step.Skip(block)
-            case End -> return Step.Stop(NoSpaceReason.Obstacle, None)
-            case Open(val intervals) -> available = narrow(available, intervals)
+        if (!empty) {
+            when (query(region, top, extent, budget)) {
+                case SkipTo(val block) -> return Step.Skip(block)
+                case End -> return Step.Stop(NoSpaceReason.Obstacle, None)
+                case Open(val intervals) -> available = narrow(available, intervals)
+            }
         }
         if (available.size == 0L) return Step.Stop(NoSpaceReason.Obstacle, None)
         val pieces = ArrayList<SegmentPlan>()
-        var end = from.item
-        var overflow = false
-        for (r in available) {
-            val piece = segment(p, end, r, budget)
-            if (piece.end == end && !from.pendingEmpty) continue
-            end = piece.end
-            pieces.add(piece)
-            if (piece.used > r.end - r.start) overflow = true
-            if (end == p.items.size || p.items[end - 1L].kind == Kind.HardBreak) break
+        when (planned) {
+            case Some(val edge) -> pieces.add(edge)
+
+            case None -> {
+                var end = from.item
+                var widest = available[0L]
+                for (r in available) {
+                    if (r.end - r.start > widest.end - widest.start) widest = r
+                    val part = segment(p, end, r, r.end == right, budget, false) ?: continue
+                    end = part.end
+                    pieces.add(part)
+                    if (end == p.count || part.reason == BreakReason.Forced) break
+                }
+                if (pieces.size == 0L) {
+                    val over = segment(p, from.item, widest, widest.end == right, budget, true) ?:
+                        return Step.Stop(NoSpaceReason.Unbreakable, None)
+                    pieces.add(over)
+                }
+            }
         }
-        if (pieces.size == 0L) return Step.Stop(NoSpaceReason.Unbreakable, None)
-        val h = height(p, from.item, end, top, region.gridOrigin)
+        val parts = pieces.toArray()
+        val h = height(p, parts, top, region.gridOrigin)
         if (h.advance > extent) {
             extent = h.advance
             continue
         }
-        val bottom = measure(top + h.advance)
-        if (bottom <= top)
-            throw LayoutException(LayoutError.LimitExceeded, "line cannot advance at this scale")
-        val reason = if (end > from.item && p.items[end - 1L].kind == Kind.HardBreak)
-            BreakReason.Forced
-        else if (end == p.items.size)
-            BreakReason.End
-        else if (p.items[end - 1L].canBreak) BreakReason.Soft else BreakReason.Emergency
+        val bottom = measure(top + extent)
+        if (bottom <= top) throw LayoutException(LayoutError.LimitExceeded, "line cannot advance")
+        var overflow = h.overflow || bottom > limit
+        for (part in parts)
+            if (part.used > part.interval.end - part.interval.start) overflow = true
+        val last = pieces[pieces.size - 1L]
+        val baseline = measure(top + h.baseline)
         return Step
             .Row(
                 RowPlan(
-                    from.lineOrdinal, from.item, end, top, top + h.baseline,
-                    bottom, pieces.toArray(), reason, overflow || h.overflow || bottom > limit
+                    from.lineOrdinal, from.item, last.end, top, baseline, bottom,
+                    parts, last.reason, overflow
                 )
             )
     }

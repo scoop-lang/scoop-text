@@ -1,0 +1,51 @@
+package scoop.text.layout
+
+internal fun query(region: Region, top: Double, extent: Double, budget: Budget): BandAnswer {
+    budget.query()
+    val result = when (region.source) {
+        case None -> BandAnswer.Open([Interval(0.0, region.inlineExtent)])
+        case Some(val source) -> source.available(BandQuery(top, extent))
+    }
+    when (result) {
+        case SkipTo(val block) -> verify(positive(block) && block > top, "band skip must advance")
+
+        case Open(val ranges) -> {
+            val merged = ArrayList<Interval>()
+            for (r in ranges) {
+                verify(
+                    valid(r.start) && r.start < r.end && r.end <= region.inlineExtent,
+                    "band outside region"
+                )
+                if (merged.size > 0L) {
+                    val previous = merged[merged.size - 1L]
+                    verify(previous.end <= r.start, "band intervals must be ordered and disjoint")
+                    if (previous.end == r.start) {
+                        merged[merged.size - 1L] = Interval(previous.start, r.end)
+                        continue
+                    }
+                }
+                merged.add(r)
+            }
+            verify(merged.size > 0L, "empty open band")
+            return BandAnswer.Open(merged.toArray())
+        }
+
+        case End -> Unit
+    }
+    return result
+}
+
+internal fun narrow(first: Array<Interval>, second: Array<Interval>): Array<Interval> {
+    val result = ArrayList<Interval>()
+    var i = 0L
+    var j = 0L
+    while (i < first.size && j < second.size) {
+        val a = first[i]
+        val b = second[j]
+        val lo = larger(a.start, b.start)
+        val hi = smaller(a.end, b.end)
+        if (lo < hi) result.add(Interval(lo, hi))
+        if (a.end <= b.end) i += 1L else j += 1L
+    }
+    return result.toArray()
+}

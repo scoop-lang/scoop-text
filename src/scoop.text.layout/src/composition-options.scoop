@@ -56,7 +56,7 @@ public struct Justification(
     val word: Double? = None,
     val ideographic: Double? = None,
     val punctuation: Double? = Some(0.0),
-    val letter: Double? = Some(0.0),
+    val letter: Double? = None,
     val shrinkSpace: Double = 0.0
 )
 

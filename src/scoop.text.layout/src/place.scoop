@@ -70,13 +70,15 @@ internal fun emit(
     start: Double,
     advance: Double,
     generated: String? = None,
-    anchor: Long = 0L
+    anchor: Long = 0L,
+    shift: Double = 0.0
 ) {
     when (item.group) {
         case Some(val group) -> {
             emitGroup(p, output, axes, row, segment, item, group, start, advance)
             return
         }
+
         case None -> Unit
     }
     val actualSource = if (generated == None) item.range else ByteRange(anchor, anchor)
@@ -120,7 +122,7 @@ internal fun emit(
     }
     when (item.shaped) {
         case Some(val cluster) -> {
-            val point = axes.point(start, baseline)
+            val point = axes.point(start + shift, baseline)
             val scale = item.style.scaleInline
             val sx = if (vertical) 1.0 else scale
             val sy = if (vertical) scale else 1.0
@@ -185,12 +187,13 @@ internal fun emit(
         return
     }
     val count = item.end - item.first
+    val stops: Array<Double> = if (count == 1L) [] else caretOffsets(item, advance)
     val edges = p.input.index.graphemes
     for (i in 0L..<count) {
         val g = if (rtl) item.end - i - 1L else item.first + i
         val source = ByteRange(edges[g], edges[g + 1L])
-        val left = advance * i.toDouble() / count.toDouble()
-        val right = advance * (i + 1L).toDouble() / count.toDouble()
+        val left = if (count == 1L) 0.0 else stops[i]
+        val right = if (count == 1L) advance else stops[i + 1L]
         val r = axes.rect(start + left, row.top, right - left, h)
         val t = if (count == 1L)
             tight
@@ -204,13 +207,16 @@ internal fun emit(
                 Cell(
                     source, r, t, line, segment, rtl, key, p.input.styleAt(source.start).paintId,
                     runIndex, objectIndex, item.kind == Kind.HardBreak,
-                    axes.mode == WritingMode.HorizontalTb && p.input.style.writingMode != WritingMode.HorizontalTb
+                    axes.mode ==
+                        WritingMode.HorizontalTb &&
+                        p.input.style.writingMode !=
+                        WritingMode.HorizontalTb
                 )
             )
     }
 }
 
-private fun place(
+internal fun place(
     p: PreparedParagraph,
     output: Output,
     axes: Axes,
@@ -236,128 +242,79 @@ private fun place(
         case Center -> slack / 2.0
         case _ -> 0.0
     }
-    val local = Array<Item>(part.end-part.first) { i -> p.items[part.first+i] }
-    val order = visualOrder(local,p.baseRtl)
-    val visual = Array<Long>(order.size) { i -> part.first+order[i] }
-    var gaps = 0L
-    for (id in visual)
-        if (p.items[id].kind == Kind.Space) gaps += 1L
-    val bySpace = alignment == Alignment.Justify && gaps > 0L
-    val expand = bySpace || (alignment == Alignment.Distribute && visual.size > 1L)
-    val total = if (expand) capacity else part.used
+
+    val visual = visualOrder(part.content, p.baseRtl)
+    val adjusted = justify(p, part, alignment, slack)
+    val total = adjusted.used
     val physical = if (p.baseRtl)
         axes.extent - interval.start - shift - total
     else
         interval.start + shift
-    var x = if (p.baseRtl) physical + (part.trailer?.width ?: 0.0) else physical
-    for (j in 0L..<visual.size) {
-        val i = visual[j]
-        val item = p.items[i]
-        var width = part.widths[i - part.first]
-        if (bySpace && item.kind == Kind.Space) width += slack / gaps.toDouble()
-        if (alignment == Alignment.Distribute && j + 1L < visual.size)
-            width += slack / (visual.size - 1L).toDouble()
-        emit(p, output, axes, row, segment, item, x, width)
+    val full = part.withTrailing + (total - part.used)
+    val origin = if (p.baseRtl) physical - (full - total) else physical
+    var x = if (p.baseRtl) origin + (part.trailer?.width ?: 0.0) else origin
+    for (i in visual) {
+        val item = part.content[i]
+        val width = adjusted.widths[i]
+        emit(p, output, axes, row, segment, item, x, width, shift = part.shifts[i])
+        if (item.kind == Kind.Tab) {
+            for (lead in part.leaders) {
+                if (lead.index != i) continue
+                val delta = (width - lead.count.toDouble() * lead.pattern.width) / 2.0
+                for (n in 0L..<lead.count)
+                    emitGenerated(
+                        p, output, axes, row, segment, lead.pattern,
+                        x + delta + n.toDouble() * lead.pattern.width, item.range.start
+                    )
+            }
+        }
         x += width
     }
     when (part.trailer) {
-        case Some(val trailer) -> {
-            var cursor = if (p.baseRtl) physical else x
-            for (i in 0L..<trailer.items.size) {
-                val item = trailer.items[if (p.baseRtl) trailer.items.size - 1L - i else i]
-                emit(
-                    p,
-                    output,
-                    axes,
-                    row,
-                    segment,
-                    item,
-                    cursor,
-                    item.advance,
-                    Some(trailer.index.slice(item.range)),
-                    p.at(part.end)
-                )
-                cursor += item.advance
-            }
-        }
-
+        case Some(val trailer) ->
+            emitGenerated(
+                p, output, axes, row, segment, trailer,
+                if (p.baseRtl) origin else x, p.at(part.end)
+            )
         case None -> Unit
     }
-    return LineSegment(
-        interval, ByteRange(p.at(part.first), p.at(part.end)),
-        axes.rect(physical, row.top, total, row.bottom - row.top), total
-    )
-}
-
-internal fun assemble(
-    p: PreparedParagraph,
-    region: Region,
-    offset: Long,
-    rows: Array<RowPlan>,
-    truncated: Boolean
-): ParagraphFragment {
-    val output = Output()
-    val usedBlock = if (rows.size == 0L) 0.0 else rows[rows.size - 1L].bottom
-    val axes = Axes(p.input.style.writingMode, region.inlineExtent, usedBlock)
-    var end = offset
-    for (row in rows) {
-        val start = p.at(row.first)
-        end = p.at(row.end)
-        val range = ByteRange(start, end)
-        val content = if (row.reason == BreakReason.Forced)
-            ByteRange(start, p.at(row.end - 1L))
-        else
-            range
-        val parts = Array<LineSegment>(row.segments.size) { i ->
-            place(p, output, axes, row, row.segments[i], i)
-        }
-        val rect = axes.rect(0.0, row.top, axes.extent, row.bottom - row.top)
-        output
-            .lines
-            .add(
-                LineBox(
-                    row.ordinal,
-                    range,
-                    content,
-                    rect,
-                    axes.baseline(row.baseline),
-                    row.reason,
-                    parts
-                )
-            )
-        if (row.overflow) {
-            output.overflow = true
-            output
-                .diagnostics
-                .add(Diagnostic(DiagnosticCode.Overflow, range, "line exceeds its bounds"))
-        }
-    }
-    val range = ByteRange(offset, end)
-    val hidden = if (truncated) Some(ByteRange(end, p.input.index.utf8Length)) else None
-    if (truncated)
+    val range = ByteRange(p.at(part.first), p.at(part.end))
+    if (adjusted.residual > 0.000001)
         output
             .diagnostics
             .add(
                 Diagnostic(
-                    DiagnosticCode.Clipped,
-                    ByteRange(end, p.input.index.utf8Length),
-                    "remaining source not displayed"
+                    DiagnosticCode.UnfilledJustification, range,
+                    "available expansion exhausted"
                 )
             )
-    for (d in p.diagnostics)
-        if (overlaps(d.range, range)) output.diagnostics.add(d)
-    val size = if (axes.mode == WritingMode.HorizontalTb)
-        LayoutSize(axes.extent, usedBlock)
-    else
-        LayoutSize(usedBlock, axes.extent)
-    return ParagraphFragment(
-        p.input,
-        p.environment,
-        range,
-        hidden,
-        size,
-        usedBlock,
-        p.baseRtl,
+    if (part.reshaped)
         output
+            .diagnostics
+            .add(Diagnostic(DiagnosticCode.Reshaped, range, "reshaped at segment edge"))
+    return LineSegment(
+        interval, range, axes.rect(physical, row.top, total, row.bottom - row.top),
+        total, full, part.compression, part.hanging, adjusted.residual, part.reason
     )
+}
+
+private fun emitGenerated(
+    p: PreparedParagraph,
+    output: Output,
+    axes: Axes,
+    row: RowPlan,
+    segment: Long,
+    pattern: Trailer,
+    origin: Double,
+    anchor: Long
+) {
+    var cursor = origin
+    for (i in visualOrder(pattern.items, p.baseRtl)) {
+        val item = pattern.items[i]
+        emit(
+            p, output, axes, row, segment, item, cursor, item.advance,
+            Some(pattern.index.slice(item.range)), anchor
+        )
+        cursor += item.advance
+    }
 }

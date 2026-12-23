@@ -1,0 +1,134 @@
+package scoop.text.layout
+
+/** Lower bounds are only used to stop discovery. Layout always remeasures the chosen edges. */
+internal struct Candidates(val normal: Array<Long>, val emergency: Array<Long>)
+
+private fun floorAdvance(
+    p: PreparedParagraph,
+    atom: Atom,
+    previous: Item?,
+    first: Long
+): Double {
+    val item = atom.item
+    if (item.first < first || item.kind == Kind.Tab) return 0.0
+    val f = p.input.style
+    if (item.kind == Kind.Space) {
+        if (f.whitespace != Whitespace.Preserve) return 0.0
+        return item.advance * (1.0 - f.justification.shrinkSpace)
+    }
+    if (atom.group)
+        return when (previous) {
+            case Some(val prev) -> item.advance - rubyOverhang(p.input, prev, item)
+            case None -> item.advance
+        }
+    if (compressible(atom.ch)) return item.advance * (1.0 - f.eastAsian.compression)
+    return item.advance
+}
+
+internal fun candidates(
+    p: PreparedParagraph,
+    first: Long,
+    width: Double,
+    budget: Budget
+): Candidates {
+    val ordinary = ArrayList<Long>()
+    val emergency = ArrayList<Long>()
+    val f = p.input.style
+    var stable = 0.0
+    var pending = 0.0
+    var previous: Item? = None
+    // A context-sensitive word can change width at either edge. Commit its lower bound only
+    // after a stable shaping boundary. Negative tracking is already clamped at the cluster.
+    var changed = sensitive(p, first)
+    for (i in first..<p.count) {
+        budget.candidate()
+        val atom = p.breaks.atoms[i]
+        val item = atom.item
+        if (i == item.first && i > first && !sensitive(p, i)) {
+            if (!changed) stable += pending
+            pending = 0.0
+            changed = false
+        }
+        if (i + 1L == item.end) {
+            pending += floorAdvance(p, p.breaks.atoms[item.first], previous, first)
+            previous = Some(item)
+        }
+        val cut = p.breaks.after[i]
+        when (cut) {
+            case Blocked -> Unit
+            case Emergency ->
+                if (f.breakPolicy == BreakPolicy.EmergencyGrapheme) emergency.add(i + 1L)
+            case _ -> ordinary.add(i + 1L)
+        }
+        if (cut == Cut.Mandatory || cut == Cut.Final) break
+        if (stable > width && (ordinary.size > 0L || emergency.size > 0L)) break
+    }
+    return Candidates(ordinary.toArray(), emergency.toArray())
+}
+
+internal fun segment(
+    p: PreparedParagraph,
+    first: Long,
+    interval: Interval,
+    mayHang: Boolean,
+    budget: Budget,
+    force: Boolean
+): SegmentPlan? {
+    if (first == p.count) return Some(measureSegment(p, first, first, interval, false, budget))
+    val width = interval.end - interval.start
+    val choices = candidates(p, first, width, budget)
+    var earliest: SegmentPlan? = None
+    for (ends in [choices.normal, choices.emergency]) {
+        var n = ends.size
+        while (n > 0L) {
+            n -= 1L
+            val plan = measureSegment(p, first, ends[n], interval, mayHang, budget)
+            if (plan.used <= width) return Some(plan)
+            if (plan.end < (earliest?.end ?: Long.MAX_VALUE)) earliest = Some(plan)
+        }
+    }
+    return if (force) earliest else None
+}
+
+internal fun indent(f: ParagraphFormat, first: Boolean): Double = larger(
+    0.0,
+    measure(f.startIndent + (if (first) f.firstLineDelta else 0.0))
+)
+
+internal fun intrinsic(p: PreparedParagraph, budget: Budget): IntrinsicSizes {
+    val f = p.input.style
+    var minimum = 0.0
+    var preferred = 0.0
+    var largest = 0.0
+    var first = 0L
+    var word = 0L
+    for (i in 0L..<p.count) {
+        val cut = p.breaks.after[i]
+        if (cut == Cut.Blocked || cut == Cut.Emergency) continue
+        val left = indent(f, word == 0L)
+        val run = measureSegment(p, word, i + 1L, Interval(left, Double.MAX_VALUE), false, budget)
+        minimum = larger(minimum, measure(left + run.used + f.endIndent))
+        word = i + 1L
+        if (cut == Cut.Mandatory || cut == Cut.Final) {
+            val leading = indent(f, first == 0L)
+            val line = measureSegment(
+                p,
+                first,
+                i + 1L,
+                Interval(leading, Double.MAX_VALUE),
+                false,
+                budget
+            )
+            preferred = larger(preferred, measure(leading + line.used + f.endIndent))
+            for (advance in line.widths)
+                largest = larger(largest, advance)
+            first = i + 1L
+        }
+    }
+    if (p.count == 0L || p.breaks.after[p.count - 1L] == Cut.Mandatory) {
+        val blank = measure(indent(f, p.count == 0L) + f.endIndent)
+        minimum = larger(minimum, blank)
+        preferred = larger(preferred, blank)
+    }
+    return IntrinsicSizes(smaller(minimum, preferred), preferred, largest)
+}

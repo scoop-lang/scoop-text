@@ -1,0 +1,243 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** Round a distance to a grid, with optional strict advancement for tab stops. */
+internal fun gridLine(value: Double, step: Double, advance: Boolean): Double {
+    val ratio = value / step
+    if (ratio >= 4503599627370496.0 || ratio <= -4503599627370496.0)
+        throw LayoutException(LayoutError.LimitExceeded, "tab or grid precision exceeded")
+    val point = ratio.toLong().toDouble() * step
+    return if (point > value || (!advance && value == point)) point else measure(point + step)
+}
+
+private fun spacing(p: PreparedParagraph, item: Item, previous: Item?): Double {
+    val prior = previous ?: return 0.0
+    if (item.kind != Kind.Text || prior.kind != Kind.Text) return 0.0
+    val f = p.input.style
+    val a = p.breaks.atoms[prior.end - 1L].ch
+    val b = p.breaks.atoms[item.first].ch
+    if ((ideographic(a) && digit(b)) || (digit(a) && ideographic(b)))
+        return f.hanDigitSpacing ?: f.hanLatinSpacing
+    if ((ideographic(a) && latin(b)) || (latin(a) && ideographic(b))) return f.hanLatinSpacing
+    return 0.0
+}
+
+/** Western text occupies whole grid cells as a run, never one cell per letter. */
+private class Ruler(private val p: PreparedParagraph) {
+    private var western = 0.0
+    private var previous: Item? = None
+    var shift = 0.0
+    fun add(item: Item, next: Long, end: Long): Double {
+        val f = p.input.style
+        val gap = spacing(p, item, previous)
+        val borrow = when (previous) {
+            case Some(val before) -> rubyOverhang(p.input, before, item)
+            case None -> 0.0
+        }
+        previous = Some(item)
+        shift = if (item.level % 2 == 0) gap else 0.0
+        val raw = measure(item.advance + gap - borrow)
+        val step = f.characterGrid ?: return raw
+        if (item.kind != Kind.Text) return raw
+        val ch = p.breaks.atoms[item.first].ch
+        if (latin(ch) || digit(ch)) {
+            western += raw
+            if (next < end) {
+                val after = p.breaks.atoms[next]
+                if (after.item.kind == Kind.Text && (latin(after.ch) || digit(after.ch))) return raw
+            }
+            val pad = gridLine(western, step, false) - western
+            western = 0.0
+            return raw + pad
+        }
+        val extent = gridLine(raw, step, false)
+        shift += (extent - raw) / 2.0
+        return extent
+    }
+}
+
+private struct TabMeasure(val advance: Double, val leader: String, val readThrough: Long)
+
+private fun tab(p: PreparedParagraph, first: Long, used: Double, budget: Budget): TabMeasure {
+    val f = p.input.style
+    var through = first
+    for (stop in f.tabs) {
+        if (stop.distance <= used) continue
+        var field = 0.0
+        if (stop.alignment != TabAlignment.Start) {
+            val ruler = Ruler(p)
+            var g = first
+            var space = false
+            while (g < p.count) {
+                budget.poll()
+                through = if (g + 1L > through) g + 1L else through
+                val atom = p.breaks.atoms[g]
+                val item = atom.item
+                if (item.kind == Kind.Tab || item.kind == Kind.HardBreak) break
+                if (stop.alignment == TabAlignment.Decimal && atom.ch == stop.decimal) break
+                val blank = item.kind == Kind.Space
+                if (!blank || !space || f.whitespace != Whitespace.Collapse)
+                    field = measure(field + ruler.add(item, item.end, p.count))
+                space = blank
+                g = item.end
+                if (g > through) through = g
+            }
+            if (stop.alignment == TabAlignment.Center) field /= 2.0
+        }
+        val delta = stop.distance - field - used
+        if (delta > 0.0) return TabMeasure(delta, stop.leader, through)
+    }
+    val step = measure(f.defaultTab ?: (4.0 * p.input.base.font.size))
+    val anchor = if (f.tabs.size == 0L) 0.0 else f.tabs[f.tabs.size - 1L].distance
+    val next = anchor + gridLine(larger(0.0, used - anchor), step, true)
+    return TabMeasure(next - used, "", through)
+}
+
+internal fun trailingStart(items: Array<Item>): Long {
+    var end = items.size
+    while (end > 0L) {
+        val kind = items[end - 1L].kind
+        if (kind != Kind.Space && kind != Kind.HardBreak) break
+        end -= 1L
+    }
+    return end
+}
+
+private class SegmentMeasure(
+    private val p: PreparedParagraph,
+    private val interval: Interval,
+    private val shaped: Materialized,
+    private val budget: Budget
+) {
+    private val f = p.input.style
+    private val items = shaped.items
+    private val source = ArrayList<Item>()
+    private val widths = ArrayList<Double>()
+    private val shifts = ArrayList<Double>()
+    private val leaders = ArrayList<Leader>()
+    private val trail = trailingStart(items)
+    private var used = 0.0
+    private var through = 0L
+    private var trailing = 0.0
+    private var hang = 0.0
+    private var compressed = 0.0
+
+    private fun baseWidths(end: Long) {
+        val ruler = Ruler(p)
+        var space = true
+        for (i in 0L..<items.size) {
+            val item = items[i]
+            var width = 0.0
+            var shift = 0.0
+            val collapse = f.whitespace ==
+                Whitespace.Collapse &&
+                item.kind ==
+                Kind.Space &&
+                (space || i >= trail)
+            if (item.kind == Kind.Tab) {
+                val value = tab(p, item.end, interval.start + used, budget)
+                width = value.advance
+                if (value.readThrough > through) through = value.readThrough
+                if (value.leader.byteLength > 0L) {
+                    val pattern = generatedText(p, value.leader, item.style, budget)
+                    verify(positive(pattern.width), "tab leader requires positive advance")
+                    val n = (width / pattern.width).toLong()
+                    if (n > 65536L)
+                        throw LayoutException(LayoutError.LimitExceeded, "tab leader too long")
+                    if (n > 0L) leaders.add(Leader(i, pattern, n))
+                }
+            } else if (!collapse) {
+                width = ruler.add(item, item.end, end)
+                shift = ruler.shift
+            }
+            space = item.kind == Kind.Space
+            source.add(if (collapse) item.{shaped: None, advance: 0.0} else item)
+            widths.add(width)
+            shifts.add(shift)
+            used = measure(used + width)
+            if (i >= trail && f.whitespace != Whitespace.Preserve) trailing += width
+        }
+    }
+
+    /** Only remove the slack needed to fit. Never shrink a preceding tab field. */
+    private fun compress(excess: Double, punctuation: Boolean): Double {
+        var remaining = excess
+        if (remaining <= 0.0) return 0.0
+        var i = trail
+        while (i > 0L && remaining > 0.0) {
+            i -= 1L
+            val item = items[i]
+            if (item.kind == Kind.Tab) break
+            val atom = p.breaks.atoms[item.first]
+            if (atom.group) continue
+            val amount = if (punctuation && item.kind == Kind.Text && compressible(atom.ch))
+                f.eastAsian.compression
+            else if (!punctuation && item.kind == Kind.Space) f.justification.shrinkSpace else 0.0
+            val delta = smaller(remaining, widths[i] * amount)
+            if (delta <= 0.0) continue
+            widths[i] -= delta
+            if (punctuation && opening(atom.ch)) shifts[i] -= delta
+            remaining -= delta
+            compressed += delta
+        }
+        return remaining
+    }
+
+    fun finish(
+        first: Long,
+        end: Long,
+        mark: Trailer?,
+        reason: BreakReason,
+        allowHang: Boolean
+    ): SegmentPlan {
+        baseWidths(end)
+        val capacity = interval.end - interval.start
+        val raw = measure(used + (mark?.width ?: 0.0))
+        val excess = compress(compress(raw - trailing - capacity, true), false)
+        if (allowHang && excess > 0.0 && trail > 0L && f.eastAsian.hanging > 0.0) {
+            val item = items[trail - 1L]
+            val atom = p.breaks.atoms[item.first]
+            if (!atom.group && mayHang(atom.ch, atom.locale, f.eastAsian))
+                hang = smaller(excess, widths[trail - 1L] * f.eastAsian.hanging)
+        }
+        val visible = larger(0.0, raw - trailing - compressed - hang)
+        return SegmentPlan(
+            interval, first, end, widths.toArray(), visible, mark,
+            source.toArray(), shifts.toArray(), leaders.toArray(), raw - compressed,
+            compressed, hang, reason, shaped.changed, if (through > end) through else end
+        )
+    }
+}
+
+internal fun measureSegment(
+    p: PreparedParagraph,
+    first: Long,
+    end: Long,
+    interval: Interval,
+    mayHang: Boolean,
+    budget: Budget,
+    ellipsis: Trailer? = None
+): SegmentPlan {
+    val shaped = materialize(p, first, end, budget)
+    val cut = if (end == first) Cut.Final else p.breaks.after[end - 1L]
+    val marker = when (ellipsis) {
+        case Some(val text) -> Some(text)
+        case None ->
+            if (hyphen(cut))
+                Some(
+                    generatedText(
+                        p, p.input.style.hyphens.mark,
+                        p.input.styleAt(p.at(end - 1L)), budget
+                    )
+                )
+            else
+                None
+    }
+    val plain = when (marker) {
+        case Some(_) -> false;
+        case None -> true
+    }
+    return SegmentMeasure(p, interval, shaped, budget)
+        .finish(first, end, marker, reasonOf(cut), mayHang && plain)
+}

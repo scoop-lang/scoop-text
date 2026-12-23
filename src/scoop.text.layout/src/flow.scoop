@@ -101,18 +101,21 @@ public class PreparedParagraph internal constructor(
     public val baseRtl: Boolean,
     internal val base: Metrics,
     internal val items: Array<Item>,
-    public val diagnostics: Array<Diagnostic>,
+    diagnostics: Array<Diagnostic>,
     public val reusedItems: Long = 0L
 ) {
+    internal val shapeDiagnostics = diagnostics
+    internal val breaks = breakTable(this)
+    internal val count: Long get() = breaks.atoms.size
+    public val diagnostics = Array<Diagnostic>(diagnostics.size + breaks.notes.size) { i ->
+        if (i < diagnostics.size) diagnostics[i] else breaks.notes[i - diagnostics.size]
+    }
     public val environment: EnvironmentInfo = engine.environment
     public val start: LineCursor get() = LineCursor(this, 0L, 0L, 0L, items.size == 0L)
-    internal fun at(i: Long): Long = if (i < items.size)
-        items[i].range.start
-    else
-        input.index.utf8Length
+    internal fun at(i: Long): Long = input.index.graphemes[i]
     internal fun cursor(from: LineCursor, end: Long): LineCursor? {
-        val pending = end == items.size && end > from.item && items[end - 1L].kind == Kind.HardBreak
-        if (end == items.size && !pending) return None
+        val pending = end == count && end > from.item && breaks.after[end - 1L] == Cut.Mandatory
+        if (end == count && !pending) return None
         return Some(LineCursor(this, end, at(end), from.lineOrdinal + 1L, pending))
     }
     private fun checkCursor(from: LineCursor) {
@@ -144,7 +147,8 @@ public class PreparedParagraph internal constructor(
     public fun wordAt(position: Position): ByteRange = input.index.wordAt(position) ?:
         ByteRange(0L, 0L)
 
-    public fun intrinsics(): IntrinsicSizes = engine.withEngine(None) { _ -> intrinsic(this) }
+    public fun intrinsics(): IntrinsicSizes = engine
+        .withEngine(None) { budget -> intrinsic(this, budget) }
     public fun natural(): ParagraphFragment {
         val width = intrinsics().preferred
         return layout(if (width > 0.0) width else 1.0).fragment
@@ -197,8 +201,19 @@ internal struct SegmentPlan(
     val end: Long,
     val widths: Array<Double>,
     val used: Double,
-    val trailer: Trailer? = None
+    val trailer: Trailer? = None,
+    val content: Array<Item> = [],
+    val shifts: Array<Double> = [],
+    val leaders: Array<Leader> = [],
+    val withTrailing: Double = 0.0,
+    val compression: Double = 0.0,
+    val hanging: Double = 0.0,
+    val reason: BreakReason = BreakReason.End,
+    val reshaped: Boolean = false,
+    val readThrough: Long = 0L
 )
+
+internal struct Leader(val index: Long, val pattern: Trailer, val count: Long)
 
 internal struct Trailer(val items: Array<Item>, val index: TextIndex, val width: Double)
 
@@ -211,7 +226,8 @@ internal struct RowPlan(
     val bottom: Double,
     val segments: Array<SegmentPlan>,
     val reason: BreakReason,
-    val overflow: Boolean
+    val overflow: Boolean,
+    val readThrough: Long = 0L
 )
 
 internal enum Step {

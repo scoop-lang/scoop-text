@@ -1,0 +1,89 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+internal fun assemble(
+    p: PreparedParagraph,
+    region: Region,
+    offset: Long,
+    rows: Array<RowPlan>,
+    truncated: Boolean
+): ParagraphFragment {
+    val output = Output()
+    when (p.input.style.lineHeight) {
+        case Exact(_) ->
+            if (p.input.style.baselineGrid != None)
+                output
+                    .diagnostics
+                    .add(
+                        Diagnostic(
+                            DiagnosticCode.GridIgnored, ByteRange(offset, offset),
+                            "exact line height overrides baseline grid"
+                        )
+                    )
+        case _ -> Unit
+    }
+    val usedBlock = if (rows.size == 0L) 0.0 else rows[rows.size - 1L].bottom
+    val axes = Axes(p.input.style.writingMode, region.inlineExtent, usedBlock)
+    var end = offset
+    for (row in rows) {
+        val start = p.at(row.first)
+        end = p.at(row.end)
+        val range = ByteRange(start, end)
+        val content = if (row.reason == BreakReason.Forced)
+            ByteRange(start, p.at(row.end - 1L))
+        else
+            range
+        val parts = Array<LineSegment>(row.segments.size) { i ->
+            place(p, output, axes, row, row.segments[i], i)
+        }
+        val rect = axes.rect(0.0, row.top, axes.extent, row.bottom - row.top)
+        output
+            .lines
+            .add(
+                LineBox(
+                    row.ordinal,
+                    range,
+                    content,
+                    rect,
+                    axes.baseline(row.baseline),
+                    row.reason,
+                    parts
+                )
+            )
+        if (row.overflow) {
+            output.overflow = true
+            output
+                .diagnostics
+                .add(Diagnostic(DiagnosticCode.Overflow, range, "line exceeds its bounds"))
+        }
+    }
+    val range = ByteRange(offset, end)
+    val hidden = if (truncated) Some(ByteRange(end, p.input.index.utf8Length)) else None
+    if (truncated)
+        output
+            .diagnostics
+            .add(
+                Diagnostic(
+                    DiagnosticCode.Clipped,
+                    ByteRange(end, p.input.index.utf8Length),
+                    "remaining source not displayed"
+                )
+            )
+    for (d in p.diagnostics)
+        if (overlaps(d.range, range)) output.diagnostics.add(d)
+    val size = if (axes.mode == WritingMode.HorizontalTb)
+        LayoutSize(axes.extent, usedBlock)
+    else
+        LayoutSize(usedBlock, axes.extent)
+    return ParagraphFragment(
+        p.input,
+        p.environment,
+        range,
+        hidden,
+        size,
+        usedBlock,
+        p.baseRtl,
+        output
+    )
+}

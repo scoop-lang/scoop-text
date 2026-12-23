@@ -1,0 +1,35 @@
+package scoop.text.layout
+
+/** Retry every retained source boundary with its own shaping. There is never both a hyphen
+ * and an ellipsis, and the hidden range cannot start in the middle of an atomic group.
+ */
+internal fun ellipsize(p: PreparedParagraph, row: RowPlan, text: String, budget: Budget): RowPlan {
+    val last = row.segments[row.segments.size - 1L]
+    val capacity = last.interval.end - last.interval.start
+    var end = last.end
+    while (end >= last.first) {
+        budget.candidate()
+        if (end > last.first) {
+            val atom = p.breaks.atoms[end - 1L]
+            if (atom.item.kind ==
+                Kind.HardBreak ||
+                (atom.group && atom.item.end > end) ||
+                (end < p.count && atom.protectedSpan && p.breaks.atoms[end].protectedSpan)
+            ) {
+                end -= 1L
+                continue
+            }
+        }
+        val style = if (end > last.first) p.input.styleAt(p.at(end - 1L)) else p.input.base
+        val marker = generatedText(p, text, style, budget)
+        val edge = measureSegment(p, last.first, end, last.interval, false, budget, Some(marker))
+        if (edge.used <= capacity) {
+            val parts = Array<SegmentPlan>(row.segments.size) { i ->
+                if (i + 1L == row.segments.size) edge.{reason: BreakReason.End} else row.segments[i]
+            }
+            return row.{end: end, segments: parts, reason: BreakReason.End}
+        }
+        end -= 1L
+    }
+    return row
+}

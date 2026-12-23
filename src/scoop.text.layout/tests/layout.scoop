@@ -305,7 +305,8 @@ private class ParagraphTest {
                 val p = engine.prepare(plainParagraph(stamp, "A\t12.3", face, format))
                 val fragment = p.layout(100.0).fragment
                 assertEquals(10.0, fragment.lines[0L].baseline)
-                assertEquals(45.0, fragment.caret(Position(4L))!!.primary.x)
+                // Indentation does not move the paragraph tab ruler.
+                assertEquals(40.0, fragment.caret(Position(4L))!!.primary.x)
                 assertEquals("A\t12.3", fragment.copyText(fragment.consumed))
             }
     }

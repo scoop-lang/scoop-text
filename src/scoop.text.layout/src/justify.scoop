@@ -1,0 +1,77 @@
+package scoop.text.layout
+
+internal struct Adjusted(val widths: Array<Double>, val used: Double, val residual: Double)
+
+private enum Gap {
+    Word, Han, Mark, Letter, Locked
+}
+
+/** No gap may cut a joining sequence, a ligature, a protected span or an object. */
+private fun classifyGap(p: PreparedParagraph, part: SegmentPlan, i: Long, tail: Long): Gap {
+    if (i + 1L >= tail) return Gap.Locked
+    val item = part.content[i]
+    val next = part.content[i + 1L]
+    if (item.kind == Kind.Space && part.widths[i] > 0.0) return Gap.Word
+    if (item.kind != Kind.Text || next.kind != Kind.Text) return Gap.Locked
+    val a = p.breaks.atoms[item.end - 1L]
+    val b = p.breaks.atoms[next.first]
+    if (a.group ||
+        b.group ||
+        joining(a.ch) ||
+        joining(b.ch) ||
+        p.breaks.after[item.end - 1L] ==
+        Cut.Blocked ||
+        item.level !=
+        next.level
+    )
+        return Gap.Locked
+    if (compressible(a.ch) || compressible(b.ch)) return Gap.Mark
+    if (ideographic(a.ch) || ideographic(b.ch)) return Gap.Han
+    if ((latin(a.ch) || digit(a.ch)) && (latin(b.ch) || digit(b.ch))) return Gap.Letter
+    return Gap.Locked
+}
+
+internal fun justify(
+    p: PreparedParagraph,
+    part: SegmentPlan,
+    alignment: Alignment,
+    slack: Double
+): Adjusted {
+    val plain = Adjusted(part.widths, part.used, 0.0)
+    if (slack <= 0.0 || (alignment != Alignment.Justify && alignment != Alignment.Distribute))
+        return plain
+    // Do not disturb absolute tab stops or the alignment of their fields.
+    for (item in part.content)
+        if (item.kind == Kind.Tab) return plain.{residual: slack}
+    val tail = trailingStart(part.content)
+    val gaps = Array<Gap>(part.content.size) { i -> classifyGap(p, part, i, tail) }
+    val widths = ArrayList<Double>()
+    for (w in part.widths)
+        widths.add(w)
+    val limits = p.input.style.justification
+    var free = slack
+    val priorities = if (alignment == Alignment.Distribute)
+        [Gap.Han, Gap.Letter, Gap.Word, Gap.Mark]
+    else
+        [Gap.Word, Gap.Han, Gap.Mark, Gap.Letter]
+    for (gap in priorities) {
+        if (free <= 0.0) break
+        val limit = when (gap) {
+            case Word -> limits.word
+            case Han -> limits.ideographic
+            case Mark -> limits.punctuation
+            case Letter ->
+                if (alignment == Alignment.Justify) Some(limits.letter ?: 0.0) else limits.letter
+            case Locked -> Some(0.0)
+        }
+        var count = 0L
+        for (kind in gaps)
+            if (kind == gap) count += 1L
+        if (count == 0L) continue
+        val delta = smaller(free / count.toDouble(), limit ?: free)
+        for (i in 0L..<gaps.size)
+            if (gaps[i] == gap) widths[i] += delta
+        free = larger(0.0, free - delta * count.toDouble())
+    }
+    return Adjusted(widths.toArray(), measure(part.used + slack - free), free)
+}

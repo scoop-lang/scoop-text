@@ -22,7 +22,7 @@
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
 "scoop:scoop.graphics" = "0.1.8"
-"scoop:scoop.text.layout" = "0.1.0"
+"scoop:scoop.text.layout" = "0.1.1"
 "scoop:scoop.text.layout.skia" = "0.1.0"
 ```
 
@@ -49,7 +49,7 @@ skiaRenderer(pack).use { renderer ->
 
 普通消费者从 [Scoop Registry](https://registry.scoop-lang.org/) 拉取目标包，Skia 沿用 `scoop.graphics` 的发布制品，无需重新构建。GNU/Linux 上使用 UI 图形栈的开发包，包含 `libgtk-4-dev`、`libfontconfig-dev`、`libfreetype-dev`、`libharfbuzz-dev`。
 
-CI 与发布按[工具链版本文件](.github/scoop-version)选择 Scoop。使用静态 Skia 的程序会同时加载 GTK 所需的系统库。Linux x86_64 上，0.1.9 可能在 GNU ld 检查间接库时报告 HarfBuzz 隐藏符号冲突。
+CI 与发布使用 [Scoop 0.1.10](.github/scoop-version)。在 GNU/Linux 上同时使用静态 Skia 与 GTK 时，建议使用该版本或更高版本，以便链接器分别解析两者的 HarfBuzz 符号。
 
 只运行纯值和核心测试可直接执行以下命令。
 

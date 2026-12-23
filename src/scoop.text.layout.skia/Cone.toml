@@ -32,8 +32,8 @@ supported-targets = [
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
 "scoop:scoop.charset" = "0.1.4"
-"scoop:scoop.text" = { path = "../scoop.text", version = "0.1.0" }
-"scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.1.0" }
+"scoop:scoop.text" = { path = "../scoop.text", version = "0.1.1" }
+"scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.1.1" }
 "scoop:scoop.graphics" = "0.1.8"
 "scoop:scoop.platform" = "0.1.0"
 

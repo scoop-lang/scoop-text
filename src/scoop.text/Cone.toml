@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.text"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "Unicode 原文索引、字素与词边界、UTF-8 与 UTF-16 位置映射"
 categories = ["text"]

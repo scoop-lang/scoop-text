@@ -26,6 +26,10 @@ skiaRenderer(pack).use { renderer ->
 | `convertResolvedContent` | 宿主提供原有的完整样式区间。外部物件按键关联尺寸，保留备用文字。区间空隙沿用基础样式。 |
 | `convertContent` | 旧版 `StyledText` 没有公开已解析的样式。非空 span 返回 `Unsupported`，避免仅复制纯文本造成样式丢失。 |
 
-`Conversion.Exact` 表示设置可准确表示。实际断点和字体选择仍需按样例对照。重复或不完整的物件度量、只能按表意基线对齐的对象均返回 `Unsupported`。旧版字体集合没有完整的可枚举输入，迁移时需要由应用保留原始字体包。
+`Conversion.Exact` 表示设置可准确表示。实际断点和字体选择仍需按样例对照。重复或不完整的物件度量会被拒绝。
+
+新内容使用 `pairedContent` 同时构建两份输入。`PairedFonts` 持有旧集合及源字体包，`convertFonts` 检查集合身份和注册版本。未保留来源或后来改过注册的集合返回 `Unsupported`。
+
+`convertTextBox` 和 `toGraphicsSelection` 保留不连续的选区。`toGraphicsLines` 仅转换旧模型可表达的横排行，分段绕排、竖排和多个可见来源区间返回 `Unsupported`。
 
 在工作区运行 `scoop test src/scoop.text.layout.compat --release`。集成测试将同一份内容的两套结果画到离屏图像的不同区域，再逐区检查像素。

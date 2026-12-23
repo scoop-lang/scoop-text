@@ -1,17 +1,17 @@
 # scoop-text
 
-**Scoop 段落排版与 Unicode 文本索引 · 0.1.0**
+**Scoop 段落排版与 Unicode 文本索引**
 
-给定一段带样式的文字、明确的字体字节和可用空间，排出可以绘制、选择和继续排版的行。段落可以跨越宽度不同的栏，在图片两侧使用不相交的区间。引擎关闭后，片段仍保留字形位置、对象、文字映射和查询几何。
+给定一段带样式的文字、固定字体或系统字面快照和可用空间，排出可以绘制、选择和继续排版的行。段落可以跨越宽度不同的栏，在图片两侧使用不相交的区间。引擎关闭后，片段仍保留字形位置、对象、文字映射和查询几何。
 
-先看[双页 PDF 示例](examples/pdf/README.md)或[本版实现与测试范围](docs/08-implementation.md)。设计文档 01 至 07 保留了后续目标。正式调用请按下表中的包说明和源码签名。
+先看[双页 PDF 示例](examples/pdf/README.md)或[本版实现与测试范围](docs/08-implementation.md)。设计文档 01 至 07 说明分层、约束和验收目标。正式调用请按下表中的包说明和源码签名。
 
 | Cone | 用途 |
 | --- | --- |
-| [scoop.text](src/scoop.text/README.md) | 共享 UTF-8、UTF-16、标量、字素与词段索引。无需图形后端。 |
-| [scoop.text.layout](src/scoop.text.layout/README.md) | 段落准备、整行试排、跨区域续排、断行回退、行内对象、查询和绘制协议。 |
-| [scoop.text.layout.skia](src/scoop.text.layout.skia/README.md) | 显式字体集合、HarfBuzz 塑形、SkUnicode 分析、Skia 绘制与字形源映射。 |
-| [scoop.text.layout.compat](src/scoop.text.layout.compat/README.md) | 旧文字样式与位置转换、独立字体集合和显式解析的富文本适配。 |
+| [scoop.text](src/scoop.text/README.md) | 原文索引、字素、词句边界、双向分析、脚本与断行。无需图形后端。 |
+| [scoop.text.layout](src/scoop.text.layout/README.md) | 增量排版、断词与最优分行、绕排分页、竖排、注音、编辑和办公宿主。 |
+| [scoop.text.layout.skia](src/scoop.text.layout.skia/README.md) | 字体包与系统快照、HarfBuzz 塑形、Skia 绘制、字形和源映射。 |
+| [scoop.text.layout.compat](src/scoop.text.layout.compat/README.md) | 同源字体、新旧富文本同步构建、旧样式、位置和几何转换。 |
 
 ## 快速接入
 
@@ -49,7 +49,7 @@ skiaRenderer(pack).use { renderer ->
 
 普通消费者从 [Scoop Registry](https://registry.scoop-lang.org/) 拉取目标包，Skia 沿用 `scoop.graphics` 的发布制品，无需重新构建。GNU/Linux 上使用 UI 图形栈的开发包，包含 `libgtk-4-dev`、`libfontconfig-dev`、`libfreetype-dev`、`libharfbuzz-dev`。
 
-CI 和发布使用 [Scoop 0.1.8](.github/scoop-version)。在 Ubuntu 26.04 x86_64 上，Scoop 0.1.9 链接带 GTK 和 Skia 的应用时可能报 HarfBuzz 隐藏符号错误。可用 `scoopup toolchain install 0.1.8 --skip-docs` 安装已验证版本，再用 `scoopup run 0.1.8 scoop build . --release` 构建应用。
+CI 与发布按[工具链版本文件](.github/scoop-version)选择 Scoop。使用静态 Skia 的程序会同时加载 GTK 所需的系统库。Linux x86_64 上，0.1.9 可能在 GNU ld 检查间接库时报告 HarfBuzz 隐藏符号冲突。
 
 只运行纯值和核心测试可直接执行以下命令。
 
@@ -64,7 +64,7 @@ scoop test src/scoop.text.layout --release
 python3 .github/scripts/workspace.py test --target aarch64-apple-darwin --ui ../scoop-ui
 ```
 
-**首版范围。** 支持贪心分行、基础双向和竖排、同源字形绘制和保守更新。正文变化仍按整段重新准备。复杂竖排、完整中文标点规则、词典断词、注音、最优分行和任意文本增量重塑等仍待实施。旧版 `StyledText` 的已解析样式未公开，需由宿主显式提供。详见[能力对照](docs/08-implementation.md)。
+**选择排版策略**。固定行宽且可以一次看到全段时能使用 `LineAlgorithm.Optimal`。跨栏、绕图和逐行交互使用贪心策略。段落、字体与词典均可显式指定。编辑器通过可见帧提供输入法和辅助访问所需的几何，文档宿主负责页、栏和浮动对象的安排。旧版 `StyledText` 已封装的样式如不可读，使用宿主保留的已解析区间或 `pairedContent`。详见[能力对照](docs/08-implementation.md)。
 
 ## 长期设计边界
 

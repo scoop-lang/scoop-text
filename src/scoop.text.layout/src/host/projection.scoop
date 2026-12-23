@@ -1,0 +1,173 @@
+package scoop.text.layout.host
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Source offsets are UTF-8 bytes. Anchor and cursor preserve selection direction. */
+public struct EditorSelection(val anchor: Position, val cursor: Position) {
+    public val range: ByteRange
+        get() = if (anchor.offset <= cursor.offset)
+            ByteRange(anchor.offset, cursor.offset)
+        else
+            ByteRange(cursor.offset, anchor.offset)
+    public fun utf16(index: TextIndex): Utf16Selection = Utf16Selection(
+        index.utf16At(anchor.offset),
+        index.utf16At(cursor.offset)
+    )
+}
+
+/** Platform offsets are UTF-16 code units, never UTF-8 bytes or grapheme ordinals. */
+public struct Utf16Selection(val anchor: Long, val cursor: Long) {
+    public fun bytes(index: TextIndex): EditorSelection = EditorSelection(
+        Position(index.byteAtUtf16(anchor)),
+        Position(index.byteAtUtf16(cursor))
+    )
+}
+
+/** Replacement in document bytes, selection in the marked text's own UTF-8 bytes. */
+public struct MarkedText(
+    val replacement: ByteRange,
+    val text: String,
+    val selection: EditorSelection? = None,
+    val style: RunStyle? = None
+)
+
+/**
+ * The document remains untouched during composition. Cancelling uses document and
+ * originalSelection directly. A host accepts an edit by assigning a fresh source stamp.
+ */
+public class EditorProjection internal constructor(
+    public val document: ParagraphInput,
+    public val originalSelection: EditorSelection,
+    public val input: ParagraphInput,
+    public val selection: EditorSelection,
+    public val marked: ByteRange?,
+    public val changes: ChangeSet,
+    public val positions: PositionMap
+) {
+    /** Reuse measured text for a selection-only frame. Both endpoints are in projected bytes. */
+    public fun select(value: EditorSelection): EditorProjection {
+        input.index.check(value.range)
+        return EditorProjection(
+            document,
+            if (marked == None) value else originalSelection,
+            input,
+            value,
+            marked,
+            changes,
+            positions
+        )
+    }
+
+    public fun commit(revision: Long): ParagraphInput {
+        if (revision == document.stamp.revision)
+            throw IllegalArgumentException(Some("a committed edit requires a new revision"))
+        return resolvedParagraph(
+            document.stamp.{revision: revision}, input.text, input.base,
+            input.runs, input.objects, input.style, input.ruby, input.combined
+        )
+    }
+}
+
+/** Atomic spans before or after the edit are retained. Never silently split an object or ruby. */
+private fun retain(range: ByteRange, edit: ByteRange, shift: Long): ByteRange? {
+    if (range.end <= edit.start) return Some(range)
+    if (range.start >= edit.end) return Some(ByteRange(range.start + shift, range.end + shift))
+    if (edit.start <= range.start && range.end <= edit.end) return None
+    throw LayoutException(LayoutError.Unsupported, "edit would split an atomic inline span")
+}
+
+private fun projectedRuns(
+    source: ParagraphInput,
+    edit: MarkedText,
+    mark: ByteRange
+): Array<StyleRun> {
+    val result = ArrayList<StyleRun>()
+    val cut = edit.replacement
+    for (run in source.runs) {
+        val r = run.range
+        if (r.start >= cut.start) break
+        val end = if (r.end > cut.start) cut.start else r.end
+        result.add(StyleRun(ByteRange(r.start, end), run.style))
+    }
+    if (mark.end > mark.start) {
+        val at = if (cut.start == source.index.utf8Length)
+            source.index.graphemeAt(Position(cut.start))?.start ?: 0L
+        else
+            cut.start
+        result.add(StyleRun(mark, edit.style ?: source.styleAt(at)))
+    }
+    val delta = mark.end - cut.end
+    for (run in source.runs) {
+        val r = run.range
+        if (r.end <= cut.end) continue
+        val start = if (r.start < cut.end) cut.end else r.start
+        result.add(StyleRun(ByteRange(start + delta, r.end + delta), run.style))
+    }
+    return result.toArray()
+}
+
+private fun projectSource(
+    source: ParagraphInput,
+    edit: MarkedText,
+    mark: ByteRange
+): ParagraphInput {
+    val cut = edit.replacement
+    val delta = mark.end - cut.end
+    val objects = ArrayList<InlineItem>()
+    val ruby = ArrayList<RubySpan>()
+    val combined = ArrayList<CombinedSpan>()
+    for (item in source.objects) {
+        val range = retain(item.range, cut, delta) ?: continue
+        objects.add(item.{range: range})
+    }
+    for (item in source.ruby) {
+        val range = retain(item.range, cut, delta) ?: continue
+        ruby.add(item.{range: range})
+    }
+    for (item in source.combined) {
+        val range = retain(item.range, cut, delta) ?: continue
+        combined.add(item.{range: range})
+    }
+    val text = source.index.slice(ByteRange(0L, cut.start)) +
+        edit.text +
+        source.index.slice(ByteRange(cut.end, source.index.utf8Length))
+    return resolvedParagraph(
+        source.stamp, text, source.base, projectedRuns(source, edit, mark),
+        objects.toArray(), source.style, ruby.toArray(), combined.toArray()
+    )
+}
+
+/** Always project the latest composition from the underlying document, never from a prior preview. */
+public fun editorProjection(
+    document: ParagraphInput,
+    selection: EditorSelection,
+    preedit: MarkedText? = None
+): EditorProjection {
+    document.index.check(selection.range)
+    val edit = when (preedit) {
+        case Some(val value) -> value
+
+        case None -> {
+            val changes = ChangeSet([])
+            return EditorProjection(
+                document, selection, document, selection, None, changes,
+                changes.positionMap(document.index, document.index)!!
+            )
+        }
+    }
+    val cut = edit.replacement
+    document.index.check(cut)
+    val end = Position(edit.text.byteLength)
+    val local = edit.selection ?: EditorSelection(end, end)
+    TextIndex(edit.text).check(local.range)
+    val mark = ByteRange(cut.start, cut.start + edit.text.byteLength)
+    val projected = projectSource(document, edit, mark)
+    val selected = EditorSelection(
+        local.anchor.{offset: mark.start + local.anchor.offset},
+        local.cursor.{offset: mark.start + local.cursor.offset}
+    )
+    val changes = ChangeSet([Change(cut, mark, ChangeKind.Text)])
+    val map = changes.positionMap(document.index, projected.index)!!
+    return EditorProjection(document, selection, projected, selected, Some(mark), changes, map)
+}

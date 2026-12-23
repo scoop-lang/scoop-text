@@ -1,0 +1,87 @@
+package scoop.text.layout.host
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** The hit position is projected. A marked offset, when present, is relative to the preedit. */
+public struct EditorHit(val hit: Hit, val document: Position, val markedOffset: Long?)
+
+private fun offsetInside(position: Position, range: ByteRange): Long? {
+    val byte = position.offset
+    if (byte < range.start || byte > range.end) return None
+    if (byte == range.start && position.affinity == Affinity.Upstream) return None
+    if (byte == range.end && position.affinity == Affinity.Downstream) return None
+    return Some(byte - range.start)
+}
+
+public fun EditorFrame.hitTest(point: LayoutPoint, mode: HitMode = HitMode.Nearest): EditorHit? {
+    val hit = fragment.hitTest(point, mode) ?: return None
+    val original = projection.positions.backward(hit.position)
+    val inside = when (projection.marked) {
+        case Some(val span) -> offsetInside(hit.position, span)
+        case None -> None
+    }
+    return Some(EditorHit(hit, original, inside))
+}
+
+public fun EditorFrame.move(command: Move, preferredInline: Double? = None): MoveResult {
+    val visual = fragment.snap(projection.selection.cursor) ?: return MoveResult.Unavailable
+    return fragment.move(visual, command, preferredInline)
+}
+
+/** Surrounding text and ranges are paragraph-relative. Geometry is limited to the visible fragment. */
+public struct ImeSnapshot(
+    val surroundingText: String,
+    val sequence: Long,
+    val selection: EditorSelection,
+    val selectionUtf16: Utf16Selection,
+    val marked: ByteRange?,
+    val markedUtf16: Utf16Selection?,
+    val caret: CaretGeometry?,
+    val selectionBoxes: Array<SelectionBox>,
+    val underlines: Array<SelectionBox>
+)
+
+/** Retain raw scalar endpoints for the input method. Only the displayed caret snaps to a grapheme. */
+public fun EditorFrame.imeSnapshot(): ImeSnapshot? {
+    if (request.protectedText) return None
+    val input = projection.input
+    val index = input.index
+    val selection = projection.selection
+    val visual = when (fragment.snap(selection.cursor)) {
+        case Some(val p) -> fragment.caret(p)
+        case None -> None
+    }
+    val marked = when (projection.marked) {
+        case Some(val span) ->
+            Some(Utf16Selection(index.utf16At(span.start), index.utf16At(span.end)))
+        case None -> None
+    }
+    val underlines: Array<SelectionBox> = when (projection.marked) {
+        case Some(val range) -> fragment.selection(range, SelectionMode.Tight)
+        case None -> []
+    }
+    return Some(
+        ImeSnapshot(
+            input.text, request.sequence, selection, selection.utf16(index),
+            projection.marked, marked, visual, fragment.selection(selection.range), underlines
+        )
+    )
+}
+
+/** Query a platform candidate-window anchor in a UTF-16 range without changing the selection. */
+public fun EditorFrame.firstRect(units: Utf16Selection): LayoutRect? {
+    if (request.protectedText) return None
+    val selection = units.bytes(projection.input.index)
+    val range = selection.range
+    if (range.start == range.end) {
+        // A UTF-16 platform selection has no affinity. Preserve the displayed cursor's
+        // side at a shared wrap offset instead of jumping to the following fragment.
+        val current = projection.selection.cursor
+        val source = if (current.offset == selection.cursor.offset) current else selection.cursor
+        val position = fragment.snap(source) ?: return None
+        return fragment.caret(position)?.primary
+    }
+    val boxes = fragment.selection(range, SelectionMode.Tight)
+    return if (boxes.size > 0L) Some(boxes[0L].rect) else None
+}

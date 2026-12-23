@@ -1,0 +1,156 @@
+package scoop.text.layout.host
+
+import scoop.text.*
+import scoop.text.layout.*
+
+public struct AccessibleLine(
+    val range: ByteRange,
+    val visibleRanges: Array<ByteRange>,
+    val hardBreak: Boolean,
+    val bounds: LayoutRect
+)
+
+public struct AccessibleCell(
+    val range: ByteRange,
+    val line: Long,
+    val segment: Long,
+    val bounds: LayoutRect,
+    val rtl: Boolean,
+    val vertical: Boolean,
+    val objectKey: ObjectKey?,
+    val alternateText: String?
+)
+
+public struct AccessibleCaret(
+    val position: Position,
+    val line: Long,
+    val bounds: LayoutRect,
+    val vertical: Boolean
+)
+
+/**
+ * Detached, region-local data for a host accessibility node. Offsets index the UTF-8 text
+ * below. Copy the values into any native snapshot on the owning thread. Native callbacks
+ * need neither a layout engine nor an invocation of Scoop.
+ */
+public class AccessibleText internal constructor(
+    public val sequence: Long,
+    public val text: String,
+    public val sourceStart: Long,
+    public val graphemes: Array<Long>,
+    public val words: Array<Long>,
+    public val lines: Array<AccessibleLine>,
+    public val cells: Array<AccessibleCell>,
+    public val carets: Array<AccessibleCaret>,
+    public val selection: EditorSelection?
+)
+
+private fun localRange(range: ByteRange, origin: Long): ByteRange = ByteRange(
+    range.start - origin,
+    range.end - origin
+)
+
+private fun localEdges(edges: Array<Long>, range: ByteRange): Array<Long> {
+    val result = ArrayList<Long>()
+    result.add(0L)
+    var a = 0L
+    var b = edges.size
+    while (a < b) {
+        val mid = a + (b - a) / 2L
+        if (edges[mid] <= range.start) a = mid + 1L else b = mid
+    }
+    while (a < edges.size && edges[a] < range.end) {
+        result.add(edges[a] - range.start)
+        a += 1L
+    }
+    if (range.end > range.start) result.add(range.end - range.start)
+    return result.toArray()
+}
+
+private fun alternate(input: ParagraphInput, range: ByteRange): String? {
+    var a = 0L
+    var b = input.objects.size
+    while (a < b) {
+        val mid = a + (b - a) / 2L
+        val item = input.objects[mid]
+        if (item.range == range) return Some(item.alternateText)
+        if (item.range.start < range.start) a = mid + 1L else b = mid
+    }
+    return None
+}
+
+/** Keep a backwards selection backwards. IME scalar endpoints expand to full accessible cells. */
+private fun localSelection(
+    fragment: ParagraphFragment,
+    selection: EditorSelection
+): EditorSelection? {
+    val range = selection.range
+    val shown = fragment.consumed
+    if (range.start == range.end) {
+        val cursor = fragment.snap(selection.cursor) ?: return None
+        val p = cursor.{offset: cursor.offset - shown.start}
+        return Some(EditorSelection(p, p))
+    }
+    if (range.end <= shown.start || range.start >= shown.end) return None
+    val index = fragment.input.index
+    val a = if (range.start < shown.start) shown.start else range.start
+    val b = if (range.end > shown.end) shown.end else range.end
+    val start = Position(index.snap(Position(a, Affinity.Upstream)).offset - shown.start)
+    val end = Position(index.snap(Position(b)).offset - shown.start, Affinity.Upstream)
+    return Some(
+        if (selection.anchor.offset < selection.cursor.offset)
+            EditorSelection(start, end)
+        else
+            EditorSelection(end, start)
+    )
+}
+
+/** Decorations, generated leaders and annotation glyphs never become additional source text. */
+public fun EditorFrame.accessibilitySnapshot(): AccessibleText? {
+    if (request.protectedText) return None
+    val page = fragment
+    val range = page.consumed
+    val origin = range.start
+    val index = page.input.index
+    val lines = Array<AccessibleLine>(page.lines.size) { i ->
+        val line = page.lines[i]
+        val visible = Array<ByteRange>(line.visibleRanges.size) { j ->
+            localRange(line.visibleRanges[j], origin)
+        }
+        AccessibleLine(
+            localRange(line.range, origin),
+            visible,
+            line.reason == BreakReason.Forced,
+            line.rect
+        )
+    }
+    val cells = ArrayList<AccessibleCell>()
+    for (cell in page.cells) {
+        if (cell.source.start == cell.source.end || cell.hard) continue
+        if (cell.objectKey == None && (cell.rect.width == 0.0 || cell.rect.height == 0.0)) continue
+        val label = if (cell.objectKey == None) None else alternate(page.input, cell.source)
+        val bounds = if (cell.objectKey == None) cell.rect else cell.tight
+        cells
+            .add(
+                AccessibleCell(
+                    localRange(cell.source, origin), cell.line, cell.segment, bounds,
+                    cell.rtl, page.vertical && !cell.horizontal, cell.objectKey, label
+                )
+            )
+    }
+    val carets = ArrayList<AccessibleCaret>()
+    for (i in 0L..<lines.size) {
+        for (stop in page.caretStops(i)) {
+            val p = stop.position
+            carets.add(AccessibleCaret(p.{offset: p.offset - origin}, i, stop.rect, stop.vertical))
+        }
+    }
+    return Some(
+        AccessibleText(
+            request.sequence, index.slice(range), origin,
+            localEdges(index.graphemes, range), localEdges(page.words, range), lines, cells
+                .toArray(),
+            carets.toArray(), localSelection(page, projection.selection)
+        )
+    )
+}

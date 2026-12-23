@@ -1,0 +1,130 @@
+package scoop.text.layout
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.host.*
+
+private val editorStyle = RunStyle(FontRequest(["probe"], 10.0))
+
+private val original = SourceStamp(8L, 17L)
+
+private val before = EditorSelection(Position(1L), Position(4L, Affinity.Upstream))
+
+private fun EditorRequest.page(engine: LayoutEngine): EditorResult = measure { input, control ->
+    engine.prepare(input, Some(control)).layout(80.0, control = Some(control)).fragment
+}
+
+@Test
+private class EditorHostTest {
+    @Test
+    fun preeditKeepsOriginalOffsets() {
+        val presenter = EditorPresenter()
+        val source = plainParagraph(original, "A界", editorStyle)
+        val scalar = EditorSelection(Position(1L), Position(1L))
+        val mark = MarkedText(before.range, "e\u{301}😀", Some(scalar))
+        val preview = editorProjection(source, before, Some(mark))
+        assertEquals("A界", preview.document.text)
+        assertEquals("Ae\u{301}😀", preview.commit(18L).text)
+        LayoutEngine(EditorProbe())
+            .use { engine ->
+                val request = presenter.request(preview, engine.environment, 1L, 1L)
+                assertEquals(
+                    Presentation.Presented,
+                    presenter.present(request.page(engine)) { _ -> true }
+                )
+            }
+        val frame = presenter.current!!
+        val ime = frame.imeSnapshot()!!
+        assertEquals(Utf16Selection(2L, 2L), ime.selectionUtf16)
+        assertEquals(Some(Utf16Selection(1L, 5L)), ime.markedUtf16)
+        assertEquals(20.0, ime.caret!!.primary.x)
+        assertFailsWith<IllegalArgumentException> { frame.firstRect(Utf16Selection(4L, 4L)) }
+        val hit = frame.hitTest(LayoutPoint(18.0, 5.0))!!
+        assertEquals(Some(3L), hit.markedOffset)
+        assertEquals(1L, hit.document.offset)
+        assertEquals(ime.surroundingText, frame.accessibilitySnapshot()!!.text)
+    }
+
+    @Test
+    fun onlySuccessfulCurrentRequestPublishes() {
+        LayoutEngine(EditorProbe())
+            .use { engine ->
+                val presenter = EditorPresenter()
+                val input = editorProjection(plainParagraph(original, "A界", editorStyle), before)
+                val first = presenter.request(input, engine.environment, 1L, 1L)
+                val result = first.page(engine)
+                val second = presenter.request(input, engine.environment, 2L, 1L)
+                assertTrue(first.control().isCancelled())
+                assertEquals(
+                    Presentation.Stale,
+                    presenter.present(result) { _ -> throw IllegalStateException() }
+                )
+                assertEquals(
+                    Presentation.Presented,
+                    presenter.present(second.page(engine)) { _ -> true }
+                )
+                val visible = presenter.current!!
+                val next = presenter.request(input, engine.environment, 2L, 2L).page(engine)
+                assertEquals(Presentation.Skipped, presenter.present(next) { _ -> false })
+                assertFailsWith<IllegalStateException> {
+                    presenter.present(next) { _ -> throw IllegalStateException() }
+                }
+                assertEquals(
+                    Presentation.Stale,
+                    presenter
+                        .present(next) { _ ->
+                            presenter.invalidate()
+                            true
+                        }
+                )
+                assertTrue(visible === presenter.current!!)
+                val protected = presenter
+                    .request(input, engine.environment, 3L, 3L, protectedText = true)
+                assertEquals(
+                    Presentation.Presented,
+                    presenter.present(protected.page(engine)) { _ -> true }
+                )
+                assertTrue(
+                    when (presenter.current!!.accessibilitySnapshot()) {
+                        case None -> true;
+                        case Some(_) -> false
+                    }
+                )
+            }
+    }
+
+    @Test
+    fun accessibilityOffsetsAreFragmentLocal() {
+        val node = paragraphInput(original, editorStyle) {
+            text("ab")
+            objectItem(
+                ObjectKey.Number(1L),
+                "formula",
+                LogicalSize(10.0, 10.0),
+                ObjectAlignment.Start
+            )
+            text("f")
+        }
+        val selection = EditorSelection(Position(6L), Position(0L))
+        val editor = EditorPresenter()
+        LayoutEngine(EditorProbe())
+            .use { engine ->
+                val request = editor
+                    .request(editorProjection(node, selection), engine.environment, 1L, 1L)
+                val page = request
+                    .measure { input, control ->
+                        val p = engine.prepare(input, Some(control))
+                        val from = p.layout(20.0, FlowOptions(maxLines = Some(1L))).next!!
+                        p.flow(from, rectRegion(20.0), control = Some(control)).fragment
+                    }
+                assertEquals(Presentation.Presented, editor.present(page) { _ -> true })
+            }
+        val semantics = editor.current!!.accessibilitySnapshot()!!
+        assertEquals(2L, semantics.sourceStart)
+        assertEquals("\u{fffc}f", semantics.text)
+        assertEquals(ByteRange(0L, 3L), semantics.cells[0L].range)
+        assertEquals(Some("formula"), semantics.cells[0L].alternateText)
+        assertEquals(4L, semantics.selection!!.anchor.offset)
+        assertEquals(0L, semantics.selection!!.cursor.offset)
+    }
+}

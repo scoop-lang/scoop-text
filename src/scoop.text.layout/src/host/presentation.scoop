@@ -1,0 +1,156 @@
+package scoop.text.layout.host
+
+import scoop.text.layout.*
+
+/**
+ * An immutable request with one atomic cancellation flag. Only the request and the immutable
+ * input cross the worker boundary. Engines, cursors and mutable presenter state stay local.
+ */
+public class EditorRequest internal constructor(
+    public val sequence: Long,
+    public val projection: EditorProjection,
+    public val environment: EnvironmentInfo,
+    public val styleRevision: Long,
+    public val regionRevision: Long,
+    public val protectedText: Boolean
+) {
+    private val retired = AtomicBoolean(false)
+    public val cancelled: Boolean get() = retired.load()
+    internal fun supersede() {
+        retired.store(true)
+    }
+
+    /** Cooperatively cancel preparation and flow without polling the UI thread's mutable state. */
+    public fun control(limits: WorkControl = WorkControl()): WorkControl {
+        val token = retired
+        return WorkControl(
+            { token.load() || limits.isCancelled() }, limits.maxCandidates,
+            limits.maxBandQueries, limits.maxIntervals, limits.maxTemporaryBytes
+        )
+    }
+    /** A worker returns a bound result. The UI never attaches a new version to a late fragment. */
+    public fun measure(
+        limits: WorkControl = WorkControl(),
+        layout: (ParagraphInput, WorkControl) -> ParagraphFragment
+    ): EditorResult {
+        val job = control(limits)
+        if (job.isCancelled()) throw LayoutException(LayoutError.Cancelled, "superseded layout")
+        val fragment = layout(projection.input, job)
+        if (job.isCancelled()) throw LayoutException(LayoutError.Cancelled, "superseded layout")
+        return EditorResult(this, fragment)
+    }
+}
+
+public class EditorResult internal constructor(
+    public val request: EditorRequest,
+    public val fragment: ParagraphFragment
+)
+
+private fun sameEnvironment(a: EnvironmentInfo, b: EnvironmentInfo): Boolean {
+    if (a.domain !== b.domain || a.backend != b.backend || a.unicode != b.unicode) return false
+    if (a.rulesVersion != b.rulesVersion || a.dictionaries.size != b.dictionaries.size) return false
+    if (a.capabilities.size != b.capabilities.size) return false
+    for (i in 0L..<a.dictionaries.size)
+        if (a.dictionaries[i] != b.dictionaries[i]) return false
+    for (i in 0L..<a.capabilities.size)
+        if (a.capabilities[i] != b.capabilities[i]) return false
+    return true
+}
+
+/** All geometry is fragment-local. The host applies the same transform to drawing and input. */
+public class EditorFrame internal constructor(
+    public val request: EditorRequest,
+    public val fragment: ParagraphFragment
+) {
+    public val projection: EditorProjection get() = request.projection
+    public fun visit(visitor: PaintVisitor) {
+        fragment.visit(visitor)
+    }
+}
+
+public enum Presentation {
+    Presented, Stale, Mismatched, Skipped
+}
+
+/**
+ * One presenter per visible host region, used on its owner thread. Supply the host's thread
+ * check when available. A new request supersedes even an identical document revision.
+ */
+public class EditorPresenter public constructor(private val checkOwner: () -> Unit = {}) {
+    private var sequence = 0L
+    private var pending: EditorRequest? = None
+    private var visible: EditorFrame? = None
+    private var presenting = false
+
+    public val current: EditorFrame?
+        get() {
+            checkOwner()
+            return visible
+        }
+
+    public fun request(
+        projection: EditorProjection,
+        environment: EnvironmentInfo,
+        styleRevision: Long,
+        regionRevision: Long,
+        protectedText: Boolean = false
+    ): EditorRequest {
+        checkOwner()
+        sequence += 1L
+        val next = EditorRequest(
+            sequence,
+            projection,
+            environment,
+            styleRevision,
+            regionRevision,
+            protectedText
+        )
+        pending?.supersede()
+        pending = Some(next)
+        return next
+    }
+
+    /** Cancel pending work, retaining the last frame until its replacement is presented. */
+    public fun invalidate() {
+        checkOwner()
+        pending?.supersede()
+        pending = None
+    }
+
+    /** Called when the region disappears and even its previous geometry must be forgotten. */
+    public fun clear() {
+        invalidate()
+        visible = None
+    }
+
+    /**
+     * The callback must report actual presentation success. A failed or throwing callback
+     * leaves previous geometry intact. Re-check ownership of the request after host code runs.
+     */
+    public fun present(
+        result: EditorResult,
+        draw: (ParagraphFragment) -> Boolean
+    ): Presentation {
+        checkOwner()
+        val request = result.request
+        val fragment = result.fragment
+        if (presenting) throw IllegalStateException(Some("recursive presentation"))
+        if ((pending ?: return Presentation.Stale) !== request) return Presentation.Stale
+        if (request.projection.input !==
+            fragment.input ||
+            !sameEnvironment(request.environment, fragment.environment)
+        )
+            return Presentation.Mismatched
+        presenting = true
+        try {
+            val success = draw(fragment)
+            if ((pending ?: return Presentation.Stale) !== request) return Presentation.Stale
+            if (!success) return Presentation.Skipped
+            visible = Some(EditorFrame(request, fragment))
+            pending = None
+            return Presentation.Presented
+        } finally {
+            presenting = false
+        }
+    }
+}

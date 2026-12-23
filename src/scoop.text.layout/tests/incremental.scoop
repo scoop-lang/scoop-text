@@ -13,7 +13,7 @@ private fun document(value: String): ParagraphInput = plainParagraph(
 )
 
 /** Each source grapheme becomes a visible ten-unit cell. A request can be interrupted on return. */
-private class Probe(val unsafe: Boolean = false) : LayoutBackend {
+internal class EditorProbe(val unsafe: Boolean = false) : LayoutBackend {
     var calls = 0L
     public override val environment = EnvironmentInfo(
         FontDomain(), "probe", "fixture",
@@ -48,7 +48,7 @@ private class Probe(val unsafe: Boolean = false) : LayoutBackend {
 
 /** A cold engine provides an independent source, glyph and physical geometry reference. */
 private fun sameAsCold(actual: ParagraphFragment) {
-    LayoutEngine(Probe(), EngineOptions(cacheBytes = Some(0L)))
+    LayoutEngine(EditorProbe(), EngineOptions(cacheBytes = Some(0L)))
         .use { engine ->
             val expected = engine.prepare(actual.input).layout(20.0).fragment
             assertEquals(expected.lines.size, actual.lines.size)
@@ -71,7 +71,7 @@ private fun sameAsCold(actual: ParagraphFragment) {
 private class IncrementalTest {
     @Test
     fun localShapeAndShiftedSuffix() {
-        LayoutEngine(Probe())
+        LayoutEngine(EditorProbe())
             .use { engine ->
                 val original = engine.prepare(document("abcdefghijklmnop"))
                 original.layout(20.0)
@@ -96,7 +96,7 @@ private class IncrementalTest {
 
     @Test
     fun noUnsafeSpliceOrStaleHardBreak() {
-        LayoutEngine(Probe(true))
+        LayoutEngine(EditorProbe(true))
             .use { engine ->
                 val old = engine.prepare(document("abcdefghij"))
                 val edits = ChangeSet(
@@ -106,7 +106,7 @@ private class IncrementalTest {
                 assertEquals(10L, engine.cacheStats().last.shapedGraphemes)
                 assertEquals(Some(ReflowFallback.UnsafeJoin), engine.cacheStats().last.fallback)
             }
-        LayoutEngine(Probe())
+        LayoutEngine(EditorProbe())
             .use { engine ->
                 val old = engine.prepare(document("ab\ncdefgh"))
                 old.layout(20.0)
@@ -119,7 +119,7 @@ private class IncrementalTest {
 
     @Test
     fun cancelledWorkDoesNotPromoteOrPublish() {
-        val backend = Probe()
+        val backend = EditorProbe()
         LayoutEngine(backend)
             .use { engine ->
                 val original = engine.prepare(document("abcdef"))
@@ -169,7 +169,7 @@ private class IncrementalTest {
     fun wordsRemainAvailableOnDetachedSnapshots() {
         val dictionary = WordDictionary("und", "1", "test", ["ab", "cd"])
         val options = EngineOptions(wordBreakers = [dictionary])
-        val f = LayoutEngine(Probe(), options)
+        val f = LayoutEngine(EditorProbe(), options)
             .use { engine ->
                 val p = engine.prepare(document("abcd"))
                 val first = p.layout(20.0, FlowOptions(maxLines = Some(1L)))
@@ -187,7 +187,7 @@ private class IncrementalTest {
 
     @Test
     fun logicalAndVisualMovement() {
-        LayoutEngine(Probe())
+        LayoutEngine(EditorProbe())
             .use { engine ->
                 val rtl = paragraphFormat { baseDirection = Direction.Rtl }
                 val input = plainParagraph(SourceStamp(1L, 1L), "אב", testStyle, rtl)
@@ -218,7 +218,7 @@ private class IncrementalTest {
 
     @Test
     fun queryOnIntendedLineAndAxis() {
-        LayoutEngine(Probe())
+        LayoutEngine(EditorProbe())
             .use { engine ->
                 val short = engine.prepare(document("a\nbcdefg")).layout(80.0).fragment
                 assertEquals(0L, short.hitTest(LayoutPoint(64.0, 4.0))!!.line)

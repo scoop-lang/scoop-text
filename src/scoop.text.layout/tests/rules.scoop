@@ -1,0 +1,59 @@
+package scoop.text.layout
+
+import scoop.test.*
+import scoop.text.*
+
+private fun backend(info: EnvironmentInfo): EditorProbe = EditorProbe(actual = Some(info))
+
+@Test
+private class RuleProfileTest {
+    @Test
+    fun fontAndUnicodeProvenanceAreIndependent() {
+        val pinned = EditorProbe().environment
+        val system = pinned.{
+            fontMode: FontMode.Platform,
+            capabilities: [Capability.Basic, Capability.SystemFonts]
+        }
+        val exact = RuleProfile(unicodeDataVersion = Some("fixture-v1"))
+        val options = EngineOptions(rules = exact, allowDegradation = true)
+        val unknown = backend(pinned)
+        assertFailsWith<LayoutException> { LayoutEngine(unknown, options) }
+        assertTrue(unknown.closed)
+        assertFailsWith<LayoutException> { LayoutEngine(backend(system)) }
+        LayoutEngine(backend(system), EngineOptions(fontMode = FontMode.Platform))
+            .use { engine -> assertTrue(!engine.environment.reproducible) }
+        val known = pinned.{unicodeDataVersion: Some("fixture-v1")}
+        LayoutEngine(backend(known), options)
+            .use { engine ->
+                assertTrue(engine.environment.reproducible)
+                assertTrue(!engine.environment.matches(known))
+            }
+    }
+
+    @Test
+    fun profileChecksResourceAndLocaleValues() {
+        val dictionary = DictionaryIdentity(DictionaryUse.Words, "und", "1", "probe")
+        val profile = RuleProfile(
+            languages = [
+                LanguageRule("en", CjkLocale.Korean),
+                LanguageRule("en-US", CjkLocale.Japanese)
+            ],
+            dictionaries = [dictionary]
+        )
+        val options = EngineOptions(rules = profile)
+        assertFailsWith<LayoutException> { LayoutEngine(EditorProbe(), options) }
+        val words = WordDictionary("und", "1", "probe", ["ab"])
+        LayoutEngine(EditorProbe(), options.{wordBreakers: [words]})
+            .use { engine ->
+                val format = paragraphFormat {
+                    eastAsian = EastAsianRules(kinsoku = Kinsoku.Strict)
+                }
+                val face = RunStyle(FontRequest(["probe"], 10.0), language = "en-us-posix")
+                val source = plainParagraph(SourceStamp(9L, 3L), "abぁc", face, format)
+                val line = engine.prepare(source).layout(20.0).fragment.lines[0L]
+                assertEquals(1L, line.range.end)
+                val changed = profile.{languages: []}
+                assertTrue(!engine.environment.matches(engine.environment.{rules: changed}))
+            }
+    }
+}

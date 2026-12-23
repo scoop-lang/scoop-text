@@ -13,14 +13,19 @@ private fun document(value: String): ParagraphInput = plainParagraph(
 )
 
 /** Each source grapheme becomes a visible ten-unit cell. A request can be interrupted on return. */
-internal class EditorProbe(val unsafe: Boolean = false) : LayoutBackend {
+internal class EditorProbe(val unsafe: Boolean = false, actual: EnvironmentInfo? = None) :
+    LayoutBackend {
+    var closed = false
     var calls = 0L
-    public override val environment = EnvironmentInfo(
-        FontDomain(), "probe", "fixture",
-        [Capability.Basic, Capability.SafeConcat, Capability.Vertical, Capability.Ruby]
-    )
+    public override val environment = actual ?:
+        EnvironmentInfo(
+            FontDomain(), "probe", "fixture",
+            [Capability.Basic, Capability.SafeConcat, Capability.Vertical, Capability.Ruby]
+        )
     public override fun checkOwner() {}
-    public override fun close() {}
+    public override fun close() {
+        closed = true
+    }
     public override fun metrics(style: RunStyle): Metrics = Metrics(8.0, 2.0)
     public override fun analyze(index: TextIndex, direction: Direction): Analysis {
         val n = index.graphemes.size - 1L

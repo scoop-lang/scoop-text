@@ -1,0 +1,85 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** Merge two already ordered span streams without reordering invalid input. */
+internal fun resolveGroups(
+    index: TextIndex,
+    mode: WritingMode,
+    objects: Array<InlineItem>,
+    ruby: Array<RubySpan>,
+    combined: Array<CombinedSpan>
+): Array<InlineGroup> {
+    verify(
+        combined.size == 0L || mode != WritingMode.HorizontalTb,
+        "combined text needs vertical writing"
+    )
+    val result = ArrayList<InlineGroup>()
+    var r = 0L
+    var c = 0L
+    var obj = 0L
+    var last = 0L
+    while (r < ruby.size || c < combined.size) {
+        val annotated = c ==
+            combined.size ||
+            (r < ruby.size && ruby[r].range.start <= combined[c].range.start)
+        val range = if (annotated) ruby[r].range else combined[c].range
+        verify(
+            range.start >= last && range.end > range.start,
+            "unordered or overlapping inline groups"
+        )
+        verify(
+            index.isGrapheme(range.start) && index.isGrapheme(range.end),
+            "inline group splits a grapheme"
+        )
+        while (obj < objects.size && objects[obj].range.end <= range.start)
+            obj += 1L
+        verify(
+            obj == objects.size || objects[obj].range.start >= range.end,
+            "inline group contains an object"
+        )
+        checkText(index.slice(range))
+        if (annotated) {
+            splitRuby(index, ruby[r], result)
+            r += 1L
+        } else {
+            verify(positive(combined[c].extent ?: 1.0), "invalid combined text extent")
+            result.add(InlineGroup(range, None, combined[c].extent))
+            c += 1L
+        }
+        last = range.end
+    }
+    return result.toArray()
+}
+
+private fun checkText(value: String) {
+    verify(value.byteLength > 0L, "empty inline group")
+    for (c in value)
+        verify(c != '\t' && !hardBreak(c.toString()), "control inside inline group")
+}
+
+private fun splitRuby(index: TextIndex, span: RubySpan, result: ArrayList<InlineGroup>) {
+    validateRunStyle(span.style)
+    verify(valid(span.gap) && valid(span.overhang), "invalid ruby spacing")
+    checkText(span.text)
+    val note = TextIndex(span.text)
+    var start = span.range.start
+    var n = 0L
+    for (i in 0L..<(span.breaks.size + 1L)) {
+        val end = if (i < span.breaks.size)
+            span.range.start + span.breaks[i].base
+        else
+            span.range.end
+        val m = if (i < span.breaks.size) span.breaks[i].annotation else note.utf8Length
+        verify(
+            end > start && end <= span.range.end && index.isGrapheme(end),
+            "invalid ruby base boundary"
+        )
+        verify(m > n && m <= note.utf8Length && note.isGrapheme(m), "invalid ruby text boundary")
+        val range = ByteRange(start, end)
+        val local = span.{range: range, text: note.slice(ByteRange(n, m)), breaks: []}
+        result.add(InlineGroup(range, Some(local)))
+        start = end
+        n = m
+    }
+}

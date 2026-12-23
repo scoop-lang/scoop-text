@@ -1,0 +1,77 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+public enum RubyPosition {
+    Before, After
+}
+
+public enum RubyAlignment {
+    Start, Center, SpaceBetween, SpaceAround
+}
+
+/** Paired UTF-8 offsets relative to the base span and its annotation. */
+public struct RubyBoundary(val base: Long, val annotation: Long)
+
+public struct RubySpan(
+    val range: ByteRange,
+    val text: String,
+    val style: RunStyle,
+    val position: RubyPosition = RubyPosition.Before,
+    val alignment: RubyAlignment = RubyAlignment.SpaceAround,
+    val gap: Double = 0.0,
+    val breaks: Array<RubyBoundary> = [],
+    val overhang: Double = 0.0
+)
+
+public struct CombinedSpan(val range: ByteRange, val extent: Double? = None)
+
+/** A validated atomic layout interval. Ruby annotations are split only at declared boundaries. */
+internal struct InlineGroup(val range: ByteRange, val ruby: RubySpan?, val extent: Double? = None)
+
+internal fun ParagraphInput.groupAt(offset: Long): InlineGroup? {
+    var low = 0L
+    var high = groups.size
+    while (low < high) {
+        val m = low + (high - low) / 2L
+        val s = groups[m].range.start
+        if (s < offset) low = m + 1L else if (s > offset) high = m else return Some(groups[m])
+    }
+    return None
+}
+
+internal fun sameGroups(a: ParagraphInput, b: ParagraphInput): Boolean {
+    if (a.groups.size != b.groups.size) return false
+    for (i in 0L..<a.groups.size) {
+        val x = a.groups[i]
+        val y = b.groups[i]
+        if (x.range != y.range || x.extent != y.extent) return false
+        when (x.ruby) {
+            case None ->
+                when (y.ruby) {
+                    case Some(_) -> return false
+                    case None -> Unit
+                }
+
+            case Some(val l) -> {
+                val r = y.ruby ?: return false
+                if (l.text !=
+                    r.text ||
+                    l.gap !=
+                    r.gap ||
+                    l.position !=
+                    r.position ||
+                    l.alignment !=
+                    r.alignment ||
+                    l.overhang !=
+                    r.overhang ||
+                    l.style.paintId !=
+                    r.style.paintId ||
+                    !sameShape(l.style, r.style)
+                )
+                    return false
+            }
+        }
+    }
+    return true
+}

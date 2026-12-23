@@ -1,0 +1,129 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** Use ordinary glyph emission for children so the renderer, source map and editors agree. */
+internal fun emitGroup(
+    p: PreparedParagraph,
+    output: Output,
+    axes: Axes,
+    row: RowPlan,
+    segment: Long,
+    item: Item,
+    group: CompoundItem,
+    start: Double,
+    advance: Double
+) {
+    when (group) {
+        case Combined(val base, val scale) ->
+            emitCombined(p, output, axes, row, segment, base, scale, start, advance)
+
+        case Annotated(val base, val ruby, val note) -> {
+            // The base occupies the full line height for hit testing. Annotation cells carry
+            // only an anchor, so their characters never appear in a selection or source copy.
+            emitRubyRun(
+                p,
+                output,
+                axes,
+                row,
+                segment,
+                item,
+                base,
+                ruby,
+                start,
+                advance,
+                false
+            )
+            val baseline = if (ruby.position == RubyPosition.Before)
+                row.baseline - base.metrics.ascent - ruby.gap - note.metrics.descent
+            else
+                row.baseline + base.metrics.descent + ruby.gap + note.metrics.ascent
+            val local = row.{
+                baseline: baseline,
+                top: baseline - note.metrics.ascent,
+                bottom: baseline + note.metrics.descent
+            }
+            val borrowed = smaller(ruby.overhang, larger(0.0, note.length - advance))
+            val origin = if (item.level % 2 == 0) start - borrowed else start
+            emitRubyRun(
+                p,
+                output,
+                axes,
+                local,
+                segment,
+                item,
+                note,
+                ruby,
+                origin,
+                advance + borrowed,
+                true
+            )
+        }
+    }
+}
+
+private fun emitRubyRun(
+    p: PreparedParagraph,
+    output: Output,
+    axes: Axes,
+    row: RowPlan,
+    segment: Long,
+    owner: Item,
+    run: GroupRun,
+    ruby: RubySpan,
+    start: Double,
+    advance: Double,
+    annotation: Boolean
+) {
+    val count = run.items.size
+    if (count == 0L) return
+    val extra = larger(0.0, advance - run.length)
+    val spacing = when (ruby.alignment) {
+        case SpaceBetween -> if (count > 1L) extra / (count - 1L).toDouble() else 0.0
+        case SpaceAround -> extra / count.toDouble()
+        case _ -> 0.0
+    }
+    val offset = when (ruby.alignment) {
+        case Start -> if (owner.level % 2 == 1) extra else 0.0
+        case Center -> extra / 2.0
+        case SpaceAround -> spacing / 2.0
+        case SpaceBetween -> if (count == 1L) extra / 2.0 else 0.0
+    }
+    val note = if (annotation) Some(TextIndex(ruby.text)) else None
+    var cursor = start + offset
+    for (i in 0L..<count) {
+        val child = run.items[i]
+        val width = child.advance + (if (i + 1L < count) spacing else 0.0)
+        val generated = when (note) {
+            case Some(val index) -> Some(index.slice(child.range))
+            case None -> None
+        }
+        emit(p, output, axes, row, segment, child, cursor, width, generated, owner.range.start)
+        cursor += width
+    }
+}
+
+/** Tate-chu-yoko uses a horizontal child baseline in physical coordinates. No post-rotation. */
+private fun emitCombined(
+    p: PreparedParagraph,
+    output: Output,
+    axes: Axes,
+    row: RowPlan,
+    segment: Long,
+    base: GroupRun,
+    scale: Double,
+    start: Double,
+    advance: Double
+) {
+    val m = base.metrics
+    val baseline = start + (advance + m.ascent - m.descent) / 2.0
+    val local = row.{top: start, bottom: start + advance, baseline: baseline}
+    val horizontal = Axes(WritingMode.HorizontalTb, axes.block, axes.extent)
+    var x = axes.baseline(row.baseline) - base.length * scale / 2.0
+    for (child in base.items) {
+        val width = child.advance * scale
+        val style = child.style.{scaleInline: child.style.scaleInline * scale}
+        emit(p, output, horizontal, local, segment, child.{style: style}, x, width)
+        x += width
+    }
+}

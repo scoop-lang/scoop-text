@@ -1,0 +1,165 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+/** Children are shaped once. Line breaking only sees the envelope of each atomic group. */
+internal enum CompoundItem {
+    Annotated(GroupRun, RubySpan, GroupRun),
+    Combined(GroupRun, Double)
+}
+
+internal struct GroupRun(val items: Array<Item>, val length: Double, val metrics: Metrics)
+
+/** Children always receive a group-free input; there is no recursive nesting or engine reentry. */
+private fun component(
+    engine: LayoutEngine,
+    source: ParagraphInput,
+    budget: Budget,
+    owner: ByteRange,
+    offset: Long,
+    first: Long,
+    annotation: Boolean,
+    diagnostics: ArrayList<Diagnostic>
+): GroupRun {
+    val result = prepareSource(engine, source, budget)
+    for (d in result.diagnostics) {
+        val range = if (annotation)
+            owner
+        else
+            ByteRange(offset + d.range.start, offset + d.range.end)
+        diagnostics.add(d.{range: range})
+    }
+    var length = 0.0
+    var before = 0.0
+    var after = 0.0
+    val items = ArrayList<Item>()
+    val visual = visualOrder(result.items, result.baseRtl)
+    for (n in visual) {
+        val child = result.items[n]
+        length = measure(length + child.advance)
+        before = larger(before, child.metrics.ascent + child.style.baselineShift)
+        after = larger(after, child.metrics.descent - child.style.baselineShift)
+        val range = ByteRange(offset + child.range.start, offset + child.range.end)
+        items.add(child.{range: range, first: first + child.first, end: first + child.end})
+    }
+    return GroupRun(items.toArray(), length, Metrics(before, after))
+}
+
+private fun subStyles(input: ParagraphInput, range: ByteRange): Array<StyleRun> {
+    val runs = ArrayList<StyleRun>()
+    var low = 0L
+    var high = input.runs.size
+    while (low < high) {
+        val mid = low + (high - low) / 2L
+        if (input.runs[mid].range.end <= range.start) low = mid + 1L else high = mid
+    }
+    for (i in low..<input.runs.size) {
+        val run = input.runs[i]
+        if (run.range.start >= range.end) break
+        val start = if (run.range.start < range.start) 0L else run.range.start - range.start
+        val end = (if (run.range.end < range.end) run.range.end else range.end) - range.start
+        runs.add(StyleRun(ByteRange(start, end), run.style))
+    }
+    return runs.toArray()
+}
+
+internal fun prepareGroup(
+    engine: LayoutEngine,
+    input: ParagraphInput,
+    analysis: Analysis,
+    budget: Budget,
+    first: Long,
+    diagnostics: ArrayList<Diagnostic>
+): Item? {
+    val edges = input.index.graphemes
+    val group = input.groupAt(edges[first]) ?: return None
+    val range = group.range
+    var end = first + 1L
+    while (edges[end] < range.end)
+        end += 1L
+    val level = analysis.levels[first]
+    val style = input.styleAt(range.start)
+    val parentStyle = style.{baselineShift: 0.0, heightFactor: None}
+    val mode = when (group.ruby) {
+        case Some(_) -> input.style.writingMode
+        case None -> WritingMode.HorizontalTb
+    }
+    val format = paragraphFormat {
+        writingMode = mode
+        baseDirection = if (level % 2 == 1) Direction.Rtl else Direction.Ltr
+    }
+    val baseInput = resolvedParagraph(
+        input.stamp, input.index.slice(range), input.base,
+        subStyles(input, range), [], format
+    )
+    val base = component(engine, baseInput, budget, range, range.start, first, false, diagnostics)
+    val envelope = when (group.ruby) {
+        case None -> {
+            val em = style.font.size
+            val scale = if (base.length > em) em / base.length else 1.0
+            val height = measure(base.metrics.ascent + base.metrics.descent)
+            val extent = group.extent ?: larger(em, height)
+            val groupData = CompoundItem.Combined(base, scale)
+            Item(
+                range, first, end, parentStyle, level, Kind.Text, analysis.breakAfter[end - 1L],
+                extent, Metrics(em / 2.0, em / 2.0), None, None, Some(groupData)
+            )
+        }
+
+        case Some(val span) -> {
+            engine.requireCapability(Capability.Ruby)
+            val noteInput = plainParagraph(
+                input.stamp,
+                span.text,
+                span.style,
+                format.{baseDirection: Direction.Auto}
+            )
+            val note = component(engine, noteInput, budget, range, 0L, 0L, true, diagnostics)
+            val extra = measure(note.metrics.ascent + note.metrics.descent + span.gap)
+            val m = base.metrics
+            val metrics = if (span.position == RubyPosition.Before)
+                Metrics(measure(m.ascent + extra), m.descent)
+            else
+                Metrics(m.ascent, measure(m.descent + extra))
+            val data = CompoundItem.Annotated(base, span, note)
+            Item(
+                range, first, end, parentStyle, level, Kind.Text, true,
+                larger(base.length, note.length), metrics, None, None, Some(data)
+            )
+        }
+    }
+    return Some(envelope)
+}
+
+/** Only the preceding ideograph in this interval can lend space. A new band,
+ * object, punctuation or direction boundary therefore never incurs an overhang. */
+internal fun rubyOverhang(input: ParagraphInput, previous: Item, current: Item): Double {
+    val group = current.group ?: return 0.0
+    if (previous.kind !=
+        Kind.Text ||
+        previous.level !=
+        current.level ||
+        previous.end !=
+        previous.first +
+        1L
+    )
+        return 0.0
+    when (previous.group) {
+        case Some(_) -> return 0.0
+        case None -> Unit
+    }
+    val cp = input.index.slice(previous.range).toCharArray()[0L].code
+    if (!((cp >= 0x3400 && cp <= 0x9fff) || (cp >= 0x20000 && cp <= 0x3347f))) return 0.0
+    return when (group) {
+        case Annotated(val base, val span, val note) -> {
+            val limit = smaller(
+                span.overhang,
+                smaller(previous.advance, span.style.font.size) / 2.0
+            )
+            smaller(limit, larger(0.0, note.length - base.length))
+        }
+
+        case Combined(_, _) -> 0.0
+    }
+}

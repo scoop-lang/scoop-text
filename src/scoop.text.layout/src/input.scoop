@@ -10,7 +10,10 @@ public class ParagraphInput internal constructor(
     public val runs: Array<StyleRun>,
     public val objects: Array<InlineItem>,
     public val style: ParagraphFormat,
-    public val index: TextIndex
+    public val index: TextIndex,
+    public val ruby: Array<RubySpan>,
+    public val combined: Array<CombinedSpan>,
+    internal val groups: Array<InlineGroup>
 ) {
     /** Effective style at the first byte of a character. At EOF use the base style. */
     public fun styleAt(offset: Long): RunStyle {
@@ -34,6 +37,8 @@ public class ParagraphBuilder internal constructor(private val base: RunStyle) {
     private val buffer = StringBuilder()
     private val styled = ArrayList<StyleRun>()
     private val items = ArrayList<InlineItem>()
+    private val annotations = ArrayList<RubySpan>()
+    private val horizontal = ArrayList<CombinedSpan>()
     private var offset = 0L
     private var sealed = false
     private fun checkOpen() {
@@ -60,6 +65,41 @@ public class ParagraphBuilder internal constructor(private val base: RunStyle) {
         }
     }
 
+    /** Ruby text is not part of the paragraph's source or its byte positions. */
+    public fun ruby(
+        value: String,
+        annotation: String,
+        style: RunStyle,
+        position: RubyPosition = RubyPosition.Before,
+        alignment: RubyAlignment = RubyAlignment.SpaceAround,
+        gap: Double = 0.0,
+        breaks: Array<RubyBoundary> = [],
+        overhang: Double = 0.0
+    ) {
+        val start = offset
+        text(value)
+        annotations
+            .add(
+                RubySpan(
+                    ByteRange(start, offset),
+                    annotation,
+                    style,
+                    position,
+                    alignment,
+                    gap,
+                    breaks,
+                    overhang
+                )
+            )
+    }
+
+    /** A horizontal island inside vertical text, occupying one glyph cell by default. */
+    public fun combine(value: String, extent: Double? = None) {
+        val start = offset
+        text(value)
+        horizontal.add(CombinedSpan(ByteRange(start, offset), extent))
+    }
+
     public fun objectItem(
         key: ObjectKey,
         alternateText: String,
@@ -72,7 +112,16 @@ public class ParagraphBuilder internal constructor(private val base: RunStyle) {
     }
 
     internal fun finish(stamp: SourceStamp, format: ParagraphFormat): ParagraphInput =
-        resolvedParagraph(stamp, buffer.toString(), base, styled.toArray(), items.toArray(), format)
+        resolvedParagraph(
+            stamp,
+            buffer.toString(),
+            base,
+            styled.toArray(),
+            items.toArray(),
+            format,
+            annotations.toArray(),
+            horizontal.toArray()
+        )
     internal fun seal() {
         sealed = true
     }
@@ -106,7 +155,7 @@ private fun tag(name: String) {
         verify(ch.code >= 32 && ch.code <= 126, "non-printable OpenType tag")
 }
 
-private fun validate(style: RunStyle) {
+internal fun validateRunStyle(style: RunStyle) {
     val f = style.font
     verify(positive(f.size) && f.families.size > 0L, "font size or family list")
     for (name in f.families)
@@ -136,6 +185,7 @@ private fun validate(style: RunStyle) {
 }
 
 private fun validate(format: ParagraphFormat) {
+    validateComposition(format)
     verify(
         valid(format.startIndent) && valid(format.endIndent) && format.firstLineDelta.isFinite(),
         "invalid indent"
@@ -165,10 +215,12 @@ public fun resolvedParagraph(
     base: RunStyle,
     runs: Array<StyleRun> = [],
     objects: Array<InlineItem> = [],
-    style: ParagraphFormat = paragraphFormat()
+    style: ParagraphFormat = paragraphFormat(),
+    ruby: Array<RubySpan> = [],
+    combined: Array<CombinedSpan> = []
 ): ParagraphInput {
     val index = TextIndex(text)
-    validate(base)
+    validateRunStyle(base)
     validate(style)
     var end = 0L
     for (run in runs) {
@@ -177,7 +229,7 @@ public fun resolvedParagraph(
             run.range.start >= end && run.range.end > run.range.start,
             "overlapping or empty style run"
         )
-        validate(run.style)
+        validateRunStyle(run.style)
         end = run.range.end
     }
     end = 0L
@@ -202,5 +254,6 @@ public fun resolvedParagraph(
             verify(item.key != objects[j].key, "duplicate inline object key")
         end = range.end
     }
-    return ParagraphInput(stamp, text, base, runs, objects, style, index)
+    val groups = resolveGroups(index, style.writingMode, objects, ruby, combined)
+    return ParagraphInput(stamp, text, base, runs, objects, style, index, ruby, combined, groups)
 }

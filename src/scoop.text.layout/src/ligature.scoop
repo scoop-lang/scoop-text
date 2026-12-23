@@ -1,0 +1,33 @@
+package scoop.text.layout
+
+/** One shared partition for caret geometry, colour clips and hit testing.
+ * Tracking is applied after the glyph, never between its components. */
+internal fun caretOffsets(item: Item, advance: Double): Array<Double> {
+    val count = item.end - item.first
+    val cluster = item.shaped
+    if (count > 1L) {
+        when (cluster) {
+            case Some(val shaped) -> {
+                val stops = shaped.carets
+                if (stops.size == count - 1L) {
+                    var last = 0.0
+                    var usable = true
+                    for (raw in stops) {
+                        val point = raw * item.style.scaleInline
+                        if (!point.isFinite() || point <= last || point >= advance) usable = false
+                        last = point
+                    }
+                    if (usable)
+                        return Array<Double>(count + 1L) { i ->
+                            if (i == 0L)
+                                0.0
+                            else if (i == count) advance else stops[i - 1L] * item.style.scaleInline
+                        }
+                }
+            }
+
+            case None -> Unit
+        }
+    }
+    return Array<Double>(count + 1L) { i -> advance * i.toDouble() / count.toDouble() }
+}

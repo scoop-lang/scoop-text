@@ -1,0 +1,61 @@
+package scoop.text
+
+import scoop.text.backend.unicodeBidiClass
+
+// The names in UAX #9 are used here so every rule can be reviewed against
+// its input classes without depending on the numeric order of a backend enum.
+internal enum BC {
+    L, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS, ON,
+    LRE, LRO, RLE, RLO, PDF, LRI, RLI, FSI, PDI
+}
+
+internal fun bidiClass(ch: Char): BC = when (unicodeBidiClass(ch)) {
+    case LeftToRight -> BC.L
+    case RightToLeft -> BC.R
+    case ArabicLetter -> BC.AL
+    case EuropeanNumber -> BC.EN
+    case EuropeanSeparator -> BC.ES
+    case EuropeanTerminator -> BC.ET
+    case ArabicNumber -> BC.AN
+    case CommonSeparator -> BC.CS
+    case NonspacingMark -> BC.NSM
+    case BoundaryNeutral -> BC.BN
+    case ParagraphSeparator -> BC.B
+    case SegmentSeparator -> BC.S
+    case WhiteSpace -> BC.WS
+    case OtherNeutral -> BC.ON
+    case LeftToRightEmbedding -> BC.LRE
+    case LeftToRightOverride -> BC.LRO
+    case RightToLeftEmbedding -> BC.RLE
+    case RightToLeftOverride -> BC.RLO
+    case PopDirectionalFormat -> BC.PDF
+    case LeftToRightIsolate -> BC.LRI
+    case RightToLeftIsolate -> BC.RLI
+    case FirstStrongIsolate -> BC.FSI
+    case PopDirectionalIsolate -> BC.PDI
+}
+
+internal fun BC.isolate(): Boolean = this == BC.LRI || this == BC.RLI || this == BC.FSI
+
+internal fun BC.removed(): Boolean = this ==
+    BC.BN ||
+    this ==
+    BC.PDF ||
+    this ==
+    BC.LRO ||
+    this ==
+    BC.RLO ||
+    this ==
+    BC.LRE ||
+    this ==
+    BC.RLE
+
+internal fun BC.whitespace(): Boolean = this == BC.WS || this == BC.PDI || isolate()
+
+internal fun BC.numeric(): Boolean = this == BC.EN || this == BC.AN
+
+internal fun BC.asStrong(): BC = if (numeric())
+    BC.R
+else if (this == BC.L || this == BC.R) this else BC.ON
+
+internal fun levelDirection(level: Int): BC = if (level % 2 == 0) BC.L else BC.R

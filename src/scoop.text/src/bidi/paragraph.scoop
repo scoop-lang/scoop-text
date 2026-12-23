@@ -1,0 +1,124 @@
+package scoop.text
+
+/** Auto resolves a separate paragraph direction at each Unicode paragraph separator. */
+public enum BidiDirection {
+    Auto, Ltr, Rtl
+}
+
+/** The visual order contains zero-based scalar indices relative to this line.
+ * Levels retain a slot for every original scalar. X9 controls have no visual index. */
+public struct BidiLine(val levels: Array<Int>, val visual: Array<Long>)
+
+/** The result of resolving one paragraph, before line wrapping. Indices are
+ * scalar offsets convertible to UTF-8 using TextIndex.byteAt. */
+public class BidiParagraph internal constructor(
+    public val firstScalar: Long,
+    public val baseLevel: Int,
+    public val levels: Array<Int>,
+    private val source: Array<BC>
+) {
+    /** L1–L2 for a half-open scalar range local to this paragraph. */
+    public fun line(first: Long = 0L, end: Long = levels.size): BidiLine {
+        if (first < 0L || first > end || end > levels.size)
+            throw IllegalArgumentException(Some("invalid bidi line"))
+        val resolved = MutableArray<Int>(end - first) { i -> levels[first + i] }
+        val order = ArrayList<Long>()
+        var reset = true
+        var at = end
+        var highest = 0
+        while (at > first) {
+            at -= 1L
+            val t = source[at]
+            if (t.removed()) continue
+            reset = t == BC.S || t == BC.B || (reset && t.whitespace())
+            if (reset) resolved[at - first] = baseLevel
+            if (resolved[at - first] > highest) highest = resolved[at - first]
+        }
+        for (i in first..<end)
+            if (!source[i].removed()) order.add(i - first)
+        val values = resolved.toArray()
+        reverseRuns(order, values, highest)
+        return BidiLine(values, order.toArray())
+    }
+}
+
+internal fun resolveParagraph(
+    first: Long,
+    chars: Array<Char>,
+    types: Array<BC>,
+    direction: BidiDirection
+): BidiParagraph {
+    val isolates = Isolates(types)
+    val base = when (direction) {
+        case Auto -> if (isolates.rtl) 1 else 0
+        case Ltr -> 0
+        case Rtl -> 1
+    }
+    val pass = EmbeddingPass(types, isolates, base)
+    return BidiParagraph(first, base, resolveSequences(chars, pass), types)
+}
+
+/** P1: each paragraph includes its terminating B scalar. Empty text has
+ * one empty paragraph. No additional paragraph is appended after a final B. */
+public fun bidiParagraphs(text: String, direction: BidiDirection = BidiDirection.Auto): Array<
+    BidiParagraph
+> {
+    val chars = text.toCharArray()
+    val types = Array<BC>(chars.size) { i -> bidiClass(chars[i]) }
+    val result = ArrayList<BidiParagraph>()
+    var first = 0L
+    for (i in 0L..<chars.size) {
+        if (types[i] != BC.B) continue
+        val start = first
+        val part = Array<Char>(i - start + 1L) { j -> chars[start + j] }
+        val kinds = Array<BC>(part.size) { j -> types[start + j] }
+        result.add(resolveParagraph(start, part, kinds, direction))
+        first = i + 1L
+    }
+    if (first == 0L)
+        result.add(resolveParagraph(0L, chars, types, direction))
+    else if (first < chars.size) {
+        val start = first
+        val part = Array<Char>(chars.size - start) { j -> chars[start + j] }
+        val kinds = Array<BC>(part.size) { j -> types[start + j] }
+        result.add(resolveParagraph(start, part, kinds, direction))
+    }
+    return result.toArray()
+}
+
+/** L2 for already shaped clusters. The caller applies the whitespace resets
+ * and supplies one resolved level per atomic item. The result never splits one. */
+public fun bidiVisualOrder(levels: Array<Int>): Array<Long> {
+    val order = ArrayList<Long>()
+    var highest = 0
+    for (i in 0L..<levels.size) {
+        val level = levels[i]
+        if (level < 0 || level > 126) throw IllegalArgumentException(Some("invalid bidi level"))
+        if (level > highest) highest = level
+        order.add(i)
+    }
+    reverseRuns(order, levels, highest)
+    return order.toArray()
+}
+
+private fun reverseRuns(order: ArrayList<Long>, resolved: Array<Int>, highest: Int) {
+    var threshold = highest
+    while (threshold > 0) {
+        var i = 0L
+        while (i < order.size) {
+            var a = i
+            while (i < order.size && resolved[order[i]] >= threshold)
+                i += 1L
+            var b = i - 1L
+            while (a < b) {
+                val swap = order[a]
+                order[a] = order[b]
+                order[b] = swap
+                a += 1L
+                b -= 1L
+            }
+            i += 1L
+        }
+        threshold -= 1
+    }
+}

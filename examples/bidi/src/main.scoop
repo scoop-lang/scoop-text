@@ -1,0 +1,70 @@
+package scoop.examples.bidi
+
+import scoop.text.*
+import scoop.platform.fs.Path
+import scoop.platform.fs.readAllBytes
+
+private class Data(private val bytes: Array<Byte>) {
+    private var offset = 0L
+    val more: Boolean get() = offset < bytes.size
+    fun u8(): Int {
+        val value = bytes[offset].toInt() and 255
+        offset += 1L
+        return value
+    }
+    fun u16(): Long {
+        val low = u8()
+        return (low + 256 * u8()).toLong()
+    }
+    fun row(): Long {
+        val low = u16()
+        val n = low + u16() * 65536L
+        return if (n < 2147483648L) n else n - 4294967296L
+    }
+    fun verify(mode: Int): Boolean {
+        val base = u8()
+        val size = u16()
+        val n = u16()
+        val visible = u16()
+        val start = offset
+        val text = String.fromUtf8(Array<Byte>(size) { i -> bytes[start + i] })
+        offset += size
+        val direction = if (mode == 0)
+            BidiDirection.Ltr
+        else if (mode == 1) BidiDirection.Rtl else BidiDirection.Auto
+        val paragraph = bidiParagraphs(text, direction)[0L]
+        val line = paragraph.line()
+        var ok = (base == 255 || base == paragraph.baseLevel) &&
+            n ==
+            line.levels.size &&
+            visible ==
+            line.visual.size
+        for (i in 0L..<n) {
+            val expected = u8()
+            if (ok && expected != 255 && line.levels[i] != expected) ok = false
+        }
+        for (i in 0L..<visible) {
+            val expected = u16()
+            if (ok && expected != line.visual[i]) ok = false
+        }
+        return ok
+    }
+}
+
+fun main(args: Array<String>): Int {
+    if (args.size != 2L) return 2
+    val data = Data(Path.fromString(args[1L]).readAllBytes())
+    var count = 0L
+    var errors = 0L
+    while (data.more) {
+        val row = data.row()
+        val mode = data.u8()
+        if (!data.verify(mode)) {
+            errors += 1L
+            if (errors <= 12L) println(f"mismatch at row ${row}, direction ${mode}")
+        }
+        count += 1L
+    }
+    println(f"${count} Unicode direction cases, ${errors} failures")
+    return if (errors == 0L && count > 0L) 0 else 1
+}

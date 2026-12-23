@@ -1,0 +1,144 @@
+package scoop.text
+
+private struct LevelRun(val first: Long, val end: Long)
+
+private fun higher(a: Int, b: Int): Int = if (a >= b) a else b
+
+/** BD13/X10. Runs index the X9-filtered list. Only link the two sides
+ * of a matching isolate when they actually begin separate level runs. */
+internal fun resolveSequences(chars: Array<Char>, pass: EmbeddingPass): Array<Int> {
+    val kept = pass.visible
+    val output = MutableArray<Int>(chars.size) { i -> pass.levels[i] }
+    val runs = ArrayList<LevelRun>()
+    val owner = MutableArray<Long>(chars.size) { _ -> -1L }
+    var i = 0L
+    while (i < kept.size) {
+        val first = i
+        val level = pass.levels[kept[i]]
+        while (i < kept.size && pass.levels[kept[i]] == level) {
+            owner[kept[i]] = runs.size
+            i += 1L
+        }
+        runs.add(LevelRun(first, i))
+    }
+    val continuation = MutableArray<Boolean>(runs.size) { _ -> false }
+    for (r in 0L..<runs.size) {
+        if (continuation[r]) continue
+        val ids = ArrayList<Long>()
+        var last = r
+        while (true) {
+            val run = runs[last]
+            for (k in run.first..<run.end)
+                ids.add(kept[k])
+            val close = pass.isolates.close[kept[run.end - 1L]]
+            if (close < 0L || owner[close] <= last) break
+            last = owner[close]
+            continuation[last] = true
+        }
+        val start = runs[r].first
+        val end = runs[last].end
+        val level = pass.levels[kept[start]]
+        val before = if (start == 0L) pass.base else pass.levels[kept[start - 1L]]
+        val after = if (end == kept.size || pass.original[kept[end - 1L]].isolate())
+            pass.base
+        else
+            pass.levels[kept[end]]
+        // SOS/EOS must read the original embedding levels, not the implicit
+        // levels already written by a preceding sequence.
+        val sequence = IsolatingSequence(
+            ids.toArray(), level,
+            levelDirection(higher(before, level)), levelDirection(higher(after, level)), pass
+        )
+        sequence.resolve(chars, output)
+    }
+    return output.toArray()
+}
+
+internal class IsolatingSequence(
+    val ids: Array<Long>,
+    val level: Int,
+    val sos: BC,
+    val eos: BC,
+    val pass: EmbeddingPass
+) {
+    val types = MutableArray<BC>(ids.size) { i -> pass.types[ids[i]] }
+    val embedding = levelDirection(level)
+
+    private fun weak() {
+        // W1: preserve the original class separately for bracket-adjacent marks.
+        var previous = sos
+        for (i in 0L..<ids.size) {
+            if (types[i] == BC.NSM)
+                types[i] = if (previous.isolate() || previous == BC.PDI) BC.ON else previous
+            previous = types[i]
+        }
+        // W2 and W3. Store the last AL before folding that character to R.
+        var strong = sos
+        for (i in 0L..<ids.size) {
+            val t = types[i]
+            if (t == BC.L || t == BC.R || t == BC.AL) strong = t
+            if (t == BC.EN && strong == BC.AL) types[i] = BC.AN
+            if (t == BC.AL) types[i] = BC.R
+        }
+        // W4. Only a single separator with two matching numeric neighbours.
+        for (i in 1L..<(ids.size - 1L)) {
+            val a = types[i - 1L]
+            if (a != types[i + 1L]) continue
+            if ((types[i] == BC.ES && a == BC.EN) || (types[i] == BC.CS && a.numeric()))
+                types[i] = a
+        }
+        // W5–W6. Consume each terminator sequence once.
+        var i = 0L
+        while (i < ids.size) {
+            if (types[i] == BC.ET) {
+                val first = i
+                while (i < ids.size && types[i] == BC.ET)
+                    i += 1L
+                val number = (first > 0L && types[first - 1L] == BC.EN) ||
+                    (i < ids.size && types[i] == BC.EN)
+                for (j in first..<i)
+                    types[j] = if (number) BC.EN else BC.ON
+            } else {
+                if (types[i] == BC.ES || types[i] == BC.CS) types[i] = BC.ON
+                i += 1L
+            }
+        }
+        // W7
+        strong = sos
+        for (j in 0L..<ids.size) {
+            if (types[j] == BC.L || types[j] == BC.R)
+                strong = types[j]
+            else if (types[j] == BC.EN && strong == BC.L) types[j] = BC.L
+        }
+    }
+
+    private fun neutrals() {
+        var previous = sos
+        var i = 0L
+        while (i < ids.size) {
+            val first = i
+            while (i < ids.size && types[i].asStrong() == BC.ON)
+                i += 1L
+            val after = if (i == ids.size) eos else types[i].asStrong()
+            val resolved = if (previous == after) after else embedding
+            for (j in first..<i)
+                types[j] = resolved
+            previous = after
+            i += 1L
+        }
+    }
+
+    fun resolve(chars: Array<Char>, output: MutableArray<Int>) {
+        weak()
+        resolveBrackets(this, chars)
+        neutrals()
+        for (i in 0L..<ids.size) {
+            val t = types[i]
+            val increment = if (embedding == BC.L)
+                (if (t.numeric()) 2 else if (t == BC.R) 1 else 0)
+            else
+                (if (t == BC.R) 0 else 1)
+            output[ids[i]] = level + increment
+        }
+    }
+}

@@ -19,6 +19,7 @@ readme = "README.md"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
 "scoop:scoop.charset" = "0.1.4"
+"scoop:scoop.text.backend" = "0.1.5"
 
 [test-dependencies]
 "scoop:scoop.test" = "0.1.0"

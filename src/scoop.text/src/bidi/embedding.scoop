@@ -1,0 +1,102 @@
+package scoop.text
+
+private struct Status(val level: Int, val forced: BC, val isolated: Boolean)
+
+/** X1–X8. Excess depth still consumes the matching terminators. Overflow
+ * embeddings and overflow isolates therefore need separate counters. */
+private class Embeddings(private val base: Int) {
+    private val stack = ArrayList<Status>()
+    private var extraEmbeddings = 0L
+    private var extraIsolates = 0L
+    private var validIsolates = 0L
+    val top: Status get() = stack[stack.size - 1L]
+    init {
+        stack.add(Status(base, BC.ON, false))
+    }
+
+    fun push(right: Boolean, forced: BC, isolated: Boolean) {
+        val current = top.level
+        val next = current + (if ((current % 2 == 1) == right) 2 else 1)
+        if (next <= 125 && extraEmbeddings == 0L && extraIsolates == 0L) {
+            stack.add(Status(next, forced, isolated))
+            if (isolated) validIsolates += 1L
+        } else if (isolated) extraIsolates += 1L else if (extraIsolates == 0L) extraEmbeddings += 1L
+    }
+    fun endIsolate() {
+        if (extraIsolates > 0L)
+            extraIsolates -= 1L
+        else if (validIsolates > 0L) {
+            extraEmbeddings = 0L
+            while (!top.isolated)
+                stack.removeAt(stack.size - 1L)
+            stack.removeAt(stack.size - 1L)
+            validIsolates -= 1L
+        }
+    }
+    fun endEmbedding() {
+        if (extraIsolates > 0L) return
+        if (extraEmbeddings > 0L)
+            extraEmbeddings -= 1L
+        else if (stack.size > 1L && !top.isolated) stack.removeAt(stack.size - 1L)
+    }
+}
+
+/** Resolve the first strong character of each isolate and the outer paragraph
+ * in one pass. Nested FSI initiators never rescan their enclosed paragraphs. */
+internal class Isolates(types: Array<BC>) {
+    val close = MutableArray<Long>(types.size) { _ -> -1L }
+    private val first = MutableArray<BC>(types.size + 1L) { _ -> BC.ON }
+    init {
+        val stack = ArrayList<Long>()
+        for (i in 0L..<types.size) {
+            val t = types[i]
+            if (t.isolate())
+                stack.add(i)
+            else if (t == BC.PDI && stack.size > 0L) {
+                close[stack[stack.size - 1L]] = i
+                stack.removeAt(stack.size - 1L)
+            } else if (t == BC.L || t == BC.R || t == BC.AL) {
+                val slot = if (stack.size == 0L) 0L else stack[stack.size - 1L] + 1L
+                if (first[slot] == BC.ON) first[slot] = if (t == BC.L) BC.L else BC.R
+            }
+        }
+    }
+    val rtl: Boolean get() = first[0L] == BC.R
+    fun rtlAt(index: Long): Boolean = first[index + 1L] == BC.R
+}
+
+internal class EmbeddingPass(
+    val original: Array<BC>,
+    val isolates: Isolates,
+    val base: Int
+) {
+    val types = MutableArray<BC>(original.size) { i -> original[i] }
+    val levels = MutableArray<Int>(original.size) { _ -> base }
+    val visible: Array<Long> = assignLevels()
+    private fun assignLevels(): Array<Long> {
+        val status = Embeddings(base)
+        val kept = ArrayList<Long>()
+        for (i in 0L..<original.size) {
+            val t = original[i]
+            if (t == BC.PDI) status.endIsolate()
+            val entry = status.top
+            levels[i] = if (t == BC.B) base else entry.level
+            if (!t.removed()) {
+                kept.add(i)
+                if (entry.forced != BC.ON && t != BC.B) types[i] = entry.forced
+            }
+            when (t) {
+                case RLE -> status.push(true, BC.ON, false)
+                case LRE -> status.push(false, BC.ON, false)
+                case RLO -> status.push(true, BC.R, false)
+                case LRO -> status.push(false, BC.L, false)
+                case LRI -> status.push(false, BC.ON, true)
+                case RLI -> status.push(true, BC.ON, true)
+                case FSI -> status.push(isolates.rtlAt(i), BC.ON, true)
+                case PDF -> status.endEmbedding()
+                else -> Unit
+            }
+        }
+        return kept.toArray()
+    }
+}

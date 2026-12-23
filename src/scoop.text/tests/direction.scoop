@@ -1,0 +1,28 @@
+package scoop.text
+
+import scoop.test.*
+
+@Test
+private class DirectionTest {
+    @Test fun firstStrongSkipsIsolatedContents() {
+        assertEquals(1, bidiParagraphs("123 … שלום")[0L].baseLevel)
+        assertEquals(0, bidiParagraphs("\u{2067}שלום\u{2069} ABC")[0L].baseLevel)
+        assertEquals(1, bidiParagraphs("\u{2068}ABC\u{2069} שלום")[0L].baseLevel)
+        assertEquals(0, bidiParagraphs("\u{2067}שלום")[0L].baseLevel)
+        assertEquals(1, bidiParagraphs("\u{061c}123")[0L].baseLevel)
+    }
+    @Test fun localLineAndSeparateParagraphs() {
+        val paragraphs = bidiParagraphs("aאב \nשלום")
+        assertEquals(2L, paragraphs.size)
+        assertEquals(0, paragraphs[0L].baseLevel)
+        assertEquals(1, paragraphs[1L].baseLevel)
+        assertEquals(5L, paragraphs[1L].firstScalar)
+        val line = paragraphs[0L].line(1L, 4L)
+        assertEquals(1L, line.visual[0L])
+        assertEquals(0L, line.visual[1L])
+        assertEquals(2L, line.visual[2L])
+        assertEquals(0, line.levels[2L])
+        assertEquals(0x48616e69, unicodeScriptTag('中'))
+        assertEquals(0x4c61746e, unicodeScriptTag('a'))
+    }
+}

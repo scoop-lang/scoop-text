@@ -1,0 +1,202 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.collections.HashMap
+
+public enum DictionaryUse {
+    Words, Hyphens
+}
+
+public struct DictionaryIdentity(
+    val use: DictionaryUse,
+    val language: String,
+    val version: String,
+    val source: String
+)
+
+/** Segment a source run of one language. Return increasing internal UTF-8 boundaries, without
+ * 0 or the end. Word segmentation authorizes a line break without generating a hyphen.
+ */
+public interface WordBreaker {
+    public val language: String
+    public val version: String
+    public val source: String
+    public fun positions(run: TextIndex): Array<Long>
+}
+
+private class Node {
+    val children = HashMap<String, Node>()
+    var terminal = false
+}
+
+private fun units(index: TextIndex): Array<String> {
+    val edges = index.graphemes
+    return Array<String>(edges.size - 1L) { i -> index.slice(ByteRange(edges[i], edges[i + 1L])) }
+}
+
+/** Longest-match lexicon over extended graphemes. Unknown text keeps its default word edges. */
+public class WordDictionary public constructor(
+    public override val language: String,
+    public override val version: String,
+    public override val source: String,
+    words: Array<String>
+) : WordBreaker {
+    private val root = Node()
+    init {
+        verify(
+            language.byteLength > 0L && version.byteLength > 0L && source.byteLength > 0L,
+            "dictionary requires language, version and source"
+        )
+        for (word in words) {
+            verify(word.byteLength > 0L, "empty dictionary word")
+            var node = root
+            for (unit in units(TextIndex(word))) {
+                val child = node.children[unit] ?: Node()
+                node.children.put(unit, child)
+                node = child
+            }
+            node.terminal = true
+        }
+    }
+
+    private fun longest(chars: Array<String>, start: Long): Long {
+        var matchEnd = start
+        var node = root
+        var i = start
+        while (i < chars.size) {
+            node = node.children[chars[i]] ?: break
+            i += 1L
+            if (node.terminal) matchEnd = i
+        }
+        return matchEnd
+    }
+
+    public override fun positions(run: TextIndex): Array<Long> {
+        val chars = units(run)
+        val out = ArrayList<Long>()
+        var g = 0L
+        var w = 1L
+        var unknown = false
+        while (g < chars.size) {
+            val byte = run.graphemes[g]
+            while (w < run.words.size && run.words[w] < byte)
+                w += 1L
+            val end = longest(chars, g)
+            if (g > 0L && (!unknown || end > g || byte == run.words[w])) out.add(byte)
+            unknown = end == g
+            g = if (unknown) g + 1L else end
+        }
+        return out.toArray()
+    }
+}
+
+internal enum WordCut {
+    Default, Interior, Boundary
+}
+
+internal struct WordPlan(val edges: Array<Long>, val after: Array<WordCut>)
+
+private fun selectWords(options: EngineOptions, language: String): WordBreaker? {
+    val tag = language.lowercaseAscii()
+    var best: WordBreaker? = None
+    for (entry in options.wordBreakers) {
+        val name = entry.language.lowercaseAscii()
+        if (tag == name) return Some(entry)
+        if (tag.startsWith(name + "-") && name.byteLength > (best?.language?.byteLength ?: 0L))
+            best = Some(entry)
+    }
+    return best
+}
+
+internal fun wordPlan(
+    p: PreparedParagraph,
+    atoms: Array<Atom>,
+    notes: ArrayList<Diagnostic>
+): WordPlan {
+    val options = p.engine.options
+    val index = p.input.index
+    if (options.wordBreakers.size == 0L) return WordPlan(index.words, [])
+    val cuts = ArrayList<WordCut>()
+    for (_ in 0L..<atoms.size)
+        cuts.add(WordCut.Default)
+    var required = false
+    for (cap in options.required)
+        if (cap == Capability.DictionaryBreaks) required = true
+    var first = 0L
+    while (first < atoms.size) {
+        val atom = atoms[first]
+        if (atom.item.kind != Kind.Text || atom.group) {
+            first += 1L
+            continue
+        }
+        val language = atom.item.style.language
+        var end = first + 1L
+        while (
+            end <
+                atoms.size &&
+                atoms[end].item.kind ==
+                Kind.Text &&
+                !atoms[end].group &&
+                atoms[end].item.style.language ==
+                language
+        )
+            end += 1L
+        val range = ByteRange(index.graphemes[first], index.graphemes[end])
+        when (selectWords(options, language)) {
+            case None ->
+                if (required) {
+                    val detail = "no word dictionary for " + language
+                    if (!options.allowDegradation)
+                        throw LayoutException(LayoutError.Unsupported, detail)
+                    notes.add(Diagnostic(DiagnosticCode.MissingDictionary, range, detail))
+                }
+
+            case Some(val service) -> {
+                val run = TextIndex(index.slice(range))
+                val points = service.positions(run)
+                validatePositions(run, points)
+                var j = 0L
+                for (k in first..<(end - 1L)) {
+                    if (j < points.size && range.start + points[j] == index.graphemes[k + 1L]) {
+                        cuts[k] = WordCut.Boundary
+                        j += 1L
+                    } else
+                        cuts[k] = WordCut.Interior
+                }
+                verify(j == points.size, "word point splits source grapheme")
+            }
+        }
+        first = end
+    }
+    val edges = ArrayList<Long>()
+    edges.add(0L)
+    var w = 1L
+    for (g in 1L..<index.graphemes.size) {
+        val byte = index.graphemes[g]
+        while (w < index.words.size && index.words[w] < byte)
+            w += 1L
+        if (cuts[g - 1L] ==
+            WordCut.Boundary ||
+            (cuts[g - 1L] == WordCut.Default && w < index.words.size && index.words[w] == byte)
+        )
+            edges.add(byte)
+    }
+    return WordPlan(edges.toArray(), cuts.toArray())
+}
+
+internal fun sourceWord(p: PreparedParagraph, position: Position): ByteRange {
+    val edges = p.breaks.words
+    val offset = position.offset
+    verify(p.input.index.isBoundary(offset), "word offset outside text")
+    if (edges.size < 2L) return ByteRange(0L, 0L)
+    var a = 0L
+    var b = edges.size - 1L
+    while (a + 1L < b) {
+        val m = a + (b - a) / 2L
+        if (edges[m] < offset || (edges[m] == offset && position.affinity == Affinity.Downstream))
+            a = m
+        else
+            b = m
+    }
+    return ByteRange(edges[a], edges[b])
+}

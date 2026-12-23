@@ -132,7 +132,7 @@ public class PreparedParagraph internal constructor(
         val edges = when (unit) {
             case Scalar -> Array<Long>(index.scalarCount + 1L) { i -> index.byteAt(i) }
             case Grapheme -> index.graphemes
-            case Word -> index.words
+            case Word -> breaks.words
 
             case LogicalLine -> {
                 val list = ArrayList<Long>()
@@ -148,8 +148,7 @@ public class PreparedParagraph internal constructor(
             if (edge >= range.start && edge <= range.end) result.add(edge)
         return result.toArray()
     }
-    public fun wordAt(position: Position): ByteRange = input.index.wordAt(position) ?:
-        ByteRange(0L, 0L)
+    public fun wordAt(position: Position): ByteRange = sourceWord(this, position)
 
     public fun intrinsics(): IntrinsicSizes = engine
         .withEngine(None) { budget -> intrinsic(this, budget) }

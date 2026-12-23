@@ -84,6 +84,18 @@ internal fun validateComposition(f: ParagraphFormat) {
 }
 
 internal fun validateHyphenators(options: EngineOptions) {
+    for (i in 0L..<options.wordBreakers.size) {
+        val d = options.wordBreakers[i]
+        verify(
+            d.language.byteLength > 0L && d.version.byteLength > 0L && d.source.byteLength > 0L,
+            "missing word dictionary identity"
+        )
+        for (j in 0L..<i)
+            verify(
+                options.wordBreakers[j].language.lowercaseAscii() != d.language.lowercaseAscii(),
+                "duplicate word dictionary language"
+            )
+    }
     for (i in 0L..<options.hyphenators.size) {
         val d = options.hyphenators[i]
         verify(
@@ -98,11 +110,27 @@ internal fun validateHyphenators(options: EngineOptions) {
     }
 }
 
-internal fun compositionEnvironment(info: EnvironmentInfo): EnvironmentInfo {
+internal fun compositionEnvironment(
+    info: EnvironmentInfo,
+    options: EngineOptions
+): EnvironmentInfo {
+    val resources = ArrayList<DictionaryIdentity>()
+    for (d in info.dictionaries)
+        resources.add(d)
+    for (d in options.wordBreakers)
+        resources.add(DictionaryIdentity(DictionaryUse.Words, d.language, d.version, d.source))
+    for (d in options.hyphenators)
+        resources.add(DictionaryIdentity(DictionaryUse.Hyphens, d.language, d.version, d.source))
     val flags = ArrayList<Capability>()
     for (cap in info.capabilities)
         if (cap != Capability.Optimal && cap != Capability.Hyphenation) flags.add(cap)
     flags.add(Capability.Optimal)
     flags.add(Capability.Hyphenation)
-    return info.{capabilities: flags.toArray()}
+    if (options.wordBreakers.size > 0L) {
+        var present = false
+        for (cap in flags)
+            if (cap == Capability.DictionaryBreaks) present = true
+        if (!present) flags.add(Capability.DictionaryBreaks)
+    }
+    return info.{capabilities: flags.toArray(), dictionaries: resources.toArray()}
 }

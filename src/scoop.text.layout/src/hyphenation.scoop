@@ -38,7 +38,7 @@ public class HyphenDictionary public constructor(
     public override fun positions(word: TextIndex): Array<Long> = entries[word.text] ?: []
 }
 
-private fun validatePositions(word: TextIndex, positions: Array<Long>) {
+internal fun validatePositions(word: TextIndex, positions: Array<Long>) {
     verify(word.utf8Length > 0L, "empty dictionary entry")
     var last = 0L
     for (point in positions) {
@@ -66,6 +66,7 @@ private fun provider(options: EngineOptions, language: String): Hyphenator? {
 internal fun automaticBreaks(
     p: PreparedParagraph,
     atoms: Array<Atom>,
+    words: Array<Long>,
     notes: ArrayList<Diagnostic>
 ): Array<Boolean> {
     val f = p.input.style
@@ -76,9 +77,9 @@ internal fun automaticBreaks(
     val index = p.input.index
     val rules = f.hyphens
     var first = 0L
-    for (i in 1L..<index.words.size) {
-        val a = index.words[i - 1L]
-        val b = index.words[i]
+    for (i in 1L..<words.size) {
+        val a = words[i - 1L]
+        val b = words[i]
         while (first < atoms.size && index.graphemes[first] < a)
             first += 1L
         var end = first

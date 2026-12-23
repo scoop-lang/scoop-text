@@ -20,11 +20,23 @@ internal struct Strategy(
         budget: Budget
     ): Step {
         if (algorithm == LineAlgorithm.Greedy) return planLine(p, cursor, region, top, fit, budget)
-        if (cursor.pendingEmpty || edges.size == 0L)
-            return composeLine(p, cursor, region, top, fit, budget)
-        val edge = edges[cursor.lineOrdinal]
-        if (edge.first != cursor.item) throw IllegalStateException(Some("inconsistent line path"))
-        return composeLine(p, cursor, region, top, fit, budget, Some(edge))
+        val result = if (cursor.pendingEmpty || edges.size == 0L)
+            composeLine(p, cursor, region, top, fit, budget)
+        else {
+            val edge = edges[cursor.lineOrdinal]
+            if (edge.first != cursor.item)
+                throw IllegalStateException(Some("inconsistent line path"))
+            composeLine(p, cursor, region, top, fit, budget, Some(edge))
+        }
+        when (result) {
+            case Row(_) -> {
+                budget.work.plannedLines += 1L
+                budget.work.fallback = Some(ReflowFallback.FullParagraph)
+            }
+
+            case _ -> Unit
+        }
+        return result
     }
 }
 

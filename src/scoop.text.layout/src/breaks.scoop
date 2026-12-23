@@ -29,6 +29,7 @@ internal fun reasonOf(cut: Cut): BreakReason = when (cut) {
 internal struct BreakTable(
     val atoms: Array<Atom>,
     val after: Array<Cut>,
+    val words: Array<Long>,
     val notes: Array<Diagnostic>
 )
 
@@ -43,7 +44,13 @@ private fun glue(c: Char): Boolean = c ==
     c ==
     '\u{2011}'
 
-private fun opportunity(atoms: Array<Atom>, i: Long, f: ParagraphFormat, dictionary: Boolean): Cut {
+private fun opportunity(
+    atoms: Array<Atom>,
+    i: Long,
+    f: ParagraphFormat,
+    dictionary: Boolean,
+    words: WordCut
+): Cut {
     val a = atoms[i]
     val end = i + 1L
     if (end == a.item.end && a.item.kind == Kind.HardBreak) return Cut.Mandatory
@@ -68,7 +75,9 @@ private fun opportunity(atoms: Array<Atom>, i: Long, f: ParagraphFormat, diction
         return Cut.Blocked
     if (a.ch == '\u{ad}') return if (f.hyphenation == Hyphenation.Off) Cut.Blocked else Cut.Manual
     if (a.ch == '\u{200b}') return Cut.Ordinary
+    if (words == WordCut.Boundary) return Cut.Ordinary
     if (dictionary) return Cut.Dictionary
+    if (words == WordCut.Interior) return Cut.Emergency
     if (end ==
         a.item.end &&
         (
@@ -112,7 +121,16 @@ internal fun breakTable(p: PreparedParagraph): BreakTable {
     }
     val atoms = list.toArray()
     val notes = ArrayList<Diagnostic>()
-    val dictionary = automaticBreaks(p, atoms, notes)
-    val after = Array<Cut>(atoms.size) { i -> opportunity(atoms, i, format, dictionary[i]) }
-    return BreakTable(atoms, after, notes.toArray())
+    val words = wordPlan(p, atoms, notes)
+    val dictionary = automaticBreaks(p, atoms, words.edges, notes)
+    val after = Array<Cut>(atoms.size) { i ->
+        opportunity(
+            atoms,
+            i,
+            format,
+            dictionary[i],
+            if (words.after.size == 0L) WordCut.Default else words.after[i]
+        )
+    }
+    return BreakTable(atoms, after, words.edges, notes.toArray())
 }

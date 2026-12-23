@@ -1,0 +1,246 @@
+package scoop.text.layout.skia
+
+import scoop.graphics.Color
+import scoop.text.layout.*
+import scoop.text.layout.backend.*
+import scoop.platform.concurrent.currentThreadId
+
+@CLayout
+internal struct NativeGlyph(
+    val cluster: Long,
+    val x: Double,
+    val y: Double,
+    val advance: Double,
+    val left: Double,
+    val top: Double,
+    val width: Double,
+    val height: Double,
+    val id: Int,
+    val unsafeBefore: Int
+)
+
+@CLayout
+internal struct FaceInfo(val weight: Int, val width: Int, val slant: Int)
+
+@CLayout
+private struct Measure(val ascent: Double, val descent: Double)
+
+@Extern(name = "scoop_tl_new")
+private fun open(): Ptr<Unit>?
+
+@Extern(name = "scoop_tl_drop")
+private fun drop(handle: Ptr<Unit>)
+
+@Extern(name = "scoop_tl_add")
+private fun addFont(handle: Ptr<Unit>, bytes: Ptr<Byte>, size: Long, index: Int): Int
+
+@Extern(name = "scoop_tl_info")
+private fun style(handle: Ptr<Unit>, face: Long): FaceInfo
+
+@Extern(name = "scoop_tl_covers")
+private fun covers(handle: Ptr<Unit>, face: Long, text: Ptr<UInt8>, length: Long): Int
+
+@Extern(name = "scoop_tl_script")
+private fun script(scalar: Int): Int
+
+@Extern(name = "scoop_tl_analyze")
+internal fun analyzeSource(handle: Ptr<Unit>, text: Ptr<UInt8>, length: Long, direction: Int): Int
+
+@Extern(name = "scoop_tl_level")
+internal fun levelAt(handle: Ptr<Unit>, offset: Long): Int
+
+@Extern(name = "scoop_tl_break")
+internal fun breakAt(handle: Ptr<Unit>, offset: Long): Int
+
+@Extern(name = "scoop_tl_begin")
+private fun begin(handle: Ptr<Unit>)
+
+@Extern(name = "scoop_tl_option")
+private fun setOption(handle: Ptr<Unit>, tag: Ptr<UInt8>, value: Double, axis: Boolean): Int
+
+@Extern(name = "scoop_tl_select")
+private fun select(handle: Ptr<Unit>, face: Long, size: Double): Int
+
+@Extern(name = "scoop_tl_metrics")
+private fun metrics(handle: Ptr<Unit>): Measure
+
+@Extern(name = "scoop_tl_shape")
+private fun shape(
+    handle: Ptr<Unit>,
+    text: Ptr<UInt8>,
+    length: Long,
+    start: Long,
+    end: Long,
+    language: Ptr<UInt8>,
+    languageBytes: Long,
+    script: Int,
+    mode: Int
+): Long
+
+@Extern(name = "scoop_tl_glyph")
+private fun glyph(handle: Ptr<Unit>, index: Long): NativeGlyph
+
+@Extern(name = "scoop_tl_point")
+private fun point(handle: Ptr<Unit>, id: Int, x: Double, y: Double): Int
+
+@Extern(name = "scoop_tl_draw")
+private fun paint(
+    handle: Ptr<Unit>,
+    canvas: Ptr<Unit>,
+    text: Ptr<UInt8>,
+    length: Long,
+    scale: Double,
+    mode: Int,
+    color: Color
+): Int
+
+internal fun checkNative(status: Int, message: String) {
+    if (status < 0) throw IllegalArgumentException(Some(message))
+    if (status == 0) throw LayoutException(LayoutError.BackendFailure, message)
+}
+
+private fun newContext(): Ptr<Unit> {
+    @Unsafe {
+        return open() ?:
+            throw LayoutException(LayoutError.BackendFailure, "create Skia layout context")
+    }
+}
+
+internal fun scriptOf(scalar: Int): Int {
+    @Unsafe {
+        return script(scalar)
+    }
+}
+
+internal class Context : Closeable {
+    private val thread = currentThreadId()
+    private val handle = newContext()
+    var closed = false
+    fun checkOwner() {
+        if (thread != currentThreadId()) throw IllegalStateException(Some("wrong layout thread"))
+    }
+    fun pointer(): Ptr<Unit> {
+        checkOwner()
+        if (closed) throw IllegalStateException(Some("closed font context"))
+        return handle
+    }
+    public override fun close() {
+        checkOwner()
+        if (closed) return
+        closed = true
+        @Unsafe {
+            drop(handle)
+        }
+    }
+    fun add(entry: FontEntry, index: Long): FaceInfo {
+        @Unsafe {
+            entry
+                .data
+                .withDataPointer { bytes, length ->
+                    @Unsafe {
+                        checkNative(
+                            addFont(handle, bytes, length, entry.collectionIndex),
+                            "invalid font or font collection index"
+                        )
+                    }
+                }
+            return style(handle, index)
+        }
+    }
+    fun has(face: Long, source: String): Boolean {
+        @Unsafe {
+            return source
+                .withUtf8Bytes { bytes, length ->
+                    @Unsafe {
+                        return@withUtf8Bytes covers(handle, face, bytes, length) == 1
+                    }
+                }
+        }
+    }
+    private fun option(name: String, value: Double, axis: Boolean) {
+        if (name.byteLength != 4L || !value.toFloat().isFinite())
+            throw IllegalArgumentException(Some("invalid font option"))
+        for (ch in name)
+            if (ch.code < 32 || ch.code > 126) throw IllegalArgumentException(Some("invalid tag"))
+        @Unsafe {
+            name
+                .withUtf8Bytes { bytes, _ ->
+                    @Unsafe {
+                        checkNative(setOption(handle, bytes, value, axis), "font option")
+                    }
+                }
+        }
+    }
+    fun choose(face: Long, size: Double, axes: Array<Axis>, features: Array<Feature>) {
+        @Unsafe {
+            begin(handle)
+        }
+        for (axis in axes)
+            option(axis.tag, axis.value, true)
+        for (f in features)
+            option(f.tag, f.value.toDouble(), false)
+        @Unsafe {
+            checkNative(select(handle, face, size), "invalid size, face or variation coordinate")
+        }
+    }
+    fun measure(): Metrics {
+        @Unsafe {
+            val m = metrics(handle)
+            return Metrics(m.ascent, m.descent)
+        }
+    }
+    fun glyphs(
+        source: String,
+        first: Long,
+        end: Long,
+        language: String,
+        script: Int,
+        mode: Int
+    ): Array<NativeGlyph> {
+        @Unsafe {
+            val count = source
+                .withUtf8Bytes { bytes, size ->
+                    @Unsafe {
+                        return@withUtf8Bytes language
+                            .withUtf8Bytes inner@{ lang, length ->
+                                @Unsafe {
+                                    return@inner shape(
+                                        handle,
+                                        bytes,
+                                        size,
+                                        first,
+                                        end,
+                                        lang,
+                                        length,
+                                        script,
+                                        mode
+                                    )
+                                }
+                            }
+                    }
+                }
+            if (count <= 0L) throw LayoutException(LayoutError.BackendFailure, "shape cluster")
+            return Array<NativeGlyph>(count) { i ->
+                @Unsafe {
+                    return@Array glyph(handle, i)
+                }
+            }
+        }
+    }
+    fun draw(canvas: Ptr<Unit>, source: String, run: GlyphRun, color: Color) {
+        val mode = if (run.glyphs[0L].rotation == 90) 3 else if (run.vertical) 2 else 0
+        @Unsafe {
+            for (g in run.glyphs)
+                checkNative(point(handle, g.id, g.origin.x, g.origin.y), "invalid positioned glyph")
+            source
+                .withUtf8Bytes { text, length ->
+                    @Unsafe {
+                        checkNative(
+                            paint(handle, canvas, text, length, run.scaleInline, mode, color),
+                            "draw positioned glyphs"
+                        )
+                    }
+                }
+        }
+    }
+}

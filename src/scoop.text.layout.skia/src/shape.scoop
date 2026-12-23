@@ -1,0 +1,146 @@
+package scoop.text.layout.skia
+
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.backend.*
+
+private struct Choice(val face: Long, val script: Int, val angle: Int, val missing: Boolean)
+
+private fun choose(
+    context: Context,
+    candidates: Array<Long>,
+    text: String,
+    vertical: Boolean
+): Choice {
+    val cp = text.toCharArray()[0L].code
+    val script = scriptOf(cp)
+    val upright = (cp >= 0x2e80 && cp <= 0x9fff) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xff01 && cp <= 0xff60) ||
+        (cp >= 0xac00 && cp <= 0xd7af) ||
+        (cp >= 0x1f000 && cp <= 0x323af)
+    val angle = if (vertical && !upright) 90 else 0
+    for (candidate in candidates)
+        if (context.has(candidate, text)) return Choice(candidate, script, angle, false)
+    return Choice(candidates[0L], script, angle, true)
+}
+
+private fun sourceStart(index: TextIndex, glyph: NativeGlyph): Long {
+    if (!index.isBoundary(glyph.cluster) || glyph.cluster == index.utf8Length)
+        throw LayoutException(LayoutError.BackendFailure, "invalid HarfBuzz cluster offset")
+    return index.graphemeAt(Position(glyph.cluster))!!.start
+}
+
+/** Group the visual glyph sequence by monotone HarfBuzz cluster, then emit logical order. */
+private fun appendRun(
+    result: ArrayList<ShapedCluster>,
+    request: ShapeRequest,
+    pack: FontPack,
+    context: Context,
+    first: Long,
+    end: Long,
+    choice: Choice,
+    fallback: Boolean
+) {
+    val style = request.style
+    val font = pack.key(choice.face, style)
+    context.choose(choice.face, style.font.size, font.axes, style.features)
+    val vertical = request.writingMode != WritingMode.HorizontalTb
+    val rtl = request.level % 2 == 1 && !vertical
+    val mode = if (choice.angle == 90) 3 else if (vertical) 2 else if (rtl) 1 else 0
+    val index = request.index
+    val glyphs = context.glyphs(index.text, first, end, style.language, choice.script, mode)
+    val metrics = if (vertical)
+        Metrics(style.font.size * 0.5, style.font.size * 0.5)
+    else
+        context.measure()
+    var offset = 0L
+    var source = first
+    while (offset < glyphs.size) {
+        val start = offset
+        val key = sourceStart(index, glyphs[if (rtl) glyphs.size - 1L - start else start])
+        if (key != source)
+            throw LayoutException(LayoutError.BackendFailure, "non-monotone HarfBuzz result")
+        offset += 1L
+        while (offset < glyphs.size) {
+            val g = glyphs[if (rtl) glyphs.size - 1L - offset else offset]
+            if (sourceStart(index, g) != source) break
+            offset += 1L
+        }
+        val next = if (offset == glyphs.size)
+            end
+        else
+            sourceStart(index, glyphs[if (rtl) glyphs.size - 1L - offset else offset])
+        val ordered = ArrayList<ShapedGlyph>()
+        var advance = 0.0
+        var missing = choice.missing
+        var unsafeBefore = false
+        val begin = if (rtl) glyphs.size - offset else start
+        var pen = 0.0
+        for (j in begin..<(begin + offset - start)) {
+            val g = glyphs[j]
+            if (j > begin && g.cluster != glyphs[j - 1L].cluster) pen = advance
+            val x = g.x + (if (vertical) 0.0 else pen)
+            val y = g.y + (if (vertical) pen else 0.0)
+            if (g.id == 0) missing = true
+            if (g.unsafeBefore != 0) unsafeBefore = true
+            val box = LayoutRect(g.left, g.top, g.width, g.height)
+            ordered.add(ShapedGlyph(g.id, LayoutPoint(x, y), g.advance, choice.angle, Some(box)))
+            advance += g.advance
+        }
+        result
+            .add(
+                ShapedCluster(
+                    ByteRange(source, next), font, metrics, advance, ordered.toArray(),
+                    missing, fallback, unsafeBefore
+                )
+            )
+        source = next
+    }
+}
+
+internal fun shapeRuns(request: ShapeRequest, pack: FontPack, context: Context): Array<
+    ShapedCluster
+> {
+    val candidates = pack.candidates(request.style.font)
+    val edges = request.index.graphemes
+    val vertical = request.writingMode != WritingMode.HorizontalTb
+    val result = ArrayList<ShapedCluster>()
+    val choices = Array<Choice>(request.end - request.first) { n ->
+        val g = request.first + n
+        choose(
+            context,
+            candidates,
+            request.index.slice(ByteRange(edges[g], edges[g + 1L])),
+            vertical
+        )
+    }
+    var start = 0L
+    while (start < choices.size) {
+        val chosen = choices[start]
+        var script = chosen.script
+        var end = start + 1L
+        while (end < choices.size) {
+            val next = choices[end]
+            if (next.face !=
+                chosen.face ||
+                next.angle !=
+                chosen.angle ||
+                next.missing !=
+                chosen.missing
+            )
+                break
+            if (script != 0 && next.script != 0 && next.script != script) break
+            if (script == 0) script = next.script
+            end += 1L
+        }
+        appendRun(
+            result, request, pack, context, edges[request.first + start], edges[
+                request.first + end
+            ],
+            chosen.{script: script}, chosen.face != candidates[0L]
+        )
+        start = end
+    }
+    return result.toArray()
+}

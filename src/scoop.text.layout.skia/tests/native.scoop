@@ -1,0 +1,138 @@
+package scoop.text.layout.skia
+
+import scoop.compiler.includeBytes
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.graphics.*
+
+private val sans = includeBytes("data/Roboto-Regular.ttf")
+
+private val cjk = includeBytes("data/NotoSansCJK-VF-subset.otf.ttc")
+
+private val stamp = SourceStamp(1L, 0L)
+
+private fun pack(): FontPack = fontPack([FontEntry("Body", sans), FontEntry("Body", cjk)])
+
+private fun base(): RunStyle = RunStyle(FontRequest(["Body"], 20.0))
+
+private class SplitPalette : Palette {
+    public override fun resolve(paintId: Long): PaintStyle = PaintStyle(
+        if (paintId == 0L) Color.Black else Color(0.0, 0.0, 1.0)
+    )
+}
+
+@Test
+private class NativeTest {
+    @Test
+    fun faceToGlyphToPixels() {
+        val fonts = pack()
+        val page = skiaEngine(fonts)
+            .use { engine ->
+                val input = paragraphInput(stamp, base()) {
+                    text("of")
+                    span(base().{paintId: 1L}) { text("fice") }
+                }
+                val result = engine.prepare(input).natural()
+                val plain = engine.prepare(plainParagraph(stamp, "office", base())).natural()
+                val noLiga = base().{features: [Feature("liga", 0)]}
+                val separate = engine.prepare(plainParagraph(stamp, "office", noLiga)).natural()
+                assertTrue(result.glyphRuns().size < separate.glyphRuns().size)
+                assertEquals(plain.glyphRuns().size, result.glyphRuns().size)
+                assertEquals(plain.size, result.size)
+                assertEquals(ByteRange(1L, 4L), result.glyphRuns()[1L].source)
+                assertTrue(result.glyphRuns()[1L].glyphs[0L].id > 0)
+                result
+            }
+        assertEquals("office", page.copyText(page.consumed))
+        assertEquals(6L, page.consumed.end)
+        assertTrue(page.caret(Position(2L))!!.primary.x > page.caret(Position(1L))!!.primary.x)
+        RasterSurface(200, 60)
+            .use { surface ->
+                skiaRenderer(fonts)
+                    .use { renderer ->
+                        surface
+                            .draw { canvas ->
+                                canvas.clear(Color.White)
+                                val ink = renderer.paintBounds(page, SplitPalette())
+                                assertTrue(ink.width > 1.0)
+                                assertTrue(ink.height > 1.0)
+                                renderer.draw(canvas, page, Point(6.0, 6.0), SplitPalette())
+                            }
+                        val pixels = surface.readPixels()
+                        var ink = 0L
+                        for (byte in pixels)
+                            if ((byte.toInt() and 255) != 255) ink += 1L
+                        assertTrue(ink > 100L)
+                    }
+                skiaRenderer(pack())
+                    .use { foreign ->
+                        surface
+                            .draw { canvas ->
+                                assertFailsWith<LayoutException> { foreign.draw(canvas, page) }
+                            }
+                    }
+            }
+    }
+
+    @Test
+    fun sameFamilyFallbackAndSource() {
+        skiaEngine(pack())
+            .use { engine ->
+                val input = plainParagraph(stamp, "A是\r\né", base())
+                val p = engine.prepare(input)
+                val f = p.layout(200.0).fragment
+                assertEquals(input.text, f.copyText(f.consumed))
+                assertEquals(2L, f.lines.size)
+                assertEquals(0L, f.glyphRuns()[0L].font.face)
+                assertEquals(1L, f.glyphRuns()[1L].font.face)
+                assertEquals(ByteRange(1L, 4L), f.glyphRuns()[1L].source)
+                assertTrue(f.glyphRuns()[1L].glyphs[0L].id > 0)
+                assertEquals(ByteRange(6L, 9L), f.glyphRuns()[2L].source)
+                assertEquals(
+                    1L,
+                    p.layout(200.0, FlowOptions(maxLines = Some(1L))).fragment.lines.size
+                )
+            }
+    }
+
+    @Test
+    fun variableCollectionAndVertical() {
+        val axes = [Axis("wght", 700.0)]
+        val fonts = fontPack([FontEntry("CJK", cjk, 1, axes)])
+        val style = runStyle(FontRequest(["CJK"], 24.0))
+        val p = plainParagraph(
+            stamp,
+            "是是",
+            style,
+            paragraphFormat { writingMode = WritingMode.VerticalRl }
+        )
+        val fragment = skiaEngine(fonts).use { engine -> engine.prepare(p).layout(30.0).fragment }
+        assertEquals(2L, fragment.lines.size)
+        assertTrue(fragment.lines[0L].rect.x > fragment.lines[1L].rect.x)
+        val first = fragment.glyphRuns()[0L]
+        assertEquals("wght", first.font.axes[0L].tag)
+        assertEquals(1, first.font.collectionIndex)
+        assertEquals(0, first.glyphs[0L].rotation)
+        assertTrue(first.glyphs[0L].advance > 0.0)
+        assertFailsWith<IllegalArgumentException> { fontPack([FontEntry("CJK", cjk, 999)]) }
+        assertFailsWith<IllegalArgumentException> {
+            fontPack([FontEntry("CJK", cjk, 0, [Axis("wght", 5000.0)])])
+        }
+    }
+
+    @Test
+    fun missingGlyphAndLifetime() {
+        val fonts = fontPack([FontEntry("Body", sans)])
+        val missing = plainParagraph(stamp, "是", base())
+        val engine = skiaEngine(fonts, EngineOptions(missingGlyph = MissingGlyphPolicy.Fail))
+        assertFailsWith<LayoutException> { engine.prepare(missing) }
+        engine.close()
+        engine.close()
+        assertFailsWith<IllegalStateException> { engine.prepare(missing) }
+        assertFailsWith<LayoutException> {
+            skiaEngine(fonts, EngineOptions(required = [Capability.Optimal]))
+        }
+        assertFailsWith<IllegalArgumentException> { fontPack([FontEntry("Body", [0, 1, 2])]) }
+    }
+}

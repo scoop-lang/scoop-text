@@ -1,0 +1,169 @@
+package scoop.text.layout.skia
+
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.backend.*
+
+/** One explicitly registered face. Collection indices start at zero. */
+public struct FontEntry(
+    val family: String,
+    val data: Array<Byte>,
+    val collectionIndex: Int = 0,
+    val axes: Array<Axis> = []
+)
+
+/** A read-only collection. Each engine or renderer opens its own native context. */
+public class FontPack internal constructor(
+    public val entries: Array<FontEntry>,
+    internal val info: Array<FaceInfo>
+) {
+    public val domain = FontDomain()
+    internal fun create(): Context {
+        val context = Context()
+        try {
+            for (i in 0L..<entries.size) {
+                val _ = context.add(entries[i], i)
+            }
+            return context
+        } catch (error: Throwable) {
+            context.close()
+            throw error
+        }
+    }
+    internal fun candidates(request: FontRequest): Array<Long> {
+        val order = ArrayList<Long>()
+        val desired = when (request.slant) {
+            case Upright -> 0
+            case Italic -> 1
+            case Oblique -> 2
+        }
+        for (family in request.families) {
+            val start = order.size
+            val scores = ArrayList<Int>()
+            for (i in 0L..<entries.size) {
+                if (entries[i].family != family) continue
+                val item = info[i]
+                val weight = item.weight - request.weight
+                val width = item.width - request.width
+                val score = (if (item.slant == desired) 0 else 100000) +
+                    (if (width > 0) width else -width) *
+                    1000 +
+                    (if (weight > 0) weight else -weight)
+                var j = scores.size
+                scores.add(score)
+                order.add(i)
+                while (j > 0L && score < scores[j - 1L]) {
+                    scores[j] = scores[j - 1L]
+                    order[start + j] = order[start + j - 1L]
+                    j -= 1L
+                }
+                scores[j] = score
+                order[start + j] = i
+            }
+        }
+        if (order.size == 0L)
+            throw LayoutException(LayoutError.FontMismatch, "no registered family in request")
+        return order.toArray()
+    }
+    internal fun key(id: Long, style: RunStyle): FontKey {
+        val face = entries[id]
+        val axes = ArrayList<Axis>()
+        for (axis in face.axes) {
+            var replace = false
+            for (value in style.font.axes)
+                if (value.tag == axis.tag) replace = true
+            if (!replace) axes.add(axis)
+        }
+        for (axis in style.font.axes)
+            axes.add(axis)
+        return FontKey(id, face.family, face.collectionIndex, axes.toArray())
+    }
+}
+
+public fun fontPack(entries: Array<FontEntry>): FontPack {
+    if (entries.size == 0L) throw IllegalArgumentException(Some("empty font pack"))
+    return Context()
+        .use { context ->
+            val info = Array<FaceInfo>(entries.size) { i ->
+                val entry = entries[i]
+                if (entry.family.byteLength ==
+                    0L ||
+                    entry.data.size ==
+                    0L ||
+                    entry.collectionIndex <
+                    0
+                )
+                    throw IllegalArgumentException(Some("invalid font entry"))
+                for (a in 0L..<entry.axes.size) {
+                    for (b in 0L..<a)
+                        if (entry.axes[a].tag == entry.axes[b].tag)
+                            throw IllegalArgumentException(Some("duplicate variation axis"))
+                }
+                val face = context.add(entry, i)
+                context.choose(i, 12.0, entry.axes, [])
+                face
+            }
+            FontPack(entries, info)
+        }
+}
+
+/** Creates a thread-confined engine, using only explicit entries in the pack. */
+public fun skiaEngine(pack: FontPack, options: EngineOptions = EngineOptions()): LayoutEngine =
+    LayoutEngine(SkiaBackend(pack), options)
+
+private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
+    private val context = pack.create()
+    public override val environment = EnvironmentInfo(
+        pack.domain, "Skia + HarfBuzz", "SkUnicode platform / scoop.charset",
+        [Capability.Basic, Capability.Vertical]
+    )
+    public override fun checkOwner() {
+        val _ = context.pointer()
+    }
+    public override fun close() {
+        context.close()
+    }
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis {
+        val ptr = context.pointer()
+        if (index.utf8Length > Int.MAX_VALUE.toLong())
+            throw LayoutException(LayoutError.LimitExceeded, "text exceeds native index limit")
+        val dir = when (direction) {
+            case Auto -> -1
+            case Ltr -> 0
+            case Rtl -> 1
+        }
+        val count = index.graphemes.size - 1L
+        if (count == 0L) return Analysis(dir == 1, [], [])
+        @Unsafe {
+            val result = index
+                .text
+                .withUtf8Bytes { bytes, size ->
+                    @Unsafe {
+                        return@withUtf8Bytes analyzeSource(ptr, bytes, size, dir)
+                    }
+                }
+            checkNative(result, "paragraph Unicode analysis")
+            val levels = Array<Int>(count) { i ->
+                @Unsafe {
+                    return@Array levelAt(ptr, index.graphemes[i])
+                }
+            }
+            val breaks = Array<Boolean>(count) { i ->
+                @Unsafe {
+                    return@Array breakAt(ptr, index.graphemes[i + 1L]) == 1
+                }
+            }
+            return Analysis(result == 2, levels, breaks)
+        }
+    }
+    public override fun metrics(style: RunStyle): Metrics {
+        val id = pack.candidates(style.font)[0L]
+        context.choose(id, style.font.size, pack.key(id, style).axes, style.features)
+        return context.measure()
+    }
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> = shapeRuns(
+        request,
+        pack,
+        context
+    )
+}

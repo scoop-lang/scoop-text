@@ -1,0 +1,73 @@
+package scoop.text.layout.skia
+
+import scoop.text.ByteRange
+import scoop.text.layout.*
+
+/** Conservative bounds for ink, decorations, backgrounds and measured inline objects.
+ * Include any excess drawn by a custom object painter separately in the host. */
+public fun SkiaRenderer.paintBounds(
+    fragment: ParagraphFragment,
+    palette: Palette = uniformPalette()
+): LayoutRect {
+    if (isClosed) throw IllegalStateException(Some("renderer closed"))
+    if (fragment.environment.domain !== pack.domain)
+        throw LayoutException(LayoutError.FontMismatch, "fragment uses another font pack")
+    val visitor = Bounds(palette, fragment.input.style.writingMode != WritingMode.HorizontalTb)
+    fragment.visit(visitor)
+    return visitor.rect ?: LayoutRect(0.0, 0.0, 0.0, 0.0)
+}
+
+private class Bounds(private val palette: Palette, private val vertical: Boolean) : PaintVisitor {
+    var rect: LayoutRect? = None
+    private fun include(box: LayoutRect) {
+        if (box.width <= 0.0 || box.height <= 0.0) return
+        val old = rect ?: box
+        val x = if (old.x < box.x) old.x else box.x
+        val y = if (old.y < box.y) old.y else box.y
+        val right = if (old.x + old.width > box.x + box.width)
+            old.x + old.width
+        else
+            box.x + box.width
+        val bottom = if (old.y + old.height > box.y + box.height)
+            old.y + old.height
+        else
+            box.y + box.height
+        rect = Some(LayoutRect(x, y, right - x, bottom - y))
+    }
+    public override fun background(range: ByteRange, rect: LayoutRect, paintId: Long) {
+        if (palette.resolve(paintId).background != None) include(rect)
+    }
+    public override fun objectItem(placement: ObjectPlacement) {
+        include(placement.rect)
+    }
+    public override fun glyphs(run: GlyphRun, paintId: Long, clip: LayoutRect?) {
+        for (glyph in run.glyphs) {
+            when (glyph.ink) {
+                case Some(val box) -> include(box)
+                case None -> Unit
+            }
+        }
+    }
+    public override fun decoration(
+        range: ByteRange,
+        baseline: Double,
+        bounds: LayoutRect,
+        paintId: Long
+    ) {
+        val style = palette.resolve(paintId)
+        val t = style.thickness
+        if (!style.strike && !style.underline) return
+        if (!t.isFinite() || t < 0.0)
+            throw IllegalArgumentException(Some("invalid decoration thickness"))
+        if (!vertical) {
+            if (style.underline) include(LayoutRect(bounds.x, baseline + t, bounds.width, t))
+            if (style.strike)
+                include(LayoutRect(bounds.x, bounds.y + bounds.height / 2.0, bounds.width, t))
+        } else {
+            if (style.underline)
+                include(LayoutRect(bounds.x + bounds.width - t, bounds.y, t, bounds.height))
+            if (style.strike)
+                include(LayoutRect(bounds.x + bounds.width / 2.0, bounds.y, t, bounds.height))
+        }
+    }
+}

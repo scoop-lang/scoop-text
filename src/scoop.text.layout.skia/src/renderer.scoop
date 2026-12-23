@@ -1,0 +1,145 @@
+package scoop.text.layout.skia
+
+import scoop.text.ByteRange
+import scoop.text.layout.*
+import scoop.graphics.*
+import scoop.graphics.native.withSkiaCanvas
+
+public struct PaintStyle(
+    val foreground: Color = Color.Black,
+    val background: Color? = None,
+    val underline: Boolean = false,
+    val strike: Boolean = false,
+    val thickness: Double = 1.0
+)
+
+public interface Palette {
+    public fun resolve(paintId: Long): PaintStyle
+}
+
+public interface ObjectPainter {
+    public fun draw(canvas: Canvas, placement: ObjectPlacement)
+}
+
+private class Uniform(private val style: PaintStyle) : Palette {
+    public override fun resolve(paintId: Long): PaintStyle = style
+}
+
+public fun uniformPalette(style: PaintStyle = PaintStyle()): Palette = Uniform(style)
+
+public fun skiaRenderer(pack: FontPack): SkiaRenderer = SkiaRenderer(pack)
+
+/** Render positioned, source-carrying glyphs through a borrowed Canvas on the creating thread. */
+public class SkiaRenderer internal constructor(public val pack: FontPack) : Closeable {
+    private val context = pack.create()
+    private var drawing = false
+    public val isClosed: Boolean get() = context.closed
+    public fun draw(
+        canvas: Canvas,
+        fragment: ParagraphFragment,
+        origin: Point = Point(0.0, 0.0),
+        palette: Palette = uniformPalette(),
+        objects: ObjectPainter? = None
+    ) {
+        val _ = context.pointer()
+        if (drawing) throw IllegalStateException(Some("renderer is already drawing"))
+        if (fragment.environment.domain !== pack.domain)
+            throw LayoutException(LayoutError.FontMismatch, "fragment uses another font pack")
+        if (fragment.objects.size > 0L) {
+            val _ = objects ?:
+                throw LayoutException(LayoutError.Unsupported, "missing inline object painter")
+        }
+        drawing = true
+        try {
+            canvas
+                .withState { target ->
+                    target.translate(origin.x, origin.y)
+                    fragment.visit(Painter(target, fragment, context, palette, objects))
+                }
+        } finally {
+            drawing = false
+        }
+    }
+    public override fun close() {
+        context.checkOwner()
+        if (drawing) throw IllegalStateException(Some("cannot close an active renderer"))
+        context.close()
+    }
+}
+
+private fun LayoutRect.toRect(): Rect = Rect(x, y, width, height)
+
+private fun validColor(color: Color) {
+    for (component in [color.red, color.green, color.blue, color.alpha])
+        if (!component.isFinite() || component < 0.0 || component > 1.0)
+            throw IllegalArgumentException(Some("invalid text color"))
+}
+
+private class Painter(
+    private val target: Canvas,
+    private val fragment: ParagraphFragment,
+    private val context: Context,
+    private val palette: Palette,
+    private val objects: ObjectPainter?
+) : PaintVisitor {
+    public override fun background(range: ByteRange, rect: LayoutRect, paintId: Long) {
+        val color = palette.resolve(paintId).background ?: return
+        target.drawRect(rect.toRect(), Paint(color))
+    }
+    public override fun objectItem(placement: ObjectPlacement) {
+        val painter = objects ?:
+            throw LayoutException(LayoutError.Unsupported, "missing inline object painter")
+        target.withState { canvas -> painter.draw(canvas, placement) }
+    }
+    public override fun glyphs(run: GlyphRun, paintId: Long, clip: LayoutRect?) {
+        if (run.glyphs.size == 0L) return
+        val color = palette.resolve(paintId).foreground
+        validColor(color)
+        val source = run.generated ?: fragment.input.index.slice(run.source)
+        context.choose(run.font.face, run.size, run.font.axes, [])
+        target
+            .withState { canvas ->
+                when (clip) {
+                    case Some(val bounds) -> canvas.clipRect(bounds.toRect(), false)
+                    case None -> Unit
+                }
+                @Unsafe {
+                    canvas.withSkiaCanvas { native -> context.draw(native, source, run, color) }
+                }
+            }
+    }
+    public override fun decoration(
+        range: ByteRange,
+        baseline: Double,
+        bounds: LayoutRect,
+        paintId: Long
+    ) {
+        val style = palette.resolve(paintId)
+        if (!style.strike && !style.underline) return
+        val t = style.thickness
+        if (!t.isFinite() || t < 0.0)
+            throw IllegalArgumentException(Some("invalid decoration thickness"))
+        if (t == 0.0) return
+        val paint = Paint(style.foreground)
+        if (fragment.input.style.writingMode == WritingMode.HorizontalTb) {
+            if (style.underline)
+                target.drawRect(Rect(bounds.x, baseline + t, bounds.width, t), paint)
+            if (style.strike)
+                target
+                    .drawRect(
+                        Rect(bounds.x, bounds.y + bounds.height / 2.0, bounds.width, t),
+                        paint
+                    )
+        } else {
+            if (style.underline)
+                target
+                    .drawRect(Rect(bounds.x + bounds.width - t, bounds.y, t, bounds.height), paint)
+            if (style.strike)
+                target
+                    .drawRect(
+                        Rect(bounds.x + bounds.width / 2.0, bounds.y, t, bounds.height),
+                        paint
+                    )
+        }
+    }
+}

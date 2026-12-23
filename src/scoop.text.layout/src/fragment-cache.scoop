@@ -1,0 +1,93 @@
+package scoop.text.layout
+
+/**
+ * A fragment keeps no owner. Store cursor data without a PreparedParagraph reference,
+ * otherwise one retained entry would keep the engine and all its other entries alive.
+ */
+internal struct Bookmark(val item: Long, val line: Long, val pending: Boolean) {
+    fun restore(p: PreparedParagraph, from: LineCursor): LineCursor {
+        if (item == from.item && line == from.lineOrdinal && pending == from.pendingEmpty)
+            return from
+        return LineCursor(p, item, p.at(item), line, pending)
+    }
+}
+
+private fun LineCursor.bookmark(): Bookmark = Bookmark(item, lineOrdinal, pendingEmpty)
+
+internal struct FlowSignature(
+    val serial: Long,
+    val from: Bookmark,
+    val width: Double,
+    val limit: Double?,
+    val origin: Double,
+    val options: FlowOptions
+)
+
+internal struct SavedFlow(
+    val signature: FlowSignature,
+    val fragment: ParagraphFragment,
+    val stop: FlowStop,
+    val next: Bookmark?,
+    val checkpoints: Array<Bookmark>,
+    val algorithm: LineAlgorithm,
+    val cost: Double?
+) {
+    fun restore(p: PreparedParagraph, from: LineCursor): FlowResult {
+        val cursors = Array<LineCursor>(checkpoints.size) { i -> checkpoints[i].restore(p, from) }
+        return FlowResult(fragment, stop, next?.restore(p, from), cursors, algorithm, cost)
+    }
+}
+
+/** Exact repeat only. Edits and width changes must go through line planning again. */
+internal fun cacheFlow(
+    p: PreparedParagraph,
+    from: LineCursor,
+    region: Region,
+    options: FlowOptions,
+    budget: Budget
+): FlowResult {
+    val work = budget.work
+    val capacity = work.cache.capacity
+    val dynamic = when (region.source) {
+        case Some(_) -> true;
+        case None -> false
+    }
+    if (capacity == 0L || dynamic) return collect(p, from, region, options, budget)
+    val signature = FlowSignature(
+        p.serial, from.bookmark(), region.inlineExtent,
+        region.blockLimit, region.gridOrigin, options
+    )
+    val key = (p.serial * 1000003L + from.item) * 31L + 5L
+    when (work.peek(key)) {
+        case Some(val saved) ->
+            when (saved.data) {
+                case Fragment(val page) ->
+                    if (page.signature == signature) {
+                        budget.reserve(page.checkpoints.size, 48L)
+                        work.hit(key, saved)
+                        work.reusedLines += page.fragment.lines.size
+                        return page.restore(p, from)
+                    }
+                case _ -> Unit
+            }
+        case None -> Unit
+    }
+    val result = collect(p, from, region, options, budget)
+    val extra = when (options.onLimit) {
+        case Ellipsis(val text) -> text.byteLength
+        case _ -> 0L
+    }
+    val charge = result.fragment.estimatedBytes() + 208L + 24L * result.checkpoints.size + extra
+    if (charge <= capacity) {
+        budget.reserve(result.checkpoints.size, 24L)
+        val cursors = Array<Bookmark>(result.checkpoints.size) { i ->
+            result.checkpoints[i].bookmark()
+        }
+        val page = SavedFlow(
+            signature, result.fragment, result.stop, result.next?.bookmark(), cursors,
+            result.algorithm, result.cost
+        )
+        work.pending.put(key, Entry(Memo.Fragment(page), charge))
+    }
+    return result
+}

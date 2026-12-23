@@ -92,7 +92,8 @@ internal fun assemble(
         size,
         usedBlock,
         p.baseRtl,
-        output
+        output,
+        p.breaks.words
     )
 }
 

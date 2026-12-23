@@ -17,7 +17,8 @@ public struct WorkStats(
     val plannedLines: Long = 0L,
     val reusedLines: Long = 0L,
     val hits: Long = 0L,
-    val fallback: ReflowFallback? = None
+    val fallback: ReflowFallback? = None,
+    val temporaryBytes: Long = 0L
 )
 
 /**
@@ -38,7 +39,8 @@ internal enum Memo {
     Unicode(String, Direction, Analysis),
     Font(RunStyle, Metrics),
     Shape(ShapeRequest, Array<ShapedCluster>),
-    Line(SavedLine)
+    Line(SavedLine),
+    Fragment(SavedFlow)
 }
 
 internal struct Entry(val data: Memo, val charge: Long)
@@ -96,7 +98,9 @@ internal class LayoutCache(val capacity: Long) {
             total.analyses + last.analyses, total.shapingCalls + last.shapingCalls,
             total.shapedGraphemes + last.shapedGraphemes,
             total.reusedClusters + last.reusedClusters, total.plannedLines + last.plannedLines,
-            total.reusedLines + last.reusedLines, total.hits + last.hits, last.fallback
+            total.reusedLines + last.reusedLines, total.hits + last.hits, last.fallback, total
+                .temporaryBytes +
+                last.temporaryBytes
         )
     }
 }
@@ -104,6 +108,7 @@ internal class LayoutCache(val capacity: Long) {
 /** Even LRU promotions are staged. A failed call cannot evict previously usable entries. */
 internal class CacheWork(val cache: LayoutCache) {
     val pending = Lru(cache.capacity)
+    var temporary = 0L
     var analyses = 0L
     var shapingCalls = 0L
     var shaped = 0L
@@ -125,7 +130,7 @@ internal class CacheWork(val cache: LayoutCache) {
         return fingerprint
     }
     fun snapshot(): WorkStats = WorkStats(
-        analyses, shapingCalls, shaped, reused, plannedLines, reusedLines, hits, fallback
+        analyses, shapingCalls, shaped, reused, plannedLines, reusedLines, hits, fallback, temporary
     )
     fun peek(key: Long): Entry? = when (val hit = pending.peek(key)) {
         case Some(_) -> hit
@@ -232,6 +237,7 @@ internal fun cacheShape(
             }
         case None -> Unit
     }
+    budget.reserve(request.end - request.first, 160L)
     work.shapingCalls += 1L
     work.shaped += request.end - request.first
     val result = engine.backend.shape(request)
@@ -259,20 +265,21 @@ internal fun clusterCharge(cluster: ShapedCluster): Long = 152L +
 
 /** Estimate payload retained by this snapshot independently of the engine's idle caches. */
 public fun ParagraphFragment.estimatedBytes(): Long {
-    var value = 256L +
-        input.text.byteLength *
-        2L +
-        input.index.scalarCount *
-        32L +
-        lines.size *
-        144L +
-        cells.size *
-        160L +
-        objects.size *
-        112L +
-        sourceMap.size *
-        88L
-    for (run in glyphRuns())
-        value += 152L + run.glyphs.size * 88L
-    return value
+    var bytes = 320L + input.text.byteLength * 2L + input.index.scalarCount * 32L + words.size * 8L
+    bytes += lines.size * 224L + cells.size * 192L + objects.size * 112L + sourceMap.size * 104L
+    for (line in lines)
+        bytes += line.segments.size * 160L
+    for (style in input.runs)
+        bytes += styleCharge(style.style) + 32L
+    for (item in input.objects)
+        bytes += 128L + item.alternateText.byteLength
+    for (annotation in input.ruby)
+        bytes += 112L + annotation.text.byteLength + styleCharge(annotation.style)
+    for (run in glyphRuns()) {
+        bytes += 152L + run.glyphs.size * 88L + (run.generated?.byteLength ?: 0L)
+        bytes += run.font.family.byteLength + run.font.axes.size * 48L
+    }
+    for (note in diagnostics)
+        bytes += 56L + note.detail.byteLength
+    return bytes
 }

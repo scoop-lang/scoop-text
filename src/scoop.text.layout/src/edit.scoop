@@ -48,17 +48,21 @@ internal fun updateSource(
         previous.input.stamp.paragraphId == input.stamp.paragraphId,
         "paragraph identity changed"
     )
-    val projection = changes.positionMap(previous.input.index, input.index)
+    val projection = changes.verifiedMap(previous.input.index, input.index, Some(budget))
     budget.poll()
     val unchangedGroups = sameGroups(previous.input, input)
     val prepared = if (input.groups.size == 0L && unchangedGroups && canReuse(previous.input, input)
     ) {
+        budget.reserve(previous.count, 384L)
         val items = Array<Item>(previous.items.size) { i ->
             budget.poll()
             val item = previous.items[i]
+            when (item.shaped) {
+                case Some(_) -> budget.work.reused += 1L;
+                case None -> Unit
+            }
             item.{style: input.styleAt(item.range.start)}
         }
-        budget.work.reused += items.size
         PreparedParagraph(
             engine, input, previous.baseRtl, previous.base, items, previous.shapeDiagnostics, items
                 .size

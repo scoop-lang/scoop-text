@@ -78,6 +78,7 @@ private fun mayJoin(engine: LayoutEngine, request: ShapeRequest): Boolean {
  */
 internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
     private val items = old.items
+    private val sameSource = map.before.text == map.after.text
 
     fun shape(engine: LayoutEngine, request: ShapeRequest, budget: Budget): Array<ShapedCluster> {
         val reused = tryReuse(engine, request, budget)
@@ -104,7 +105,7 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
         val b = itemBoundary(items, oldEnd)
         if (a >= b || items[a].range.start != oldStart || items[b - 1L].range.end != oldEnd)
             return None
-        if (old.input.text != request.index.text) {
+        if (!sameSource) {
             if (!hardEdge(request.index, request.first, request.end) ||
                 !hardEdge(map.before, items[a].first, items[b - 1L].end)
             )
@@ -133,13 +134,9 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
         // Expand over unsafe boundaries, including insertions that join two graphemes.
         var prefix = a
         var suffix = b
-        var low = end
-        var high = end
-        for (edit in map.replacements) {
-            if (edit.newRange.end < start || edit.newRange.start > end) continue
-            if (low > edit.newRange.start) low = edit.newRange.start
-            high = edit.newRange.end
-        }
+        val window = map.changesWithin(start, end) ?: return None
+        val low = window.start
+        val high = window.end
         while (prefix < b && items[prefix].range.end + prefixDelta <= low)
             prefix += 1L
         while (suffix > prefix && items[suffix - 1L].range.start + suffixDelta >= high)
@@ -191,6 +188,12 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
         )
             return None
 
+        // The same bytes can acquire different grapheme boundaries after an edit
+        // (regional indicators, combining marks or a ZWJ). Preserve only equal partitions.
+        if (left > a && !sameEdges(items[a].first, items[left].first, request.first, prefixDelta))
+            return None
+        if (right < b && !sameEdges(items[right].first, items[b - 1L].end, stop, suffixDelta))
+            return None
         val middle = cacheShape(
             engine,
             request.{first: begin, end: stop, startsWord: startsWord(request.index, begin)},
@@ -212,6 +215,14 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
                     shifted(tail + (i - head - middle.size), suffixDelta)
             }
         )
+    }
+
+    private fun sameEdges(first: Long, end: Long, newFirst: Long, bytes: Long): Boolean {
+        val target = map.after.graphemes
+        if (newFirst + (end - first) >= target.size) return false
+        for (i in first..<(end + 1L))
+            if (map.before.graphemes[i] + bytes != target[newFirst + i - first]) return false
+        return true
     }
 
     private fun compatible(item: Item, request: ShapeRequest): Boolean = (

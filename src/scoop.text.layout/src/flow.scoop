@@ -148,7 +148,11 @@ public class PreparedParagraph internal constructor(
             if (edge >= range.start && edge <= range.end) result.add(edge)
         return result.toArray()
     }
-    public fun wordAt(position: Position): ByteRange = sourceWord(this, position)
+    public fun wordAt(position: Position): ByteRange = sourceWord(
+        input.index,
+        breaks.words,
+        position
+    )
 
     public fun intrinsics(): IntrinsicSizes = engine
         .withEngine(None) { budget -> intrinsic(this, budget) }
@@ -208,7 +212,7 @@ public class PreparedParagraph internal constructor(
         .withEngine(control) { budget ->
             checkCursor(from)
             verify((options.maxLines ?: 1L) > 0L, "line limit must be positive")
-            collect(this, from, region, options, budget)
+            cacheFlow(this, from, region, options, budget)
         }
 }
 
@@ -251,7 +255,7 @@ internal enum Step {
     Row(RowPlan), Skip(Double), Stop(NoSpaceReason, Double?)
 }
 
-private fun collect(
+internal fun collect(
     p: PreparedParagraph,
     from: LineCursor,
     region: Region,
@@ -290,6 +294,7 @@ private fun collect(
 
             case Row(val line) -> {
                 skips = 0L
+                budget.poll()
                 checkpoints.add(current)
                 rows.add(line)
                 next = p.cursor(current, line.end)

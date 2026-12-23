@@ -184,10 +184,9 @@ internal fun wordPlan(
     return WordPlan(edges.toArray(), cuts.toArray())
 }
 
-internal fun sourceWord(p: PreparedParagraph, position: Position): ByteRange {
-    val edges = p.breaks.words
+internal fun sourceWord(index: TextIndex, edges: Array<Long>, position: Position): ByteRange {
     val offset = position.offset
-    verify(p.input.index.isBoundary(offset), "word offset outside text")
+    verify(index.isBoundary(offset), "word offset outside text")
     if (edges.size < 2L) return ByteRange(0L, 0L)
     var a = 0L
     var b = edges.size - 1L

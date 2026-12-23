@@ -221,6 +221,8 @@ internal fun measureSegment(
     ellipsis: Trailer? = None,
     clipped: Boolean = false
 ): SegmentPlan {
+    // A trial holds shaped items, widths and shifts, even when the candidate is rejected.
+    budget.reserve(end - first, 192L)
     val shaped = materialize(p, first, end, budget)
     val cut = if (end == first) Cut.Final else p.breaks.after[end - 1L]
     val marker = when (ellipsis) {

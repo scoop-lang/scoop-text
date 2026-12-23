@@ -109,7 +109,8 @@ public class ParagraphFragment internal constructor(
     public val size: LayoutSize,
     public val usedBlock: Double,
     internal val baseRtl: Boolean,
-    output: Output
+    output: Output,
+    internal val words: Array<Long>
 ) {
     public val stamp: SourceStamp get() = input.stamp
     public val overflow = output.overflow

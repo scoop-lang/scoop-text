@@ -2,14 +2,19 @@ package scoop.text.layout
 
 import scoop.text.*
 
-private fun TextIndex.adjacent(p: Position, next: Boolean, word: Boolean): Position? {
+public fun ParagraphFragment.wordAt(position: Position): ByteRange = sourceWord(
+    input.index,
+    words,
+    position
+)
+
+private fun ParagraphFragment.adjacent(p: Position, next: Boolean, word: Boolean): Position? {
     val side = if (next) Affinity.Downstream else Affinity.Upstream
     val from = p.{affinity: side}
-    val segment = if (word) wordAt(from) else graphemeAt(from)
-    val range = segment ?: return None
+    val range = if (word) wordAt(from) else (input.index.graphemeAt(from) ?: return None)
     val offset = if (next) range.end else range.start
     if (offset == p.offset) return None
-    return Some(snap(Position(offset, side)))
+    return Some(input.index.snap(Position(offset, side)))
 }
 
 /** Resolve arrow keys within a horizontal number before moving between vertical columns. */
@@ -50,7 +55,7 @@ public fun ParagraphFragment.move(
     val next = command == Move.Next || command == Move.NextWord
     val word = command == Move.PreviousWord || command == Move.NextWord
     if (next || word || command == Move.Previous) {
-        val result = input.index.adjacent(position, next, word) ?: return boundary
+        val result = adjacent(position, next, word) ?: return boundary
         if (lineAt(result) == None) return boundary
         return MoveResult.Moved(result, None)
     }

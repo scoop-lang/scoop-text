@@ -18,6 +18,18 @@ public enum Capability {
     Basic, Vertical, LigatureCarets, SafeConcat, DictionaryBreaks, Hyphenation, Ruby, Optimal, SystemFonts
 }
 
+private fun capabilityName(capability: Capability): String = when (capability) {
+    case Basic -> "Basic"
+    case Vertical -> "Vertical"
+    case LigatureCarets -> "LigatureCarets"
+    case SafeConcat -> "SafeConcat"
+    case DictionaryBreaks -> "DictionaryBreaks"
+    case Hyphenation -> "Hyphenation"
+    case Ruby -> "Ruby"
+    case Optimal -> "Optimal"
+    case SystemFonts -> "SystemFonts"
+}
+
 public struct EnvironmentInfo(
     val domain: FontDomain,
     val backend: String,
@@ -45,14 +57,19 @@ public class WorkControl public constructor(
     public val maxCandidates: Long? = None,
     public val maxBandQueries: Long? = None,
     /** Bound a single host band before testing, sorting or allocating derived intervals. */
-    public val maxIntervals: Long = 65536L
+    public val maxIntervals: Long = 65536L,
+    /** Cumulative charge for managed work buffers, excluding backend-private allocations. */
+    public val maxTemporaryBytes: Long? = None
 )
 
 internal class Budget(val control: WorkControl?, cache: LayoutCache) {
     val work = CacheWork(cache)
+    private val temporaryLimit = (control?.maxTemporaryBytes ?: Option<Long>.None) ?: Long.MAX_VALUE
     init {
         verify(
-            (control?.maxIntervals ?: 65536L) >=
+            temporaryLimit >=
+                0L &&
+                (control?.maxIntervals ?: 65536L) >=
                 0L &&
                 ((control?.maxCandidates ?: Option<Long>.None) ?: 0L) >=
                 0L &&
@@ -74,10 +91,16 @@ internal class Budget(val control: WorkControl?, cache: LayoutCache) {
         if (end > furthest) furthest = end
         if (contextual) uncertain = true
     }
+    fun reserve(count: Long, stride: Long) {
+        if (count < 0L || count > (temporaryLimit - work.temporary) / stride)
+            throw LayoutException(LayoutError.LimitExceeded, "temporary layout budget exceeded")
+        work.temporary += count * stride
+    }
     fun checkIntervals(count: Long) {
         poll()
         if (count > (control?.maxIntervals ?: 65536L))
             throw LayoutException(LayoutError.LimitExceeded, "too many band intervals")
+        reserve(count, 32L)
     }
     private var candidates = 0L
     private var queries = 0L
@@ -102,18 +125,27 @@ internal class Budget(val control: WorkControl?, cache: LayoutCache) {
     }
 }
 
+private fun openEnvironment(backend: LayoutBackend, options: EngineOptions): EnvironmentInfo {
+    try {
+        validateHyphenators(options)
+        return compositionEnvironment(backend.environment, options)
+    } catch (error: Throwable) {
+        backend.close()
+        throw error
+    }
+}
+
 public class LayoutEngine public constructor(
     internal val backend: LayoutBackend,
     public val options: EngineOptions = EngineOptions()
 ) : Closeable {
-    public val environment: EnvironmentInfo = compositionEnvironment(backend.environment, options)
+    public val environment: EnvironmentInfo = openEnvironment(backend, options)
     internal val cache = LayoutCache(options.cacheBytes ?: 8388608L)
     private var closed = false
     private var busy = false
     public val isClosed: Boolean get() = closed
     init {
         try {
-            validateHyphenators(options)
             verify(cache.capacity >= 0L, "negative cache budget")
             for (c in options.required)
                 requireCapability(c)
@@ -126,7 +158,18 @@ public class LayoutEngine public constructor(
         for (item in environment.capabilities) {
             if (item == requested) return
         }
-        throw LayoutException(LayoutError.Unsupported, "required layout capability unavailable")
+        throw LayoutException(
+            LayoutError.Unsupported,
+            "missing capability " +
+                capabilityName(requested) +
+                " in " +
+                environment.backend +
+                " (Unicode " +
+                environment.unicode +
+                ", rules " +
+                environment.rulesVersion.toString() +
+                ")"
+        )
     }
     internal fun <T> withEngine(control: WorkControl?, work: (Budget) -> T): T {
         if (closed || busy) throw IllegalStateException(Some("layout engine is closed or in use"))
@@ -303,6 +346,8 @@ internal fun prepareSource(
     val reusedBefore = budget.work.reused
     val edges = index.graphemes
     val count = edges.size - 1L
+    // Per-grapheme kinds, items, Unicode levels, break atoms and diagnostic references.
+    budget.reserve(count, 384L)
     val analysis = cacheAnalysis(engine, index, input.style.baseDirection, budget)
     if (analysis.levels.size != count || analysis.breakAfter.size != count)
         throw LayoutException(LayoutError.BackendFailure, "incomplete grapheme analysis")

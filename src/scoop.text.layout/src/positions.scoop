@@ -16,6 +16,24 @@ public class PositionMap internal constructor(
     public fun forward(position: Position): Position = project(position, false)
     public fun backward(position: Position): Position = project(position, true)
 
+    /** Bound the changed window in a run, including zero-length deletions on either edge. */
+    internal fun changesWithin(start: Long, end: Long): ByteRange? {
+        var a = 0L
+        var b = replacements.size
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            if (replacements[m].newRange.end < start) a = m + 1L else b = m
+        }
+        if (a == replacements.size || replacements[a].newRange.start > end) return None
+        val left = replacements[a].newRange.start
+        b = replacements.size
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            if (replacements[m].newRange.start <= end) a = m + 1L else b = m
+        }
+        return Some(ByteRange(left, replacements[a - 1L].newRange.end))
+    }
+
     private fun project(p: Position, inverse: Boolean): Position {
         val source = if (inverse) after else before
         verify(source.isBoundary(p.offset), "position splits a scalar or is outside the source")
@@ -43,12 +61,23 @@ public class PositionMap internal constructor(
 }
 
 /** Invalid ranges throw. Correctly ordered but incomplete hints return None. */
-public fun ChangeSet.positionMap(before: TextIndex, after: TextIndex): PositionMap? {
+public fun ChangeSet.positionMap(before: TextIndex, after: TextIndex): PositionMap? = verifiedMap(
+    before,
+    after,
+    None
+)
+
+internal fun ChangeSet.verifiedMap(
+    before: TextIndex,
+    after: TextIndex,
+    budget: Budget?
+): PositionMap? {
     var old = 0L
     var current = 0L
     var complete = true
     val replacements = ArrayList<Change>()
     for (change in edits) {
+        budget?.poll()
         val a = change.oldRange
         val b = change.newRange
         before.check(a)

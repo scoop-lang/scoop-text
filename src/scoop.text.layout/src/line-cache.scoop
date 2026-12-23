@@ -105,7 +105,12 @@ private fun sameItem(
         b.advance ||
         a.metrics !=
         b.metrics ||
-        !sameShape(a.style, b.style) ||
+        !sameShape(a.style, b.style)
+    )
+        return false
+    if (a.range.end -
+        a.range.start >
+        1L &&
         old.input.index.slice(a.range) !=
         current.input.index.slice(b.range)
     )
@@ -113,7 +118,9 @@ private fun sameItem(
     for (i in a.first..<a.end) {
         val left = old.breaks.atoms[i]
         val right = current.breaks.atoms[i + delta]
-        if (left.group ||
+        if (left.ch !=
+            right.ch ||
+            left.group ||
             right.group ||
             left.protectedSpan !=
             right.protectedSpan ||

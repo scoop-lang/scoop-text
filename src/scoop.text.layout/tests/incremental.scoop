@@ -85,7 +85,8 @@ private class IncrementalTest {
                 val page = changed.layout(20.0).fragment
                 assertTrue(engine.cacheStats().last.reusedLines > 0L)
                 sameAsCold(page)
-                changed.layout(20.0)
+                val repeat = changed.layout(20.0)
+                assertTrue(page === repeat.fragment)
                 assertEquals(page.lines.size, engine.cacheStats().last.reusedLines)
                 assertTrue(engine.cacheStats([page]).activeSnapshotBytes > 0L)
                 assertEquals(0L, engine.trimCaches(0L).managedBytes)
@@ -129,6 +130,9 @@ private class IncrementalTest {
                     engine.prepare(document("ghijkl"), Some(stopAfterShape))
                 }
                 assertEquals(before, engine.cacheStats())
+                val small = WorkControl(maxTemporaryBytes = Some(1L))
+                assertFailsWith<LayoutException> { engine.prepare(document("abc"), Some(small)) }
+                assertEquals(before, engine.cacheStats())
                 val limited = WorkControl(maxCandidates = Some(1L))
                 assertFailsWith<LayoutException> { original.layout(30.0, control = Some(limited)) }
                 assertEquals(before, engine.cacheStats())
@@ -159,6 +163,26 @@ private class IncrementalTest {
                 case None -> true
             }
         )
+    }
+
+    @Test
+    fun wordsRemainAvailableOnDetachedSnapshots() {
+        val dictionary = WordDictionary("und", "1", "test", ["ab", "cd"])
+        val options = EngineOptions(wordBreakers = [dictionary])
+        val f = LayoutEngine(Probe(), options)
+            .use { engine ->
+                val p = engine.prepare(document("abcd"))
+                val first = p.layout(20.0, FlowOptions(maxLines = Some(1L)))
+                val repeat = p.layout(20.0, FlowOptions(maxLines = Some(1L)))
+                assertTrue(first.fragment === repeat.fragment)
+                assertEquals(
+                    "cd",
+                    p.flow(repeat.next!!, rectRegion(20.0)).fragment.copyText(ByteRange(2L, 4L))
+                )
+                p.layout(100.0).fragment
+            }
+        assertEquals(ByteRange(0L, 2L), f.wordAt(Position(1L)))
+        assertEquals(MoveResult.Moved(Position(2L), None), f.move(Position(0L), Move.NextWord))
     }
 
     @Test

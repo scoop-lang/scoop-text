@@ -42,3 +42,12 @@
 - `rules.scoop` 的 `resolveRules` 复核实际字体来源、Unicode 数据、语种表和词典身份。显式字体模式拒绝系统字体来源，`compositionEnvironment` 不会在显式字体环境里宣告可用的系统回退。平台模式允许系统候选，要求其能力时仍逐项协商。字体来源与 Unicode 服务独立。
 - `EnvironmentInfo.unicodeDataVersion` 仅接收后端核实的实际值。没有版本时 `reproducible` 为假，强制稳定或指定版本匹配均会失败。`allowDegradation` 不会把不明确的数据版本补成请求值。仅有字体包或规则版本不足以证明 Unicode 数据已固定。
 - `breaks.scoop` 在段落未显式指定地区时按最长语言前缀匹配定制表。检查发现仅凭规则编号不足以区分同名配置，现由 `EnvironmentInfo.matches` 复核各项值与实际词典版本、来源，供成功帧发布使用。缓存按引擎隔离，不会跨配置借用条目。
+
+## Unicode 18 默认断行
+
+按 [UAX #14 修订 57](https://www.unicode.org/reports/tr14/tr14-57.html) 的规则顺序核对 `src/scoop.text/src/line.scoop`。生成器 `scripts/line_break.py` 固定五个 UCD 输入的 SHA-256，依据通用类别在生成时消解 LB1，额外保留全角、宽、半角、首尾引号、虚线圆和未分配象形码位标志。页号表每项两个小端字节，页内每个标量一个类别字节和一个标志字节。重建后属性和样本与原文件逐字节一致。
+
+- LB2 至 LB10 先核对强制断点与空格优先级。结合序列沿用基字符属性，保留最后一个原始标量是否 ZWJ，避免折叠时丢掉 LB8a。无法附着的标记采用拉丁 A 的完整属性。
+- LB11 至 LB25 对照引号前后文、数值前后缀和十进制分隔符。显式空格断点晚于标点限制。LB26 至 LB31 的韩文、婆罗米系音节、旗帜配对及 emoji 修饰依次生效。连续空格、数字分隔和区域指示符奇偶分别由滚动状态处理，无需反复回扫长前缀。
+- `lineBreakOffsets` 保留标量级原始断点。`unicodeLineBreaks` 只把其中与字素结束重合的位置交给排版，输出长度等于字素数。此层不做语言词典或地区禁则定制。数据版本只描述该服务。
+- 交叉检查使用 [LineBreakTest.txt](https://www.unicode.org/Public/18.0.0/ucd/auxiliary/LineBreakTest.txt) 的全部 19,346 例，先比较每个标量断点，再按原文字素表检查公开掩码。

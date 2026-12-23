@@ -1,0 +1,68 @@
+package scoop.text
+
+import scoop.compiler.includeBytes
+import scoop.test.*
+
+private const val lineCases: Array<Byte> = includeBytes("line-cases.bin")
+
+private fun decodeNumber(offset: Long): Long = (lineCases[offset].toInt() and 255).toLong() +
+    256L *
+    (lineCases[offset + 1L].toInt() and 255).toLong()
+
+@Test
+private class UnicodeLineBreakTest {
+    /** Compare exact scalar break opportunities before applying the grapheme policy. */
+    @Test
+    fun unicodeConformance() {
+        var offset = 0L
+        var count = 0L
+        while (offset < lineCases.size) {
+            count += 1L
+            val length = decodeNumber(offset)
+            val size = decodeNumber(offset + 2L)
+            val start = offset + 4L
+            val text = String.fromUtf8(Array<Byte>(length) { i -> lineCases[start + i] })
+            val index = TextIndex(text)
+            val result = lineBreakOffsets(index)
+            offset = start + length
+            assertEquals(size, result.size, Some("line case " + count.toString()))
+            for (i in 0L..<size)
+                assertEquals(
+                    decodeNumber(offset + 2L * i),
+                    result[i],
+                    Some("line case " + count.toString())
+                )
+            // The public layout mask must keep precisely those opportunities
+            // which are also source grapheme edges.
+            val mask = unicodeLineBreaks(index)
+            assertEquals(index.graphemes.size - 1L, mask.size)
+            var retained = 0L
+            for (i in 0L..<mask.size) {
+                if (!mask[i]) continue
+                while (retained < size && !index.isGrapheme(result[retained]))
+                    retained += 1L
+                assertTrue(retained < size)
+                assertEquals(result[retained], index.graphemes[i + 1L])
+                retained += 1L
+            }
+            while (retained < size) {
+                assertTrue(!index.isGrapheme(result[retained]))
+                retained += 1L
+            }
+            offset += 2L * size
+        }
+        assertEquals(19346L, count)
+        assertEquals(lineCases.size, offset)
+    }
+
+    @Test
+    fun layoutConsumesGraphemeFlags() {
+        assertEquals(0L, unicodeLineBreaks(TextIndex("")).size)
+        val text = TextIndex("e\u{301} X\r\n👩‍💻中")
+        val actual = unicodeLineBreaks(text)
+        val expected = [false, true, false, true, true, true]
+        assertEquals(expected.size, actual.size)
+        for (i in 0L..<actual.size)
+            assertEquals(expected[i], actual[i])
+    }
+}

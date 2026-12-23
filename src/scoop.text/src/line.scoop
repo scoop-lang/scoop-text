@@ -1,0 +1,273 @@
+package scoop.text
+
+import scoop.compiler.includeBytes
+
+/** Version of the embedded UAX #14 data, independent of BiDi and other services. */
+public const val lineBreakUnicodeVersion: String = "18.0.0"
+
+// Unicode 18, UAX #14 revision 57. LB1 is resolved by scripts/line_break.py.
+// Data license: ../UNICODE-LICENSE.txt. Edge is a sentinel, absent from the table.
+private const val lineData: Array<Byte> = includeBytes("line-properties.bin")
+
+private enum LB {
+    AL, AK, AP, AS, B2, BA, BB, BK, CB, CL, CM, CP, CR, EB, EM, EX, GL, H2, H3, HH, HL, HY, ID, IN, IS, JL, JT, JV, LF, NL, NS, NU, OP, PO, PR, QU, RI, SP, SY, VF, VI, WJ, ZW, ZWJ, Edge
+}
+
+private val lineClasses = [
+    LB.AL,
+    LB.AK,
+    LB.AP,
+    LB.AS,
+    LB.B2,
+    LB.BA,
+    LB.BB,
+    LB.BK,
+    LB.CB,
+    LB.CL,
+    LB.CM,
+    LB.CP,
+    LB.CR,
+    LB.EB,
+    LB.EM,
+    LB.EX,
+    LB.GL,
+    LB.H2,
+    LB.H3,
+    LB.HH,
+    LB.HL,
+    LB.HY,
+    LB.ID,
+    LB.IN,
+    LB.IS,
+    LB.JL,
+    LB.JT,
+    LB.JV,
+    LB.LF,
+    LB.NL,
+    LB.NS,
+    LB.NU,
+    LB.OP,
+    LB.PO,
+    LB.PR,
+    LB.QU,
+    LB.RI,
+    LB.SP,
+    LB.SY,
+    LB.VF,
+    LB.VI,
+    LB.WJ,
+    LB.ZW,
+    LB.ZWJ
+]
+
+/** The base supplies the properties. The last raw scalar supplies the ZWJ test (LB8a). */
+private struct LineUnit(val kind: LB, val flags: Int, val end: Long, val joiner: Boolean = false) {
+    val east: Boolean get() = (flags and 1) != 0
+    val initial: Boolean get() = kind == LB.QU && (flags and 2) != 0
+    val closing: Boolean get() = kind == LB.QU && (flags and 4) != 0
+    val circle: Boolean get() = (flags and 8) != 0
+    val reservedEmoji: Boolean get() = (flags and 16) != 0
+}
+
+private fun lineByte(at: Long): Long = (lineData[at].toInt() and 255).toLong()
+
+private fun lineUnit(ch: Char, end: Long): LineUnit {
+    val code = ch.code.toLong()
+    val offset = (code / 256L) * 2L
+    val page = lineByte(offset) + 256L * lineByte(offset + 1L)
+    val at = 8704L + page * 512L + (code % 256L) * 2L
+    return LineUnit(lineClasses[lineByte(at)], lineByte(at + 1L).toInt(), end)
+}
+
+private fun hard(c: LB): Boolean = c == LB.BK || c == LB.CR || c == LB.LF || c == LB.NL
+
+private fun acceptsMark(c: LB): Boolean = !hard(c) && c != LB.SP && c != LB.ZW
+
+/** LB9–10. Remove attached marks from all subsequent lookaround. An unattached mark
+ * takes the complete property set of Latin A, including non-East-Asian width. */
+private fun lineUnits(index: TextIndex): Array<LineUnit> {
+    val result = ArrayList<LineUnit>()
+    var scalar = 0L
+    for (ch in index.text) {
+        scalar += 1L
+        val unit = lineUnit(ch, index.byteAt(scalar))
+        if (unit.kind != LB.CM && unit.kind != LB.ZWJ) {
+            result.add(unit)
+            continue
+        }
+        val joiner = unit.kind == LB.ZWJ
+        val last = result.size - 1L
+        if (last >= 0L && acceptsMark(result[last].kind))
+            result[last] = result[last].{end: unit.end, joiner: joiner}
+        else
+            result.add(LineUnit(LB.AL, 0, unit.end, joiner))
+    }
+    return result.toArray()
+}
+
+private fun alpha(c: LB): Boolean = c == LB.AL || c == LB.HL
+
+private fun hyphen(c: LB): Boolean = c == LB.HY || c == LB.HH
+
+private fun closer(c: LB): Boolean = c == LB.CL || c == LB.CP
+
+private fun affix(c: LB): Boolean = c == LB.PR || c == LB.PO
+
+private fun pictograph(c: LB): Boolean = c == LB.ID || c == LB.EB || c == LB.EM
+
+private fun hangul(c: LB): Boolean = c ==
+    LB.JL ||
+    c ==
+    LB.JV ||
+    c ==
+    LB.JT ||
+    c ==
+    LB.H2 ||
+    c ==
+    LB.H3
+
+private fun wordPrefix(c: LB): Boolean = c ==
+    LB.Edge ||
+    hard(c) ||
+    c ==
+    LB.SP ||
+    c ==
+    LB.ZW ||
+    c ==
+    LB.GL
+
+private fun quotePrefix(c: LB): Boolean = wordPrefix(c) || c == LB.OP || c == LB.QU
+
+private fun quoteSuffix(c: LB): Boolean = wordPrefix(c) ||
+    c ==
+    LB.WJ ||
+    c ==
+    LB.QU ||
+    closer(c) ||
+    c ==
+    LB.EX ||
+    c ==
+    LB.IS ||
+    c ==
+    LB.SY
+
+// LB26 and LB28a have bounded context. The dotted circle participates in both
+// ordinary alphabetic rules and the Brahmic orthographic syllable rules.
+private fun koreanPair(a: LB, b: LB): Boolean {
+    if (a == LB.JL) return b == LB.JL || b == LB.JV || b == LB.H2 || b == LB.H3
+    if (a == LB.JV || a == LB.H2) return b == LB.JV || b == LB.JT
+    return (a == LB.JT || a == LB.H3) && b == LB.JT
+}
+
+private fun syllableBase(c: LineUnit): Boolean = c.kind == LB.AK || c.kind == LB.AS || c.circle
+
+private fun brahmicPair(prev: LineUnit, a: LineUnit, b: LineUnit, next: LB): Boolean {
+    if (a.kind == LB.AP && syllableBase(b)) return true
+    if (syllableBase(a) && (b.kind == LB.VF || b.kind == LB.VI)) return true
+    if (syllableBase(prev) && a.kind == LB.VI && (b.kind == LB.AK || b.circle)) return true
+    return syllableBase(a) && syllableBase(b) && next == LB.VF
+}
+
+/** All unbounded contexts are streaming state: SP*, NU (SY|IS)* and RI parity.
+ * Each folded unit is visited exactly once, even for a long line of spaces or digits. */
+private class LineBreakState(private val units: Array<LineUnit>) {
+    private val edge = LineUnit(LB.Edge, 0, 0L)
+    private var lastNonSpace = -1L
+    private var numeric = false
+    private var oddRegional = false
+
+    private fun at(i: Long): LineUnit = if (i < 0L || i >= units.size) edge else units[i]
+
+    fun after(i: Long): Boolean {
+        val left = units[i]
+        val right = at(i + 1L)
+        val a = left.kind
+        val b = right.kind
+        if (a != LB.SP) lastNonSpace = i
+        val numberClosed = numeric && closer(a)
+        numeric = a == LB.NU || (numeric && (a == LB.SY || a == LB.IS))
+        oddRegional = a == LB.RI && !oddRegional
+
+        // LB2–8a. No start position is emitted. Mandatory breaks precede space handling.
+        if (b == LB.Edge) return true
+        if (a == LB.CR && b == LB.LF) return false
+        if (hard(a)) return true
+        if (hard(b) || b == LB.SP || b == LB.ZW) return false
+        val prior = at(lastNonSpace)
+        if (prior.kind == LB.ZW) return true
+        if (left.joiner) return false
+
+        // LB11–14. LB9–10 were folded without losing any earlier override.
+        if (a == LB.WJ || b == LB.WJ || a == LB.GL) return false
+        if (b == LB.GL && a != LB.SP && !hyphen(a)) return false
+        if (closer(b) || b == LB.EX || b == LB.SY || prior.kind == LB.OP) return false
+
+        // LB15a–18. Initial and final quote rules win over the ordinary space break.
+        val next = at(i + 2L)
+        if (prior.initial && quotePrefix(at(lastNonSpace - 1L).kind)) return false
+        if (right.closing && quoteSuffix(next.kind)) return false
+        if (b == LB.IS) return a == LB.SP && next.kind == LB.NU
+        if (closer(prior.kind) && b == LB.NS) return false
+        if (prior.kind == LB.B2 && b == LB.B2) return false
+        if (a == LB.SP) return true
+
+        // LB19–22. Only unresolved quotes surrounded by East Asian text can break.
+        val prev = at(i - 1L)
+        if (b == LB.QU && (!right.initial || !left.east || !next.east)) return false
+        if (a == LB.QU && (!left.closing || !prev.east || !right.east)) return false
+        if (a == LB.CB || b == LB.CB) return true
+        if (hyphen(a) && (wordPrefix(prev.kind) || prev.kind == LB.CB) && alpha(b)) return false
+        if (b == LB.BA || hyphen(b) || b == LB.NS || a == LB.BB) return false
+        if (prev.kind == LB.HL && hyphen(a) && b != LB.HL) return false
+        if ((a == LB.SY && b == LB.HL) || b == LB.IN) return false
+
+        // LB23–25. Numeric context is retained across separators and a single closing mark.
+        if ((alpha(a) && b == LB.NU) || (a == LB.NU && alpha(b))) return false
+        if ((a == LB.PR && pictograph(b)) || (pictograph(a) && b == LB.PO)) return false
+        if ((affix(a) && alpha(b)) || (alpha(a) && affix(b))) return false
+        if ((numeric || numberClosed) && affix(b)) return false
+        if (affix(a) &&
+            b ==
+            LB.OP &&
+            (next.kind == LB.NU || (next.kind == LB.IS && at(i + 3L).kind == LB.NU))
+        )
+            return false
+        if (b == LB.NU && (affix(a) || a == LB.HY || a == LB.IS || numeric)) return false
+
+        // LB26–31. Syllables, alphabetic words, parentheses, flags and emoji modifiers.
+        if (koreanPair(a, b) || (hangul(a) && b == LB.PO) || (a == LB.PR && hangul(b))) return false
+        if (alpha(a) && alpha(b)) return false
+        if (brahmicPair(prev, left, right, next.kind)) return false
+        if (a == LB.IS && alpha(b)) return false
+        if ((alpha(a) || a == LB.NU) && b == LB.OP && !right.east) return false
+        if (a == LB.CP && !left.east && (alpha(b) || b == LB.NU)) return false
+        if (oddRegional && b == LB.RI) return false
+        if ((a == LB.EB || left.reservedEmoji) && b == LB.EM) return false
+        return true
+    }
+}
+
+/** Unrestricted UTF-8 break offsets, retained separately for UAX #14 conformance. */
+internal fun lineBreakOffsets(index: TextIndex): Array<Long> {
+    val units = lineUnits(index)
+    val state = LineBreakState(units)
+    val offsets = ArrayList<Long>()
+    for (i in 0L..<units.size)
+        if (state.after(i)) offsets.add(units[i].end)
+    return offsets.toArray()
+}
+
+/** One flag after each source grapheme, including the final boundary for nonempty input.
+ * UAX #14 opportunities inside an extended grapheme are never offered to the compositor. */
+public fun unicodeLineBreaks(index: TextIndex): Array<Boolean> {
+    val breaks = lineBreakOffsets(index)
+    val edges = index.graphemes
+    val result = ArrayList<Boolean>()
+    var next = 0L
+    for (i in 1L..<edges.size) {
+        while (next < breaks.size && breaks[next] < edges[i])
+            next += 1L
+        result.add(next < breaks.size && breaks[next] == edges[i])
+    }
+    return result.toArray()
+}

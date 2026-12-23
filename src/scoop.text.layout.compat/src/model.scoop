@@ -1,0 +1,230 @@
+package scoop.text.layout.compat
+
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+import scoop.graphics.*
+import scoop.graphics.text.*
+
+/** Exact describes the fidelity of the converted settings, not identical line breaks or pixels. */
+public enum Conversion<T> {
+    Exact(T), Approximate(T, Array<String>), Unsupported(Array<String>)
+}
+
+public struct ConvertedStyle(
+    val base: RunStyle,
+    val format: ParagraphFormat,
+    val palette: Palette,
+    val options: FlowOptions,
+    val inlineMetrics: Array<InlineMetrics>
+)
+
+public struct ConvertedInput(
+    val input: ParagraphInput,
+    val palette: Palette,
+    val options: FlowOptions
+)
+
+/** One already resolved run from the host's source model. All positions belong to StyledText.text. */
+public struct ResolvedStyle(val range: TextRange, val style: TextStyle)
+
+public fun convertPosition(position: TextPosition): Position = Position(
+    position.byteOffset,
+    if (position.affinity == TextAffinity.Upstream) Affinity.Upstream else Affinity.Downstream
+)
+
+public fun toGraphicsPosition(position: Position): TextPosition = TextPosition(
+    position.offset,
+    if (position.affinity == Affinity.Upstream) TextAffinity.Upstream else TextAffinity.Downstream
+)
+
+public fun convertRange(range: TextRange): ByteRange = ByteRange(range.start, range.end)
+
+public fun toGraphicsRange(range: ByteRange): TextRange = TextRange(range.start, range.end)
+
+public fun convertRect(rect: Rect): LayoutRect = LayoutRect(rect.x, rect.y, rect.width, rect.height)
+
+public fun toGraphicsRect(rect: LayoutRect): Rect = Rect(rect.x, rect.y, rect.width, rect.height)
+
+public fun convertKey(key: InlineKey): ObjectKey = when (key) {
+    case Number(val id) -> ObjectKey.Number(id)
+    case Text(val id) -> ObjectKey.Text(id)
+}
+
+public fun toGraphicsKey(key: ObjectKey): InlineKey = when (key) {
+    case Number(val id) -> InlineKey.Number(id)
+    case Text(val id) -> InlineKey.Text(id)
+}
+
+private class Colors(private val colors: Array<Color>) : Palette {
+    public override fun resolve(paintId: Long): PaintStyle {
+        if (paintId < 0L || paintId >= colors.size)
+            throw IllegalArgumentException(Some("unknown paint id"))
+        return PaintStyle(colors[paintId])
+    }
+}
+
+private fun convertRun(style: TextStyle, paintId: Long): RunStyle {
+    val slant = when (style.slant) {
+        case Upright -> Slant.Upright
+        case Italic -> Slant.Italic
+        case Oblique -> Slant.Oblique
+    }
+    val axes = Array<Axis>(style.variations.size) { i ->
+        val value = style.variations[i]
+        Axis(value.tag, value.value)
+    }
+    val features = Array<Feature>(style.features.size) { i ->
+        val value = style.features[i]
+        Feature(value.tag, value.value)
+    }
+    val font = FontRequest(style.families, style.fontSize, style.weight, style.width, slant, axes)
+    return RunStyle(
+        font, language = if (style.locale == "") "und" else style.locale, features = features,
+        tracking = style.letterSpacing, wordSpacing = style.wordSpacing, heightFactor = style
+            .lineHeight, paintId = paintId
+    )
+}
+
+private fun convertParagraph(value: ParagraphStyle): ParagraphFormat {
+    val rtl = value.direction == TextDirection.Rtl
+    val align = when (value.alignment) {
+        case Start -> Alignment.Start
+        case End -> Alignment.End
+        case Center -> Alignment.Center
+        case Justify -> Alignment.Justify
+        case Left -> if (rtl) Alignment.End else Alignment.Start
+        case Right -> if (rtl) Alignment.Start else Alignment.End
+    }
+    return ParagraphFormat(
+        baseDirection = if (rtl) Direction.Rtl else Direction.Ltr,
+        alignment = align
+    )
+}
+
+private fun options(paragraph: ParagraphStyle): FlowOptions {
+    val action = if (paragraph.maxLines == None)
+        LimitAction.Continue
+    else if (paragraph.ellipsis == "")
+        LimitAction.Clip
+    else
+        LimitAction.Ellipsis(paragraph.ellipsis)
+    return FlowOptions(maxLines = paragraph.maxLines, onLimit = action)
+}
+
+private fun convertAlignment(alignment: InlineAlignment): ObjectAlignment? = when (alignment) {
+    case Top -> Some(ObjectAlignment.Start)
+    case Middle -> Some(ObjectAlignment.Center)
+    case Bottom -> Some(ObjectAlignment.End)
+    case AboveBaseline(val baseline) ->
+        if (baseline == TextBaseline.Alphabetic) Some(ObjectAlignment.Above) else None
+    case BelowBaseline(val baseline) ->
+        if (baseline == TextBaseline.Alphabetic) Some(ObjectAlignment.Below) else None
+    case Baseline(val baseline, val distance) ->
+        if (baseline == TextBaseline.Alphabetic) Some(ObjectAlignment.Baseline(distance)) else None
+}
+
+private fun metricError(inlineMetrics: Array<InlineMetrics>): String? {
+    for (i in 0L..<inlineMetrics.size) {
+        val m = inlineMetrics[i]
+        if (convertAlignment(m.alignment) == None)
+            return Some("ideographic object baselines require a separate baseline")
+        for (j in 0L..<i)
+            if (inlineMetrics[j].key == m.key) return Some("duplicate inline object metrics")
+        if (m.size.width <
+            0.0 ||
+            !m.size.width.isFinite() ||
+            m.size.height <
+            0.0 ||
+            !m.size.height.isFinite()
+        )
+            return Some("invalid inline object size")
+    }
+    return None
+}
+
+public fun convertStyle(
+    style: TextStyle,
+    paragraph: ParagraphStyle = paragraphStyle(),
+    inlineMetrics: Array<InlineMetrics> = []
+): Conversion<ConvertedStyle> {
+    when (metricError(inlineMetrics)) {
+        case Some(val reason) -> return Conversion.Unsupported([reason])
+        case None -> Unit
+    }
+    val converted = ConvertedStyle(
+        convertRun(style, 0L), convertParagraph(paragraph),
+        Colors([style.color]), options(paragraph), inlineMetrics
+    )
+    return Conversion.Exact(converted)
+}
+
+/** Prefer this path when the host already knows its source is plain text. */
+public fun convertPlain(
+    stamp: SourceStamp,
+    text: String,
+    style: TextStyle,
+    paragraph: ParagraphStyle = paragraphStyle()
+): ConvertedInput = ConvertedInput(
+    plainParagraph(stamp, text, convertRun(style, 0L), convertParagraph(paragraph)),
+    Colors([style.color]), options(paragraph)
+)
+
+/** Non-empty StyledText keeps its resolved runs internal in graphics.text 0.1.7.
+ * A host may explicitly supply them from the original document via convertResolvedContent. */
+public fun convertContent(
+    stamp: SourceStamp,
+    content: StyledText,
+    paragraph: ParagraphStyle = paragraphStyle(),
+    inlineMetrics: Array<InlineMetrics> = []
+): Conversion<ConvertedInput> {
+    if (content.spans.size > 0L)
+        return Conversion
+            .Unsupported(["StyledText does not expose resolved styles. Supply the original runs."])
+    return convertResolvedContent(stamp, content, [], paragraph, inlineMetrics)
+}
+
+/** Explicit runs take precedence over the base style. Gaps inherit content.style. */
+public fun convertResolvedContent(
+    stamp: SourceStamp,
+    content: StyledText,
+    runs: Array<ResolvedStyle>,
+    paragraph: ParagraphStyle = paragraphStyle(),
+    inlineMetrics: Array<InlineMetrics> = []
+): Conversion<ConvertedInput> {
+    when (metricError(inlineMetrics)) {
+        case Some(val reason) -> return Conversion.Unsupported([reason])
+        case None -> Unit
+    }
+    if (inlineMetrics.size != content.inlineObjects.size)
+        return Conversion.Unsupported(["expected exactly one metric for each registered object"])
+    val objects = ArrayList<InlineItem>()
+    for (item in content.inlineObjects) {
+        var found = false
+        for (m in inlineMetrics) {
+            if (m.key != item.key) continue
+            val alignment = convertAlignment(m.alignment)!!
+            objects
+                .add(
+                    InlineItem(
+                        convertKey(item.key), convertRange(item.range), item.alternateText,
+                        LogicalSize(m.size.width, m.size.height), alignment
+                    )
+                )
+            found = true
+            break
+        }
+        if (!found) return Conversion.Unsupported(["missing metric for inline object"])
+    }
+    val styles = Array<StyleRun>(runs.size) { i ->
+        StyleRun(convertRange(runs[i].range), convertRun(runs[i].style, i + 1L))
+    }
+    val input = resolvedParagraph(
+        stamp, content.text, convertRun(content.style, 0L), styles,
+        objects.toArray(), convertParagraph(paragraph)
+    )
+    val colors = Array<Color>(runs.size + 1L) { i ->
+        if (i == 0L) content.style.color else runs[i - 1L].style.color
+    }
+    return Conversion.Exact(ConvertedInput(input, Colors(colors), options(paragraph)))
+}

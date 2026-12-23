@@ -5,6 +5,7 @@ members = [
     "src/scoop.text",
     "src/scoop.text.layout",
     "src/scoop.text.layout.skia",
+    "src/scoop.text.layout.compat",
 ]
 
 [registry]

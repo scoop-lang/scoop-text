@@ -1,0 +1,178 @@
+package scoop.text.layout.compat
+
+import scoop.compiler.includeBytes
+import scoop.graphics.*
+import scoop.graphics.text.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+
+private val body = includeBytes("data/Roboto-Regular.ttf")
+
+private val cjk = includeBytes("data/NotoSansCJK-VF-subset.otf.ttc")
+
+private val stamp = SourceStamp(0L, 2L)
+
+private fun pack(): FontPack = fontPack(
+    [FontEntry("Sans", body), FontEntry("Han", cjk, 0, [Axis("wght", 700.0)])]
+)
+
+private fun style(): TextStyle = textStyle {
+    families = ["Sans", "Han"]
+    fontSize = 16.0
+}
+
+@Test
+private class MigrationTest {
+    @Test
+    fun positionAndRangeRoundTrip() {
+        val input = TextPosition(5L, TextAffinity.Upstream)
+        assertEquals(input, toGraphicsPosition(convertPosition(input)))
+        assertEquals(TextRange(3L, 6L), toGraphicsRange(convertRange(TextRange(3L, 6L))))
+        assertEquals(InlineKey.Number(2L), toGraphicsKey(convertKey(InlineKey.Number(2L))))
+        assertEquals(InlineKey.Text("2"), toGraphicsKey(convertKey(InlineKey.Text("2"))))
+        assertEquals(Rect(0.0, 1.0, 2.0, 3.0), toGraphicsRect(LayoutRect(0.0, 1.0, 2.0, 3.0)))
+    }
+
+    @Test
+    fun directionAndStyle() {
+        val paragraph = paragraphStyle {
+            direction = TextDirection.Rtl
+            alignment = TextAlignment.Left
+            ellipsis = "..."
+            maxLines = Some(1L)
+        }
+        val legacy = style()
+            .copy {
+                features = [FontFeature("liga", 0)]
+                weight = 600
+                lineHeight = Some(1.1)
+                wordSpacing = 1.0
+                letterSpacing = 0.25
+                locale = "ar"
+                color = Color.White
+                slant = FontSlant.Oblique
+                variations = [FontVariation("wdth", 75.0)]
+            }
+        when (convertStyle(legacy, paragraph)) {
+            case Exact(val s) -> {
+                assertEquals(1.0, s.base.wordSpacing)
+                assertEquals(0.25, s.base.tracking)
+                assertEquals(Some(1.1), s.base.heightFactor)
+                assertEquals(Axis("wdth", 75.0), s.base.font.axes[0L])
+                assertEquals(Slant.Oblique, s.base.font.slant)
+                assertEquals(Feature("liga", 0), s.base.features[0L])
+                assertEquals(600, s.base.font.weight)
+                assertEquals("ar", s.base.language)
+                assertEquals(Color.White, s.palette.resolve(0L).foreground)
+                assertEquals(Alignment.End, s.format.alignment)
+                assertEquals(Direction.Rtl, s.format.baseDirection)
+                assertEquals(LimitAction.Ellipsis("..."), s.options.onLimit)
+            }
+
+            case _ -> fail(Some("expected converted style"))
+        }
+    }
+
+    @Test
+    fun resolvedRunsKeepObjects() {
+        val key = InlineKey.Number(3L)
+        val old = style()
+        val content = styledText {
+            this.style = old
+            this.text("A")
+            this.inlineObject(key, "[eq]")
+            this.text("B")
+        }
+        val metrics = InlineMetrics(key, Size(14.0, 22.0), InlineAlignment.Middle)
+        when (convertContent(stamp, content, inlineMetrics = [metrics])) {
+            case Unsupported(_) -> Unit
+            case _ -> fail(Some("opaque runs must not be silently flattened"))
+        }
+        val changed = old.copy { color = Color.White }
+        val runs = [ResolvedStyle(TextRange(4L, 5L), changed)]
+        when (convertResolvedContent(stamp, content, runs, inlineMetrics = [metrics])) {
+            case Exact(val input) -> {
+                assertEquals(Color.White, input.palette.resolve(1L).foreground)
+                val fonts = pack()
+                val f = skiaEngine(fonts).use { engine -> engine.prepare(input.input).natural() }
+                assertEquals("A[eq]B", f.copyText(f.consumed))
+                assertEquals(14.0, f.objectAt(ObjectKey.Number(3L))!!.rect.width)
+                assertEquals(ByteRange(1L, 4L), input.input.objects[0L].range)
+                graphicsFonts(fonts)
+                    .use { collection ->
+                        Paragraph(collection, content)
+                            .use { paragraph ->
+                                paragraph
+                                    .layout(120.0, [metrics])
+                                    .use { layout -> assertEquals(1L, layout.lines.size) }
+                            }
+                    }
+            }
+
+            case _ -> fail(Some("expected converted object"))
+        }
+        val ideographic = metrics.{
+            alignment: InlineAlignment.AboveBaseline(TextBaseline.Ideographic)
+        }
+        when (convertResolvedContent(stamp, content, [], inlineMetrics = [ideographic])) {
+            case Unsupported(_) -> Unit
+            case _ -> fail(Some("ideographic metrics cannot be silently replaced"))
+        }
+    }
+
+    @Test
+    fun oldAndNewCanDrawTogether() {
+        val fonts = pack()
+        val old = style()
+        val converted = convertPlain(stamp, "office 是", old)
+        val page = skiaEngine(fonts).use { engine -> engine.prepare(converted.input).natural() }
+        graphicsFonts(fonts)
+            .use { collection ->
+                Paragraph(collection, "office 是", old)
+                    .use { paragraph ->
+                        paragraph
+                            .layout(160.0)
+                            .use { layout ->
+                                RasterSurface(180, 100)
+                                    .use { surface ->
+                                        skiaRenderer(fonts)
+                                            .use { renderer ->
+                                                surface
+                                                    .draw { canvas ->
+                                                        canvas.clear(Color.White)
+                                                        canvas
+                                                            .drawText(
+                                                                layout,
+                                                                TextDrawMode.WithSource,
+                                                                Point(4.0, 4.0)
+                                                            )
+                                                        renderer
+                                                            .draw(
+                                                                canvas,
+                                                                page,
+                                                                Point(4.0, 50.0),
+                                                                converted.palette
+                                                            )
+                                                    }
+                                            }
+                                        val pixels = surface.readPixels()
+                                        var top = 0L
+                                        var bottom = 0L
+                                        for (i in 0L..<pixels.size) {
+                                            if ((pixels[i].toInt() and 255) != 255) {
+                                                if (i < pixels.size / 2L)
+                                                    top += 1L
+                                                else
+                                                    bottom += 1L
+                                            }
+                                        }
+                                        assertTrue(top > 40L)
+                                        assertTrue(bottom > 40L)
+                                    }
+                            }
+                    }
+            }
+    }
+}

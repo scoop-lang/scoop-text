@@ -1,0 +1,45 @@
+package scoop.text.layout.compat
+
+import scoop.text.layout.skia.*
+import scoop.graphics.text.*
+
+private fun openFace(catalog: FontCatalog, index: Int): FontFace {
+    for (family in catalog.families()) {
+        for (face in catalog.faces(family.id)) {
+            if ((face.collectionIndex ?: 0) == index) return catalog.openFace(face.id)
+        }
+    }
+    throw IllegalArgumentException(Some("font collection index unavailable"))
+}
+
+/** Open a separate graphics.text collection from the exact bytes, aliases and axes in the pack.
+ * The caller owns the returned resource. No implicit system fallback is enabled. */
+public fun graphicsFonts(pack: FontPack): FontCollection {
+    val collection = FontCollection(false)
+    try {
+        for (entry in pack.entries) {
+            if (entry.axes.size == 0L) {
+                collection.register(entry.data, entry.family, entry.collectionIndex)
+                continue
+            }
+            FontCatalog
+                .fromData(entry.data)
+                .use { catalog ->
+                    openFace(catalog, entry.collectionIndex)
+                        .use { face ->
+                            val variations = Array<FontVariation>(entry.axes.size) { i ->
+                                val axis = entry.axes[i]
+                                FontVariation(axis.tag, axis.value)
+                            }
+                            face
+                                .withVariations(variations)
+                                .use { variant -> collection.register(variant, entry.family) }
+                        }
+                }
+        }
+        return collection
+    } catch (error: Throwable) {
+        collection.close()
+        throw error
+    }
+}

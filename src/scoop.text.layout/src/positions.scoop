@@ -1,0 +1,76 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/**
+ * A verified map between original UTF-8 sources. Insertions keep the upstream
+ * endpoint before the inserted bytes and the downstream endpoint after them.
+ * Replacement interiors collapse to the chosen edge. Snapping is a separate
+ * operation because an edit can join two adjacent graphemes.
+ */
+public class PositionMap internal constructor(
+    public val before: TextIndex,
+    public val after: TextIndex,
+    internal val replacements: Array<Change>
+) {
+    public fun forward(position: Position): Position = project(position, false)
+    public fun backward(position: Position): Position = project(position, true)
+
+    private fun project(p: Position, inverse: Boolean): Position {
+        val source = if (inverse) after else before
+        verify(source.isBoundary(p.offset), "position splits a scalar or is outside the source")
+        val right = p.affinity == Affinity.Downstream
+        var a = 0L
+        var b = replacements.size
+        while (a < b) {
+            val m = a + (b - a) / 2L
+            val change = replacements[m]
+            val span = if (inverse) change.newRange else change.oldRange
+            if (span.end < p.offset || (right && span.end == p.offset)) a = m + 1L else b = m
+        }
+        if (a == replacements.size) {
+            val target = if (inverse) before else after
+            return p.{offset: target.utf8Length - (source.utf8Length - p.offset)}
+        }
+        val change = replacements[a]
+        val src = if (inverse) change.newRange else change.oldRange
+        val dst = if (inverse) change.oldRange else change.newRange
+        if (p.offset < src.start) return p.{offset: dst.start - (src.start - p.offset)}
+        if (p.offset == src.start) return p.{offset: dst.start}
+        if (p.offset == src.end) return p.{offset: dst.end}
+        return p.{offset: if (right) dst.end else dst.start}
+    }
+}
+
+/** Invalid ranges throw. Correctly ordered but incomplete hints return None. */
+public fun ChangeSet.positionMap(before: TextIndex, after: TextIndex): PositionMap? {
+    var old = 0L
+    var current = 0L
+    var complete = true
+    val replacements = ArrayList<Change>()
+    for (change in edits) {
+        val a = change.oldRange
+        val b = change.newRange
+        before.check(a)
+        after.check(b)
+        verify(a.start >= old && b.start >= current, "overlapping or unordered edits")
+        if (a.start -
+            old !=
+            b.start -
+            current ||
+            before.slice(ByteRange(old, a.start)) !=
+            after.slice(ByteRange(current, b.start))
+        )
+            complete = false
+        if (a.end - a.start != b.end - b.start || before.slice(a) != after.slice(b))
+            replacements.add(change)
+        old = a.end
+        current = b.end
+    }
+    if (!complete ||
+        before.slice(ByteRange(old, before.utf8Length)) !=
+        after.slice(ByteRange(current, after.utf8Length))
+    )
+        return None
+    return Some(PositionMap(before, after, replacements.toArray()))
+}

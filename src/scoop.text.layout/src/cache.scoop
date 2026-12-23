@@ -1,0 +1,275 @@
+package scoop.text.layout
+
+import scoop.collections.LinkedHashMap
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+public enum ReflowFallback {
+    IncompleteChanges, WritingContext, UnsafeJoin, UnstableRegion, ChangedFormat, FullParagraph
+}
+
+/** Work actually performed during one successful public call. Cache hits cost no backend work. */
+public struct WorkStats(
+    val analyses: Long = 0L,
+    val shapingCalls: Long = 0L,
+    val shapedGraphemes: Long = 0L,
+    val reusedClusters: Long = 0L,
+    val plannedLines: Long = 0L,
+    val reusedLines: Long = 0L,
+    val hits: Long = 0L,
+    val fallback: ReflowFallback? = None
+)
+
+/**
+ * Budget charges include stored keys, arrays and records. They are estimates, not heap readings.
+ * Native buffers are never retained in this cache. The caller identifies snapshots still in use.
+ */
+public struct CacheStats(
+    val managedBytes: Long,
+    val nativeBytes: Long,
+    val activeSnapshotBytes: Long,
+    val entries: Long,
+    val evictions: Long,
+    val total: WorkStats,
+    val last: WorkStats
+)
+
+internal enum Memo {
+    Unicode(String, Direction, Analysis),
+    Font(RunStyle, Metrics),
+    Shape(ShapeRequest, Array<ShapedCluster>),
+    Line(SavedLine)
+}
+
+internal struct Entry(val data: Memo, val charge: Long)
+
+/** A collision only loses a hit. Readers must verify every effective input of the stored value. */
+internal class Lru(val capacity: Long) {
+    private val records = LinkedHashMap<Long, Entry>()
+    var bytes = 0L
+    var evictions = 0L
+    val count: Long get() = records.size
+
+    fun peek(key: Long): Entry? = records[key]
+    fun put(key: Long, entry: Entry) {
+        if (entry.charge > capacity) return
+        val previous = records.remove(key)
+        bytes -= previous?.charge ?: 0L
+        trim(capacity - entry.charge)
+        records.put(key, entry)
+        bytes += entry.charge
+    }
+    fun trim(limit: Long) {
+        while (bytes > limit) {
+            val oldest = records.keys.iterator().next()!!
+            bytes -= records.remove(oldest)!!.charge
+            evictions += 1L
+        }
+    }
+    fun applyTo(target: Lru) {
+        for (entry in records)
+            target.put(entry.key, entry.value)
+    }
+}
+
+internal class LayoutCache(val capacity: Long) {
+    private val retained = Lru(capacity)
+    private var total = WorkStats()
+    private var last = WorkStats()
+    private var nextId = 0L
+    fun identity(): Long {
+        nextId += 1L
+        return nextId
+    }
+    fun peek(key: Long): Entry? = retained.peek(key)
+    fun trim(target: Long) {
+        retained.trim(target)
+    }
+    fun stats(active: Long): CacheStats = CacheStats(
+        retained.bytes, 0L, active, retained.count, retained.evictions, total, last
+    )
+    /** Only called after the final cancellation poll. Never invoke host or backend code here. */
+    fun commit(tx: CacheWork) {
+        tx.pending.applyTo(retained)
+        last = tx.snapshot()
+        total = WorkStats(
+            total.analyses + last.analyses, total.shapingCalls + last.shapingCalls,
+            total.shapedGraphemes + last.shapedGraphemes,
+            total.reusedClusters + last.reusedClusters, total.plannedLines + last.plannedLines,
+            total.reusedLines + last.reusedLines, total.hits + last.hits, last.fallback
+        )
+    }
+}
+
+/** Even LRU promotions are staged. A failed call cannot evict previously usable entries. */
+internal class CacheWork(val cache: LayoutCache) {
+    val pending = Lru(cache.capacity)
+    var analyses = 0L
+    var shapingCalls = 0L
+    var shaped = 0L
+    var reused = 0L
+    var plannedLines = 0L
+    var reusedLines = 0L
+    var hits = 0L
+    var fallback: ReflowFallback? = None
+    private var lastIndex: TextIndex? = None
+    private var fingerprint = 0L
+
+    fun textHash(index: TextIndex): Long {
+        if ((lastIndex ?: return remember(index)) !== index) return remember(index)
+        return fingerprint
+    }
+    private fun remember(index: TextIndex): Long {
+        lastIndex = Some(index)
+        fingerprint = index.text.hash()
+        return fingerprint
+    }
+    fun snapshot(): WorkStats = WorkStats(
+        analyses, shapingCalls, shaped, reused, plannedLines, reusedLines, hits, fallback
+    )
+    fun peek(key: Long): Entry? = when (val hit = pending.peek(key)) {
+        case Some(_) -> hit
+        case None -> cache.peek(key)
+    }
+    fun hit(key: Long, entry: Entry) {
+        pending.put(key, entry)
+        hits += 1L
+    }
+}
+
+internal fun cacheAnalysis(
+    engine: LayoutEngine,
+    index: TextIndex,
+    direction: Direction,
+    budget: Budget
+): Analysis {
+    val work = budget.work
+    val key = work.textHash(index) * 31L + 1L
+    when (work.peek(key)) {
+        case Some(val saved) ->
+            when (saved.data) {
+                case Unicode(val text, val dir, val analysis) ->
+                    if (direction == dir && text == index.text) {
+                        work.hit(key, saved)
+                        return analysis
+                    }
+                case _ -> Unit
+            }
+        case None -> Unit
+    }
+    budget.poll()
+    val value = engine.backend.analyze(index, direction)
+    budget.poll()
+    work.analyses += 1L
+    val bytes = 160L + index.utf8Length + value.levels.size * 8L
+    work.pending.put(key, Entry(Memo.Unicode(index.text, direction, value), bytes))
+    return value
+}
+
+private fun styleCharge(style: RunStyle): Long {
+    var bytes = 256L + style.language.byteLength
+    for (family in style.font.families)
+        bytes += 24L + family.byteLength
+    return bytes + (style.font.axes.size + style.features.size) * 48L
+}
+
+internal fun cacheMetrics(engine: LayoutEngine, style: RunStyle, budget: Budget): Metrics {
+    val work = budget.work
+    val key = (style.font.size.toString().hash() + style.font.families[0L].hash()) * 31L + 2L
+    when (work.peek(key)) {
+        case Some(val saved) ->
+            when (saved.data) {
+                case Font(val old, val metrics) ->
+                    if (sameShape(old, style)) {
+                        work.hit(key, saved)
+                        return metrics
+                    }
+                case _ -> Unit
+            }
+        case None -> Unit
+    }
+    budget.poll()
+    val value = engine.backend.metrics(style)
+    budget.poll()
+    work.pending.put(key, Entry(Memo.Font(style, value), styleCharge(style)))
+    return value
+}
+
+/** Stable shape identity includes context outside the requested subrange, even for line trials. */
+internal fun cacheShape(
+    engine: LayoutEngine,
+    request: ShapeRequest,
+    budget: Budget
+): Array<ShapedCluster> {
+    val work = budget.work
+    budget.poll()
+    val key = ((work.textHash(request.index) * 31L + request.first) * 31L + request.end) * 31L + 3L
+    when (work.peek(key)) {
+        case Some(val saved) ->
+            when (saved.data) {
+                case Shape(val old, val output) ->
+                    if (old.first ==
+                        request.first &&
+                        old.end ==
+                        request.end &&
+                        old.level ==
+                        request.level &&
+                        old.writingMode ==
+                        request.writingMode &&
+                        old.startsWord ==
+                        request.startsWord &&
+                        sameShape(old.style, request.style) &&
+                        (old.index === request.index || old.index.text == request.index.text)
+                    ) {
+                        work.hit(key, saved)
+                        work.reused += output.size
+                        return output
+                    }
+                case _ -> Unit
+            }
+        case None -> Unit
+    }
+    work.shapingCalls += 1L
+    work.shaped += request.end - request.first
+    val result = engine.backend.shape(request)
+    budget.poll()
+    var charge = styleCharge(request.style) +
+        192L +
+        request.index.utf8Length *
+        2L +
+        (request.index.scalarCount + 1L) *
+        32L
+    for (cluster in result)
+        charge += clusterCharge(cluster)
+    work.pending.put(key, Entry(Memo.Shape(request, result), charge))
+    return result
+}
+
+internal fun clusterCharge(cluster: ShapedCluster): Long = 152L +
+    cluster.font.family.byteLength +
+    cluster.font.axes.size *
+    48L +
+    cluster.glyphs.size *
+    88L +
+    cluster.carets.size *
+    8L
+
+/** Estimate payload retained by this snapshot independently of the engine's idle caches. */
+public fun ParagraphFragment.estimatedBytes(): Long {
+    var value = 256L +
+        input.text.byteLength *
+        2L +
+        input.index.scalarCount *
+        32L +
+        lines.size *
+        144L +
+        cells.size *
+        160L +
+        objects.size *
+        112L +
+        sourceMap.size *
+        88L
+    for (run in glyphRuns())
+        value += 152L + run.glyphs.size * 88L
+    return value
+}

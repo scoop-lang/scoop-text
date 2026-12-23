@@ -104,6 +104,8 @@ public class PreparedParagraph internal constructor(
     diagnostics: Array<Diagnostic>,
     public val reusedItems: Long = 0L
 ) {
+    internal val serial = engine.cache.identity()
+    internal var migration: LineMigration? = None
     internal val shapeDiagnostics = diagnostics
     internal val breaks = breakTable(this)
     internal val count: Long get() = breaks.atoms.size

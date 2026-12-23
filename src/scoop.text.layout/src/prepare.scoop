@@ -10,7 +10,8 @@ public struct FontKey(
     val face: Long,
     val family: String,
     val collectionIndex: Int = 0,
-    val axes: Array<Axis> = []
+    val axes: Array<Axis> = [],
+    val synthesis: FontSynthesis = FontSynthesis.Off
 )
 
 public enum Capability {
@@ -43,7 +44,17 @@ public class WorkControl public constructor(
     public val maxBandQueries: Long? = None
 )
 
-internal class Budget(val control: WorkControl?) {
+internal class Budget(val control: WorkControl?, cache: LayoutCache) {
+    val work = CacheWork(cache)
+    init {
+        verify(
+            ((control?.maxCandidates ?: Option<Long>.None) ?: 0L) >=
+                0L &&
+                ((control?.maxBandQueries ?: Option<Long>.None) ?: 0L) >=
+                0L,
+            "negative work limit"
+        )
+    }
     private var candidates = 0L
     private var queries = 0L
     fun poll() {
@@ -72,12 +83,14 @@ public class LayoutEngine public constructor(
     public val options: EngineOptions = EngineOptions()
 ) : Closeable {
     public val environment: EnvironmentInfo = compositionEnvironment(backend.environment)
+    internal val cache = LayoutCache(options.cacheBytes ?: 8388608L)
     private var closed = false
     private var busy = false
     public val isClosed: Boolean get() = closed
     init {
         try {
             validateHyphenators(options)
+            verify(cache.capacity >= 0L, "negative cache budget")
             for (c in options.required)
                 requireCapability(c)
         } catch (error: Throwable) {
@@ -96,14 +109,30 @@ public class LayoutEngine public constructor(
         backend.checkOwner()
         busy = true
         try {
-            val budget = Budget(control)
+            val budget = Budget(control, cache)
             budget.poll()
             val result = work(budget)
             budget.poll()
+            cache.commit(budget.work)
             return result
         } finally {
             busy = false
         }
+    }
+    /** Pass live snapshots for a separate, non-owning byte estimate. */
+    public fun cacheStats(active: Array<ParagraphFragment> = []): CacheStats {
+        backend.checkOwner()
+        var bytes = 0L
+        for (fragment in active)
+            bytes += fragment.estimatedBytes()
+        return cache.stats(bytes)
+    }
+    public fun trimCaches(targetBytes: Long): CacheStats {
+        if (closed || busy) throw IllegalStateException(Some("layout engine is closed or in use"))
+        backend.checkOwner()
+        verify(targetBytes >= 0L, "negative cache target")
+        cache.trim(targetBytes)
+        return cache.stats(0L)
     }
     public fun prepare(input: ParagraphInput, control: WorkControl? = None): PreparedParagraph =
         withEngine(control) { budget -> prepareSource(this, input, budget) }
@@ -121,6 +150,7 @@ public class LayoutEngine public constructor(
         backend.checkOwner()
         if (busy) throw IllegalStateException(Some("cannot close an active layout engine"))
         closed = true
+        cache.trim(0L)
         backend.close()
     }
 }
@@ -147,7 +177,9 @@ internal struct Item(
 internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
     val x = a.font
     val y = b.font
-    if (x.size !=
+    if (x.synthesis !=
+        y.synthesis ||
+        x.size !=
         y.size ||
         x.slant !=
         y.slant ||
@@ -238,18 +270,19 @@ internal fun noGroup(input: ParagraphInput, offset: Long): Boolean = when (input
 internal fun prepareSource(
     engine: LayoutEngine,
     input: ParagraphInput,
-    budget: Budget
+    budget: Budget,
+    editing: EditSession? = None
 ): PreparedParagraph {
     if (input.style.writingMode != WritingMode.HorizontalTb)
         engine.requireCapability(Capability.Vertical)
-    val backend = engine.backend
     val index = input.index
+    val reusedBefore = budget.work.reused
     val edges = index.graphemes
     val count = edges.size - 1L
-    val analysis = backend.analyze(index, input.style.baseDirection)
+    val analysis = cacheAnalysis(engine, index, input.style.baseDirection, budget)
     if (analysis.levels.size != count || analysis.breakAfter.size != count)
         throw LayoutException(LayoutError.BackendFailure, "incomplete grapheme analysis")
-    val ordinary = backend.metrics(input.base)
+    val ordinary = cacheMetrics(engine, input.base, budget)
     checkMetrics(ordinary)
     val items = ArrayList<Item>()
     val diagnostics = ArrayList<Diagnostic>()
@@ -299,7 +332,7 @@ internal fun prepareSource(
 
                 case None -> 0.0
             }
-            val metrics = backend.metrics(style)
+            val metrics = cacheMetrics(engine, style, budget)
             checkMetrics(metrics)
             items
                 .add(
@@ -324,8 +357,19 @@ internal fun prepareSource(
                 sameShape(input.styleAt(edges[end]), style)
         )
             end += 1L
-        val result = backend
-            .shape(ShapeRequest(index, first, end, style, level, input.style.writingMode))
+        val request = ShapeRequest(
+            index,
+            first,
+            end,
+            style,
+            level,
+            input.style.writingMode,
+            startsWord(index, first)
+        )
+        val result = when (editing) {
+            case Some(val change) -> change.shape(engine, request, budget)
+            case None -> cacheShape(engine, request, budget)
+        }
         var i = first
         for (cluster in result) {
             budget.candidate()
@@ -333,7 +377,9 @@ internal fun prepareSource(
             var j = i + 1L
             while (j < end && edges[j] < range.end)
                 j += 1L
-            if (j >
+            if (i >=
+                end ||
+                j >
                 end ||
                 range.start !=
                 edges[i] ||
@@ -353,7 +399,7 @@ internal fun prepareSource(
             }
             if (cluster.fallback)
                 diagnostics.add(Diagnostic(DiagnosticCode.FontFallback, range, cluster.font.family))
-            if (j - i > 1L)
+            if (j - i > 1L && cluster.carets.size != j - i - 1L)
                 diagnostics
                     .add(
                         Diagnostic(
@@ -383,6 +429,7 @@ internal fun prepareSource(
         analysis.baseRtl,
         ordinary,
         items.toArray(),
-        diagnostics.toArray()
+        diagnostics.toArray(),
+        budget.work.reused - reusedBefore
     )
 }

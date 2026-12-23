@@ -48,75 +48,40 @@ internal fun updateSource(
         previous.input.stamp.paragraphId == input.stamp.paragraphId,
         "paragraph identity changed"
     )
-    var oldEnd = 0L
-    var newEnd = 0L
-    for (change in changes.edits) {
-        previous.input.index.check(change.oldRange)
-        input.index.check(change.newRange)
-        verify(
-            change.oldRange.start >= oldEnd && change.newRange.start >= newEnd,
-            "overlapping edits"
-        )
-        oldEnd = change.oldRange.end
-        newEnd = change.newRange.end
-    }
-    if (!canReuse(previous.input, input)) return prepareSource(engine, input, budget)
-    val items = Array<Item>(previous.items.size) { i ->
-        budget.poll()
-        val item = previous.items[i]
-        item.{style: input.styleAt(item.range.start)}
-    }
-    return PreparedParagraph(
-        engine,
-        input,
-        previous.baseRtl,
-        previous.base,
-        items,
-        previous.diagnostics,
-        items.size
-    )
-}
-
-/** Keep generated text out of the source index. Only the last visible band can be shortened. */
-internal fun ellipsize(p: PreparedParagraph, row: RowPlan, text: String, budget: Budget): RowPlan {
-    verify(text.byteLength > 0L, "empty ellipsis")
-    val last = row.segments[row.segments.size - 1L]
-    val style = if (last.end > last.first) p.items[last.end - 1L].style else p.input.base
-    val input = plainParagraph(
-        p.input.stamp,
-        text,
-        style,
-        ParagraphFormat(
-            writingMode = p.input.style.writingMode, baseDirection = if (p.baseRtl)
-                Direction.Rtl
-            else
-                Direction.Ltr
-        )
-    )
-    val shaped = prepareSource(p.engine, input, budget)
-    var width = 0.0
-    for (item in shaped.items) {
-        verify(item.kind == Kind.Text || item.kind == Kind.Space, "invalid ellipsis control")
-        width = measure(width + item.advance)
-    }
-    val capacity = last.interval.end - last.interval.start
-    if (width > capacity) return row
-    var end = last.end
-    var used = last.used
-    while (
-        end > last.first && (used + width > capacity || p.items[end - 1L].kind == Kind.HardBreak)
+    val projection = changes.positionMap(previous.input.index, input.index)
+    budget.poll()
+    val unchangedGroups = sameGroups(previous.input, input)
+    val prepared = if (input.groups.size == 0L && unchangedGroups && canReuse(previous.input, input)
     ) {
-        end -= 1L
-        used -= last.widths[end - last.first]
-    }
-    val adjusted = SegmentPlan(
-        last.interval, last.first, end,
-        Array<Double>(end - last.first) { i -> last.widths[i] }, used + width, Some(
-            Trailer(shaped.items, input.index, width)
+        val items = Array<Item>(previous.items.size) { i ->
+            budget.poll()
+            val item = previous.items[i]
+            item.{style: input.styleAt(item.range.start)}
+        }
+        budget.work.reused += items.size
+        PreparedParagraph(
+            engine, input, previous.baseRtl, previous.base, items, previous.shapeDiagnostics, items
+                .size
         )
-    )
-    val parts = Array<SegmentPlan>(row.segments.size) { i ->
-        if (i + 1L == row.segments.size) adjusted else row.segments[i]
+    } else if (!unchangedGroups ||
+        previous.input.style.baseDirection !=
+        input.style.baseDirection ||
+        previous.input.style.writingMode !=
+        input.style.writingMode
+    ) {
+        budget.work.fallback = Some(ReflowFallback.WritingContext)
+        return prepareSource(engine, input, budget)
+    } else {
+        val verified = when (projection) {
+            case Some(val map) -> map
+
+            case None -> {
+                budget.work.fallback = Some(ReflowFallback.IncompleteChanges)
+                return prepareSource(engine, input, budget)
+            }
+        }
+        prepareSource(engine, input, budget, Some(EditSession(previous, verified)))
     }
-    return row.{end: end, segments: parts, reason: BreakReason.End}
+    prepared.migration = lineMigration(previous, prepared, budget)
+    return prepared
 }

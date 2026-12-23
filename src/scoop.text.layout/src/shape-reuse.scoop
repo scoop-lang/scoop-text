@@ -1,0 +1,239 @@
+package scoop.text.layout
+
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+internal fun ByteRange.shift(delta: Long): ByteRange = ByteRange(start + delta, end + delta)
+
+internal fun sameGlyphs(a: ShapedCluster, b: ShapedCluster): Boolean {
+    if (a.advance !=
+        b.advance ||
+        a.metrics !=
+        b.metrics ||
+        a.unsafeBefore !=
+        b.unsafeBefore ||
+        a.missing !=
+        b.missing ||
+        a.fallback !=
+        b.fallback ||
+        a.font.face !=
+        b.font.face ||
+        a.font.family !=
+        b.font.family ||
+        a.font.collectionIndex !=
+        b.font.collectionIndex ||
+        a.font.axes.size !=
+        b.font.axes.size ||
+        a.font.synthesis !=
+        b.font.synthesis ||
+        a.carets.size !=
+        b.carets.size ||
+        a.glyphs.size !=
+        b.glyphs.size
+    )
+        return false
+    for (i in 0L..<a.carets.size)
+        if (a.carets[i] != b.carets[i]) return false
+    for (i in 0L..<a.font.axes.size)
+        if (a.font.axes[i] != b.font.axes[i]) return false
+    for (i in 0L..<a.glyphs.size)
+        if (a.glyphs[i] != b.glyphs[i]) return false
+    return true
+}
+
+private fun itemBoundary(items: Array<Item>, offset: Long): Long {
+    var a = 0L
+    var b = items.size
+    while (a < b) {
+        val m = a + (b - a) / 2L
+        if (items[m].range.start < offset) a = m + 1L else b = m
+    }
+    return a
+}
+
+private fun hardEdge(index: TextIndex, first: Long, end: Long): Boolean {
+    val g = index.graphemes
+    return (first == 0L || hardBreak(index.slice(ByteRange(g[first - 1L], g[first])))) &&
+        (end + 1L == g.size || hardBreak(index.slice(ByteRange(g[end], g[end + 1L]))))
+}
+
+private fun mayJoin(engine: LayoutEngine, request: ShapeRequest): Boolean {
+    if (request.level !=
+        0 ||
+        request.writingMode !=
+        WritingMode.HorizontalTb ||
+        request.style.transform !=
+        TextTransform.Original
+    )
+        return false
+    for (cap in engine.environment.capabilities)
+        if (cap == Capability.SafeConcat) return true
+    return false
+}
+
+/**
+ * Use old clusters only inside a complete run with matching shape inputs.
+ * A hard break bounds context. Within the run both splice points must be
+ * safe and an overlap cluster on each retained side must shape identically.
+ */
+internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
+    private val items = old.items
+
+    fun shape(engine: LayoutEngine, request: ShapeRequest, budget: Budget): Array<ShapedCluster> {
+        val reused = tryReuse(engine, request, budget)
+        when (reused) {
+            case Some(val clusters) -> return clusters
+            case None -> Unit
+        }
+        if (map.replacements.size > 0L) budget.work.fallback = Some(ReflowFallback.UnsafeJoin)
+        return cacheShape(engine, request, budget)
+    }
+
+    private fun tryReuse(
+        engine: LayoutEngine,
+        request: ShapeRequest,
+        budget: Budget
+    ): Array<ShapedCluster>? {
+        val edges = request.index.graphemes
+        val start = edges[request.first]
+        val end = edges[request.end]
+        val oldStart = map.backward(Position(start)).offset
+        val oldEnd = map.backward(Position(end, Affinity.Upstream)).offset
+        if (oldEnd <= oldStart) return None
+        val a = itemBoundary(items, oldStart)
+        val b = itemBoundary(items, oldEnd)
+        if (a >= b || items[a].range.start != oldStart || items[b - 1L].range.end != oldEnd)
+            return None
+        if (old.input.text != request.index.text) {
+            if (!hardEdge(request.index, request.first, request.end) ||
+                !hardEdge(map.before, items[a].first, items[b - 1L].end)
+            )
+                return None
+        } else {
+            // Removing a style boundary may change contextual shaping, even with identical text.
+            if (a > 0L && compatible(items[a - 1L], request)) return None
+            if (b < items.size && compatible(items[b], request)) return None
+        }
+        for (i in a..<b) {
+            budget.poll()
+            if (!compatible(items[i], request)) return None
+        }
+        val prefixDelta = start - oldStart
+        val suffixDelta = end - oldEnd
+        if (prefixDelta ==
+            suffixDelta &&
+            map.before.slice(ByteRange(oldStart, oldEnd)) ==
+            map.after.slice(ByteRange(start, end))
+        ) {
+            budget.work.reused += b - a
+            return Some(Array<ShapedCluster>(b - a) { i -> shifted(i + a, prefixDelta) })
+        }
+        if (!mayJoin(engine, request)) return None
+
+        // Expand over unsafe boundaries, including insertions that join two graphemes.
+        var prefix = a
+        var suffix = b
+        var low = end
+        var high = end
+        for (edit in map.replacements) {
+            if (edit.newRange.end < start || edit.newRange.start > end) continue
+            if (low > edit.newRange.start) low = edit.newRange.start
+            high = edit.newRange.end
+        }
+        while (prefix < b && items[prefix].range.end + prefixDelta <= low)
+            prefix += 1L
+        while (suffix > prefix && items[suffix - 1L].range.start + suffixDelta >= high)
+            suffix -= 1L
+
+        // Include one unchanged guard on either side. Both sides of a join
+        // are verified after shaping, not only against the pre-edit flags.
+        var left = if (prefix > a) prefix - 1L else a
+        while (
+            left >
+                a &&
+                (
+                    items[left].shaped!!.unsafeBefore ||
+                        !map.after.isGrapheme(items[left].range.start + prefixDelta)
+                )
+        )
+            left -= 1L
+        var right = if (suffix < b) suffix + 1L else b
+        while (
+            right <
+                b &&
+                (
+                    items[right].shaped!!.unsafeBefore ||
+                        !map.after.isGrapheme(items[right].range.start + suffixDelta)
+                )
+        )
+            right += 1L
+        if (left == a && right == b) return None
+        val begin = if (left == a)
+            request.first
+        else
+            request.first + items[left].first - items[a].first
+        val stop = if (right == b)
+            request.end
+        else
+            request.end - (items[b - 1L].end - items[right].first)
+        if (begin >=
+            stop ||
+            begin <
+            request.first ||
+            stop >
+            request.end ||
+            edges[begin] !=
+            items[left].range.start +
+            prefixDelta ||
+            edges[stop] !=
+            items[right - 1L].range.end +
+            suffixDelta
+        )
+            return None
+
+        val middle = cacheShape(
+            engine,
+            request.{first: begin, end: stop, startsWord: startsWord(request.index, begin)},
+            budget
+        )
+        if (middle.size == 0L) return None
+        if (left > a && !matches(middle[0L], left, prefixDelta)) return None
+        if (right < b && !matches(middle[middle.size - 1L], right - 1L, suffixDelta)) return None
+        val head = left - a
+        val tail = right
+        budget.work.reused += head + b - right
+        return Some(
+            Array<ShapedCluster>(head + middle.size + b - right) { i ->
+                if (i < head)
+                    shifted(a + i, prefixDelta)
+                else if (i < head + middle.size)
+                    middle[i - head]
+                else
+                    shifted(tail + (i - head - middle.size), suffixDelta)
+            }
+        )
+    }
+
+    private fun compatible(item: Item, request: ShapeRequest): Boolean = (
+        item.kind == Kind.Text || item.kind == Kind.Space
+    ) &&
+        item.level ==
+        request.level &&
+        sameShape(item.style, request.style) &&
+        (
+            when (item.shaped) {
+                case Some(_) -> true;
+                case None -> false
+            }
+        )
+
+    private fun shifted(i: Long, delta: Long): ShapedCluster {
+        val c = items[i].shaped!!
+        return c.{range: c.range.shift(delta)}
+    }
+
+    private fun matches(current: ShapedCluster, i: Long, delta: Long): Boolean {
+        val previous = items[i].shaped!!
+        return previous.range.shift(delta) == current.range && sameGlyphs(previous, current)
+    }
+}

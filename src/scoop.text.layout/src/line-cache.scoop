@@ -1,0 +1,419 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/**
+ * A predecessor is represented by its local serial and proven stable boundaries.
+ * The new preparation never owns a chain of earlier snapshots.
+ */
+internal struct LineMigration(
+    val serial: Long,
+    val prefix: Long,
+    val forcedPrefix: Long,
+    val suffix: Long,
+    val delta: Long,
+    val byteDelta: Long,
+    val identical: Boolean
+)
+
+internal struct SavedLine(
+    val serial: Long,
+    val width: Double,
+    val limit: Double?,
+    val fit: FitPolicy,
+    val pending: Boolean,
+    val row: RowPlan
+)
+
+private fun sameFormat(a: ParagraphFormat, b: ParagraphFormat): Boolean {
+    if (a.tabs.size != b.tabs.size) return false
+    for (i in 0L..<a.tabs.size)
+        if (a.tabs[i] != b.tabs[i]) return false
+    return a.writingMode ==
+        b.writingMode &&
+        a.baseDirection ==
+        b.baseDirection &&
+        a.alignment ==
+        b.alignment &&
+        a.lastAlignment ==
+        b.lastAlignment &&
+        a.startIndent ==
+        b.startIndent &&
+        a.endIndent ==
+        b.endIndent &&
+        a.firstLineDelta ==
+        b.firstLineDelta &&
+        a.lineHeight ==
+        b.lineHeight &&
+        a.defaultTab ==
+        b.defaultTab &&
+        a.wrap ==
+        b.wrap &&
+        a.breakPolicy ==
+        b.breakPolicy &&
+        a.baselineGrid ==
+        b.baselineGrid &&
+        a.hanLatinSpacing ==
+        b.hanLatinSpacing &&
+        a.hanDigitSpacing ==
+        b.hanDigitSpacing &&
+        a.whitespace ==
+        b.whitespace &&
+        a.hyphenation ==
+        b.hyphenation &&
+        a.hyphens ==
+        b.hyphens &&
+        a.eastAsian ==
+        b.eastAsian &&
+        a.justification ==
+        b.justification &&
+        a.algorithm ==
+        b.algorithm &&
+        a.emphasisReserve ==
+        b.emphasisReserve &&
+        a.gridPhase ==
+        b.gridPhase &&
+        a.characterGrid ==
+        b.characterGrid
+}
+
+/** Compare actual glyphs, object metrics and every consumed break, including dictionary decisions. */
+private fun sameItem(
+    old: PreparedParagraph,
+    a: Item,
+    current: PreparedParagraph,
+    b: Item,
+    delta: Long,
+    bytes: Long
+): Boolean {
+    if (a.first +
+        delta !=
+        b.first ||
+        a.end +
+        delta !=
+        b.end ||
+        a.range.shift(bytes) !=
+        b.range ||
+        a.level !=
+        b.level ||
+        a.kind !=
+        b.kind ||
+        a.advance !=
+        b.advance ||
+        a.metrics !=
+        b.metrics ||
+        !sameShape(a.style, b.style) ||
+        old.input.index.slice(a.range) !=
+        current.input.index.slice(b.range)
+    )
+        return false
+    for (i in a.first..<a.end) {
+        val left = old.breaks.atoms[i]
+        val right = current.breaks.atoms[i + delta]
+        if (left.group ||
+            right.group ||
+            left.protectedSpan !=
+            right.protectedSpan ||
+            left.locale !=
+            right.locale ||
+            old.breaks.after[i] !=
+            current.breaks.after[i + delta] ||
+            old.at(i) +
+            bytes !=
+            current.at(i + delta)
+        )
+            return false
+    }
+    when (a.inlineItem) {
+        case Some(val x) -> if (b.inlineItem != Some(x.{range: b.range})) return false
+        case None -> if (b.inlineItem != None) return false
+    }
+    return when (a.shaped) {
+        case Some(val first) -> sameGlyphs(first, b.shaped ?: return false)
+        case None ->
+            when (b.shaped) {
+                case Some(_) -> false
+                case None -> true
+            }
+    }
+}
+
+internal fun lineMigration(
+    old: PreparedParagraph,
+    current: PreparedParagraph,
+    budget: Budget
+): LineMigration? {
+    if (old.baseRtl !=
+        current.baseRtl ||
+        old.base !=
+        current.base ||
+        old.input.base.font.size !=
+        current.input.base.font.size ||
+        !sameFormat(old.input.style, current.input.style)
+    ) {
+        budget.work.fallback = Some(ReflowFallback.ChangedFormat)
+        return None
+    }
+    val delta = current.count - old.count
+    val bytes = current.input.index.utf8Length - old.input.index.utf8Length
+    var first = 0L
+    var prefix = 0L
+    var forcedPrefix = 0L
+    while (first < old.items.size && first < current.items.size) {
+        budget.poll()
+        if (!sameItem(old, old.items[first], current, current.items[first], 0L, 0L)) break
+        prefix = old.items[first].end
+        if (old.breaks.after[prefix - 1L] == Cut.Mandatory) forcedPrefix = prefix
+        first += 1L
+    }
+    var a = old.items.size
+    var b = current.items.size
+    var suffix = current.count
+    while (a > first && b > first) {
+        budget.poll()
+        if (!sameItem(old, old.items[a - 1L], current, current.items[b - 1L], delta, bytes)) break
+        suffix = current.items[b - 1L].first
+        a -= 1L
+        b -= 1L
+    }
+    return Some(
+        LineMigration(
+            old.serial, prefix, forcedPrefix, suffix, delta, bytes,
+            prefix == current.count && prefix == old.count
+        )
+    )
+}
+
+private fun key(serial: Long, first: Long): Long = (serial * 1000003L + first) * 31L + 4L
+
+private fun savedLine(
+    budget: Budget,
+    serial: Long,
+    first: Long,
+    from: LineCursor,
+    region: Region,
+    fit: FitPolicy
+): RowPlan? {
+    val id = key(serial, first)
+    val entry = budget.work.peek(id) ?: return None
+    return when (entry.data) {
+        case Line(val saved) -> {
+            val row = saved.row
+            if (saved.serial !=
+                serial ||
+                row.first !=
+                first ||
+                saved.pending !=
+                from.pendingEmpty ||
+                (row.ordinal == 0L) !=
+                (from.lineOrdinal == 0L) ||
+                saved.width !=
+                region.inlineExtent ||
+                saved.limit !=
+                region.blockLimit ||
+                saved.fit !=
+                fit
+            )
+                return None
+            Some(row)
+        }
+
+        case _ -> None
+    }
+}
+
+private fun translated(item: Item, input: ParagraphInput, offset: Long, bytes: Long): Item {
+    val range = item.range.shift(bytes)
+    val cluster = when (item.shaped) {
+        case None -> None
+        case Some(val c) -> Some(c.{range: c.range.shift(bytes)})
+    }
+    val obj = when (item.inlineItem) {
+        case None -> None
+        case Some(val o) -> Some(o.{range: range})
+    }
+    return item.{
+        first: item.first + offset,
+        end: item.end + offset,
+        range: range,
+        shaped: cluster,
+        inlineItem: obj,
+        style: input.styleAt(range.start)
+    }
+}
+
+/** Rebinding discards old coordinates and old paint keys. Generated runs are replanned. */
+private fun migrate(
+    p: PreparedParagraph,
+    from: LineCursor,
+    region: Region,
+    top: Double,
+    fit: FitPolicy,
+    budget: Budget
+): RowPlan? {
+    val change = p.migration ?: return None
+    val tail = from.item >= change.suffix && from.item < p.count
+    if (!tail && !change.identical && from.item >= change.prefix) return None
+    // The predecessor at the first matching tail boundary can affect joining.
+    if (tail &&
+        from.item ==
+        change.suffix &&
+        from.item >
+        0L &&
+        p.breaks.after[from.item - 1L] !=
+        Cut.Mandatory
+    )
+        return None
+    val shift = if (tail) change.delta else 0L
+    val bytes = if (tail) change.byteDelta else 0L
+    val row = savedLine(budget, change.serial, from.item - shift, from, region, fit) ?: return None
+    if (!tail && !change.identical) {
+        val forced = row.end <= change.forcedPrefix
+        if (row.reason ==
+            BreakReason.End ||
+            row.end >
+            change.prefix ||
+            row.readThrough >
+            change.prefix ||
+            (!forced && (row.readThrough == 0L || row.readThrough >= change.prefix))
+        )
+            return None
+    }
+    // Different block phases/limits can change overflow or rounding.
+    if (row.top !=
+        top &&
+        (
+            p.input.style.baselineGrid !=
+                None ||
+                region.blockLimit !=
+                None ||
+                row.overflow ||
+                !integral(row.top) ||
+                !integral(row.bottom) ||
+                !integral(row.baseline) ||
+                !integral(top)
+        )
+    )
+        return None
+    for (part in row.segments) {
+        if (part.leaders.size != 0L || part.reshaped) return None
+        when (part.trailer) {
+            case Some(_) -> return None
+            case None -> Unit
+        }
+    }
+    val parts = Array<SegmentPlan>(row.segments.size) { i ->
+        val part = row.segments[i]
+        val content = Array<Item>(part.content.size) { j ->
+            translated(part.content[j], p.input, shift, bytes)
+        }
+        part.{
+            first: part.first + shift,
+            end: part.end + shift,
+            content: content,
+            readThrough: if (part.readThrough == 0L) 0L else part.readThrough + shift
+        }
+    }
+    val dy = top - row.top
+    return Some(
+        row.{
+            ordinal: from.lineOrdinal,
+            first: row.first + shift,
+            end: row.end + shift,
+            top: top,
+            baseline: row.baseline + dy,
+            bottom: row.bottom + dy,
+            segments: parts,
+            readThrough: if (row.readThrough == 0L) 0L else row.readThrough + shift
+        }
+    )
+}
+
+private fun integral(x: Double): Boolean = x >=
+    0.0 &&
+    x <
+    2251799813685248.0 &&
+    x.toLong().toDouble() ==
+    x
+
+private fun rowCharge(row: RowPlan): Long {
+    var total = 256L
+    for (part in row.segments) {
+        total += 192L + (part.widths.size + part.shifts.size) * 8L
+        for (item in part.content) {
+            total += 384L
+            when (item.shaped) {
+                case Some(val cluster) -> total += clusterCharge(cluster)
+                case None -> Unit
+            }
+        }
+    }
+    return total
+}
+
+/** Greedy plans have a forward dependency window. Mutable band callbacks must always run. */
+internal fun planLine(
+    p: PreparedParagraph,
+    from: LineCursor,
+    region: Region,
+    top: Double,
+    fit: FitPolicy,
+    budget: Budget
+): Step {
+    budget.poll()
+    val work = budget.work
+    val custom = when (region.source) {
+        case Some(_) -> true;
+        case None -> false
+    }
+    val enabled = p.engine.cache.capacity >
+        0L &&
+        !custom &&
+        p.input.style.algorithm ==
+        LineAlgorithm.Greedy &&
+        p.input.groups.size ==
+        0L
+    if (custom) work.fallback = Some(ReflowFallback.UnstableRegion)
+    if (enabled) {
+        when (savedLine(budget, p.serial, from.item, from, region, fit)) {
+            case Some(val row) ->
+                if (row.top == top && row.ordinal == from.lineOrdinal) {
+                    val id = key(p.serial, from.item)
+                    work.hit(id, work.peek(id)!!)
+                    work.reusedLines += 1L
+                    return Step.Row(row)
+                }
+            case None -> Unit
+        }
+    }
+    val previous = if (enabled) migrate(p, from, region, top, fit, budget) else None
+    val step = when (previous) {
+        case Some(val row) -> {
+            work.hits += 1L
+            work.reusedLines += 1L
+            Step.Row(row)
+        }
+
+        case None -> {
+            work.plannedLines += 1L
+            composeLine(p, from, region, top, fit, budget)
+        }
+    }
+    budget.poll()
+    when (step) {
+        case Row(val row) ->
+            if (enabled) {
+                val data = SavedLine(
+                    p.serial,
+                    region.inlineExtent,
+                    region.blockLimit,
+                    fit,
+                    from.pendingEmpty,
+                    row
+                )
+                work.pending.put(key(p.serial, from.item), Entry(Memo.Line(data), rowCharge(row)))
+            }
+        case _ -> Unit
+    }
+    return step
+}

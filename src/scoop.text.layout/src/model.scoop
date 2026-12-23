@@ -45,6 +45,14 @@ public struct FontRequest(
     val axes: Array<Axis> = []
 )
 
+public enum Orientation {
+    Mixed, Upright, Sideways
+}
+
+public enum TextTransform {
+    Original, Uppercase, Lowercase, Capitalize
+}
+
 public struct RunStyle(
     val font: FontRequest,
     val language: String = "und",
@@ -54,7 +62,9 @@ public struct RunStyle(
     val baselineShift: Double = 0.0,
     val scaleInline: Double = 1.0,
     val heightFactor: Double? = None,
-    val paintId: Long = 0L
+    val paintId: Long = 0L,
+    val orientation: Orientation = Orientation.Mixed,
+    val transform: TextTransform = TextTransform.Original
 ) {
     public fun copy(configure: RunStyleBuilder.() -> Unit): RunStyle {
         val builder = RunStyleBuilder(this)
@@ -73,9 +83,11 @@ public class RunStyleBuilder internal constructor(style: RunStyle) {
     public var scaleInline = style.scaleInline
     public var heightFactor = style.heightFactor
     public var paintId = style.paintId
+    public var orientation = style.orientation
+    public var transform = style.transform
     internal fun snapshot(): RunStyle = RunStyle(
         font, language, features, tracking, wordSpacing,
-        baselineShift, scaleInline, heightFactor, paintId
+        baselineShift, scaleInline, heightFactor, paintId, orientation, transform
     )
 }
 

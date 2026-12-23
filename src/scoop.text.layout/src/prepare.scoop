@@ -31,7 +31,8 @@ public enum MissingGlyphPolicy {
 
 public struct EngineOptions(
     val required: Array<Capability> = [Capability.Basic],
-    val missingGlyph: MissingGlyphPolicy = MissingGlyphPolicy.Placeholder
+    val missingGlyph: MissingGlyphPolicy = MissingGlyphPolicy.Placeholder,
+    val cacheBytes: Long? = None
 )
 
 public class WorkControl public constructor(
@@ -136,7 +137,8 @@ internal struct Item(
     val advance: Double,
     val metrics: Metrics,
     val shaped: ShapedCluster?,
-    val inlineItem: InlineItem?
+    val inlineItem: InlineItem?,
+    val group: CompoundItem? = None
 )
 
 internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
@@ -175,7 +177,9 @@ internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
         a.scaleInline ==
         b.scaleInline &&
         a.heightFactor ==
-        b.heightFactor
+        b.heightFactor &&
+        a.orientation == b.orientation &&
+        a.transform == b.transform
 }
 
 private fun classify(s: String): Kind {
@@ -253,6 +257,15 @@ internal fun prepareSource(
     var obj = 0L
     while (first < count) {
         budget.poll()
+        val grouped = prepareGroup(engine, input, analysis, budget, first, diagnostics)
+        when (grouped) {
+            case Some(val atom) -> {
+                items.add(atom)
+                first = atom.end
+                continue
+            }
+            case None -> Unit
+        }
         val a = edges[first]
         val level = analysis.levels[first]
         val style = input.styleAt(a)
@@ -292,6 +305,7 @@ internal fun prepareSource(
                 (obj >= input.objects.size || input.objects[obj].range.start != edges[end]) &&
                 analysis.levels[end] ==
                 level &&
+                input.groupAt(edges[end]) == None &&
                 sameShape(input.styleAt(edges[end]), style)
         )
             end += 1L

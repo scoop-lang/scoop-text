@@ -47,7 +47,9 @@ skiaRenderer(pack).use { renderer ->
 
 ## 构建与运行
 
-普通消费者从 [Scoop Registry](https://registry.scoop-lang.org/) 拉取目标包，Skia 沿用 `scoop.graphics` 的发布制品，无需重新构建。GNU/Linux 上使用 UI 图形栈的开发包，包含 `libgtk-4-dev`、`libfontconfig-dev`、`libfreetype-dev`、`libharfbuzz-dev`。显式的 HarfBuzz 动态依赖用于 GTK 共享库，排版端继续使用现有 Skia 归档及其配套头文件。
+普通消费者从 [Scoop Registry](https://registry.scoop-lang.org/) 拉取目标包，Skia 沿用 `scoop.graphics` 的发布制品，无需重新构建。GNU/Linux 上使用 UI 图形栈的开发包，包含 `libgtk-4-dev`、`libfontconfig-dev`、`libfreetype-dev`、`libharfbuzz-dev`。
+
+CI 和发布使用 [Scoop 0.1.8](.github/scoop-version)。在 Ubuntu 26.04 x86_64 上，Scoop 0.1.9 链接带 GTK 和 Skia 的应用时可能报 HarfBuzz 隐藏符号错误。可用 `scoopup toolchain install 0.1.8 --skip-docs` 安装已验证版本，再用 `scoopup run 0.1.8 scoop build . --release` 构建应用。
 
 只运行纯值和核心测试可直接执行以下命令。
 

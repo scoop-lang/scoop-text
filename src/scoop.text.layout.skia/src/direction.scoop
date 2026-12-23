@@ -1,0 +1,23 @@
+package scoop.text.layout.skia
+
+import scoop.text.backend.unicodeBidiClass
+
+/** Resolve Auto once, before requesting platform embedding levels. Numbers,
+ * punctuation and strong characters inside an isolate cannot set the base. */
+internal fun firstStrongRtl(text: String): Boolean {
+    var isolates = 0L
+    for (ch in text) {
+        when (unicodeBidiClass(ch)) {
+            case LeftToRightIsolate -> isolates += 1L
+            case RightToLeftIsolate -> isolates += 1L
+            case FirstStrongIsolate -> isolates += 1L
+            case PopDirectionalIsolate -> if (isolates > 0L) isolates -= 1L
+            case LeftToRight -> if (isolates == 0L) return false
+            case RightToLeft -> if (isolates == 0L) return true
+            case ArabicLetter -> if (isolates == 0L) return true
+            case ParagraphSeparator -> return false
+            else -> Unit
+        }
+    }
+    return false
+}

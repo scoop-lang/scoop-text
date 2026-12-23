@@ -134,7 +134,7 @@ private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
         if (index.utf8Length > Int.MAX_VALUE.toLong())
             throw LayoutException(LayoutError.LimitExceeded, "text exceeds native index limit")
         val dir = when (direction) {
-            case Auto -> -1
+            case Auto -> if (firstStrongRtl(index.text)) 1 else 0
             case Ltr -> 0
             case Rtl -> 1
         }

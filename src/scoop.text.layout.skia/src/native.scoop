@@ -23,7 +23,12 @@ internal struct NativeGlyph(
 internal struct FaceInfo(val weight: Int, val width: Int, val slant: Int)
 
 @CLayout
-private struct Measure(val ascent: Double, val descent: Double)
+private struct Measure(
+    val ascent: Double,
+    val descent: Double,
+    val ideographicOffset: Double,
+    val hasIdeographic: Int
+)
 
 @Extern(name = "scoop_tl_new")
 private fun open(): Ptr<Unit>?
@@ -68,7 +73,7 @@ private fun select(
 ): Int
 
 @Extern(name = "scoop_tl_metrics")
-private fun metrics(handle: Ptr<Unit>): Measure
+private fun metrics(handle: Ptr<Unit>, vertical: Boolean): Measure
 
 @Extern(name = "scoop_tl_shape")
 private fun shape(
@@ -206,10 +211,11 @@ internal class Context : Closeable {
             )
         }
     }
-    fun measure(): Metrics {
+    fun measure(vertical: Boolean = false): Metrics {
         @Unsafe {
-            val m = metrics(handle)
-            return Metrics(m.ascent, m.descent)
+            val m = metrics(handle, vertical)
+            val offset = if (m.hasIdeographic == 1) Some(m.ideographicOffset) else None
+            return Metrics(m.ascent, m.descent, offset)
         }
     }
     /** Invalid or partial font tables fall back to proportional editing stops. */

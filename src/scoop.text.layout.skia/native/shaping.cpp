@@ -65,7 +65,8 @@ struct FaceInfo {
   int32_t weight, width, slant;
 };
 struct LineMetrics {
-  double ascent, descent;
+  double ascent, descent, ideographicOffset;
+  int32_t hasIdeographic;
 };
 struct Color {
   double red, green, blue, alpha;
@@ -125,24 +126,6 @@ sk_sp<SkTypeface> decode(sk_sp<SkData> data, int index, hb_face_t* face) {
 #endif
 }
 
-bool autoRtl(const char* text, int length) {
-  auto* end = text + length;
-  auto* unicode = hb_unicode_funcs_get_default();
-  while (text < end) {
-    auto scalar = SkUTF::NextUTF8(&text, end);
-    if (scalar < 0) return false;
-    if (scalar == 0x200e) return false;
-    if (scalar == 0x200f || scalar == 0x061c) return true;
-    const auto category = hb_unicode_general_category(unicode, scalar);
-    if (category < HB_UNICODE_GENERAL_CATEGORY_LOWERCASE_LETTER ||
-        category > HB_UNICODE_GENERAL_CATEGORY_UPPERCASE_LETTER) continue;
-    const auto script = hb_unicode_script(unicode, scalar);
-    const auto dir = hb_script_get_horizontal_direction(script);
-    if (dir == HB_DIRECTION_RTL || dir == HB_DIRECTION_LTR)
-      return dir == HB_DIRECTION_RTL;
-  }
-  return false;
-}
 } // namespace
 
 extern "C" {
@@ -198,7 +181,7 @@ int32_t scoop_tl_analyze(Context* c, const char* bytes, int64_t length, int32_t 
   try {
     if (length < 0 || length > INT_MAX) return -1;
     const int count = static_cast<int>(length);
-    const bool rtl = direction < 0 ? autoRtl(bytes, count) : direction != 0;
+    const bool rtl = direction != 0;
     c->breaks.assign(static_cast<size_t>(count) + 1, 0);
     c->levels.assign(static_cast<size_t>(count) + 1, rtl ? 1 : 0);
     if (!count) return rtl ? 2 : 1;
@@ -271,12 +254,32 @@ int32_t scoop_tl_select(Context* c, int64_t index, double size, bool bold, bool 
     return 1;
   } catch (...) { return 0; }
 }
-LineMetrics scoop_tl_metrics(Context* c) {
+LineMetrics scoop_tl_metrics(Context* c, bool vertical) {
   const auto font = c->entries[c->selected].font.get();
   hb_font_extents_t extents = {};
-  if (!hb_font_get_h_extents(font, &extents)) return {c->size*0.8,c->size*0.2};
-  return {std::max(0.0,extents.ascender*c->factor),
-          std::max(0.0,-extents.descender*c->factor)};
+  const bool measured = vertical ? hb_font_get_v_extents(font, &extents)
+                                 : hb_font_get_h_extents(font, &extents);
+  const double above = (vertical ? 0.5 : 0.8) * c->size;
+  LineMetrics result = {above, c->size - above, 0.0, 0};
+  if (measured && extents.ascender > extents.descender) {
+    result.ascent = std::max(0.0, extents.ascender * c->factor);
+    result.descent = std::max(0.0, -static_cast<double>(extents.descender) * c->factor);
+  }
+  // Require a pair from the same BASE script. Synthetic fallback in the
+  // layout core is explicit and carries a diagnostic for the affected object.
+  const auto direction = vertical ? HB_DIRECTION_TTB : HB_DIRECTION_LTR;
+  for (auto script : {HB_TAG('h','a','n','i'), HB_OT_TAG_DEFAULT_SCRIPT}) {
+    hb_position_t roman = 0, ideographic = 0;
+    if (hb_ot_layout_get_baseline(font, HB_OT_LAYOUT_BASELINE_TAG_ROMAN,
+            direction, script, HB_OT_TAG_DEFAULT_LANGUAGE, &roman) &&
+        hb_ot_layout_get_baseline(font, HB_OT_LAYOUT_BASELINE_TAG_IDEO_EMBOX_BOTTOM_OR_LEFT,
+            direction, script, HB_OT_TAG_DEFAULT_LANGUAGE, &ideographic)) {
+      result.ideographicOffset = (static_cast<double>(roman) - ideographic) * c->factor;
+      result.hasIdeographic = 1;
+      break;
+    }
+  }
+  return result;
 }
 int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t start, int64_t end,
                        const char* language, int64_t langSize, int32_t script, int32_t mode) {

@@ -62,10 +62,7 @@ private fun appendRun(
     else
         primary
     val angle = if (rotate) 90 else 0
-    val metrics = if (vertical)
-        Metrics(style.font.size * 0.5, style.font.size * 0.5)
-    else
-        context.measure()
+    val metrics = context.measure(vertical)
     val boundaries = index.graphemes
     var boundary = firstGrapheme
     var offset = 0L

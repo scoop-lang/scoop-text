@@ -133,4 +133,12 @@ private class Typography {
                     }
             }
     }
+
+    @Test fun firstStrongSkipsIsolatedContents() {
+        assertTrue(firstStrongRtl("123 … שלום"))
+        assertTrue(!firstStrongRtl("\u{2067}שלום\u{2069} ABC"))
+        assertTrue(firstStrongRtl("\u{2068}ABC\u{2069} שלום"))
+        assertTrue(!firstStrongRtl("\u{2067}שלום"))
+        assertTrue(firstStrongRtl("\u{061c}123"))
+    }
 }

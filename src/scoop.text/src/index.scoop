@@ -68,6 +68,8 @@ public class TextIndex public constructor(public val text: String) {
     public val graphemes = mapIndices(graphemeBoundaries(text), starts)
     /** UTF-8 word boundaries, including whitespace and punctuation segments. */
     public val words = mapIndices(wordBoundaries(text), starts)
+    /** Default Unicode sentence boundaries in UTF-8, retaining trailing whitespace. */
+    public val sentences = sentenceEdges(text, starts)
 
     public val scalarCount: Long get() = starts.size - 1L
     public val utf8Length: Long get() = bytes.size
@@ -132,6 +134,9 @@ public class TextIndex public constructor(public val text: String) {
 
     /** Like graphemeAt, including word-break segments consisting solely of spaces or symbols. */
     public fun wordAt(position: Position): ByteRange? = segment(words, position)
+
+    /** Query a default sentence using the same boundary affinity as wordAt. */
+    public fun sentenceAt(position: Position): ByteRange? = segment(sentences, position)
 
     /** Snap an interior scalar to a grapheme edge without moving an existing boundary. */
     public fun snap(position: Position): Position {

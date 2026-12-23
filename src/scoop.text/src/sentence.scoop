@@ -1,0 +1,113 @@
+package scoop.text
+
+import scoop.compiler.includeBytes
+
+// Unicode 18.0.0. See scripts/sentence_break.py and UNICODE-LICENSE.txt.
+private const val sentenceData: Array<Byte> = includeBytes("sentence-properties.bin")
+
+private enum Class {
+    Other, CR, LF, Extend, Sep, Format, Sp, Lower, Upper, OLetter, Numeric, ATerm, STerm, Close, SContinue
+}
+
+private val classes = [
+    Class.Other,
+    Class.CR,
+    Class.LF,
+    Class.Extend,
+    Class.Sep,
+    Class.Format,
+    Class.Sp,
+    Class.Lower,
+    Class.Upper,
+    Class.OLetter,
+    Class.Numeric,
+    Class.ATerm,
+    Class.STerm,
+    Class.Close,
+    Class.SContinue
+]
+
+private fun unsigned(i: Long): Long = (sentenceData[i].toInt() and 255).toLong()
+
+private fun property(ch: Char): Class {
+    val n = ch.code.toLong()
+    val p = (n / 256L) * 2L
+    val page = unsigned(p) + 256L * unsigned(p + 1L)
+    return classes[unsigned(8704L + 256L * page + n % 256L)]
+}
+
+private fun separator(c: Class): Boolean = c == Class.Sep || c == Class.CR || c == Class.LF
+
+private fun terminal(c: Class): Boolean = c == Class.ATerm || c == Class.STerm
+
+private fun letter(c: Class): Boolean = c == Class.Upper || c == Class.Lower
+
+// SB8 is the only forward context. It is queried once on leaving a period's
+// closing marks and spaces, and always stops at the next terminator.
+private fun followedByLower(text: Array<Char>, from: Long): Boolean {
+    for (i in from..<text.size) {
+        val c = property(text[i])
+        if (letter(c)) return c == Class.Lower
+        if (separator(c) || terminal(c) || c == Class.OLetter) return false
+    }
+    return false
+}
+
+/** Retain two significant classes and the suffix SATerm Close* Sp*.
+ * Separators precede the ignore rule, so an Extend immediately after
+ * a paragraph break starts a new segment even though it is not a letter. */
+private class SentenceState {
+    private var previous = Class.Other
+    private var before = Class.Other
+    private var terminator = Class.Other
+    private var spaced = false
+
+    fun boundary(text: Array<Char>, index: Long): Boolean {
+        val current = property(text[index])
+        val afterSeparator = separator(previous)
+        if (current == Class.Extend || current == Class.Format) {
+            if (afterSeparator) advance(Class.Other)
+            return afterSeparator
+        }
+        val split = if (previous == Class.CR && current == Class.LF)
+            false
+        else if (afterSeparator)
+            true
+        else if (!terminal(terminator))
+            false
+        else if (previous == Class.ATerm && current == Class.Numeric)
+            false
+        else if (previous == Class.ATerm && letter(before) && current == Class.Upper)
+            false
+        else if (terminal(current) || current == Class.SContinue)
+            false
+        else if (separator(current) || current == Class.Sp || (current == Class.Close && !spaced))
+            false
+        else
+            !(terminator == Class.ATerm && followedByLower(text, index))
+        advance(current)
+        return split
+    }
+
+    private fun advance(current: Class) {
+        before = previous
+        previous = current
+        if (current == Class.Sp) {
+            spaced = true
+        } else if (current != Class.Close || spaced) {
+            terminator = if (terminal(current)) current else Class.Other
+            spaced = false
+        }
+    }
+}
+
+internal fun sentenceEdges(text: String, bytes: Array<Long>): Array<Long> {
+    val source = text.toCharArray()
+    val state = SentenceState()
+    val result = ArrayList<Long>()
+    result.add(0L)
+    for (i in 0L..<source.size)
+        if (state.boundary(source, i)) result.add(bytes[i])
+    if (source.size > 0L) result.add(bytes[source.size])
+    return result.toArray()
+}

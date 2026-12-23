@@ -1,0 +1,38 @@
+package scoop.text
+
+import scoop.compiler.includeBytes
+import scoop.test.*
+
+private const val cases: Array<Byte> = includeBytes("sentence-cases.bin")
+
+private fun number(at: Long): Long = (cases[at].toInt() and 255).toLong() +
+    256L *
+    (cases[at + 1L].toInt() and 255).toLong()
+
+@Test
+private class Sentences {
+    @Test fun unicodeSentenceBreaks() {
+        var next = 0L
+        while (next < cases.size) {
+            val length = number(next)
+            val count = number(next + 2L)
+            val base = next + 4L
+            val text = String.fromUtf8(Array<Byte>(length) { i -> cases[base + i] })
+            val index = TextIndex(text)
+            assertEquals(count, index.sentences.size)
+            next = base + length
+            for (i in 0L..<count) {
+                assertEquals(number(next), index.sentences[i])
+                next += 2L
+            }
+        }
+        assertEquals(cases.size, next)
+    }
+
+    @Test fun affinityAndWhitespace() {
+        val index = TextIndex("1.5 pages.  下一句。")
+        assertEquals(ByteRange(0L, 12L), index.sentenceAt(Position(12L, Affinity.Upstream))!!)
+        assertEquals(ByteRange(12L, 24L), index.sentenceAt(Position(12L))!!)
+        assertEquals(None, TextIndex("").sentenceAt(Position(0L)))
+    }
+}

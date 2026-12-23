@@ -104,7 +104,7 @@ internal fun breakTable(p: PreparedParagraph): BreakTable {
             case Some(_) -> true;
             case None -> false
         }
-        val locale = cjkLocale(format.eastAsian, item.style.language)
+        val locale = p.engine.environment.rules.locale(format.eastAsian, item.style.language)
         for (i in item.first..<item.end) {
             val byte = index.graphemes[i]
             list

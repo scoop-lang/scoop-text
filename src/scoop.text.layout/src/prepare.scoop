@@ -36,8 +36,16 @@ public struct EnvironmentInfo(
     val unicode: String,
     val capabilities: Array<Capability>,
     val rulesVersion: Long = 1L,
-    val dictionaries: Array<DictionaryIdentity> = []
-)
+    val dictionaries: Array<DictionaryIdentity> = [],
+    val fontMode: FontMode = FontMode.Pinned,
+    /** None if any Unicode service in this backend uses unverified platform data. */
+    val unicodeDataVersion: String? = None,
+    val rules: RuleProfile = RuleProfile()
+) {
+    /** Provenance of fonts and Unicode data, not an assertion of pixel identity. */
+    public val reproducible: Boolean
+        get() = fontMode == FontMode.Pinned && unicodeDataVersion != None
+}
 
 public enum MissingGlyphPolicy {
     Placeholder, Fail
@@ -49,7 +57,9 @@ public struct EngineOptions(
     val cacheBytes: Long? = None,
     val hyphenators: Array<Hyphenator> = [],
     val allowDegradation: Boolean = false,
-    val wordBreakers: Array<WordBreaker> = []
+    val wordBreakers: Array<WordBreaker> = [],
+    val fontMode: FontMode = FontMode.Pinned,
+    val rules: RuleProfile = RuleProfile()
 )
 
 public class WorkControl public constructor(
@@ -127,8 +137,7 @@ internal class Budget(val control: WorkControl?, cache: LayoutCache) {
 
 private fun openEnvironment(backend: LayoutBackend, options: EngineOptions): EnvironmentInfo {
     try {
-        validateHyphenators(options)
-        return compositionEnvironment(backend.environment, options)
+        return resolveRules(compositionEnvironment(backend.environment, options), options)
     } catch (error: Throwable) {
         backend.close()
         throw error

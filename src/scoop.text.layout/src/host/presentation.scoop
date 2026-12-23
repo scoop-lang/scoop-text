@@ -46,17 +46,6 @@ public class EditorResult internal constructor(
     public val fragment: ParagraphFragment
 )
 
-private fun sameEnvironment(a: EnvironmentInfo, b: EnvironmentInfo): Boolean {
-    if (a.domain !== b.domain || a.backend != b.backend || a.unicode != b.unicode) return false
-    if (a.rulesVersion != b.rulesVersion || a.dictionaries.size != b.dictionaries.size) return false
-    if (a.capabilities.size != b.capabilities.size) return false
-    for (i in 0L..<a.dictionaries.size)
-        if (a.dictionaries[i] != b.dictionaries[i]) return false
-    for (i in 0L..<a.capabilities.size)
-        if (a.capabilities[i] != b.capabilities[i]) return false
-    return true
-}
-
 /** All geometry is fragment-local. The host applies the same transform to drawing and input. */
 public class EditorFrame internal constructor(
     public val request: EditorRequest,
@@ -138,7 +127,7 @@ public class EditorPresenter public constructor(private val checkOwner: () -> Un
         if ((pending ?: return Presentation.Stale) !== request) return Presentation.Stale
         if (request.projection.input !==
             fragment.input ||
-            !sameEnvironment(request.environment, fragment.environment)
+            !request.environment.matches(fragment.environment)
         )
             return Presentation.Mismatched
         presenting = true

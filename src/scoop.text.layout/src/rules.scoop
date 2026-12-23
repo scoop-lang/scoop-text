@@ -1,0 +1,172 @@
+package scoop.text.layout
+
+import scoop.text.*
+
+/** Font provenance only. Pinning explicit faces makes no claim about Unicode services. */
+public enum FontMode {
+    Pinned, Platform
+}
+
+/** Tailor an inferred CJK locale for a language or any more specific subtag. */
+public struct LanguageRule(val language: String, val locale: CjkLocale)
+
+/**
+ * A version names a profile, but never substitutes for its values. The Unicode data version
+ * is an exact requirement. When absent, requireStableUnicode accepts any verified version.
+ * Dictionary entries describe required data, never substitute for actual providers.
+ */
+public struct RuleProfile(
+    val id: String = "standard",
+    val version: Long = 1L,
+    val unicodeDataVersion: String? = None,
+    val requireStableUnicode: Boolean = false,
+    val languages: Array<LanguageRule> = [],
+    val dictionaries: Array<DictionaryIdentity> = []
+)
+
+internal fun RuleProfile.locale(format: EastAsianRules, language: String): CjkLocale {
+    if (format.locale != CjkLocale.FromLanguage) return format.locale
+    val tag = language.lowercaseAscii()
+    var best = 0L
+    var result = cjkLocale(format, language)
+    for (rule in languages) {
+        val name = rule.language.lowercaseAscii()
+        if (tag == name) return rule.locale
+        if (name.byteLength > best && tag.startsWith(name + "-")) {
+            best = name.byteLength
+            result = rule.locale
+        }
+    }
+    return result
+}
+
+private fun sameResource(a: DictionaryIdentity, b: DictionaryIdentity): Boolean = a.use ==
+    b.use &&
+    a.language.lowercaseAscii() ==
+    b.language.lowercaseAscii()
+
+private fun checkResources(resources: Array<DictionaryIdentity>) {
+    for (i in 0L..<resources.size) {
+        val item = resources[i]
+        verify(
+            item.language.byteLength >
+                0L &&
+                item.source.byteLength >
+                0L &&
+                item.version.byteLength >
+                0L,
+            "incomplete dictionary identity"
+        )
+        for (j in 0L..<i)
+            verify(!sameResource(item, resources[j]), "ambiguous dictionary language")
+    }
+}
+
+private fun verifyResources(
+    required: Array<DictionaryIdentity>,
+    available: Array<DictionaryIdentity>
+) {
+    checkResources(required)
+    checkResources(available)
+    for (requested in required) {
+        var matched = false
+        for (actual in available) {
+            if (sameResource(requested, actual) &&
+                requested.source ==
+                actual.source &&
+                requested.version ==
+                actual.version
+            )
+                matched = true
+        }
+        if (!matched)
+            throw LayoutException(
+                LayoutError.Unsupported,
+                "required dictionary unavailable for " +
+                    requested.language +
+                    " at " +
+                    requested.version
+            )
+    }
+}
+
+/** The provider alone can report actual font provenance and verified Unicode data. */
+internal fun resolveRules(info: EnvironmentInfo, options: EngineOptions): EnvironmentInfo {
+    val rules = options.rules
+    verify(rules.id.byteLength > 0L && rules.version >= 0L, "invalid rule identity")
+    for (i in 0L..<rules.languages.size) {
+        val entry = rules.languages[i]
+        val language = entry.language.lowercaseAscii()
+        verify(
+            language.byteLength > 0L && entry.locale != CjkLocale.FromLanguage,
+            "invalid locale rule"
+        )
+        for (j in 0L..<i)
+            verify(
+                rules.languages[j].language.lowercaseAscii() != language,
+                "duplicate locale rule"
+            )
+    }
+    if (options.fontMode == FontMode.Pinned && info.fontMode != FontMode.Pinned)
+        throw LayoutException(
+            LayoutError.Unsupported,
+            "explicit fonts required for " + info.backend
+        )
+    if ((info.unicodeDataVersion?.byteLength ?: 1L) == 0L)
+        throw LayoutException(
+            LayoutError.BackendFailure,
+            "empty Unicode version from " + info.backend
+        )
+    verify((rules.unicodeDataVersion?.byteLength ?: 1L) > 0L, "empty Unicode version requirement")
+    if (rules.requireStableUnicode && info.unicodeDataVersion == None)
+        throw LayoutException(LayoutError.Unsupported, "unverified Unicode data in " + info.unicode)
+    when (rules.unicodeDataVersion) {
+        case Some(val version) ->
+            if (info.unicodeDataVersion != Some(version))
+                throw LayoutException(
+                    LayoutError.Unsupported,
+                    "required Unicode " +
+                        version +
+                        ", actual " +
+                        (info.unicodeDataVersion ?: "unknown") +
+                        " in " +
+                        info.unicode
+                )
+        case None -> Unit
+    }
+    verifyResources(rules.dictionaries, info.dictionaries)
+    return info.{rules: rules}
+}
+
+/** Full value comparison for handing a worker's immutable fragment to another owner. */
+public fun EnvironmentInfo.matches(other: EnvironmentInfo): Boolean {
+    if (domain !== other.domain || backend != other.backend || unicode != other.unicode)
+        return false
+    if (fontMode != other.fontMode || unicodeDataVersion != other.unicodeDataVersion) return false
+    if (rulesVersion != other.rulesVersion || dictionaries.size != other.dictionaries.size)
+        return false
+    if (capabilities.size != other.capabilities.size) return false
+    for (i in 0L..<dictionaries.size)
+        if (dictionaries[i] != other.dictionaries[i]) return false
+    for (i in 0L..<capabilities.size)
+        if (capabilities[i] != other.capabilities[i]) return false
+    val a = rules
+    val b = other.rules
+    if (a.id !=
+        b.id ||
+        a.version !=
+        b.version ||
+        a.unicodeDataVersion !=
+        b.unicodeDataVersion ||
+        a.requireStableUnicode !=
+        b.requireStableUnicode
+    )
+        return false
+    if (a.languages.size != b.languages.size || a.dictionaries.size != b.dictionaries.size)
+        return false
+    for (i in 0L..<a.languages.size)
+        if (a.languages[i] != b.languages[i]) return false
+    for (i in 0L..<a.dictionaries.size)
+        if (a.dictionaries[i] != b.dictionaries[i]) return false
+    return true
+}

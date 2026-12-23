@@ -83,33 +83,6 @@ internal fun validateComposition(f: ParagraphFormat) {
             verify(ch != '\t' && !hardBreak(ch.toString()), "invalid tab leader")
 }
 
-internal fun validateHyphenators(options: EngineOptions) {
-    for (i in 0L..<options.wordBreakers.size) {
-        val d = options.wordBreakers[i]
-        verify(
-            d.language.byteLength > 0L && d.version.byteLength > 0L && d.source.byteLength > 0L,
-            "missing word dictionary identity"
-        )
-        for (j in 0L..<i)
-            verify(
-                options.wordBreakers[j].language.lowercaseAscii() != d.language.lowercaseAscii(),
-                "duplicate word dictionary language"
-            )
-    }
-    for (i in 0L..<options.hyphenators.size) {
-        val d = options.hyphenators[i]
-        verify(
-            d.language.byteLength > 0L && d.version.byteLength > 0L && d.source.byteLength > 0L,
-            "missing hyphenation resource identity"
-        )
-        for (j in 0L..<i)
-            verify(
-                options.hyphenators[j].language.lowercaseAscii() != d.language.lowercaseAscii(),
-                "duplicate hyphenator language"
-            )
-    }
-}
-
 internal fun compositionEnvironment(
     info: EnvironmentInfo,
     options: EngineOptions
@@ -122,8 +95,10 @@ internal fun compositionEnvironment(
     for (d in options.hyphenators)
         resources.add(DictionaryIdentity(DictionaryUse.Hyphens, d.language, d.version, d.source))
     val flags = ArrayList<Capability>()
-    for (cap in info.capabilities)
+    for (cap in info.capabilities) {
+        if (cap == Capability.SystemFonts && info.fontMode == FontMode.Pinned) continue
         if (cap != Capability.Optimal && cap != Capability.Hyphenation) flags.add(cap)
+    }
     flags.add(Capability.Optimal)
     flags.add(Capability.Hyphenation)
     if (options.wordBreakers.size > 0L) {

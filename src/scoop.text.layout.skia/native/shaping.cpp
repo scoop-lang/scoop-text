@@ -15,25 +15,18 @@
 #include "include/core/SkStream.h"
 #include "include/core/SkTextBlob.h"
 #include "include/core/SkTypeface.h"
-#include "modules/skunicode/include/SkUnicode.h"
 #include "src/core/SkUTF.h"
 #include "third_party/externals/harfbuzz/src/hb.h"
 #include "third_party/externals/harfbuzz/src/hb-ot.h"
 
 #if defined(__APPLE__)
-#include "modules/skunicode/include/SkUnicode_apple.h"
 #include "include/ports/SkFontMgr_mac_ct.h"
-namespace UnicodeProvider = SkUnicodes::Apple;
-#else
-#include "modules/skunicode/include/SkUnicode_icu.h"
-namespace UnicodeProvider = SkUnicodes::ICU;
-#if defined(_WIN32)
+#elif defined(_WIN32)
 #include "include/ports/SkTypeface_win.h"
 #elif defined(__wasm__)
 #include "include/ports/SkFontMgr_empty.h"
 #else
 #include "include/ports/SkFontScanner_FreeType.h"
-#endif
 #endif
 
 #include <algorithm>
@@ -48,6 +41,14 @@ using Blob = std::unique_ptr<hb_blob_t, decltype(&hb_blob_destroy)>;
 using Face = std::unique_ptr<hb_face_t, decltype(&hb_face_destroy)>;
 using Font = std::unique_ptr<hb_font_t, decltype(&hb_font_destroy)>;
 using Buffer = std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)>;
+
+// Shape modes shared with appendRun. Drawing receives already placed glyphs.
+enum ShapeMode : int32_t { HorizontalLtr, HorizontalRtl, Upright, SidewaysLtr, SidewaysRtl };
+
+hb_direction_t bufferDirection(ShapeMode mode) {
+  if (mode == Upright) return HB_DIRECTION_TTB;
+  return mode == HorizontalRtl || mode == SidewaysRtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+}
 
 struct Entry {
   sk_sp<SkData> data;
@@ -72,9 +73,7 @@ struct Color {
   double red, green, blue, alpha;
 };
 struct Context {
-  sk_sp<SkUnicode> unicode = UnicodeProvider::Make();
   std::vector<Entry> entries;
-  std::vector<uint8_t> levels, breaks;
   std::vector<hb_variation_t> axes;
   std::vector<hb_feature_t> features;
   std::vector<Glyph> glyphs;
@@ -131,8 +130,7 @@ sk_sp<SkTypeface> decode(sk_sp<SkData> data, int index, hb_face_t* face) {
 extern "C" {
 Context* scoop_tl_new() {
   try {
-    auto c = std::make_unique<Context>();
-    return c->unicode ? c.release() : nullptr;
+    return new Context();
   } catch (...) { return nullptr; }
 }
 void scoop_tl_drop(Context* c) { delete c; }
@@ -172,38 +170,6 @@ int32_t scoop_tl_covers(Context* c, int64_t index, const char* bytes, int64_t le
   }
   return 1;
 }
-int32_t scoop_tl_script(int32_t scalar) {
-  auto script = hb_unicode_script(hb_unicode_funcs_get_default(), scalar);
-  if (script == HB_SCRIPT_COMMON || script == HB_SCRIPT_UNKNOWN || script == HB_SCRIPT_INHERITED) return 0;
-  return static_cast<int32_t>(script);
-}
-int32_t scoop_tl_analyze(Context* c, const char* bytes, int64_t length, int32_t direction) {
-  try {
-    if (length < 0 || length > INT_MAX) return -1;
-    const int count = static_cast<int>(length);
-    const bool rtl = direction != 0;
-    c->breaks.assign(static_cast<size_t>(count) + 1, 0);
-    c->levels.assign(static_cast<size_t>(count) + 1, rtl ? 1 : 0);
-    if (!count) return rtl ? 2 : 1;
-    std::vector<SkUnicode::BidiRegion> regions;
-    if (!c->unicode->getBidiRegions(bytes, count, rtl ? SkUnicode::TextDirection::kRTL :
-                                   SkUnicode::TextDirection::kLTR, &regions)) return 0;
-    for (auto r : regions) {
-      if (r.start > r.end || static_cast<size_t>(r.end) > static_cast<size_t>(count)) return 0;
-      std::fill(c->levels.begin()+r.start, c->levels.begin()+r.end, r.level);
-    }
-    auto iterator = c->unicode->makeBreakIterator(SkUnicode::BreakType::kLines);
-    if (!iterator || !iterator->setText(bytes, count)) return 0;
-    for (auto i = iterator->first(); !iterator->isDone(); i = iterator->next()) {
-      if (i < 0 || i > count) return 0;
-      c->breaks[i] = 1;
-    }
-    return rtl ? 2 : 1;
-  } catch (...) { return 0; }
-}
-int32_t scoop_tl_level(Context* c, int64_t index) { return c->levels[index]; }
-int32_t scoop_tl_break(Context* c, int64_t index) { return c->breaks[index]; }
-
 void scoop_tl_begin(Context* c) {
   c->axes.clear();
   c->features.clear();
@@ -282,7 +248,7 @@ LineMetrics scoop_tl_metrics(Context* c, bool vertical) {
   return result;
 }
 int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t start, int64_t end,
-                       const char* language, int64_t langSize, int32_t script, int32_t mode) {
+                       const char* language, int64_t langSize, int32_t script, ShapeMode mode) {
   try {
     if (length > INT_MAX || langSize > INT_MAX || start < 0 || end <= start || end > length)
       return -1;
@@ -294,8 +260,7 @@ int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t sta
     hb_buffer_set_cluster_level(buffer, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
     hb_buffer_add_utf8(buffer,text,static_cast<int>(length),static_cast<unsigned>(start),
                        static_cast<int>(end-start));
-    hb_buffer_set_direction(buffer,mode == 2 ? HB_DIRECTION_TTB :
-                            mode == 1 ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    hb_buffer_set_direction(buffer,bufferDirection(mode));
     if (script) hb_buffer_set_script(buffer,static_cast<hb_script_t>(script));
     hb_buffer_set_language(buffer,hb_language_from_string(language,static_cast<int>(langSize)));
     hb_buffer_guess_segment_properties(buffer);
@@ -312,8 +277,8 @@ int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t sta
       if (!i || info[i].cluster != info[i-1].cluster) pen = 0;
       hb_glyph_extents_t ink = {};
       hb_font_get_glyph_extents(font, info[i].codepoint, &ink);
-      const bool vertical = mode == 2;
-      const bool rotated = mode == 3;
+      const bool vertical = mode == Upright;
+      const bool rotated = mode == SidewaysLtr || mode == SidewaysRtl;
       const auto advance = (vertical ? -1.0*pos[i].y_advance : pos[i].x_advance)*unit;
       const double x = pos[i].x_offset*unit;
       const double y = -pos[i].y_offset*unit;
@@ -332,17 +297,16 @@ int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t sta
 }
 // Return one complete GDEF position, or a sentinel if this exact grapheme
 // partition is unavailable. Never keep pointers to Scoop arrays between calls.
-double scoop_tl_caret(Context* c, int32_t glyph, int32_t mode, int64_t i, int64_t expected) {
+double scoop_tl_caret(Context* c, int32_t glyph, ShapeMode mode, int64_t i, int64_t expected) {
   if (i < 0 || i >= expected || expected > INT_MAX || glyph < 0) return -1.0;
   auto* font = c->entries[c->selected].font.get();
-  const auto direction = mode == 2 ? HB_DIRECTION_TTB :
-                         mode == 1 ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
+  const auto direction = bufferDirection(mode);
   hb_position_t position = 0;
   unsigned n = 1;
   const unsigned total = hb_ot_layout_get_ligature_carets(
       font, direction, glyph, static_cast<unsigned>(i), &n, &position);
   if (n != 1 || total != static_cast<unsigned>(expected)) return -1.0;
-  return position * c->factor * (mode == 2 ? -1.0 : 1.0);
+  return position * c->factor * (mode == Upright ? -1.0 : 1.0);
 }
 
 Glyph scoop_tl_glyph(Context* c, int64_t index) { return c->glyphs[index]; }

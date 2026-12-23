@@ -65,6 +65,28 @@ private class Typography {
         assertEquals("是12A", f.copyText(f.consumed))
     }
 
+    @Test fun sidewaysRtlMirrorsBeforeRotation() {
+        val format = paragraphFormat { writingMode = WritingMode.VerticalRl }
+        val sideways = body.copy { orientation = Orientation.Sideways }
+        skiaEngine(typographyPack())
+            .use { engine ->
+                val f = engine
+                    .prepare(plainParagraph(sample, "\u{202e}(A\u{202c}", sideways, format))
+                    .layout(120.0)
+                    .fragment
+                val reference = engine
+                    .prepare(plainParagraph(sample, ")", body))
+                    .layout(120.0)
+                    .fragment
+                val runs = f.glyphRuns()
+                assertEquals(2L, runs.size)
+                assertEquals(ByteRange(4L, 5L), runs[0L].source)
+                assertEquals(90, runs[1L].glyphs[0L].rotation)
+                assertEquals(reference.glyphRuns()[0L].glyphs[0L].id, runs[1L].glyphs[0L].id)
+                assertEquals(f.input.text, f.copyText(f.consumed))
+            }
+    }
+
     @Test fun unicodeCaseMappingKeepsGraphemeIdentity() {
         val upper = body.copy { transform = TextTransform.Uppercase }
         val f = skiaEngine(typographyPack())
@@ -134,11 +156,21 @@ private class Typography {
             }
     }
 
-    @Test fun firstStrongSkipsIsolatedContents() {
-        assertTrue(firstStrongRtl("123 … שלום"))
-        assertTrue(!firstStrongRtl("\u{2067}שלום\u{2069} ABC"))
-        assertTrue(firstStrongRtl("\u{2068}ABC\u{2069} שלום"))
-        assertTrue(!firstStrongRtl("\u{2067}שלום"))
-        assertTrue(firstStrongRtl("\u{061c}123"))
+    @Test fun pinnedAnalysisIsIndependentOfTheHost() {
+        val options = EngineOptions(rules = RuleProfile(requireStableUnicode = true))
+        skiaEngine(typographyPack(), options)
+            .use { engine ->
+                assertTrue(engine.environment.reproducible)
+                assertEquals(Some("18.0.0"), engine.environment.unicodeDataVersion)
+                val f = engine
+                    .prepare(plainParagraph(sample, "A\n\u{200f}12", body))
+                    .layout(120.0)
+                    .fragment
+                assertEquals(2L, f.lines.size)
+                assertTrue(!f.lines[0L].baseRtl)
+                assertTrue(f.lines[1L].baseRtl)
+                assertTrue(f.lines[1L].segments[0L].rect.x > 60.0)
+                assertEquals(f.input.text, f.copyText(f.consumed))
+            }
     }
 }

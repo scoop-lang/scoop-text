@@ -1,23 +1,44 @@
 package scoop.text.layout.skia
 
-import scoop.text.backend.unicodeBidiClass
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.backend.Analysis
 
-/** Resolve Auto once, before requesting platform embedding levels. Numbers,
- * punctuation and strong characters inside an isolate cannot set the base. */
-internal fun firstStrongRtl(text: String): Boolean {
-    var isolates = 0L
-    for (ch in text) {
-        when (unicodeBidiClass(ch)) {
-            case LeftToRightIsolate -> isolates += 1L
-            case RightToLeftIsolate -> isolates += 1L
-            case FirstStrongIsolate -> isolates += 1L
-            case PopDirectionalIsolate -> if (isolates > 0L) isolates -= 1L
-            case LeftToRight -> if (isolates == 0L) return false
-            case RightToLeft -> if (isolates == 0L) return true
-            case ArabicLetter -> if (isolates == 0L) return true
-            case ParagraphSeparator -> return false
-            else -> Unit
-        }
+/** The core consumes one entry per source grapheme. UAX #9 resolves scalar
+ * levels, so advance through the byte and paragraph tables monotonically. */
+internal fun analyzeText(index: TextIndex, direction: Direction): Analysis {
+    val base = when (direction) {
+        case Auto -> BidiDirection.Auto
+        case Ltr -> BidiDirection.Ltr
+        case Rtl -> BidiDirection.Rtl
     }
-    return false
+    val paragraphs = bidiParagraphs(index.text, base)
+    val count = index.graphemes.size - 1L
+    val levels = MutableArray<Int>(count) { _ -> 0 }
+    val directions = MutableArray<Boolean>(count) { _ -> false }
+    var scalar = 0L
+    var current = 0L
+    for (i in 0L..<count) {
+        val byte = index.graphemes[i]
+        while (index.byteAt(scalar) < byte)
+            scalar += 1L
+        while (current + 1L < paragraphs.size && paragraphs[current + 1L].firstScalar <= scalar)
+            current += 1L
+        val paragraph = paragraphs[current]
+        levels[i] = paragraph.levels[scalar - paragraph.firstScalar]
+        directions[i] = paragraph.baseLevel == 1
+    }
+    return Analysis(
+        paragraphs[0L].baseLevel == 1,
+        levels.toArray(),
+        unicodeLineBreaks(index),
+        directions.toArray()
+    )
+}
+
+// Common, Inherited and Unknown do not split a shaping run on their own.
+internal fun shapingScript(ch: Char): Int {
+    val tag = unicodeScriptTag(ch)
+    if (tag == 0x5a797979 || tag == 0x5a696e68 || tag == 0x5a7a7a7a) return 0
+    return tag
 }

@@ -101,6 +101,10 @@ private fun sameItem(
         b.level ||
         a.kind !=
         b.kind ||
+        a.formatting !=
+        b.formatting ||
+        old.rtlAt(a.first) !=
+        current.rtlAt(b.first) ||
         a.advance !=
         b.advance ||
         a.metrics !=

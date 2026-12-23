@@ -144,7 +144,7 @@ private class SegmentMeasure(
                 ruler = Ruler(p)
                 if (value.readThrough > through) through = value.readThrough
                 if (value.leader.byteLength > 0L) {
-                    val pattern = generatedText(p, value.leader, item.style, budget)
+                    val pattern = generatedText(p, value.leader, item.style, budget, item.first)
                     verify(positive(pattern.width), "tab leader requires positive advance")
                     val n = (width / pattern.width).toLong()
                     if (n > 65536L)
@@ -236,7 +236,7 @@ internal fun measureSegment(
                 Some(
                     generatedText(
                         p, p.input.style.hyphens.mark,
-                        p.input.styleAt(p.at(end - 1L)), budget
+                        p.input.styleAt(p.at(end - 1L)), budget, first
                     )
                 )
             else

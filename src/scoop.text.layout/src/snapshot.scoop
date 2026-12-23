@@ -74,7 +74,8 @@ public struct LineBox(
     /** Physical block coordinate. The base face's descent is used when BASE is absent. */
     val ideographicBaseline: Double = baseline,
     /** Signed space added to the text and object envelope by line spacing and grid fit. */
-    val leading: Double = 0.0
+    val leading: Double = 0.0,
+    val baseRtl: Boolean = false
 )
 
 public interface PaintVisitor {

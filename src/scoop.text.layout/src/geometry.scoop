@@ -112,7 +112,7 @@ public fun ParagraphFragment.caretStops(line: Long): Array<CaretStop> {
     if (row.stopCount == 0L)
         return [
             CaretStop(
-                Position(box.range.start), box.lineOrdinal, 0L, if (baseRtl) 1 else 0,
+                Position(box.range.start), box.lineOrdinal, 0L, if (box.baseRtl) 1 else 0,
                 fallback(box, 0.0), vertical
             )
         ]
@@ -135,7 +135,7 @@ public fun ParagraphFragment.caret(position: Position, thickness: Double = 1.0):
     val other = alternate?.edge(vertical, !after, thickness)
     val primary = preferred?.edge(vertical, after, thickness) ?:
         (other ?: fallback(lines[line], thickness))
-    val rtl = preferred?.rtl ?: (alternate?.rtl ?: baseRtl)
+    val rtl = preferred?.rtl ?: (alternate?.rtl ?: lines[line].baseRtl)
     return Some(CaretGeometry(primary, if (other == Some(primary)) None else other, line, rtl))
 }
 
@@ -161,8 +161,8 @@ internal fun ParagraphFragment.hitInLine(line: Long, point: LayoutPoint, mode: H
         val cell = cells[i]
         val r = cell.rect
         val span = box.segments[cell.segment].interval
-        val start = if (baseRtl) box.rect.extent(vertical) - span.end else span.start
-        val end = if (baseRtl) box.rect.extent(vertical) - span.start else span.end
+        val start = if (box.baseRtl) box.rect.extent(vertical) - span.end else span.start
+        val end = if (box.baseRtl) box.rect.extent(vertical) - span.start else span.end
         val inside = inline >= start && inline < end && r.contains(point)
         if (mode == HitMode.Strict && !inside) continue
         val dx = gap(point.x, r.x, r.x + r.width)

@@ -1,0 +1,39 @@
+package scoop.text.layout
+
+import scoop.text.BidiLine
+import scoop.text.bidiVisualOrder
+
+internal enum FormatControl {
+    Ordinary, Isolate, Removed
+}
+
+internal fun formattingControl(value: String): FormatControl {
+    if (value == "\u{200e}" || value == "\u{200f}" || value == "\u{61c}")
+        return FormatControl.Ordinary
+    if (value == "\u{2066}" || value == "\u{2067}" || value == "\u{2068}" || value == "\u{2069}")
+        return FormatControl.Isolate
+    return FormatControl.Removed
+}
+
+/** Apply L1 at every segment separator and at the end of the available interval.
+ * X9 controls remain as zero-width source anchors. Inheriting their left
+ * neighbour's resolved level prevents them from splitting a visual reversal. */
+internal fun lineOrder(items: Array<Item>, baseRtl: Boolean): BidiLine {
+    val base = if (baseRtl) 1 else 0
+    val levels = MutableArray<Int>(items.size) { i -> items[i].level }
+    var i = items.size
+    var reset = true
+    while (i > 0L) {
+        i -= 1L
+        val item = items[i]
+        if (item.formatting == FormatControl.Removed) continue
+        val space = item.kind == Kind.Space || item.formatting == FormatControl.Isolate
+        reset = item.kind == Kind.HardBreak || item.kind == Kind.Tab || (reset && space)
+        if (reset) levels[i] = base
+    }
+    for (j in 0L..<items.size)
+        if (items[j].formatting == FormatControl.Removed)
+            levels[j] = if (j == 0L) base else levels[j - 1L]
+    val resolved = levels.toArray()
+    return BidiLine(resolved, bidiVisualOrder(resolved))
+}

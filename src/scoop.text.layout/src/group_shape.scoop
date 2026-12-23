@@ -34,9 +34,9 @@ private fun component(
     var before = 0.0
     var after = 0.0
     val items = ArrayList<Item>()
-    val visual = visualOrder(result.items, result.baseRtl)
-    for (n in visual) {
-        val child = result.items[n]
+    val order = lineOrder(result.items, result.baseRtl)
+    for (n in order.visual) {
+        val child = result.items[n].{level: order.levels[n]}
         length = measure(length + child.advance)
         before = larger(before, child.metrics.ascent + child.style.baselineShift)
         after = larger(after, child.metrics.descent - child.style.baselineShift)

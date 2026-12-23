@@ -65,7 +65,7 @@ internal fun updateSource(
         }
         PreparedParagraph(
             engine, input, previous.baseRtl, previous.base, items, previous.shapeDiagnostics, items
-                .size
+                .size, previous.paragraphDirections
         )
     } else if (!unchangedGroups ||
         previous.input.style.baseDirection !=

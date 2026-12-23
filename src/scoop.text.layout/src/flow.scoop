@@ -108,8 +108,14 @@ public class PreparedParagraph internal constructor(
     internal val base: Metrics,
     internal val items: Array<Item>,
     diagnostics: Array<Diagnostic>,
-    public val reusedItems: Long = 0L
+    public val reusedItems: Long = 0L,
+    internal val paragraphDirections: Array<Boolean> = []
 ) {
+    internal fun rtlAt(index: Long): Boolean {
+        if (paragraphDirections.size == 0L) return baseRtl
+        val last = paragraphDirections.size - 1L
+        return paragraphDirections[if (index > last) last else index]
+    }
     internal val serial = engine.cache.identity()
     internal var migration: LineMigration? = None
     internal val shapeDiagnostics = diagnostics

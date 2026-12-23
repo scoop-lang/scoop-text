@@ -142,8 +142,8 @@ private fun capabilities(mode: FontMode): Array<Capability> {
 private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
     private val context = pack.create()
     public override val environment = EnvironmentInfo(
-        pack.domain, "Skia + HarfBuzz", "SkUnicode platform / scoop.charset",
-        capabilities(pack.mode), fontMode = pack.mode
+        pack.domain, "Skia + HarfBuzz", "scoop.text / scoop.charset",
+        capabilities(pack.mode), fontMode = pack.mode, unicodeDataVersion = textUnicodeVersion()
     )
     public override fun checkOwner() {
         val _ = context.pointer()
@@ -152,37 +152,10 @@ private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
         context.close()
     }
     public override fun analyze(index: TextIndex, direction: Direction): Analysis {
-        val ptr = context.pointer()
+        checkOwner()
         if (index.utf8Length > Int.MAX_VALUE.toLong())
             throw LayoutException(LayoutError.LimitExceeded, "text exceeds native index limit")
-        val dir = when (direction) {
-            case Auto -> if (firstStrongRtl(index.text)) 1 else 0
-            case Ltr -> 0
-            case Rtl -> 1
-        }
-        val count = index.graphemes.size - 1L
-        if (count == 0L) return Analysis(dir == 1, [], [])
-        @Unsafe {
-            val result = index
-                .text
-                .withUtf8Bytes { bytes, size ->
-                    @Unsafe {
-                        return@withUtf8Bytes analyzeSource(ptr, bytes, size, dir)
-                    }
-                }
-            checkNative(result, "paragraph Unicode analysis")
-            val levels = Array<Int>(count) { i ->
-                @Unsafe {
-                    return@Array levelAt(ptr, index.graphemes[i])
-                }
-            }
-            val breaks = Array<Boolean>(count) { i ->
-                @Unsafe {
-                    return@Array breakAt(ptr, index.graphemes[i + 1L]) == 1
-                }
-            }
-            return Analysis(result == 2, levels, breaks)
-        }
+        return analyzeText(index, direction)
     }
     public override fun metrics(style: RunStyle): Metrics {
         val id = pack.candidates(style.font)[0L]

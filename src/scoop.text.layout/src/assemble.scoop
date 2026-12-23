@@ -61,7 +61,7 @@ internal fun assemble(
                         .baseline(
                             measure(row.baseline + (ideographicOffset(p) ?: p.base.descent))
                         ),
-                    row.leading
+                    row.leading, p.rtlAt(row.first)
                 )
             )
         val beyond = collectInk(output, firstRun, rect, axes.mode, parts)

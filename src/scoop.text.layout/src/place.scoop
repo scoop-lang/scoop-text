@@ -18,53 +18,6 @@ internal struct Axes(val mode: WritingMode, val extent: Double, val block: Doubl
         LayoutPoint(baseline(top), start)
 }
 
-private fun bidiTail(items: Array<Item>): Long {
-    var tail = items.size
-    while (tail > 0L) {
-        val kind = items[tail - 1L].kind
-        if (kind != Kind.Space && kind != Kind.HardBreak && kind != Kind.Tab) break
-        tail -= 1L
-    }
-    return tail
-}
-
-/** UAX #9 L1 trailing whitespace and L2 reversal, applied separately in each available interval. */
-internal fun visualOrder(items: Array<Item>, baseRtl: Boolean): Array<Long> {
-    val result = ArrayList<Long>()
-    val base = if (baseRtl) 1 else 0
-    val tail = bidiTail(items)
-    var highest = base
-    for (i in 0L..<items.size) {
-        result.add(i)
-        if (items[i].level > highest) highest = items[i].level
-    }
-    var level = highest
-    while (level > 0) {
-        var j = 0L
-        while (j < result.size) {
-            val begin = j
-            while (j < result.size) {
-                val id = result[j]
-                val value = if (id >= tail) base else items[id].level
-                if (value < level) break
-                j += 1L
-            }
-            var a = begin
-            var b = j - 1L
-            while (a < b) {
-                val value = result[a]
-                result[a] = result[b]
-                result[b] = value
-                a += 1L
-                b -= 1L
-            }
-            j += 1L
-        }
-        level -= 1
-    }
-    return result.toArray()
-}
-
 internal fun emit(
     p: PreparedParagraph,
     output: Output,
@@ -271,22 +224,18 @@ internal fun place(
         case _ -> 0.0
     }
 
-    val visual = visualOrder(part.content, p.baseRtl)
+    val rtl = p.rtlAt(row.first)
+    val order = lineOrder(part.content, rtl)
     val adjusted = justify(p, part, alignment, slack)
     val total = adjusted.used
-    val physical = if (p.baseRtl)
-        axes.extent - interval.start - shift - total
-    else
-        interval.start + shift
+    val physical = if (rtl) axes.extent - interval.start - shift - total else interval.start + shift
     val full = part.withTrailing + (total - part.used)
-    val origin = if (p.baseRtl) physical - (full - total) else physical
-    var x = if (p.baseRtl) origin + (part.trailer?.width ?: 0.0) else origin
-    val trailing = bidiTail(part.content)
-    val base = if (p.baseRtl) 1 else 0
-    for (i in visual) {
+    val origin = if (rtl) physical - (full - total) else physical
+    var x = if (rtl) origin + (part.trailer?.width ?: 0.0) else origin
+    for (i in order.visual) {
         val original = part.content[i]
         // The caret's direction must agree with the L1 reset used to order this line.
-        val item = if (i < trailing) original else original.{level: base}
+        val item = original.{level: order.levels[i]}
         val width = adjusted.widths[i]
         val expansion = if (item.level % 2 == 1) width - part.widths[i] else 0.0
         emit(p, output, axes, row, segment, item, x, width, shift = part.shifts[i] + expansion)
@@ -307,7 +256,7 @@ internal fun place(
         case Some(val trailer) ->
             emitGenerated(
                 p, output, axes, row, segment, trailer,
-                if (p.baseRtl) origin else x, p.at(part.end)
+                if (rtl) origin else x, p.at(part.end)
             )
         case None -> Unit
     }
@@ -350,7 +299,7 @@ private fun emitGenerated(
     anchor: Long
 ) {
     var cursor = origin
-    for (i in visualOrder(pattern.items, p.baseRtl)) {
+    for (i in lineOrder(pattern.items, p.rtlAt(row.first)).visual) {
         val item = pattern.items[i]
         emit(
             p, output, axes, row, segment, item, cursor, item.advance,

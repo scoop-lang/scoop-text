@@ -45,18 +45,6 @@ private fun style(handle: Ptr<Unit>, face: Long): FaceInfo
 @Extern(name = "scoop_tl_covers")
 private fun covers(handle: Ptr<Unit>, face: Long, text: Ptr<UInt8>, length: Long): Int
 
-@Extern(name = "scoop_tl_script")
-private fun script(scalar: Int): Int
-
-@Extern(name = "scoop_tl_analyze")
-internal fun analyzeSource(handle: Ptr<Unit>, text: Ptr<UInt8>, length: Long, direction: Int): Int
-
-@Extern(name = "scoop_tl_level")
-internal fun levelAt(handle: Ptr<Unit>, offset: Long): Int
-
-@Extern(name = "scoop_tl_break")
-internal fun breakAt(handle: Ptr<Unit>, offset: Long): Int
-
 @Extern(name = "scoop_tl_begin")
 private fun begin(handle: Ptr<Unit>)
 
@@ -120,12 +108,6 @@ private fun newContext(): Ptr<Unit> {
     @Unsafe {
         return open() ?:
             throw LayoutException(LayoutError.BackendFailure, "create Skia layout context")
-    }
-}
-
-internal fun scriptOf(scalar: Int): Int {
-    @Unsafe {
-        return script(scalar)
     }
 }
 

@@ -169,7 +169,7 @@ internal fun cacheAnalysis(
         if (level < 0 || level > 126)
             throw LayoutException(LayoutError.BackendFailure, "invalid bidi level")
     work.analyses += 1L
-    val bytes = 160L + index.utf8Length + value.levels.size * 8L
+    val bytes = 160L + index.utf8Length + value.levels.size * 8L + value.paragraphRtl.size
     work.pending.put(key, Entry(Memo.Unicode(index.text, direction, value), bytes))
     return value
 }

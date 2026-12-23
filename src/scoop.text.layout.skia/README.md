@@ -1,6 +1,6 @@
 # scoop.text.layout.skia
 
-从显式字体字节创建排版引擎和绘制器。使用 `scoop.graphics` 预编译的 HarfBuzz、SkUnicode 和 Skia，应用只链接一份 Skia。无需窗口或系统字体回退。
+用显式字体数据或系统字体快照创建排版引擎和绘制器。塑形与绘制复用 `scoop.graphics` 的 HarfBuzz 和 Skia，文字分析来自 `scoop.text`。显式字体模式不依赖窗口或系统补字。
 
 ```scoop
 import scoop.graphics.*
@@ -23,6 +23,7 @@ skiaRenderer(pack).use { renderer ->
 ## 字体与绘制
 
 - `FontEntry(family, data, collectionIndex, axes)` 支持单字体或集合字面。选择顺序先看请求的家族顺序，同名按倾斜、宽度、字重及登记顺序匹配，再按整个字素覆盖情况回退。显式字体包不启用系统补字。缺字默认产生诊断，`EngineOptions(missingGlyph = MissingGlyphPolicy.Fail)` 可改为失败。
+- `platformFontPack(request, text, language)` 可预采集系统字面和补字。传入 `EngineOptions(fontMode = FontMode.Platform)` 创建引擎。应一并提供要显示的注音、大小写展开和自动标记。参见[系统字体快照](../../docs/review-platform-fonts.md)。
 - `Feature` 和 `Axis` 分别控制 OpenType 特性与变轴。请求轴覆盖字体包内同名轴，越界值直接拒绝。Skia 与 HarfBuzz 使用相同源、集合下标与变轴。
 - `Palette.resolve` 提供前景、背景、下划线、删除线、着重号、描边和阴影。若片段有对象，`ObjectPainter.draw` 必须绘制宿主内容，画布已做片段平移。`paintBounds` 合并字形轮廓范围、背景、装饰和对象的声明尺寸，宿主自行追加对象溢出范围。
 - 对同一连字内的分色，规范字形序列只记录一次，按可见范围裁剪重绘。PDF 是否能精确复制取决于最终文件及提取器。复杂字形缺失、分色和重叠区域需要独立回读。
@@ -36,6 +37,6 @@ skiaRenderer(pack).use { renderer ->
 
 ## 验证范围
 
-使用 `scoop.charset` 的字素边界、平台 SkUnicode 的双向级别和断行候选。完整的一致性取决于所选后端和数据版本。
+由 `scoop.text` 提供字素边界、段落方向、双向级别、书写系统与断行候选。内核逐行重排。Unicode 数据版本与字面来源分别记录在引擎环境里。见[方向处理审查](../../docs/review-direction.md)和[运行时审查](../../docs/review-runtime.md)。
 
 开发者从源码编译时需要匹配 `scoop.graphics 0.1.8` 的 `include/skia` 头文件，包含其 HarfBuzz 目录。CI 读取图形库发布归档，最终应用从 registry 使用目标包。工作区执行 `scoop test src/scoop.text.layout.skia --release`。测试字体及许可见 [tests/data](tests/data/README.md)。

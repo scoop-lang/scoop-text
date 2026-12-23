@@ -247,7 +247,8 @@ internal struct Item(
     val metrics: Metrics,
     val shaped: ShapedCluster?,
     val inlineItem: InlineItem?,
-    val group: CompoundItem? = None
+    val group: CompoundItem? = None,
+    val formatting: FormatControl = FormatControl.Ordinary
 )
 
 internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
@@ -298,6 +299,7 @@ internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
 private fun classify(s: String): Kind {
     if (hardBreak(s)) return Kind.HardBreak
     if (s == "\t") return Kind.Tab
+    if (s == "\u{61c}") return Kind.Control
     if (s ==
         "\u{2060}" ||
         s ==
@@ -364,6 +366,8 @@ internal fun prepareSource(
     val analysis = cacheAnalysis(engine, index, input.style.baseDirection, budget)
     if (analysis.levels.size != count || analysis.breakAfter.size != count)
         throw LayoutException(LayoutError.BackendFailure, "incomplete grapheme analysis")
+    if (analysis.paragraphRtl.size != 0L && analysis.paragraphRtl.size != count)
+        throw LayoutException(LayoutError.BackendFailure, "incomplete paragraph directions")
     val ordinary = cacheMetrics(engine, input.base, budget)
     checkMetrics(ordinary)
     val items = ArrayList<Item>()
@@ -422,7 +426,10 @@ internal fun prepareSource(
                     Item(
                         range, first, first + 1L, style, level, kind,
                         analysis.breakAfter[first] || kind == Kind.HardBreak, advance, metrics,
-                        None, objectItem
+                        None, objectItem, formatting = if (kind == Kind.Control)
+                            formattingControl(input.index.slice(range))
+                        else
+                            FormatControl.Ordinary
                     )
                 )
             first += 1L
@@ -513,6 +520,6 @@ internal fun prepareSource(
         ordinary,
         items.toArray(),
         diagnostics.toArray(),
-        budget.work.reused - reusedBefore
+        budget.work.reused - reusedBefore, analysis.paragraphRtl
     )
 }

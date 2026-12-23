@@ -13,8 +13,9 @@ private fun choose(
     vertical: Boolean,
     orientation: Orientation
 ): Choice {
-    val cp = text.toCharArray()[0L].code
-    val script = scriptOf(cp)
+    val first = text.toCharArray()[0L]
+    val cp = first.code
+    val script = shapingScript(first)
     val form = if (vertical) verticalForm(cp, orientation) else VerticalForm.Upright
     for (candidate in candidates)
         if (context.has(candidate, text)) return Choice(candidate, script, form, false)
@@ -42,23 +43,28 @@ private fun appendRun(
     val font = pack.key(choice.face, style)
     context.choose(choice.face, style.font.size, font.axes, style.features, font.synthesis)
     val vertical = request.writingMode != WritingMode.HorizontalTb
-    val rtl = request.level % 2 == 1 && !vertical
-    val mode = if (choice.form == VerticalForm.Sideways)
-        3
-    else if (vertical) 2 else if (rtl) 1 else 0
+    // A sideways run is shaped horizontally in its resolved direction. Only
+    // upright text uses a top-to-bottom HarfBuzz buffer, even inside an RTL run.
+    val odd = request.level % 2 == 1
+    val horizontalMode = if (odd) 1 else 0
+    val sidewaysMode = if (odd) 4 else 3
+    val mode = if (!vertical)
+        horizontalMode
+    else if (choice.form == VerticalForm.Sideways) sidewaysMode else 2
     val index = request.index
     val first = index.graphemes[firstGrapheme]
     val end = index.graphemes[endGrapheme]
     val primary = context.glyphs(index.text, first, end, style.language, choice.script, mode)
     val rotate = if (choice.form != VerticalForm.TryVertical)
-        mode == 3
+        mode == sidewaysMode
     else
         !substituted(
             context.glyphs(index.text, first, end, style.language, choice.script, 0),
             primary
         )
-    val glyphs = if (rotate && mode != 3)
-        context.glyphs(index.text, first, end, style.language, choice.script, 3)
+    val rtl = odd && (!vertical || rotate)
+    val glyphs = if (rotate && mode != sidewaysMode)
+        context.glyphs(index.text, first, end, style.language, choice.script, sidewaysMode)
     else
         primary
     val angle = if (rotate) 90 else 0
@@ -104,7 +110,13 @@ private fun appendRun(
             boundary += 1L
         val components = boundary - initial
         val stops = if (components > 1L && ordered.size == 1L)
-            context.carets(ordered[0L].id, if (rotate) 3 else mode, components - 1L, advance)
+            context
+                .carets(
+                    ordered[0L].id,
+                    if (rotate) sidewaysMode else mode,
+                    components - 1L,
+                    advance
+                )
         else
             []
         result

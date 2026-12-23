@@ -4,7 +4,13 @@ import scoop.text.*
 import scoop.text.layout.*
 
 /** Protocol v1. Levels and break flags cover the source graphemes in logical order. */
-public struct Analysis(val baseRtl: Boolean, val levels: Array<Int>, val breakAfter: Array<Boolean>)
+public struct Analysis(
+    val baseRtl: Boolean,
+    val levels: Array<Int>,
+    val breakAfter: Array<Boolean>,
+    /** Optional paragraph directions, one per source grapheme after P1 splitting. */
+    val paragraphRtl: Array<Boolean> = []
+)
 
 public struct Metrics(
     val ascent: Double,

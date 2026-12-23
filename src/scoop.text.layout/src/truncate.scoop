@@ -79,7 +79,7 @@ private fun prefix(
         if (end == last.first || canTruncate(p, end)) {
             val style = if (end > last.first) p.input.styleAt(p.at(end - 1L)) else p.input.base
             val marker = when (mark) {
-                case Some(val text) -> Some(generatedText(p, text, style, budget))
+                case Some(val text) -> Some(generatedText(p, text, style, budget, last.first))
                 case None -> None
             }
             val edge = measureSegment(

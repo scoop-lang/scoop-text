@@ -141,12 +141,13 @@ internal fun generatedText(
     p: PreparedParagraph,
     text: String,
     style: RunStyle,
-    budget: Budget
+    budget: Budget,
+    at: Long
 ): Trailer {
     verify(text.byteLength > 0L, "empty generated text")
     val format = ParagraphFormat(
         writingMode = p.input.style.writingMode,
-        baseDirection = if (p.baseRtl) Direction.Rtl else Direction.Ltr
+        baseDirection = if (p.rtlAt(at)) Direction.Rtl else Direction.Ltr
     )
     val input = plainParagraph(p.input.stamp, text, style, format)
     val shaped = prepareSource(p.engine, input, budget)

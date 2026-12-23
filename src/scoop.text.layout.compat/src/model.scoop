@@ -1,5 +1,6 @@
 package scoop.text.layout.compat
 
+import scoop.collections.HashMap
 import scoop.text.*
 import scoop.text.layout.*
 import scoop.text.layout.skia.*
@@ -9,6 +10,17 @@ import scoop.graphics.text.*
 /** Exact describes the fidelity of the converted settings, not identical line breaks or pixels. */
 public enum Conversion<T> {
     Exact(T), Approximate(T, Array<String>), Unsupported(Array<String>)
+}
+
+/** How the source document interprets an empty locale. */
+public enum LocalePolicy {
+    Undetermined, PlatformDefault
+}
+
+private fun <T> report(value: T, policy: LocalePolicy, inheritedLocale: Boolean): Conversion<T> {
+    if (policy == LocalePolicy.PlatformDefault && inheritedLocale)
+        return Conversion.Approximate(value, ["platform default locale replaced by und"])
+    return Conversion.Exact(value)
 }
 
 public struct ConvertedStyle(
@@ -103,6 +115,8 @@ private fun convertParagraph(value: ParagraphStyle): ParagraphFormat {
 }
 
 private fun options(paragraph: ParagraphStyle): FlowOptions {
+    if ((paragraph.maxLines ?: 1L) < 1L)
+        throw IllegalArgumentException(Some("maxLines must be positive"))
     val action = if (paragraph.maxLines == None)
         LimitAction.Continue
     else if (paragraph.ellipsis == "")
@@ -124,13 +138,23 @@ private fun convertAlignment(alignment: InlineAlignment): ObjectAlignment? = whe
         if (baseline == TextBaseline.Alphabetic) Some(ObjectAlignment.Baseline(distance)) else None
 }
 
-private fun metricError(inlineMetrics: Array<InlineMetrics>): String? {
-    for (i in 0L..<inlineMetrics.size) {
-        val m = inlineMetrics[i]
+private fun indexMetrics(
+    inlineMetrics: Array<InlineMetrics>,
+    byKey: HashMap<InlineKey, InlineMetrics>
+): String? {
+    for (m in inlineMetrics) {
         if (convertAlignment(m.alignment) == None)
             return Some("ideographic object baselines require a separate baseline")
-        for (j in 0L..<i)
-            if (inlineMetrics[j].key == m.key) return Some("duplicate inline object metrics")
+        when (byKey.put(m.key, m)) {
+            case Some(_) -> return Some("duplicate inline object metrics")
+            case None -> Unit
+        }
+        when (m.alignment) {
+            case Baseline(_, val distance) ->
+                if (!distance.isFinite() || distance < 0.0 || distance > m.size.height)
+                    return Some("object baseline must lie within the measured object")
+            case _ -> Unit
+        }
         if (m.size.width <
             0.0 ||
             !m.size.width.isFinite() ||
@@ -146,9 +170,11 @@ private fun metricError(inlineMetrics: Array<InlineMetrics>): String? {
 public fun convertStyle(
     style: TextStyle,
     paragraph: ParagraphStyle = paragraphStyle(),
-    inlineMetrics: Array<InlineMetrics> = []
+    inlineMetrics: Array<InlineMetrics> = [],
+    localePolicy: LocalePolicy = LocalePolicy.Undetermined
 ): Conversion<ConvertedStyle> {
-    when (metricError(inlineMetrics)) {
+    val byKey = HashMap<InlineKey, InlineMetrics>()
+    when (indexMetrics(inlineMetrics, byKey)) {
         case Some(val reason) -> return Conversion.Unsupported([reason])
         case None -> Unit
     }
@@ -156,7 +182,9 @@ public fun convertStyle(
         convertRun(style, 0L), convertParagraph(paragraph),
         Colors([style.color]), options(paragraph), inlineMetrics
     )
-    return Conversion.Exact(converted)
+    // Reuse the exact public input validation performed by the full conversion.
+    plainParagraph(SourceStamp(0L, 0L), "", converted.base, converted.format)
+    return report(converted, localePolicy, style.locale == "")
 }
 
 /** Prefer this path when the host already knows its source is plain text. */
@@ -176,12 +204,13 @@ public fun convertContent(
     stamp: SourceStamp,
     content: StyledText,
     paragraph: ParagraphStyle = paragraphStyle(),
-    inlineMetrics: Array<InlineMetrics> = []
+    inlineMetrics: Array<InlineMetrics> = [],
+    localePolicy: LocalePolicy = LocalePolicy.Undetermined
 ): Conversion<ConvertedInput> {
-    if (content.spans.size > 0L)
+    if (content.text.byteLength > 0L)
         return Conversion
             .Unsupported(["StyledText does not expose resolved styles. Supply the original runs."])
-    return convertResolvedContent(stamp, content, [], paragraph, inlineMetrics)
+    return convertResolvedContent(stamp, content, [], paragraph, inlineMetrics, localePolicy)
 }
 
 /** Explicit runs take precedence over the base style. Gaps inherit content.style. */
@@ -190,9 +219,11 @@ public fun convertResolvedContent(
     content: StyledText,
     runs: Array<ResolvedStyle>,
     paragraph: ParagraphStyle = paragraphStyle(),
-    inlineMetrics: Array<InlineMetrics> = []
+    inlineMetrics: Array<InlineMetrics> = [],
+    localePolicy: LocalePolicy = LocalePolicy.Undetermined
 ): Conversion<ConvertedInput> {
-    when (metricError(inlineMetrics)) {
+    val byKey = HashMap<InlineKey, InlineMetrics>()
+    when (indexMetrics(inlineMetrics, byKey)) {
         case Some(val reason) -> return Conversion.Unsupported([reason])
         case None -> Unit
     }
@@ -200,21 +231,15 @@ public fun convertResolvedContent(
         return Conversion.Unsupported(["expected exactly one metric for each registered object"])
     val objects = ArrayList<InlineItem>()
     for (item in content.inlineObjects) {
-        var found = false
-        for (m in inlineMetrics) {
-            if (m.key != item.key) continue
-            val alignment = convertAlignment(m.alignment)!!
-            objects
-                .add(
-                    InlineItem(
-                        convertKey(item.key), convertRange(item.range), item.alternateText,
-                        LogicalSize(m.size.width, m.size.height), alignment
-                    )
+        val m = byKey[item.key] ?:
+            return Conversion.Unsupported(["missing metric for inline object"])
+        objects
+            .add(
+                InlineItem(
+                    convertKey(item.key), convertRange(item.range), item.alternateText,
+                    LogicalSize(m.size.width, m.size.height), convertAlignment(m.alignment)!!
                 )
-            found = true
-            break
-        }
-        if (!found) return Conversion.Unsupported(["missing metric for inline object"])
+            )
     }
     val styles = Array<StyleRun>(runs.size) { i ->
         StyleRun(convertRange(runs[i].range), convertRun(runs[i].style, i + 1L))
@@ -226,5 +251,10 @@ public fun convertResolvedContent(
     val colors = Array<Color>(runs.size + 1L) { i ->
         if (i == 0L) content.style.color else runs[i - 1L].style.color
     }
-    return Conversion.Exact(ConvertedInput(input, Colors(colors), options(paragraph)))
+    var inheritedLocale = content.style.locale == ""
+    for (run in runs)
+        if (run.style.locale == "") inheritedLocale = true
+    return report(
+        ConvertedInput(input, Colors(colors), options(paragraph)), localePolicy, inheritedLocale
+    )
 }

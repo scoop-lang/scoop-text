@@ -175,4 +175,197 @@ private class MigrationTest {
                     }
             }
     }
+
+    @Test
+    fun nestedRunsAndObjectsHaveOneSource() {
+        val fonts = pack()
+        val metric = InlineMetrics(
+            InlineKey.Text("photo"), Size(16.0, 16.0),
+            InlineAlignment.Baseline(TextBaseline.Alphabetic, 12.0)
+        )
+        val base = style()
+            .copy {
+                lineHeight = Some(1.5)
+                features = [FontFeature("liga", 0)]
+            }
+        val outer = spanStyle {
+            color = Some(Color.White)
+            weight = Some(700)
+        }
+        val inner = spanStyle {
+            lineHeight = Some(None)
+            features = Some([])
+            variations = Some([])
+        }
+        val pair = pairedContent(stamp, base) {
+            text("A")
+            span(outer) {
+                text("B")
+                val variableFace = spanStyle { variations = Some([FontVariation("wght", 550.0)]) }
+                span(variableFace) {
+                    span(inner) {
+                        text("e\u{301}")
+                        inlineObject(metric, "[photo]")
+                    }
+                }
+                text("D")
+            }
+            text("E")
+        }
+        assertEquals("ABe\u{301}\u{fffc}DE", pair.legacy.text)
+        val input = when (pair.converted) {
+            case Exact(val item) -> item
+            case _ -> throw IllegalStateException(Some("expected exact nested content"))
+        }
+        assertEquals(pair.legacy.text, input.input.text)
+        val nested = input.input.styleAt(2L)
+        assertEquals(700, nested.font.weight)
+        assertEquals(Color.White, input.palette.resolve(nested.paintId).foreground)
+        assertEquals(0L, nested.font.axes.size)
+        assertEquals(0L, nested.features.size)
+        assertEquals(None, nested.heightFactor)
+        assertEquals(ByteRange(5L, 8L), input.input.objects[0L].range)
+        assertEquals(Some(1.5), input.input.styleAt(8L).heightFactor)
+        assertEquals(400, input.input.styleAt(9L).font.weight)
+        assertEquals(Color.Black, input.palette.resolve(input.input.styleAt(9L).paintId).foreground)
+        val fragment = skiaEngine(fonts)
+            .use { engine -> engine.prepare(input.input).layout(320.0).fragment }
+        assertEquals("ABe\u{301}[photo]DE", fragment.copyText(fragment.consumed))
+        graphicsFonts(fonts)
+            .use { collection ->
+                Paragraph(collection, pair.legacy, pair.paragraph)
+                    .use { paragraph ->
+                        paragraph
+                            .layout(320.0, pair.inlineMetrics)
+                            .use { layout ->
+                                val projected = when (toGraphicsLines(fragment)) {
+                                    case Exact(val lines) -> lines
+                                    case _ ->
+                                        throw IllegalStateException(Some("missing line projection"))
+                                }
+                                assertEquals(layout.lines.size, projected.size)
+                                assertEquals(layout.lines[0L].range, projected[0L].range)
+                                assertEquals(
+                                    layout.lines[0L].visibleRange,
+                                    projected[0L].visibleRange
+                                )
+                                assertEquals(
+                                    layout.lines[0L].contentRange,
+                                    projected[0L].contentRange
+                                )
+                            }
+                    }
+            }
+    }
+
+    @Test
+    fun differencesRequireAnExplicitChoice() {
+        val pair = pairedContent(stamp, style(), localePolicy = LocalePolicy.PlatformDefault) {
+            text("hello")
+        }
+        assertEquals(
+            "hello",
+            pair
+                .select(
+                    { _ -> "current" },
+                    { old, _, _, why ->
+                        assertEquals(1L, why.size)
+                        old.text
+                    }
+                )
+        )
+        assertEquals(
+            "und",
+            pair
+                .select(
+                    { value -> value.input.base.language },
+                    { _, _, _, _ -> "legacy" }, { reasons -> reasons.size == 1L }
+                )
+        )
+        val metric = InlineMetrics(
+            InlineKey.Number(7L), Size(3.0, 4.0),
+            InlineAlignment.Baseline(TextBaseline.Alphabetic, 8.0)
+        )
+        val invalid = pairedContent(stamp, style()) { inlineObject(metric, "[obj]") }
+        assertEquals(
+            "[obj]",
+            invalid
+                .select(
+                    { _ -> "wrong" },
+                    { source, _, _, _ -> source.inlineObjects[0L].alternateText },
+                    { _ -> true }
+                )
+        )
+        when (convertStyle(
+            style(),
+            inlineMetrics = [
+                metric.{alignment: InlineAlignment.Top},
+                metric.{alignment: InlineAlignment.Bottom}
+            ]
+        )
+        ) {
+            case Unsupported(_) -> Unit
+            case _ -> fail(Some("duplicate metric keys must fail"))
+        }
+    }
+
+    @Test
+    fun matchFontsByOriginAndRevision() {
+        val fonts = pack()
+        PairedFonts(fonts)
+            .use { pair ->
+                when (convertFonts(pair.legacy, Some(pair))) {
+                    case Exact(val result) -> assertTrue(fonts === result)
+                    case _ -> fail(Some("expected original font pack"))
+                }
+                pair
+                    .legacy
+                    .copy()
+                    .use { copy ->
+                        when (convertFonts(copy, Some(pair))) {
+                            case Unsupported(_) -> Unit
+                            case _ -> fail(Some("an opaque collection has no provenance"))
+                        }
+                    }
+                pair.legacy.register(body, "more")
+                when (convertFonts(pair.legacy, Some(pair))) {
+                    case Unsupported(_) -> Unit
+                    case _ -> fail(Some("the collection has changed"))
+                }
+            }
+    }
+
+    @Test
+    fun directionAndHiddenGapsStayExplicit() {
+        val a = TextBox(Rect(0.0, 0.0, 4.0, 8.0), TextDirection.Rtl)
+        val b = TextBox(Rect(7.0, 0.0, 3.0, 8.0), TextDirection.Ltr)
+        val boxes = toGraphicsSelection([convertTextBox(a, 1L), convertTextBox(b, 1L, 1L)])
+        assertEquals(a, boxes[0L])
+        assertEquals(b, boxes[1L])
+        val base = convertPlain(stamp, "", style()).input.base
+        skiaEngine(pack())
+            .use { engine ->
+                val page = engine.prepare(plainParagraph(stamp, "a\u{ad}b", base)).natural()
+                val ranges = page.lines[0L].visibleRanges
+                assertEquals(2L, ranges.size)
+                assertEquals(ByteRange(0L, 1L), ranges[0L])
+                assertEquals(ByteRange(3L, 4L), ranges[1L])
+                when (toGraphicsLines(page)) {
+                    case Unsupported(_) -> Unit
+                    case _ -> fail(Some("a disjoint range has no TextLine representation"))
+                }
+                val crlf = engine.prepare(plainParagraph(stamp, "A\r\n", base)).natural()
+                when (toGraphicsLines(crlf)) {
+                    case Exact(val lines) -> {
+                        assertEquals(2L, lines.size)
+                        assertEquals(TextRange(0L, 3L), lines[0L].range)
+                        assertEquals(TextRange(0L, 1L), lines[0L].contentRange)
+                        assertTrue(lines[0L].hardBreak)
+                        assertEquals(TextRange(3L, 3L), lines[1L].visibleRange)
+                    }
+
+                    case _ -> fail(Some("horizontal CRLF projection"))
+                }
+            }
+    }
 }

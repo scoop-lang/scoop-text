@@ -1,0 +1,45 @@
+package scoop.text.layout.compat
+
+import scoop.graphics.text.*
+import scoop.text.layout.*
+
+/** The host supplies the segment identity, as a legacy TextBox contains only physical geometry. */
+public fun convertTextBox(box: TextBox, line: Long, segment: Long = 0L): SelectionBox =
+    SelectionBox(convertRect(box.rect), line, segment, box.direction == TextDirection.Rtl)
+
+public fun toGraphicsTextBox(box: SelectionBox): TextBox = TextBox(
+    toGraphicsRect(box.rect), if (box.rtl) TextDirection.Rtl else TextDirection.Ltr
+)
+
+/** Preserve visual ordering, individual rectangles and directions, even for disjoint runs. */
+public fun toGraphicsSelection(boxes: Array<SelectionBox>): Array<TextBox> = Array<TextBox>(
+    boxes.size
+) { i -> toGraphicsTextBox(boxes[i]) }
+
+/** Project already laid out horizontal lines without measuring again. The source offsets
+ * remain absolute. A TextLine cannot describe a hole or a vertical baseline. */
+public fun toGraphicsLines(fragment: ParagraphFragment): Conversion<Array<TextLine>> {
+    if (fragment.input.style.writingMode != WritingMode.HorizontalTb)
+        return Conversion.Unsupported(["vertical lines require ParagraphFragment"])
+    val lines = ArrayList<TextLine>()
+    for (line in fragment.lines) {
+        if (line.segments.size > 1L)
+            return Conversion.Unsupported(["legacy line geometry cannot represent split intervals"])
+        if (line.visibleRanges.size > 1L)
+            return Conversion.Unsupported(["legacy visibleRange cannot represent disjoint source"])
+        val visible = if (line.visibleRanges.size == 0L)
+            TextRange(line.range.start, line.range.start)
+        else
+            toGraphicsRange(line.visibleRanges[0L])
+        val box = if (line.segments.size == 0L) line.rect.{width: 0.0} else line.segments[0L].rect
+        lines
+            .add(
+                TextLine(
+                    toGraphicsRange(line.range), toGraphicsRange(line.content), visible,
+                    toGraphicsRect(box),
+                    line.baseline, line.ascent, line.descent, line.reason == BreakReason.Forced
+                )
+            )
+    }
+    return Conversion.Exact(lines.toArray())
+}

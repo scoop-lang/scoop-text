@@ -43,3 +43,29 @@ public fun graphicsFonts(pack: FontPack): FontCollection {
         throw error
     }
 }
+
+/** Owns one legacy collection populated exclusively from the supplied pack.
+ * The immutable pack can outlive this pair. Reopening a family name is never needed. */
+public class PairedFonts public constructor(internal val source: FontPack) : Closeable {
+    public val legacy = graphicsFonts(source)
+    internal val initialRevision = legacy.revision
+    public override fun close() {
+        legacy.close()
+    }
+}
+
+/** A revision is meaningful only for the exact collection created from a known byte source.
+ * A copied or subsequently mutated collection requires a new source or an upstream snapshot. */
+public fun convertFonts(
+    collection: FontCollection,
+    provenance: PairedFonts? = None
+): Conversion<FontPack> {
+    if (collection.isClosed) throw IllegalStateException(Some("font collection closed"))
+    val pair = provenance ?:
+        return Conversion.Unsupported(["font faces cannot be enumerated from a legacy collection"])
+    if (collection !== pair.legacy)
+        return Conversion.Unsupported(["font collection belongs to another source"])
+    if (collection.revision != pair.initialRevision)
+        return Conversion.Unsupported(["font registrations have changed since the pair was built"])
+    return Conversion.Exact(pair.source)
+}

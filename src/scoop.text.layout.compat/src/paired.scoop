@@ -1,0 +1,116 @@
+package scoop.text.layout.compat
+
+import scoop.graphics.text.*
+import scoop.text.layout.SourceStamp
+
+/** Two views of one host description. Unsupported conversions keep the usable legacy input. */
+public struct PairedContent(
+    val legacy: StyledText,
+    val paragraph: ParagraphStyle,
+    val inlineMetrics: Array<InlineMetrics>,
+    val converted: Conversion<ConvertedInput>
+) {
+    /** Call exactly one path. The caller explicitly decides which approximations it accepts. */
+    public fun <T> select(
+        current: (ConvertedInput) -> T,
+        fallback: (StyledText, ParagraphStyle, Array<InlineMetrics>, Array<String>) -> T,
+        accept: (Array<String>) -> Boolean = { _ -> false }
+    ): T = when (converted) {
+        case Exact(val input) -> current(input)
+        case Approximate(val input, val differences) ->
+            if (accept(differences))
+                current(input)
+            else
+                fallback(legacy, paragraph, inlineMetrics, differences)
+        case Unsupported(val reasons) -> fallback(legacy, paragraph, inlineMetrics, reasons)
+    }
+}
+
+internal struct Part(val bytes: Long, val style: TextStyle, val metrics: InlineMetrics?)
+
+/** Record resolved runs at insertion time. Nested legacy spans are built only through their
+ * public builder, sharing exactly the same SpanStyle.resolve(parent) inheritance rules.
+ */
+public class PairedTextBuilder internal constructor(
+    private val target: TextChildrenBuilder,
+    private val inherited: TextStyle,
+    private val parts: ArrayList<Part>
+) {
+    private var ready = true
+    private fun checkOpen() {
+        if (!ready) throw IllegalStateException(Some("inactive rich text scope"))
+    }
+    internal fun build(block: PairedTextBuilder.() -> Unit) {
+        try {
+            this.block()
+        } finally {
+            ready = false
+        }
+    }
+    public fun text(value: String) {
+        checkOpen()
+        if (value.byteLength == 0L) return
+        target.text(value)
+        parts.add(Part(value.byteLength, inherited, None))
+    }
+    public fun inlineObject(metric: InlineMetrics, alternateText: String) {
+        checkOpen()
+        target.inlineObject(metric.key, alternateText)
+        parts.add(Part("\u{fffc}".byteLength, inherited, Some(metric)))
+    }
+    public fun span(overrides: SpanStyle, block: PairedTextBuilder.() -> Unit) {
+        checkOpen()
+        val resolved = overrides.resolve(inherited)
+        val children = ArrayList<Part>()
+        ready = false
+        try {
+            target
+                .span {
+                    this.style = overrides
+                    PairedTextBuilder(this, resolved, children).build(block)
+                }
+            // If child construction threw, neither side has accepted a partial span.
+            for (part in children)
+                parts.add(part)
+        } finally {
+            ready = true
+        }
+    }
+}
+
+public fun pairedContent(
+    stamp: SourceStamp,
+    base: TextStyle,
+    paragraph: ParagraphStyle = paragraphStyle(),
+    localePolicy: LocalePolicy = LocalePolicy.Undetermined,
+    build: PairedTextBuilder.() -> Unit
+): PairedContent {
+    val parts = ArrayList<Part>()
+    val content = styledText {
+        this.style = base
+        PairedTextBuilder(this, base, parts).build(build)
+    }
+    val styles = ArrayList<ResolvedStyle>()
+    val metrics = ArrayList<InlineMetrics>()
+    var byte = 0L
+    for (part in parts) {
+        styles.add(ResolvedStyle(TextRange(byte, byte + part.bytes), part.style))
+        byte += part.bytes
+        when (part.metrics) {
+            case Some(val value) -> metrics.add(value)
+            case None -> Unit
+        }
+    }
+    if (byte != content.text.byteLength)
+        throw IllegalStateException(Some("legacy and current source lengths differ"))
+    val objects = metrics.toArray()
+    val input = convertResolvedContent(
+        stamp,
+        content,
+        styles.toArray(),
+        paragraph,
+        objects,
+        localePolicy
+    )
+    return PairedContent(content, paragraph, objects, input)
+}

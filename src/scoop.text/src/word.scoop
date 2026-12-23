@@ -1,0 +1,143 @@
+package scoop.text
+
+import scoop.compiler.includeBytes
+
+/** Unicode uses the unmodified default UAX #29 rules. Dictionary selects scoop.charset tailoring. */
+public enum WordMode {
+    Unicode, Dictionary
+}
+
+public const val wordBreakUnicodeVersion: String = "18.0.0"
+
+// Unicode 18, UAX #29 revision 49. See scripts/index_data.py and ../UNICODE-LICENSE.txt.
+private const val wordData: Array<Byte> = includeBytes("word-properties.bin")
+
+private enum WB {
+    Other, ALetter, CR, Double_Quote, Extend, ExtendNumLet, Format, Hebrew_Letter, Katakana, LF, MidLetter, MidNum, MidNumLet, Newline, Numeric, Regional_Indicator, Single_Quote, WSegSpace, ZWJ
+}
+
+private val wordClasses = [
+    WB.Other,
+    WB.ALetter,
+    WB.CR,
+    WB.Double_Quote,
+    WB.Extend,
+    WB.ExtendNumLet,
+    WB.Format,
+    WB.Hebrew_Letter,
+    WB.Katakana,
+    WB.LF,
+    WB.MidLetter,
+    WB.MidNum,
+    WB.MidNumLet,
+    WB.Newline,
+    WB.Numeric,
+    WB.Regional_Indicator,
+    WB.Single_Quote,
+    WB.WSegSpace,
+    WB.ZWJ
+]
+
+private fun wordByte(i: Long): Long = (wordData[i].toInt() and 255).toLong()
+
+private fun wordSymbol(ch: Char): Long {
+    val n = ch.code.toLong()
+    val at = (n / 256L) * 2L
+    val page = wordByte(at) + 256L * wordByte(at + 1L)
+    // 0x1100 two-byte page pointers precede the deduplicated pages.
+    return wordByte(8704L + page * 256L + n % 256L)
+}
+
+private fun newline(c: WB): Boolean = c == WB.CR || c == WB.LF || c == WB.Newline
+
+private fun ignored(c: WB): Boolean = c == WB.Extend || c == WB.Format || c == WB.ZWJ
+
+private fun wordLetter(c: WB): Boolean = c == WB.ALetter || c == WB.Hebrew_Letter
+
+private fun connector(c: WB): Boolean = c == WB.MidNumLet || c == WB.Single_Quote
+
+private fun letterBridge(c: WB): Boolean = c == WB.MidLetter || connector(c)
+
+private fun numberBridge(c: WB): Boolean = c == WB.MidNum || connector(c)
+
+private fun wordBody(c: WB): Boolean = wordLetter(c) || c == WB.Numeric || c == WB.Katakana
+
+// Called only on a possible bridge. A second bridge ends the lookahead, so adjacent
+// punctuation never scans the same unbounded suffix of format or extension marks twice.
+private fun lookAhead(text: Array<Char>, first: Long): WB {
+    for (i in first..<text.size) {
+        val c = wordClasses[wordSymbol(text[i]) and 127L]
+        if (!ignored(c)) return c
+    }
+    return WB.Other
+}
+
+private class WordState {
+    // WB3c and WB3d use raw adjacency. Later rules see only significant symbols.
+    private var raw = WB.Other
+    private var before = WB.Other
+    private var left = WB.Other
+    private var oddRegional = false
+
+    fun boundary(text: Array<Char>, i: Long): Boolean {
+        val symbol = wordSymbol(text[i])
+        val right = wordClasses[symbol and 127L]
+        val attach = i > 0L && !newline(raw) && ignored(right)
+        val split = if (i == 0L || (raw == WB.CR && right == WB.LF))
+            false
+        else if (newline(raw) || newline(right))
+            true
+        else if (raw == WB.ZWJ && (symbol and 128L) != 0L)
+            false
+        else if (raw == WB.WSegSpace && right == WB.WSegSpace)
+            false
+        else if (attach) false else separate(text, i, right)
+        raw = right
+        if (!attach) {
+            before = left
+            // WB4 leaves the first ignored character after start or newline unattached.
+            left = if (ignored(right)) WB.Other else right
+            oddRegional = left == WB.Regional_Indicator && !oddRegional
+        }
+        return split
+    }
+
+    private fun separate(text: Array<Char>, i: Long, right: WB): Boolean {
+        // WB5–7c: letters, apostrophes and Hebrew quotes.
+        if (wordLetter(left) && wordLetter(right)) return false
+        if (wordLetter(left) && letterBridge(right) && wordLetter(lookAhead(text, i + 1L)))
+            return false
+        if (wordLetter(before) && letterBridge(left) && wordLetter(right)) return false
+        if (left == WB.Hebrew_Letter && right == WB.Single_Quote) return false
+        if (left == WB.Hebrew_Letter && right == WB.Double_Quote) {
+            if (lookAhead(text, i + 1L) == WB.Hebrew_Letter) return false
+        }
+        if (before == WB.Hebrew_Letter && left == WB.Double_Quote && right == WB.Hebrew_Letter)
+            return false
+
+        // WB8–12: letters next to numbers and punctuation inside numbers.
+        if (left == WB.Numeric && (right == WB.Numeric || wordLetter(right))) return false
+        if (wordLetter(left) && right == WB.Numeric) return false
+        if (before == WB.Numeric && numberBridge(left) && right == WB.Numeric) return false
+        if (left == WB.Numeric && numberBridge(right) && lookAhead(text, i + 1L) == WB.Numeric)
+            return false
+
+        // WB13–16, WB999: Katakana, connectors, paired regional indicators and the default.
+        if (left == WB.Katakana && right == WB.Katakana) return false
+        if ((wordBody(left) || left == WB.ExtendNumLet) && right == WB.ExtendNumLet) return false
+        if (left == WB.ExtendNumLet && wordBody(right)) return false
+        return !(oddRegional && right == WB.Regional_Indicator)
+    }
+}
+
+/** Default UAX #29 word boundaries as scalar ordinals, including both ends exactly once. */
+public fun unicodeWordBoundaries(text: String): Array<Long> {
+    val chars = text.toCharArray()
+    val state = WordState()
+    val result = ArrayList<Long>()
+    result.add(0L)
+    for (i in 0L..<chars.size)
+        if (state.boundary(chars, i)) result.add(i)
+    if (chars.size > 0L) result.add(chars.size)
+    return result.toArray()
+}

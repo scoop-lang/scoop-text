@@ -1,0 +1,90 @@
+package scoop.examples.normalization
+
+import scoop.charset.normalizeNfc
+import scoop.platform.fs.Path
+import scoop.platform.fs.readAllBytes
+import scoop.text.*
+
+/** Reader for scripts/index_data.py --normalization. All integers are little-endian. */
+private class Data(private val bytes: Array<Byte>) {
+    private var offset = 0L
+    val more: Boolean get() = offset < bytes.size
+
+    private fun u16(): Long {
+        val i = offset
+        offset += 2L
+        return (bytes[i].toInt() and 255).toLong() + 256L * (bytes[i + 1L].toInt() and 255).toLong()
+    }
+
+    fun u32(): Int {
+        val lo = u16()
+        return (lo + 65536L * u16()).toInt()
+    }
+
+    fun read(): String {
+        val size = u16()
+        val start = offset
+        offset += size
+        return String.fromUtf8(Array<Byte>(size) { i -> bytes[start + i] })
+    }
+}
+
+// An index must preserve each of the five input strings, including fully decomposed forms.
+private fun preservesSource(text: String): Boolean {
+    val index = TextIndex(text)
+    var scalar = 0L
+    var byte = 0L
+    var utf16 = 0L
+    for (c in text) {
+        val value = c.toString()
+        val next = byte + value.byteLength
+        if (index.byteAt(scalar) != byte || index.scalarAt(byte) != scalar) return false
+        if (index.utf16At(byte) != utf16 || index.byteAtUtf16(utf16) != byte) return false
+        if (index.slice(ByteRange(byte, next)) != value) return false
+        byte = next
+        scalar += 1L
+        utf16 += if (c.code < 65536) 1L else 2L
+    }
+    if (index.text != text || index.utf8Length != byte) return false
+    if (index.utf16Length != utf16 || index.scalarCount != scalar) return false
+    if (index.byteAt(scalar) != byte || index.scalarAt(byte) != scalar) return false
+    return index.utf16At(byte) == utf16 && index.byteAtUtf16(utf16) == byte
+}
+
+fun main(args: Array<String>): Int {
+    if (args.size != 2L) return 2
+    val data = Data(Path.fromString(args[1L]).readAllBytes())
+    val rows = data.u32()
+    var failures = 0L
+    for (row in 0..<rows) {
+        val text = Array<String>(5L) { _ -> data.read() }
+        for (i in 0L..<5L) {
+            // NormalizationTest.txt requires NFC(c1, c2, c3) == c2 and NFC(c4, c5) == c4.
+            val expected = if (i < 3L) text[1L] else text[3L]
+            if (!preservesSource(text[i])) {
+                failures += 1L
+                if (failures <= 12L) println(f"index mismatch at row ${row + 1}, column ${i + 1L}")
+            }
+            if (normalizeNfc(text[i]) != expected) {
+                failures += 1L
+                if (failures <= 12L) println(f"NFC mismatch at row ${row + 1}, column ${i + 1L}")
+            }
+        }
+    }
+
+    var scalars = 0L
+    while (data.more) {
+        val first = data.u32()
+        val end = data.u32()
+        for (i in first..<end) {
+            val text = i.toChar().toString()
+            if (normalizeNfc(text) != text) {
+                failures += 1L
+                if (failures <= 12L) println(f"NFC identity mismatch at scalar ${i}")
+            }
+            scalars += 1L
+        }
+    }
+    println(f"${rows} normalization rows, ${scalars} identity scalars, ${failures} failures")
+    return if (failures == 0L && rows == 20171 && scalars == 293187L) 0 else 1
+}

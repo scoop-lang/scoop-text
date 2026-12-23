@@ -4,7 +4,7 @@
 
 ## 原文与变更映射
 
-- `src/scoop.text/src/index.scoop` 的 `buildTables` 每个标量记录一个 UTF-8 和 UTF-16 起点，非 BMP 标量计两个 UTF-16 单元，最后追加唯一段尾。`exact` 要求二分结果精确相等，故字节续位和代理对内部偏移不能被悄悄截断。`mapIndices` 将字符集库的字素和词分段投回相同原文，空串保留零边界。`slice` 验证标量边界，局部切片会复制字节。此层不做归一化，不辨认宿主对象。
+- `src/scoop.text/src/index.scoop` 的 `buildTables` 每个标量记录一个 UTF-8 和 UTF-16 起点，非 BMP 标量计两个 UTF-16 单元，最后追加唯一段尾。`exact` 要求二分结果精确相等，故字节续位和代理对内部偏移不能被悄悄截断。`mapIndices` 将字素边界和指定模式的词界投回相同原文，空串保留零边界。`slice` 验证标量边界，局部切片会复制字节。此层不做归一化，不辨认宿主对象。
 - `positions.scoop` 同时验证新旧范围有序且不重叠，再比较所有未改间隙和尾部。错误边界会抛错，信息不完整时 `updateSource` 走完整准备。投影对上下游分别使用严格和非严格二分，能跨过同点的多个插入。组合符可能改变字素边界，映射保留标量，`snap` 只在查询视觉位置时执行。
 
 ## 运行时与增量更新
@@ -51,3 +51,10 @@
 - LB11 至 LB25 对照引号前后文、数值前后缀和十进制分隔符。显式空格断点晚于标点限制。LB26 至 LB31 的韩文、婆罗米系音节、旗帜配对及 emoji 修饰依次生效。连续空格、数字分隔和区域指示符奇偶分别由滚动状态处理，无需反复回扫长前缀。
 - `lineBreakOffsets` 保留标量级原始断点。`unicodeLineBreaks` 只把其中与字素结束重合的位置交给排版，输出长度等于字素数。此层不做语言词典或地区禁则定制。数据版本只描述该服务。
 - 交叉检查使用 [LineBreakTest.txt](https://www.unicode.org/Public/18.0.0/ucd/auxiliary/LineBreakTest.txt) 的全部 19,346 例，先比较每个标量断点，再按原文字素表检查公开掩码。
+
+## Unicode 18 字素、词界和原文保持
+
+- 顺着 `src/scoop.text/src/index.scoop` 的构造函数和上游 `scoop.charset` 0.1.6 的 `segmentWords`、`nextRuleBoundary` 阅读分段选择。旧接口默认在通用规则前识别连续字典文字。U+3031 被归入中日文词典段，即使后接组合符或连接符也可能提前结束该段。与 Unicode 默认样本不同的 51 例均含此标量，单独核对标量到字节投影无误。故保留显式 `WordMode.Dictionary` 以沿用旧行为，单参数构造改用 `WordMode.Unicode`。`wordAt` 跟随所选词界，字素和原文切片不受此选项影响。
+- 对照 [UAX #29 修订 49](https://www.unicode.org/reports/tr29/tr29-49.html#Word_Boundaries) 阅读 `word.scoop`。WB3 至 WB3d 先看原始邻接。WB4 只把忽略标记附着到已有的非换行片段，起首和换行后孤立的标记占一个普通位置。后续字母、数字及希伯来引号检查前两个有效类别。只有桥接标点才向前跳过标记，到下一个有效字符即止。区域指示符奇偶在非附着字符处推进，所以隔着标记的连续区域指示符也能正确成对。首尾边界各保留一次。`scripts/index_data.py` 分开保存词界类别和扩展象形属性，标量页按精确内容去重。
+- 从原始 [GraphemeBreakTest](https://www.unicode.org/Public/18.0.0/ucd/auxiliary/GraphemeBreakTest.txt) 和 [WordBreakTest](https://www.unicode.org/Public/18.0.0/ucd/auxiliary/WordBreakTest.txt) 分别推导标量序号与 UTF-8 偏移，核对字素 853 例、默认词界 1,944 例均一致。词典模式另与实际依赖的输出逐例比较，未把某个版本的定制差异固定为契约。实际解析到 `scoop.text.backend` 0.1.5，`textUnicodeVersion()` 同时检查两个依赖报告的数据版本以及本地词界、断行版本。
+- 依照 [UAX #15](https://www.unicode.org/reports/tr15/tr15-58.html) 和 [NormalizationTest](https://www.unicode.org/Public/18.0.0/ucd/NormalizationTest.txt) 审查原文保持与额外的 NFC 验证。`examples/normalization` 逐标量检查五列原文的切片及 UTF-8、UTF-16 位置往返，包含末端。单独调用上游的 `normalizeNfc`，第 1 至 3 列应得到第 2 列，第 4 至 5 列应得到第 4 列。20,171 行与 Part 1 未列出的 293,187 个已分配标量均通过。代理码位无法构成独立标量，已排除。此处没有验证 NFD、NFKC 或 NFKD 转换器，索引本身也不执行正规化。

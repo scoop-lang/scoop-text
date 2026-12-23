@@ -1,0 +1,67 @@
+package scoop.text
+
+import scoop.charset.graphemeBoundaries
+import scoop.charset.wordBoundaries
+import scoop.compiler.includeBytes
+import scoop.test.*
+
+private const val graphemeAudit: Array<Byte> = includeBytes("audit-grapheme.bin")
+
+private const val wordAudit: Array<Byte> = includeBytes("audit-word.bin")
+
+/** scripts/index_data.py stores both scalar and UTF-8 offsets from the UCD markers. */
+private class BreakCases(private val bytes: Array<Byte>) {
+    private var offset = 0L
+
+    private fun u16(): Long {
+        val i = offset
+        offset += 2L
+        return (bytes[i].toInt() and 255).toLong() + 256L * (bytes[i + 1L].toInt() and 255).toLong()
+    }
+
+    fun checkAll(words: Boolean): Int {
+        var rows = 0
+        while (offset < bytes.size) {
+            check(words)
+            rows += 1
+        }
+        return rows
+    }
+
+    private fun check(words: Boolean) {
+        val size = u16()
+        val count = u16()
+        val start = offset
+        offset += size
+        val text = String.fromUtf8(Array<Byte>(size) { i -> bytes[start + i] })
+        val index = TextIndex(text)
+        val ordinals = if (words) unicodeWordBoundaries(text) else graphemeBoundaries(text)
+        val edges = if (words) index.words else index.graphemes
+        assertEquals(count, ordinals.size)
+        assertEquals(count, edges.size)
+        for (i in 0L..<count) {
+            assertEquals(u16(), ordinals[i])
+            assertEquals(u16(), edges[i])
+        }
+
+        // Tailoring may differ from the default rules. Check the legacy projection independently.
+        if (words) {
+            val legacy = TextIndex(text, WordMode.Dictionary)
+            val tailored = wordBoundaries(text)
+            assertEquals(tailored.size, legacy.words.size)
+            for (i in 0L..<tailored.size)
+                assertEquals(legacy.byteAt(tailored[i]), legacy.words[i])
+        }
+    }
+}
+
+@Test
+private class UnicodeIndexAudit {
+    @Test fun grapheme() {
+        assertEquals(853, BreakCases(graphemeAudit).checkAll(false))
+    }
+
+    @Test fun word() {
+        assertEquals(1944, BreakCases(wordAudit).checkAll(true))
+    }
+}

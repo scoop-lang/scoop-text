@@ -1,7 +1,7 @@
 package scoop.text
 
 import scoop.charset.graphemeBoundaries
-import scoop.charset.wordBoundaries
+import scoop.charset.wordBoundaries as dictionaryWords
 
 /** Half-open UTF-8 byte range. A TextIndex validates it against a concrete source. */
 public struct ByteRange(val start: Long, val end: Long)
@@ -59,7 +59,10 @@ private fun mapIndices(indices: Array<Long>, bytes: Array<Long>): Array<Long> = 
  * Offsets include both ends of the string. Invalid conversions throw
  * IllegalArgumentException, including the interior of a UTF-16 surrogate pair.
  */
-public class TextIndex public constructor(public val text: String) {
+public class TextIndex public constructor(
+    public val text: String,
+    public val wordMode: WordMode = WordMode.Unicode
+) {
     private val bytes = text.toByteArray()
     private val tables = buildTables(text)
     private val starts = tables.bytes
@@ -67,7 +70,13 @@ public class TextIndex public constructor(public val text: String) {
     /** UTF-8 boundaries of extended graphemes, including 0 and utf8Length. */
     public val graphemes = mapIndices(graphemeBoundaries(text), starts)
     /** UTF-8 word boundaries, including whitespace and punctuation segments. */
-    public val words = mapIndices(wordBoundaries(text), starts)
+    public val words = mapIndices(
+        when (wordMode) {
+            case Unicode -> unicodeWordBoundaries(text)
+            case Dictionary -> dictionaryWords(text)
+        },
+        starts
+    )
     /** Default Unicode sentence boundaries in UTF-8, retaining trailing whitespace. */
     public val sentences = sentenceEdges(text, starts)
 

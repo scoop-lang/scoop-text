@@ -8,14 +8,8 @@ import scoop.text.backend.unicodeDataVersion
  * independently upgraded dependencies do not report the same version. */
 public fun textUnicodeVersion(): String? {
     val pinned = "18.0.0"
-    if (lineBreakUnicodeVersion !=
-        pinned ||
-        unicodeDataVersion() !=
-        pinned ||
-        unicodeTerminalDataVersion() !=
-        pinned
-    )
-        return None
+    if (wordBreakUnicodeVersion != pinned || lineBreakUnicodeVersion != pinned) return None
+    if (unicodeDataVersion() != pinned || unicodeTerminalDataVersion() != pinned) return None
     return Some(pinned)
 }
 

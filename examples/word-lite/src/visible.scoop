@@ -140,9 +140,18 @@ internal class VisiblePages(
     private fun group(index: Long, page: Long, control: WorkControl, before: Long? = None): Book {
         val first = breaks[index]
         val next = breaks[index + 1L]
-        // Some of the next section is needed for a straddling viewport.
-        val limit = if (index + 2L < breaks.size) minSize(breaks[index + 2L], next + 12L) else next
-        return section(first, limit, page, control, index, before)
+        // A viewport may straddle the section break. The last page of a
+        // truncated sample is provisional: dense rows can still fit there.
+        // Grow only the neighbouring prefix until the first page has closed
+        // or the next explicit break prevents further content from joining it.
+        val end = if (index + 2L < breaks.size) breaks[index + 2L] else next
+        var limit = minSize(end, next + 12L)
+        while (true) {
+            val preview = section(first, limit, page, control, index, before)
+            if (limit == end || preview.count > preview.boundary + 1L) return preview
+            if (control.isCancelled()) throw LayoutException(LayoutError.Cancelled, "stale preview")
+            limit = minSize(end, limit + (limit - next))
+        }
     }
 
     private fun compose(target: Long, prefix: Book, control: WorkControl, origin: Book?): Book {

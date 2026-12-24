@@ -183,6 +183,34 @@ private class NavigationTests {
             }
     }
 
+    @Test fun compactRowsFillTheOverlappingPageBeforeHandoff() {
+        Studio()
+            .use { studio ->
+                val input = paragraphInput(SourceStamp(94L, 1L), body.{font: face.{size: 11.0}}) {
+                    for (i in 0L..<56L) {
+                        if (i > 0L) text("\n")
+                        text("Row " + i.toString())
+                    }
+                }
+                val formats = Array<Format>(56L) { i ->
+                    if (i == 4L || i == 8L)
+                        Format(start = Start.Page)
+                    else
+                        Format(table = i > 8L, after = 0.0)
+                }
+                val doc = Story(input, formats)
+                val seed = Book(doc, [], emptyDocumentLayout(), [], waiting = true)
+                val views = VisiblePages(studio.layout, doc, WorkControl())
+                val span = views.locate(0L, seed, WorkControl()).boundary
+                val middle = views.locate(span, seed, WorkControl())
+                val edge = middle.boundary
+                val following = views.locate(edge, seed, WorkControl(), Some(middle))
+                assertTrue(following.layout.page(edge).pieces.size > 12L)
+                assertTrue(middle.covers(edge - 1L, edge))
+                compareVisiblePage(middle, following, edge)
+            }
+    }
+
     @Test fun destinationMatchesIndependentPagination() {
         Studio()
             .use { studio ->

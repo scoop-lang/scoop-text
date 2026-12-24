@@ -312,7 +312,7 @@ private fun format(p: DocxParagraphStyle, step: Double): Format {
     )
 }
 
-private class Importer(val doc: DocxDocument) {
+private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     private val step = fromPoints(doc.defaultTabStop ?: 36.0)
     val formats = ArrayList<Format>()
     val floats = ArrayList<FloatBox>()
@@ -392,7 +392,7 @@ private class Importer(val doc: DocxDocument) {
             embeds.add(Embed(key, kind))
             b.objectItem(key, p.description, LogicalSize(w, h), ObjectAlignment.Baseline(h))
         } else if (r.tag == "scoop.math") {
-            val art = embeddedArt("math", r.text)
+            val art = embeddedArt("math", r.text, host)
             embeds.add(Embed(key, "math"))
             b
                 .objectItem(
@@ -583,7 +583,11 @@ private class Importer(val doc: DocxDocument) {
     }
 }
 
-internal fun importDocument(document: DocxDocument): Story = Importer(document).build()
+internal fun importDocument(document: DocxDocument, host: LayoutEngine? = None): Story = Importer(
+    document,
+    host
+)
+    .build()
 
 // An imported content control has a text presentation in the file. Static views and the
 // inactive child use the same glyphs, advance and baseline. Its source remains one object.

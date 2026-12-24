@@ -99,7 +99,7 @@ internal class WebEditor {
         val before = e.documentVersion
         when (command) {
             case 0 -> Unit
-            case 1 -> open(importDocument(readDocx(incoming(0))))
+            case 1 -> open(importDocument(readDocx(incoming(0)), Some(studio.layout)))
 
             case 2 -> {
                 output(exportDocument(e.doc))
@@ -145,7 +145,7 @@ internal class WebEditor {
 
             case 13 -> open(sample())
             case 14 -> open(story(plainParagraph(SourceStamp(1L, 1L), "", body)))
-            case 15 -> open(readStory(String.fromUtf8(incoming(0))))
+            case 15 -> open(readStory(String.fromUtf8(incoming(0)), Some(studio.layout)))
 
             case 16 -> {
                 reply(3, saveStory(e.doc))

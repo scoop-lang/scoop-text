@@ -49,8 +49,16 @@ try {
   run("new");
   run("type", "公式 ");
   run("formula", "sqrt(x^2+1)/2");
+  const formula = select().selected;
+  assert(formula.includes("sqrt"));
+  render(open(run("export").bytes));
+  assert.equal(select().selected, formula);
+  run("move", "DocumentEnd");
   run("command", "组件");
-  render(run("state"));
+  const combined = select().selected;
+  const editable = run("save").source;
+  render(run("load", "", [], editable));
+  assert.equal(select().selected, combined);
 
   const fixtures = new URL("../word-lite/regression/fixtures/", import.meta.url);
   let files = 0, pages = 0;

@@ -677,9 +677,13 @@ private fun storyData(doc: Story): JsonValue {
     }
 }
 
-internal fun readStory(text: String): Story = decodeStory(Json.parse(text), true)
+internal fun readStory(text: String, host: LayoutEngine? = None): Story = decodeStory(
+    Json.parse(text),
+    true,
+    host
+)
 
-private fun decodeStory(v: JsonValue, root: Boolean): Story {
+private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story {
     check(v.field("wordLite").asLong() == 1L)
     val spans = v.field("runs")
     val runs = Array<StyleRun>(spans.size) { i ->
@@ -696,7 +700,7 @@ private fun decodeStory(v: JsonValue, root: Boolean): Story {
         if (a.size > 7L) {
             val kind = a[7L].asString()
             val source = a[4L].asString()
-            val art = embeddedArt(kind, source)
+            val art = embeddedArt(kind, source, host)
             embeds.add(Embed(key, kind))
             InlineItem(
                 key,
@@ -795,7 +799,7 @@ private fun decodeStory(v: JsonValue, root: Boolean): Story {
         source.index.check(r)
         check(r.start >= end && source.index.isGrapheme(r.start) && source.index.isGrapheme(r.end))
         end = r.end
-        val part = decodeStory(a[5L], false)
+        val part = decodeStory(a[5L], false, host)
         if (a[3L].asBoolean()) check(part.input.text == source.index.slice(r))
         for (obj in part.input.objects) {
             when (source.objectItem(obj.key)) {

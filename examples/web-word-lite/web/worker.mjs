@@ -1,7 +1,26 @@
 import { startEngine } from "./engine.mjs";
 
+// The compiler loader uses fetch for its binaries and font pack. Scope this
+// adapter to the private worker and to module initialization only. Node tests
+// use the same compiler loader directly from the staged file tree.
+async function boot() {
+  const onPage = progress => self.postMessage({ progress });
+  if (import.meta.url.startsWith("file:")) return startEngine(onPage);
+  const { assets } = await new Promise(resolve => {
+    self.onmessage = event => resolve(event.data);
+  });
+  const request = self.fetch;
+  self.fetch = (input, options) => {
+    const url = input instanceof Request ? input.url : new URL(input, import.meta.url).href;
+    const file = assets.get(url);
+    return file ? Promise.resolve(new Response(file)) : request.call(self, input, options);
+  };
+  try { return await startEngine(onPage); }
+  finally { self.fetch = request; }
+}
+
 try {
-  const engine = await startEngine(progress => self.postMessage({ progress }));
+  const engine = await boot();
   self.onmessage = ({ data: { id, expected, ...input } }) => {
     try {
       const value = engine.run(input);

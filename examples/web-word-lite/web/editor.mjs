@@ -20,6 +20,7 @@ function notify(message) {
   timer = setTimeout(() => { $("toast").hidden = true; }, 4200);
 }
 function fail(error) {
+  if (stopped) return;
   stopped = true;
   $("status").textContent = "加载失败";
   $("loading").hidden = false;

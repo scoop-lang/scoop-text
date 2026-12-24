@@ -51,6 +51,26 @@ const read = new Set(["state", "export", "save", "formulaSource"]);
 const files = new Set(["open", "load", "new", "example"]);
 const spawn = name => new Worker(new URL("./worker.mjs", import.meta.url), { type: "module", name });
 
+// Each Wasm instance owns a private heap. Fetch the large immutable inputs
+// once per tab. Blob clones can share their backing store without SAB/COOP.
+async function loadAssets() {
+  const names = ["app.wasm", "native.wasm", "resources.json", "NotoSansCJKsc-Regular.otf"];
+  return new Map(await Promise.all(names.map(async name => {
+    const url = new URL("./engine.web/" + name, import.meta.url);
+    for (const cache of ["default", "no-store"]) {
+      try {
+        const response = await fetch(url, { cache });
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const blob = await response.blob();
+        if (!blob.size) throw new Error("空文件");
+        return [url.href, blob];
+      } catch (error) {
+        if (cache === "no-store") throw new Error("资源加载失败 " + name + " " + error.message);
+      }
+    }
+  })));
+}
+
 export class Session {
   constructor({ progress, complete, fail, warn, create = spawn }) {
     this.version = 0;
@@ -68,6 +88,14 @@ export class Session {
     this.editor = channel("word-edit");
     this.view = channel("word-viewport");
     this.pager = channel("word-pagination");
+    if (create === spawn) loadAssets().then(assets => {
+      if (!this.closed) for (const channel of [this.editor, this.view, this.pager])
+        channel.worker.postMessage({ assets });
+    }).catch(error => {
+      if (this.closed) return;
+      this.close();
+      fail(error.message);
+    });
   }
 
   close() {

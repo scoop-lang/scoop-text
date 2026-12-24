@@ -8,24 +8,41 @@ import scoop.text.*
 import scoop.text.layout.*
 import scoop.time.Duration
 
+// The same source section occupies different numbers of pages with different
+// system fonts. Start in a table body, away from a heading or repeated header.
+private fun interiorTablePage(book: Book): Long {
+    for (page in book.layout.previewStart!!..<book.boundary) {
+        var body = false
+        var prose = false
+        for (index in book.layout.page(page).pieces) {
+            val piece = book.pieces[index]
+            if (!piece.cell) prose = true else if (!piece.repeated) body = true
+        }
+        if (body && !prose) return page
+    }
+    throw IllegalStateException(Some("expected a full page of table cells"))
+}
+
 @Test
 private class NavigationTests {
     @Test fun provisionalNumberAloneCannotReplaceSource() {
         Studio()
             .use { studio ->
                 val doc = irregularStory(6L)
+                val seed = Book(doc, [], emptyDocumentLayout(), [], waiting = true)
+                val views = VisiblePages(studio.layout, doc, WorkControl())
+                val span = views.locate(0L, seed, WorkControl()).boundary
+                val destination = 3L * span
+                val target = interiorTablePage(views.locate(destination, seed, WorkControl()))
                 val parts = ArrayList<Book>()
                 val done = WordLayout(studio.layout)
                     .layout(
-                        doc, Some(Delivery(31L, WorkControl()) { b -> parts.add(b) })
+                        doc, Some(Delivery(target + 2L, WorkControl()) { b -> parts.add(b) })
                     )
                 val prefix = parts[0L]
-                val preview = VisiblePages(studio.layout, doc, WorkControl())
-                    .locate(
-                        29L, prefix, WorkControl()
-                    )
+                val preview = views.locate(destination, prefix, WorkControl())
                 val scroll = ScrollPosition()
-                scroll.go(29L)
+                scroll.go(target)
                 val first = scroll.arrangeBook(preview, 820.0, 760.0, None)
                 assertTrue(scroll.scroll(0.25 * first.stride))
                 val shown = scroll.arrangeBook(preview, 820.0, 760.0, None)
@@ -149,9 +166,12 @@ private class NavigationTests {
                 val doc = irregularStory(7L)
                 val seed = Book(doc, [], emptyDocumentLayout(), [], waiting = true)
                 val views = VisiblePages(studio.layout, doc, WorkControl())
-                val first = views.locate(27L, seed, WorkControl())
+                val span = views.locate(0L, seed, WorkControl()).boundary
+                val first = views.locate(3L * span, seed, WorkControl())
+                assertEquals(Some(3L * span), first.layout.previewStart)
                 val edge = first.boundary
-                assertTrue(edge > 36L && first.covers(edge - 1L, edge))
+                assertTrue(edge > 4L * span)
+                assertTrue(first.covers(edge - 1L, edge))
                 assertTrue(!first.covers(edge, edge))
                 val second = views.locate(edge, seed, WorkControl(), Some(first))
                 assertEquals(Some(edge), second.layout.previewStart)

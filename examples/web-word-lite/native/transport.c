@@ -32,10 +32,12 @@ EM_JS(int, read_buffer, (int text, uint8_t *out, int capacity), {
 
 int word_read(int text, uint8_t *out, int capacity) { return read_buffer(text, out, capacity); }
 
-EM_JS(void, send_bytes, (const uint8_t *bytes, int length), {
-    globalThis["wordLitePort"].output.bytes = HEAPU8.slice(bytes, bytes + length);
+EM_JS(void, send_bytes, (const uint8_t *bytes, int length, int bodyPage), {
+    const out = globalThis["wordLitePort"].output;
+    out.bytes = HEAPU8.slice(bytes, bytes + length);
+    if (bodyPage >= 0) out.bodyPage = bodyPage;
 });
-void word_bytes(const uint8_t *p, int length) { send_bytes(p, length); }
+void word_bytes(const uint8_t *p, int length, int bodyPage) { send_bytes(p, length, bodyPage); }
 
 EM_JS(void, send_string, (int field, const uint8_t *bytes, int length), {
     const port = globalThis["wordLitePort"];
@@ -54,12 +56,36 @@ void word_rect(int caret, int page, double x, double y, double w, double h) {
     send_rect(caret, page, x, y, w, h);
 }
 
-EM_JS(void, send_state, (int generation, int count, int chars, double width, double height,
+EM_JS(void, send_state, (int generation, int chars, double width, double height,
                          double size, int bold, int italic, int flags, int tracking), {
     Object.assign(globalThis["wordLitePort"].output,
-        { generation, count, chars, width, height, size, bold, italic, flags, tracking });
+        { generation, chars, width, height, size, bold, italic, flags, tracking });
 });
-void word_state(int generation, int count, int chars, double width, double height,
+void word_state(int generation, int chars, double width, double height,
                 double size, int bold, int italic, int flags, int tracking) {
-    send_state(generation, count, chars, width, height, size, bold, italic, flags, tracking);
+    send_state(generation, chars, width, height, size, bold, italic, flags, tracking);
 }
+
+EM_JS(void, page_status, (int version, int count, int estimate, int start, int end, int complete, int notify), {
+    const port = globalThis["wordLitePort"];
+    const progress = { generation: version, count, estimate, start, end, complete: !!complete };
+    if (notify) port.progress(progress);
+    else Object.assign(port.output, progress);
+});
+void word_pages(int version, int count, int estimate, int start, int end, int complete, int notify) {
+    page_status(version, count, estimate, start, end, complete, notify);
+}
+
+EM_JS(void, view_position, (int anchor, int left, int cursor, int right), {
+    globalThis["wordLitePort"].output.position = [anchor, left, cursor, right];
+});
+void word_position(int anchor, int left, int cursor, int right) {
+    view_position(anchor, left, cursor, right);
+}
+
+EM_JS(void, scroll_anchor, (int offset, double value), {
+    const out = globalThis["wordLitePort"].output;
+    if (offset >= 0) out.anchor = [offset, value];
+    else out.scroll = value;
+});
+void word_anchor(int offset, double value) { scroll_anchor(offset, value); }

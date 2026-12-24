@@ -1,5 +1,6 @@
 package scoop.examples.wordlite
 
+import scoop.document.layout.emptyDocumentLayout
 import scoop.office.docx.*
 import scoop.text.*
 import scoop.text.layout.*
@@ -35,10 +36,9 @@ private fun sendBox(kind: Int, page: Long, r: LayoutRect) {
  * carry a generation so scrolling cannot paint a page from a previous edit. */
 internal class WebEditor {
     private val studio: Studio = Studio(Some(fontPack([FontEntry("sans-serif", incoming(2))])))
-    private var layout: WordLayout = WordLayout(studio.layout)
+    private val pages: WebPages = WebPages(studio)
     private var actions: Actions = Actions(Editor(sample()), Some(studio.layout))
     private val editor: Editor get() = actions.editor
-    private var book: Book = layout.layout(actions.editor.doc.staticControls(studio.layout))
     private var generation = 1
 
     fun close() {
@@ -46,20 +46,15 @@ internal class WebEditor {
     }
 
     private fun open(doc: Story) {
-        // Stage the complete replacement before retiring the previous document.
+        // Validate before replacing the current editor and its undo history.
         if (doc.paper.width > 3000.0 || doc.paper.height > 3000.0)
             throw IllegalArgumentException(Some("此页面超出浏览器栅格尺寸限制"))
-        val next = WordLayout(studio.layout)
-        val pages = next.layout(doc.staticControls(studio.layout))
         actions = Actions(Editor(doc), Some(studio.layout))
-        layout = next
-        book = pages
+        pages.reset(true)
         generation += 1
     }
 
-    private fun describe() {
-        val paper = editor.doc.paper
-        val style = editor.current
+    private fun geometry(book: Book) {
         val pos = editor.selection.cursor
         when (book.locate(pos)) {
             case Some(val piece) -> {
@@ -70,16 +65,29 @@ internal class WebEditor {
             case None -> Unit
         }
         if (editor.range.start != editor.range.end) {
-            reply(1, editor.doc.text(editor.range))
             for (item in book.pieces) {
                 if (item.repeated) continue
                 for (b in item.boxes(editor.range))
                     sendBox(0, item.page, item.rect(b.rect))
             }
         }
+    }
+
+    private fun describe() {
+        val paper = editor.doc.paper
+        val style = editor.current
+        val a = editor.selection.anchor
+        val b = editor.selection.cursor
+        if (editor.range.start != editor.range.end) reply(1, editor.doc.text(editor.range))
+        @Unsafe {
+            selectionInfo(
+                a.offset.toInt(), if (a.affinity == Affinity.Upstream) 1 else 0,
+                b.offset.toInt(), if (b.affinity == Affinity.Upstream) 1 else 0
+            )
+        }
         @Unsafe {
             state(
-                generation, book.count.toInt(), editor.doc.input.text.charLength.toInt(),
+                generation, editor.doc.input.text.charLength.toInt(),
                 paper.width, paper.height, style.font.size,
                 if (style.font.weight >= 600) 1 else 0,
                 if (style.font.slant == Slant.Italic) 1 else 0,
@@ -107,20 +115,35 @@ internal class WebEditor {
             }
 
             case 3 -> {
-                if (argument(1).toInt() == generation && book.contains(page))
-                    output(studio.png(book, page))
+                if (argument(1).toInt() != generation) return
+                val chosen = if (argument(2) == 1.0)
+                    pages.visible(e.doc, page, generation)
+                else
+                    pages.lookup(page)
+                val sheet = chosen ?: return
+                if (sheet.contains(page))
+                    output(studio.png(sheet, page), sheet.bodyPage(page) ?: page)
                 return
             }
 
             case 4 -> {
+                // The browser can retain a bitmap longer than the preview cache.
+                val book = pages.lookup(page) ?:
+                    pages.visible(e.doc, page, generation) ?:
+                    throw IllegalStateException(Some("本页正在排版"))
                 val p = book.hit(page, LayoutPoint(argument(1), argument(2)))
                 if (p != None) e.move(p!!, argument(3) != 0.0)
             }
 
-            case 5 -> actions.move(book, movement(text), argument(1) != 0.0)
+            case 5 -> {
+                val book = pages.lookup(page) ?:
+                    Book(e.doc, [], emptyDocumentLayout(), [], waiting = true)
+                actions.move(book, movement(text), argument(1) != 0.0)
+            }
+
             case 6 -> e.type(text)
             case 7 -> e.erase(argument(1) != 0.0, argument(2) != 0.0)
-            case 8 -> actions.run(text, book.bodyPage(page) ?: page, String.fromUtf8(incoming(0)))
+            case 8 -> actions.run(text, page, String.fromUtf8(incoming(0)))
 
             case 9 -> {
                 actions.query = text
@@ -166,10 +189,46 @@ internal class WebEditor {
                     .commit(e, Some(studio.layout))
             }
 
+            case 19 -> {
+                if (generation == argument(1).toInt()) pages.paginate(e.doc, generation)
+                return
+            }
+
+            case 20 -> {
+                if (generation == argument(1).toInt()) {
+                    val book = pages.lookup(page) ?: return
+                    geometry(book)
+                }
+                return
+            }
+
+            case 21 ->
+                e
+                    .select(
+                        Position(
+                            page,
+                            if (argument(1) != 0.0) Affinity.Upstream else Affinity.Downstream
+                        ),
+                        Position(
+                            argument(2).toLong(),
+                            if (argument(3) != 0.0) Affinity.Upstream else Affinity.Downstream
+                        )
+                    )
+
+            case 22 -> {
+                pages.anchor(page, argument(1), argument(2), argument(3))
+                return
+            }
+
+            case 23 -> {
+                pages.restore(page, argument(1), argument(2), argument(3))
+                return
+            }
+
             else -> throw IllegalArgumentException()
         }
         if (e === editor && before != e.documentVersion) {
-            book = layout.layout(e.doc.staticControls(studio.layout))
+            pages.reset(false)
             generation += 1
         }
         describe()

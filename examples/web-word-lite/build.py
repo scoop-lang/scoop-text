@@ -129,7 +129,7 @@ def compile_word_lite(work, bundle, offline):
     for name in (
         "actions", "commands", "document", "drawing", "editor", "objects",
         "office-export", "office", "pages", "pictures", "sample", "search",
-        "storage", "styles", "visible", "formula/controller", "formula/layout",
+        "storage", "styles", "visible", "reading-anchor", "formula/controller", "formula/layout",
         "formula/source", "proofing/inspectors", "proofing/session",
         "review/changes", "review/commands",
     ):

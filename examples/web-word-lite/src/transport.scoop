@@ -71,7 +71,7 @@ fun main() {
 }
 
 @Extern(name = "word_bytes")
-private fun bytes(p: Ptr<Byte>, length: Int)
+private fun bytes(p: Ptr<Byte>, length: Int, bodyPage: Int)
 
 @Extern(name = "word_string")
 private fun send(field: Int, p: Ptr<UInt8>, length: Int)
@@ -82,7 +82,6 @@ internal fun rect(caret: Int, page: Int, x: Double, y: Double, width: Double, he
 @Extern(name = "word_state")
 internal fun state(
     generation: Int,
-    count: Int,
     chars: Int,
     width: Double,
     height: Double,
@@ -93,12 +92,12 @@ internal fun state(
     tracking: Int
 )
 
-internal fun output(data: Array<Byte>) {
+internal fun output(data: Array<Byte>, bodyPage: Long = -1L) {
     @Unsafe {
         data
             .withDataPointer { p, n ->
                 @Unsafe {
-                    bytes(p, n.toInt())
+                    bytes(p, n.toInt(), bodyPage.toInt())
                 }
             }
     }
@@ -114,3 +113,20 @@ internal fun reply(field: Int, text: String) {
             }
     }
 }
+
+@Extern(name = "word_pages")
+internal fun pageStatus(
+    version: Int,
+    count: Int,
+    estimate: Int,
+    start: Int,
+    end: Int,
+    complete: Int,
+    notify: Int
+)
+
+@Extern(name = "word_position")
+internal fun selectionInfo(anchor: Int, left: Int, cursor: Int, right: Int)
+
+@Extern(name = "word_anchor")
+internal fun anchorInfo(offset: Int, value: Double)

@@ -1,3 +1,4 @@
+import { Session } from "./session.mjs";
 import { decorate } from "./icons.mjs";
 
 const $ = id => document.getElementById(id);
@@ -9,17 +10,9 @@ for (const element of document.querySelectorAll("[data-icon]")) decorate(element
 
 let state, changed = false, reading = false, current = 0, scale = 1;
 let fit = small.matches, timer, fileBusy = false, composing = false;
-const worker = new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" });
-const pending = new Map();
-let sequence = 0, stopped = false;
-function call(kind, text = "", args = [], data = "") {
-  return new Promise((resolve, reject) => {
-    if (stopped) return reject(new Error("请重新加载页面"));
-    const id = ++sequence;
-    pending.set(id, { resolve, reject });
-    worker.postMessage({ id, kind, text, args, data }, data instanceof Uint8Array ? [data.buffer] : []);
-  });
-}
+let stopped = false;
+const session = new Session({ progress, complete, fail, warn: notify });
+const call = (kind, text = "", args = [], data = "") => session.request({kind, text, args, data});
 function notify(message) {
   clearTimeout(timer);
   $("toast").textContent = message;
@@ -28,29 +21,16 @@ function notify(message) {
 }
 function fail(error) {
   stopped = true;
-  for (const task of pending.values()) task.reject(new Error(error));
-  pending.clear();
   $("status").textContent = "加载失败";
   $("loading").hidden = false;
   $("loading").textContent = "请使用支持 WebAssembly GC 的新版浏览器，检查网络并刷新。";
   notify(error);
 }
-worker.onerror = event => fail(event.message || "引擎无法加载");
-worker.onmessage = async ({ data }) => {
-  if (data.fatal) return fail(data.fatal);
-  if (data.ready) {
-    try {
-      apply(await call("state"), true);
-      $("loading").hidden = true;
-      if (!small.matches) focusEditor();
-    } catch (error) { fail(error.message); }
-    return;
-  }
-  const task = pending.get(data.id);
-  pending.delete(data.id);
-  if (data.error) task.reject(new Error(data.error));
-  else task.resolve(data.value);
-};
+call("state").then(result => {
+  apply(result, true);
+  $("loading").hidden = true;
+  if (!small.matches) focusEditor();
+}).catch(error => fail(error.message));
 function focusEditor() {
   if (!state || $("prompt").open || fileBusy) return;
   placeInput();
@@ -63,6 +43,10 @@ function status() {
 function apply(next, reset = false, reveal = false) {
   const redraw = next.generation !== state?.generation;
   changed = !reset && (changed || redraw);
+  next.count = reset ? 1 : state.count;
+  next.complete = !redraw && state.complete;
+  next.closed = redraw ? 0 : state.closed;
+  next.reveal = reveal;
   state = next;
   if (reset) {
     current = 0;
@@ -70,13 +54,85 @@ function apply(next, reset = false, reveal = false) {
     $("thumbs").scrollTop = 0;
     $("find").hidden = true;
   }
-  if (redraw) syncPages(reset);
+  if (redraw) {
+    if (reset || paper.dataset.width !== String(state.width) || paper.dataset.height !== String(state.height))
+      syncPages(reset);
+    else {
+      counter();
+      updateChars();
+    }
+  }
   updateControls();
   overlay();
-  if (reveal) paper.querySelector(".caret")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (!redraw) refreshGeometry();
   if (next.message) notify(next.message);
   status();
   schedule();
+}
+
+function updateChars() {
+  $("chars").textContent = state.chars.toLocaleString("zh-CN") + " 字符";
+}
+function counter() {
+  const label = state.complete ? String(state.count) : "…";
+  $("count").textContent = label;
+  $("total").textContent = state.complete ? label : "已排 " + state.closed + " 页";
+  paper.dataset.generation = state.generation;
+  paper.dataset.pages = state.count;
+  paper.dataset.closed = state.closed;
+  paper.dataset.phase = state.complete ? "complete" : "paginating";
+}
+
+function progress(info) {
+  if (state?.generation !== info.generation || state.complete) return;
+  state.closed = Math.max(state.closed, info.count);
+  // Keep a provisional scroll extent while the page field accepts direct
+  // jumps beyond the frontier. Growing estimates never move the viewport.
+  const needed = Math.max(state.count, info.count, Math.min(info.estimate, 4096));
+  if (needed !== state.count) {
+    state.count = needed;
+    syncPages(false);
+  } else counter();
+}
+
+async function complete(result) {
+  if (result.generation !== state?.generation) return;
+  const top = viewport.scrollTop, page = current;
+  const initial = bitmaps.get(page);
+  let correction;
+  if (initial?.generation === result.generation && initial.preview) {
+    try {
+      correction = await session.correction(page, Math.max(0, top - inset), pageHeight, viewport.clientHeight);
+    } catch (error) { notify(error.message); }
+  }
+  if (result.generation !== state.generation) return;
+  const follow = current === page && viewport.scrollTop === top;
+  state.complete = true;
+  state.count = state.closed = result.count;
+  syncPages(false);
+  if (follow && Number.isFinite(correction)) {
+    const offset = correction + Math.min(inset, top);
+    if (Math.abs(offset - top) > 1) viewport.scrollTop = offset;
+  }
+  refreshGeometry();
+  schedule();
+}
+
+let geometryTicket = 0;
+async function refreshGeometry() {
+  const owner = state, ticket = ++geometryTicket;
+  if (!owner.complete && bitmaps.get(current)?.generation !== owner.generation) return;
+  try {
+    const result = await session.geometry(current, owner.generation, owner.complete);
+    if (owner !== state || ticket !== geometryTicket) return;
+    owner.caret = result.caret;
+    owner.boxes = result.boxes;
+    overlay();
+    if (owner.reveal && result.caret) {
+      owner.reveal = false;
+      paper.querySelector(".caret")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  } catch (error) { notify(error.message); }
 }
 async function edit(kind, text = "", args = [current], data = "", reveal = true) {
   if (!state || fileBusy) return;
@@ -86,15 +142,16 @@ async function edit(kind, text = "", args = [current], data = "", reveal = true)
 }
 
 // Keep the previous bitmap visible while the next revision is being rasterized.
-// Only one page request can be ahead of a keystroke in the worker queue.
-let rendering = false, scheduled = false, pageHeight = 0, gap = 22, inset = 26;
+// Submit one raster at a time and choose the latest viewport on every turn.
+let rendering = false, scheduled = false, pageHeight = 0, gap = 24, inset = 26;
 const pages = [], bitmaps = new Map();
 function discard(i) {
   const old = bitmaps.get(i);
-  if (old) URL.revokeObjectURL(old.url);
+  if (old?.url) URL.revokeObjectURL(old.url);
   bitmaps.delete(i);
   pages[i].image.removeAttribute("src");
-  pages[i].mini.removeAttribute("src");
+  pages[i].mini.replaceChildren();
+  delete pages[i].sheet.dataset.raster;
 }
 function syncPages(reset) {
   if (reset) for (const i of bitmaps.keys()) discard(i);
@@ -114,8 +171,9 @@ function syncPages(reset) {
     image.draggable = false;
     sheet.append(image);
     paper.append(sheet);
-    const thumb = document.createElement("button"), mini = new Image();
-    mini.alt = "";
+    const thumb = document.createElement("button"), mini = document.createElement("span");
+    mini.className = "mini";
+    mini.setAttribute("aria-hidden", "true");
     thumb.append(mini, String(index + 1));
     thumb.title = sheet.dataset.label;
     thumb.onclick = () => {
@@ -125,9 +183,10 @@ function syncPages(reset) {
     $("thumbs").append(thumb);
     pages.push({ sheet, image, thumb, mini });
   }
-  $("total").textContent = state.count;
-  $("count").textContent = state.count;
-  $("chars").textContent = state.chars.toLocaleString("zh-CN") + " 字符";
+  counter();
+  updateChars();
+  paper.dataset.width = state.width;
+  paper.dataset.height = state.height;
   resize();
   current = Math.min(current, pages.length - 1);
   markPage(current);
@@ -148,11 +207,9 @@ function resize() {
   if (fit) scale = Math.max(.15, Math.min(2, (viewport.clientWidth - (small.matches ? 28 : 68)) / state.width));
   const ratio = state.width + "/" + state.height;
   pageHeight = state.height * scale;
-  for (const { sheet, mini } of pages) {
-    sheet.style.width = state.width * scale + "px";
-    sheet.style.height = pageHeight + "px";
-    mini.style.aspectRatio = ratio;
-  }
+  paper.style.setProperty("--page-width", state.width * scale + "px");
+  paper.style.setProperty("--page-height", pageHeight + "px");
+  $("thumbs").style.setProperty("--page-ratio", ratio);
   $("scale").textContent = Math.round(scale * 100) + "%";
   $("zoom").value = Math.round(scale * 100);
   $("fit").classList.toggle("active", fit);
@@ -181,6 +238,11 @@ $("scale").onclick = () => zoom(1);
 $("fit").onclick = () => zoom("fit");
 function goTo(index) {
   if (!state) return;
+  state.reveal = false;
+  if (!state.complete && index >= state.count) {
+    state.count = Math.max(state.count, Math.min(index + 2, 4096));
+    syncPages(false);
+  }
   const i = clamp(index, 0, pages.length - 1);
   viewport.scrollTop = i * (pageHeight + gap);
   markPage(i);
@@ -220,31 +282,61 @@ async function paint(top) {
   for (const i of bitmaps.keys()) {
     if (bitmaps.size > 12 && !priorities.has(i)) discard(i);
   }
-  const generation = state.generation;
-  const i = [...priorities].find(i => pages[i] && bitmaps.get(i)?.generation !== generation);
+  const { generation, complete: exact } = state;
+  const i = [...priorities].find(i => {
+    const bitmap = bitmaps.get(i);
+    return pages[i] && (bitmap?.generation !== generation || bitmap.exact !== exact);
+  });
   if (i === undefined) return;
   rendering = true;
+  let url;
   try {
-    const { bytes } = await call("render", "", [i, generation]);
-    if (!bytes || generation !== state.generation) return;
-    const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
-    const old = bitmaps.get(i);
-    bitmaps.set(i, { url, generation });
-    pages[i].image.src = pages[i].mini.src = url;
-    if (old) URL.revokeObjectURL(old.url);
-  } catch (error) {
-    if (generation === state.generation) {
+    const result = await session.render(i, generation, exact);
+    if (generation !== state.generation || exact !== state.complete || !pages[i]) return;
+
+    if (!result.bytes) {
+      // Some documents require a global solve. Do not resubmit a missing
+      // page every frame. The authoritative result will invalidate it.
       discard(i);
-      bitmaps.set(i, { generation, url: "" });
-      pages[i].sheet.dataset.label = "本页绘制失败";
-      notify(error.message);
+      bitmaps.set(i, { generation, exact });
+      return;
+    }
+    url = URL.createObjectURL(new Blob([result.bytes], { type: "image/png" }));
+    const mini = new Image();
+    mini.alt = "";
+    mini.src = url;
+    await mini.decode();
+    if (generation !== state.generation || exact !== state.complete || !pages[i]) return;
+    const old = bitmaps.get(i);
+    const { image, mini: frame, sheet } = pages[i];
+    bitmaps.set(i, { url, generation, exact, preview: result.start > 0, bodyPage: result.bodyPage });
+    image.src = url;
+    frame.replaceChildren(mini);
+    sheet.dataset.raster = generation + (exact ? "-final" : "-preview");
+    url = undefined;
+    if (old?.url) URL.revokeObjectURL(old.url);
+    if (i === current || state.selected) refreshGeometry();
+  } catch (error) {
+    if (generation === state.generation && exact === state.complete && pages[i]) {
+      discard(i);
+      bitmaps.set(i, { generation, exact });
+      if (exact) {
+        pages[i].sheet.dataset.label = "本页绘制失败";
+        notify(error.message);
+      }
     }
   } finally {
+    if (url) URL.revokeObjectURL(url);
     rendering = false;
     schedule();
   }
 }
-viewport.addEventListener("scroll", schedule, { passive: true });
+viewport.addEventListener("scroll", () => {
+  // A later scroll supersedes any deferred caret reveal, even if an older
+  // selection is still waiting for the new revision's geometry.
+  if (state) state.reveal = false;
+  schedule();
+}, { passive: true });
 $("thumbs").addEventListener("scroll", schedule, { passive: true });
 new ResizeObserver(resize).observe(viewport);
 small.onchange = () => { fold(small.matches); zoom(small.matches ? "fit" : 1); };
@@ -274,7 +366,7 @@ function placeInput() {
 let drag, latest, locating = false;
 async function hit(event, extend) {
   const sheet = document.elementFromPoint(event.clientX, event.clientY)?.closest(".sheet");
-  if (!sheet) return;
+  if (!sheet || !bitmaps.get(+sheet.dataset.page)?.url) return;
   const bounds = sheet.getBoundingClientRect();
   latest = [+sheet.dataset.page, (event.clientX - bounds.x) / scale,
     (event.clientY - bounds.y) / scale, Number(extend)];
@@ -325,7 +417,8 @@ ime.oncopy = ime.oncut = event => {
   event.clipboardData.setData("text/plain", state.selected);
   if (event.type === "cut") edit("erase");
 };
-const command = (name, data = "") => edit("command", name, [current], data);
+// Absolute objects use body page numbers, excluding generated contents pages.
+const command = (name, data = "") => edit("command", name, [bitmaps.get(current)?.bodyPage ?? current], data);
 document.addEventListener("keydown", event => {
   if (event.isComposing || composing || event.keyCode === 229 || $("prompt").open) return;
   const key = event.key, letter = key.toLowerCase(), mod = event.ctrlKey || event.metaKey;
@@ -531,7 +624,7 @@ async function save(kind) {
   const { generation } = state;
   try {
     const png = kind === "png", source = kind === "save";
-    const result = png ? await call("render", "", [current, generation]) : await call(kind);
+    const result = png ? await session.render(current, generation, state.complete) : await call(kind);
     const content = source ? result.source : result.bytes;
     if (!content) throw new Error("页面已变化，请重试");
     const type = source ? "application/json" : png ? "image/png" : docx;

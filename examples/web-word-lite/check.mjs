@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { checkPaging, checkPageBodies } from "./tests/paging.mjs";
 
 const root = pathToFileURL(resolve(process.argv[2], "index.html"));
 const html = await readFile(root, "utf8");
@@ -13,7 +14,12 @@ const base = new URL(".", new URL(entry[1], root));
 const { startEngine } = await import(new URL("engine.mjs", base));
 const engine = await startEngine();
 const run = (kind, text = "", args = [], data = "") => engine.run({ kind, text, args, data });
-const open = data => run("open", "", [], data);
+function paginate(state) {
+  const result = run("paginate", "", [0, state.generation]);
+  assert(result.complete);
+  return { ...state, count: result.count };
+}
+const open = data => paginate(run("open", "", [], data));
 const select = () => run("command", "全选");
 function render(state) {
   assert(state.count > 0);
@@ -27,13 +33,14 @@ function render(state) {
 }
 
 try {
-  const sample = run("state");
+  const sample = paginate(run("state"));
   assert(sample.count >= 2);
   render(sample);
-  assert(run("hit", "", [0, 86, 93]).caret);
+  run("hit", "", [0, 86, 93]);
+  assert(run("geometry", "", [0, sample.generation]).caret);
   const title = run("find", "把街道还给步行的人");
   assert.equal(title.selected, "把街道还给步行的人");
-  assert(title.boxes.length);
+  assert(run("geometry", "", [0, title.generation]).boxes.length);
   assert.equal(select().generation, sample.generation);
   const edited = run("type", "中文排版 Word Lite");
   assert(edited.canUndo);
@@ -57,7 +64,7 @@ try {
   run("command", "组件");
   const combined = select().selected;
   const editable = run("save").source;
-  render(run("load", "", [], editable));
+  render(paginate(run("load", "", [], editable)));
   assert.equal(select().selected, combined);
 
   const fixtures = new URL("../word-lite/regression/fixtures/", import.meta.url);
@@ -77,7 +84,10 @@ try {
   }
   assert(files >= 10);
   console.log("Verified editing, failed-open recovery and DOCX round trips", {files, pages});
+  if (process.argv.includes("--all-pages")) await checkPageBodies(run);
 } finally {
   engine.close();
   await engine.done;
 }
+
+await checkPaging(base);

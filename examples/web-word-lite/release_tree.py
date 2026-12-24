@@ -7,6 +7,7 @@ ASSETS = {
     "editor.mjs",
     "icons.mjs",
     "worker.mjs",
+    "session.mjs",
     "mark.svg",
     "editor.css",
     "engine.web/app.mjs",

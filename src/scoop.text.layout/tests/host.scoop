@@ -225,3 +225,112 @@ private class HostTest {
             }
     }
 }
+
+@Test
+private class CombinedLayoutTest {
+    @Test
+    fun exclusionsReleaseIndentedTextInTheSameColumn() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                for (
+                    format in [
+                        paragraphFormat { startIndent = 10.0 },
+                        paragraphFormat { firstLineDelta = 10.0 },
+                        paragraphFormat { endIndent = 40.0 }
+                    ]
+                ) {
+                    val p = engine.prepare(plainParagraph(stamp, "甲", style, format))
+                    val block = if (format.endIndent > 0.0)
+                        Exclusion(0.0, 10.0, 0.0, 10.0)
+                    else
+                        Exclusion(10.0, 50.0, 0.0, 10.0)
+                    val region = wrappedRegion(50.0, Some(30.0), [block])
+                    val page = p.flow(p.start, region)
+                    assertEquals(FlowStop.Complete, page.stop)
+                    assertEquals(10.0, page.fragment.lines[0L].rect.y)
+                    assertEquals(0L, paginate(p, [region, rectRegion(50.0)]).pages[0L].regionIndex)
+                    when (p.nextLine(p.start, region, 0.0)) {
+                        case Advance(val top) -> assertEquals(10.0, top)
+                        case _ -> assertTrue(false)
+                    }
+                }
+            }
+    }
+
+    @Test
+    fun ellipsisAnchorsRoundTripEvenWithNoVisiblePrefix() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                val p = engine.prepare(plainParagraph(stamp, "abc", style))
+                for (limit in [1L, 2L]) {
+                    val f = p
+                        .layout(
+                            10.0,
+                            FlowOptions(maxLines = Some(limit), onLimit = LimitAction.Ellipsis("…"))
+                        )
+                        .fragment
+                    val last = limit - 1L
+                    val hit = f
+                        .hitTest(LayoutPoint(5.0, f.lines[last].rect.y + 5.0), HitMode.Strict)!!
+                    assertEquals(Position(last), hit.position)
+                    assertEquals(last, f.caret(hit.position)!!.line)
+                    assertEquals(last, f.lineAt(f.caretStops(last)[0L].position)!!)
+                    assertEquals(None, f.caret(Position(last + 1L)))
+                }
+                val first = p.layout(10.0, FlowOptions(maxLines = Some(1L)))
+                assertEquals(None, first.fragment.caret(Position(1L)))
+                val more = p
+                    .flow(
+                        first.next!!,
+                        rectRegion(10.0),
+                        FlowOptions(maxLines = Some(1L), onLimit = LimitAction.Ellipsis("…"))
+                    )
+                    .fragment
+                assertEquals(0L, more.caret(more.hitTest(LayoutPoint(4.0, 4.0))!!.position)!!.line)
+            }
+    }
+
+    @Test
+    fun literalAndObjectNeverShareIncompatibleAnalysis() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                val input = paragraphInput(stamp, style) {
+                    text("\u{600}")
+                    objectItem(ObjectKey.Text("x"), "unit", LogicalSize(9.0, 7.0))
+                    text("\u{301}x")
+                }
+                val plain = plainParagraph(stamp, input.text, style)
+                assertTrue(!plain.index.isGrapheme(5L))
+                for (source in [plain, input, plain, input]) {
+                    val f = engine.prepare(source).natural()
+                    assertEquals(source.objects.size, f.objects.size)
+                }
+                val f = engine.prepare(input).natural()
+                assertEquals(ByteRange(2L, 5L), f.objects[0L].source)
+                assertEquals(ByteRange(2L, 5L), input.index.wordAt(Position(2L))!!)
+                assertTrue(f.caret(Position(5L)) != None)
+                val pos = Position(5L)
+                val edited = editorProjection(
+                    input,
+                    EditorSelection(pos, pos),
+                    Some(MarkedText(ByteRange(5L, 5L), "\u{301}"))
+                )
+                assertTrue(edited.input.index.isGrapheme(5L))
+            }
+    }
+
+    @Test
+    fun digitsDoNotRequireJoiningContext() {
+        LayoutEngine(HostFont())
+            .use { engine ->
+                for (symbol in ["1", "١", "۱"]) {
+                    val buffer = StringBuilder()
+                    for (_ in 0L..<256L)
+                        buffer.append(symbol)
+                    val p = engine.prepare(plainParagraph(stamp, buffer.toString(), style))
+                    p.nextLine(p.start, rectRegion(30.0), 0.0)
+                    assertEquals(0L, engine.cacheStats().last.shapedGraphemes)
+                }
+            }
+    }
+}

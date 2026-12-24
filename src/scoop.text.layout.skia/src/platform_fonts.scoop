@@ -44,6 +44,30 @@ public fun platformFontPack(
     }
 }
 
+/** Discover and validate once for a family of independently owned layout and drawing contexts. */
+public fun openPlatformFonts(
+    requests: Array<PlatformFontRequest>,
+    missing: MissingGlyphPolicy = MissingGlyphPolicy.Fail,
+    /** Optional host-provided faces precede discovery for matching families. */
+    additional: Array<FontEntry> = []
+): SkiaFonts {
+    if (requests.size == 0L) throw IllegalArgumentException(Some("no system font requests"))
+    val entries = discover(requests, missing)
+    try {
+        if (additional.size == 0L) return openSystemEntries(entries)
+        return openSystemEntries(
+            Array<FontEntry>(additional.size + entries.size) { i ->
+                if (i < additional.size) additional[i] else entries[i - additional.size]
+            }
+        )
+    } catch (_: IllegalArgumentException) {
+        throw LayoutException(
+            LayoutError.Unsupported,
+            "system font cannot be reopened with its original collection index and coordinates"
+        )
+    }
+}
+
 private fun discover(
     requests: Array<PlatformFontRequest>,
     missing: MissingGlyphPolicy

@@ -1,0 +1,932 @@
+package scoop.examples.wordlite
+
+import scoop.collections.sortedBy
+import scoop.document.layout.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+internal struct Piece(
+    val page: Long,
+    val start: Long,
+    val fragment: ParagraphFragment,
+    val x: Double,
+    val y: Double,
+    val box: LayoutRect,
+    val cell: Boolean = false,
+    val shaded: Boolean = false,
+    val marker: String = "",
+    val repeated: Boolean = false
+) {
+    val range: ByteRange get() = fragment.consumed.plusBytes(start)
+
+    fun local(p: Position): Position = p.{offset: p.offset - start}
+    fun at(p: Position): Position = p.{offset: p.offset + start}
+    fun rect(r: LayoutRect): LayoutRect = r.{x: r.x + x, y: r.y + y}
+    fun caret(p: Position): LayoutRect? {
+        if (p.offset < range.start || p.offset > range.end) return None
+        val snap = fragment.snap(local(p)) ?: return None
+        val inner = fragment.caret(snap) ?: return None
+        return Some(rect(inner.primary))
+    }
+    fun boxes(r: ByteRange): Array<SelectionBox> {
+        val overlap = intersect(r, range) ?: return []
+        return fragment.selection(overlap.plusBytes(-start))
+    }
+}
+
+private fun gap(at: Double, left: Double, extent: Double): Double = if (at < left)
+    left - at
+else if (at > left + extent) at - left - extent else 0.0
+
+internal struct Border(
+    val page: Long,
+    val box: LayoutRect,
+    val shaded: Boolean,
+    val fill: String = "",
+    val stroke: Boolean = true,
+    val imported: Boolean = false,
+    val borderColor: String = "",
+    val thickness: Double = 0.8
+)
+
+/** The next section can contribute context for the bottom edge of a cross-page
+ * viewport. Only the core section supplies the start of a subsequent viewport. */
+internal struct SectionBand(val index: Long, val end: Long, val last: Boolean)
+
+internal struct Decoration(val block: Long, val style: PageDecor)
+
+internal class Book(
+    val story: Story,
+    val pieces: Array<Piece>,
+    val layout: DocumentLayout,
+    val borders: Array<Border>,
+    val unavailable: Boolean = false,
+    val blockRanges: Array<ByteRange> = [],
+    val waiting: Boolean = false,
+    val backdrop: Book? = None,
+    val preparedRows: Long = 0L,
+    val section: SectionBand? = None,
+    val decorations: Array<Decoration> = []
+) {
+    val boundary: Long get() = section?.end ?: count
+    fun covers(page: Long, through: Long): Boolean = contains(page) &&
+        page <
+        boundary &&
+        contains(through)
+    val count: Long get() = layout.pageCount
+    val preview: Boolean get() = layout.previewStart != None
+    fun contains(page: Long): Boolean = !waiting &&
+        page >=
+        (layout.previewStart ?: 0L) &&
+        page <
+        count
+    val complete: Boolean get() = !waiting && layout.isComplete
+    val pageTotal: String get() = if (complete) count.toString() else "…"
+    val progress: String
+        get() = if (waiting)
+            "正在排版…"
+        else if (preview) "快速预览 · 正在核对页码" else if (complete) "" else f"正在分页 · 已排 ${count} 页"
+    fun bodyPage(page: Long): Long? {
+        if (preview || !contains(page) || page < layout.contentsPages) return None
+        for (i in layout.page(page).generated)
+            if (layout.generated[i].kind == GeneratedKind.Endnote) return None
+        return Some(page - layout.contentsPages)
+    }
+    fun locate(position: Position): Piece? {
+        var tail: Piece? = None
+        if (blockRanges.size == 0L) return None
+        val owner = blockAt(blockRanges, position.offset)
+        var a = 0L
+        var b = pieces.size
+        while (a < b) {
+            val mid = a + (b - a) / 2L
+            if (layout.pieces[mid].block < owner) a = mid + 1L else b = mid
+        }
+        for (i in a..<pieces.size) {
+            if (layout.pieces[i].block != owner) break
+            val item = pieces[i]
+            val r = item.range
+            if (item.repeated || r.start > position.offset || r.end < position.offset) continue
+            if (item.caret(position) == None) continue
+            // The same offset has two visual homes at a column or page boundary.
+            if (position.affinity ==
+                Affinity.Downstream &&
+                r.end ==
+                position.offset &&
+                r.start <
+                r.end
+            ) {
+                tail = Some(item)
+                continue
+            }
+            return Some(item)
+        }
+        return tail
+    }
+
+    fun hit(page: Long, point: LayoutPoint): Position? {
+        var best = Double.MAX_VALUE
+        var found: Position? = None
+        if (!contains(page)) return None
+        for (i in layout.page(page).pieces) {
+            val item = pieces[i]
+            val box = item.box
+            val x = gap(point.x, box.x, box.width)
+            val y = gap(point.y, box.y, box.height)
+            val score = x * x + y * y
+            if (score >= best) continue
+            val hit = item.fragment.hitTest(LayoutPoint(point.x - item.x, point.y - item.y)) ?:
+                continue
+            best = score
+            found = Some(item.at(hit.position))
+        }
+        return found
+    }
+
+    fun move(position: Position, command: Move): Position? {
+        val piece = locate(position) ?: return None
+        when (piece.fragment.move(piece.local(position), command)) {
+            case Moved(val p, _) -> return Some(piece.at(p))
+            case _ -> Unit
+        }
+        if (command != Move.Up && command != Move.Down) return None
+        val here = piece.caret(position) ?: return None
+        var prior: Piece? = None
+        var useNext = false
+        for (other in pieces) {
+            if (other.repeated) continue
+            if (useNext) {
+                val hit = other.fragment.hitTest(LayoutPoint(here.x - piece.x, 0.0)) ?: return None
+                return Some(other.at(hit.position))
+            }
+            if (other.fragment === piece.fragment) {
+                if (command == Move.Up) {
+                    val before = prior ?: return None
+                    val hit = before
+                        .fragment
+                        .hitTest(LayoutPoint(here.x - piece.x, before.fragment.size.height)) ?:
+                        return None
+                    return Some(before.at(hit.position))
+                }
+                useNext = true
+            }
+            prior = Some(other)
+        }
+        return None
+    }
+}
+
+/** The editable document uses one byte stream. Every block and cell in the layout has its own
+ * local offsets. Repeated table headers refer back to the same range, never to copied text. */
+private struct SourceBlock(
+    val first: Long,
+    val cells: Array<Array<ByteRange>>,
+    val block: DocumentBlock,
+    val loaded: ArrayList<TableRow>? = None,
+    val readRow: ((Long) -> TableRow)? = None
+) {
+    // Only the immutable prepared rows survive the solve. Discard the
+    // callback, which can reference the owner and the previous revision.
+    fun retained(): DocumentBlock {
+        val rows = loaded ?: return block
+        return when (block.content) {
+            case Text(_) -> block
+
+            case Table(val grid) -> {
+                if (rows.size != grid.rowCount)
+                    throw IllegalStateException(Some("incomplete table"))
+                DocumentBlock(
+                    BlockContent.Table(grid.{rows: rows.toArray(), source: None}),
+                    block.format
+                )
+            }
+        }
+    }
+    fun origin(row: Long, cell: Long): Long = if (row < 0L)
+        cells[0L][0L].start
+    else
+        cells[row][cell].start
+    fun point(id: Long, paragraph: Long, offset: Long): DocumentPosition {
+        val row = paragraph - first
+        return when (block.content) {
+            case Text(_) -> DocumentPosition(id, offset - cells[0L][0L].start)
+
+            case Table(_) -> {
+                val col = blockAt(cells[row], offset)
+                DocumentPosition(id, offset - cells[row][col].start, row, col)
+            }
+        }
+    }
+}
+
+// Collapse adjacent spacing only for composition. Keep the authoring values available for edits and export.
+internal fun spaced(rules: Array<Format>, i: Long): Format {
+    val f = rules[i]
+    var before = f.before
+    var after = f.after
+    if (i > 0L && !rules[i - 1L].table && f.section?.title == None) {
+        val prior = rules[i - 1L]
+        val same = f.sourceStyle == prior.sourceStyle
+        val used = if (same && prior.contextual) 0.0 else prior.after
+        before = if ((same && f.contextual) || before <= used) 0.0 else before - used
+    }
+    if (i +
+        1L <
+        rules.size &&
+        f.contextual &&
+        !rules[i + 1L].table &&
+        rules[i + 1L].section?.title ==
+        None &&
+        rules[i + 1L].sourceStyle ==
+        f.sourceStyle
+    )
+        after = 0.0
+    return f.{before: before, after: after}
+}
+
+private fun blockFormat(f: Format, marker: String): BlockFormat {
+    val how = when (f.start) {
+        case Flow -> BlockStart.Flow
+        case Column -> BlockStart.Column
+        case Page -> BlockStart.Page
+    }
+    return BlockFormat(
+        f.before,
+        f.after,
+        f.keepNext,
+        f.keepTogether,
+        f.widows,
+        how,
+        f.sectionColumns,
+        marker,
+        if (marker == "")
+            0.0
+        else if (f.markerWidth == Some(0.0))
+            markerIndent(marker, f.listLevel)
+        else
+            f.markerWidth ?: markerIndent(marker, f.listLevel),
+        f.heading, leftOutset = f.leftOutset, rightOutset = f.rightOutset
+    )
+}
+
+internal fun sameStory(doc: Story, prior: Story): Boolean = (
+    prior.input ===
+        doc.input ||
+        (prior.input.stamp == doc.input.stamp && prior.input.sameContent(doc.input))
+) &&
+    prior.formats ===
+    doc.formats &&
+    prior.paper.objects ===
+    doc.paper.objects &&
+    prior.paper.width ==
+    doc.paper.width &&
+    prior.paper.height ==
+    doc.paper.height &&
+    prior.paper.margin ==
+    doc.paper.margin &&
+    prior.paper.right ==
+    doc.paper.right &&
+    prior.paper.top ==
+    doc.paper.top &&
+    prior.paper.bottom ==
+    doc.paper.bottom &&
+    (
+        if (prior.paper.decor?.title == None)
+            doc.paper.decor?.title == None
+        else
+            doc.paper.decor?.title != None && prior.paper.decor!! === doc.paper.decor!!
+    ) &&
+    prior.paper.gap ==
+    doc.paper.gap &&
+    prior.paper.defaultTabStop ==
+    doc.paper.defaultTabStop &&
+    prior.paper.separators ===
+    doc.paper.separators &&
+    prior.paper.compatibilityMode ==
+    doc.paper.compatibilityMode &&
+    prior.paper.columns ==
+    doc.paper.columns &&
+    prior.paper.header ==
+    doc.paper.header &&
+    prior.paper.footer ==
+    doc.paper.footer &&
+    prior.paper.contents ==
+    doc.paper.contents &&
+    prior.notes ===
+    doc.notes &&
+    prior.embeds ===
+    doc.embeds &&
+    prior.changes ===
+    doc.changes
+
+internal class Delivery(val firstPages: Long, val control: WorkControl, val publish: (Book) -> Unit)
+
+internal fun canStream(doc: Story): Boolean {
+    if (doc.paper.contents) return false
+    for (note in doc.notes)
+        if (note.kind == NoteKind.Footnote || note.kind == NoteKind.Endnote) return false
+    return true
+}
+
+/** Use one instance per editor to retain the last successful layout. A new file with the
+ * same revision stamp is still compared by text, style, annotations and object metrics. */
+internal class WordLayout(private val engine: LayoutEngine) {
+    private val pager = DocumentPager(engine)
+    private val session = DocumentSession(engine)
+    private var previous: Array<DocumentBlock> = []
+    private var display: Book? = None
+    private var byRow: Array<ParagraphInput?> = []
+    private val noteStyle = body.{font: face.{size: 12.0}}
+
+    private fun retained(i: Long, input: ParagraphInput): ParagraphInput? {
+        if (i < 0L || i >= previous.size) return None
+        return when (previous[i].content) {
+            case Table(_) -> None
+            case Text(val old) -> if (input.sameContent(old)) Some(old) else None
+        }
+    }
+    private fun table(
+        doc: Story,
+        blocks: Array<ByteRange>,
+        i: Long,
+        end: Long,
+        width: Double,
+        number: Long,
+        progressive: Boolean,
+        control: WorkControl?
+    ): SourceBlock {
+        // The widest tab-separated row defines a fixed grid. Only scan
+        // delimiters now. Slice rich text and shape cells on demand.
+        val data = Array<Array<ByteRange>>(end - i) { r ->
+            if (control?.isCancelled?.invoke() == Some(true))
+                throw LayoutException(LayoutError.Cancelled, "table indexing cancelled")
+            val segments = parts(doc.input.index, blocks[i + r], "\t")
+            val meta = doc.formats[i + r].row
+            if (meta?.cells?.size == Some(segments.size) && meta!!.visible.size != segments.size) {
+                val kept = ArrayList<ByteRange>()
+                for (j in 0L..<segments.size)
+                    if (meta!!.cells[j].merge != "continue") kept.add(segments[j])
+                kept.toArray()
+            } else
+                segments
+        }
+        var count = 1L
+        for (row in data)
+            count = maxSize(count, row.size)
+        val geometry = doc.formats[i].row
+        val gridSizes = geometry?.grid ?: []
+        for (pos in i..<end) {
+            val info = doc.formats[pos].row ?: continue
+            for (cell in info.cells)
+                count = maxSize(count, cell.column + cell.span)
+        }
+        val columnCount = maxSize(count, gridSizes.size)
+        var total = 0.0
+        for (size in gridSizes)
+            total += size
+        val specified = geometry?.width ?: 0.0
+        val ratio = geometry?.percent ?: 0.0
+        val requested = if (ratio > 0.0)
+            width * ratio
+        else if (specified > 0.0) specified else total
+        // Legacy tables align their text, rather than the outside cell border, to the indent.
+        val legacy = geometry?.first != None && (doc.paper.compatibilityMode ?: 0L) < 15L
+        val firstCells = geometry?.cells ?: []
+        val inset = if (legacy && firstCells.size > 0L) firstCells[0L].padding.start else 0.0
+        val tail = if (legacy && firstCells.size > 0L)
+            firstCells[firstCells.size - 1L].padding.end
+        else
+            0.0
+        val available = width + inset + tail
+        val tableWidth = if (requested > 0.0 && requested <= available + fromPoints(0.05))
+            requested
+        else
+            width
+        val origin = when (geometry?.alignment ?: "") {
+            case "center" -> (width - tableWidth) / 2.0
+            case "end" -> width - tableWidth + tail
+            case "right" -> width - tableWidth + tail
+            else -> (geometry?.indent ?: 0.0) - inset
+        }
+        val w = tableWidth / columnCount.toDouble()
+        val gridWidth = total
+        val pad = if (w < 24.0) w / 6.0 else 8.0
+        var heads = 0L
+        while (heads + 1L < data.size && doc.formats[i + heads].shaded)
+            heads += 1L
+        val format = blockFormat(doc.formats[i], "").{after: doc.formats[end - 1L].after}
+        val prior = if (number < previous.size) Some(previous[number]) else None
+        // Reuse a gridSizes only after verifying every cell, including measured objects.
+        val old: TableSpec? = when (prior) {
+            case Some(val block) ->
+                when (block.content) {
+                    case Table(val oldGrid) ->
+                        if (geometry?.first ==
+                            None &&
+                            oldGrid.offset ==
+                            origin &&
+                            block.format ==
+                            format &&
+                            oldGrid.columns.size ==
+                            columnCount &&
+                            oldGrid.columns[0L].minimum ==
+                            w &&
+                            oldGrid.rows.size ==
+                            data.size &&
+                            oldGrid.headerRows ==
+                            heads
+                        )
+                            Some(oldGrid)
+                        else
+                            None
+                    case _ -> None
+                }
+            case None -> None
+        }
+        val columns = Array<ColumnConstraint>(columnCount) { c ->
+            val size = if (gridWidth > 0.0 && columnCount == gridSizes.size && gridSizes[c] > 0.0)
+                tableWidth * gridSizes[c] / gridWidth
+            else
+                w
+            ColumnConstraint(size, Some(size))
+        }
+        val prepare: (Long) -> TableRow = { r ->
+            val f = doc.formats[i + r]
+            val style = f.paragraph.{writingMode: WritingMode.HorizontalTb}
+            val cached = when (old) {
+                case Some(val grid) -> Some(grid.rows[r])
+                case None -> None
+            }
+            val cells = Array<TableCell>(data[r].size) { c ->
+                if (control?.isCancelled?.invoke() == Some(true))
+                    throw LayoutException(LayoutError.Cancelled, "table preparation cancelled")
+                val info = f.row
+                val spec = if (info?.visible?.size == Some(data[r].size))
+                    Some(info!!.visible[c])
+                else
+                    None
+                var rowspan = 1L
+                if (spec?.merge == Some("restart")) {
+                    while (r + rowspan < data.size) {
+                        val tail = doc.formats[i + r + rowspan].row ?: break
+                        var continues = false
+                        for (part in tail.cells)
+                            if (part.column ==
+                                spec!!.column &&
+                                part.span ==
+                                spec!!.span &&
+                                part.merge ==
+                                "continue"
+                            )
+                                continues = true
+                        if (!continues) break
+                        rowspan += 1L
+                    }
+                }
+                val input = subInput(doc.input, data[r][c], spec?.paragraph ?: style)
+                val column = spec?.column ?: c
+                val span = spec?.span ?: (if (c + 1L == data[r].size) columnCount - c else 1L)
+                val saved = if (cached?.cells?.size == Some(data[r].size))
+                    Some(cached!!.cells[c].paragraph)
+                else
+                    None
+                val paragraph = when (saved) {
+                    case Some(val p) ->
+                        if (p.input.sameContent(input)) p else engine.prepare(input, control)
+                    case None -> engine.prepare(input, control)
+                }
+                val padding = spec?.padding ?: CellInsets(pad, pad, 6.0, 6.0)
+                val edge = if (info?.borders == Some(true)) info!!.stroke else 0.0
+                val before = spec?.paragraphs ?: []
+                val first = if (before.size == 0L) 0.0 else before[0L].format.before
+                val last = if (before.size == 0L) 0.0 else before[before.size - 1L].format.after
+                TableCell(
+                    paragraph, column, span, rowSpan = rowspan, padding = CellInsets(
+                        if (padding.start < edge) edge else padding.start,
+                        if (padding.end < edge) edge else padding.end,
+                        padding.before + edge + first,
+                        padding.after + last + (if (r + 1L == data.size) edge else 0.0)
+                    ),
+                    alignment = when (spec?.vertical ?: "center") {
+                        case "top" -> CellAlignment.Start
+                        case "bottom" -> CellAlignment.End
+                        else -> CellAlignment.Center
+                    }
+                )
+            }
+            val height = f.row?.height ?: 0.0
+            val edge = if (height > 0.0 && f.row?.borders == Some(true))
+                f.row!!.stroke * (if (r + 1L == data.size) 2.0 else 1.0)
+            else
+                0.0
+            TableRow(cells, minHeight = height + edge, allowSplit = !f.keepTogether)
+        }
+        if (progressive) {
+            val loaded = ArrayList<TableRow>()
+            val source = TableRowSource(data.size) { r ->
+                val row = prepare(r)
+                loaded.add(row)
+                row
+            }
+            val grid = TableSpec(
+                columns,
+                headerRows = heads,
+                source = Some(source),
+                offset = origin
+            )
+            val block = DocumentBlock(BlockContent.Table(grid), format)
+            return SourceBlock(i, data, block, Some(loaded), Some(prepare))
+        }
+        val rows = Array<TableRow>(data.size) { r -> prepare(r) }
+        when (old) {
+            case Some(val grid) -> {
+                var same = true
+                for (r in 0L..<rows.size) {
+                    val row = grid.rows[r]
+                    if (row.cells.size != rows[r].cells.size || row.allowSplit != rows[r].allowSplit
+                    ) {
+                        same = false
+                        break
+                    }
+                    for (c in 0L..<row.cells.size)
+                        if (row.cells[c].paragraph !== rows[r].cells[c].paragraph) same = false
+                    if (!same) break
+                }
+                if (same) return SourceBlock(i, data, prior!!)
+            }
+
+            case None -> Unit
+        }
+        val grid = TableSpec(columns, rows, heads, offset = origin)
+        return SourceBlock(i, data, DocumentBlock(BlockContent.Table(grid), format))
+    }
+
+    /** Leave editing and undo available if the requested geometry cannot be laid out.
+     * No stale positions from another revision are exposed. Exports always use layout(). */
+    fun forDisplay(doc: Story): Book {
+        try {
+            return layout(doc)
+        } catch (_: LayoutException) {
+            return unavailable(doc)
+        } catch (_: IllegalArgumentException) {
+            return unavailable(doc)
+        }
+    }
+
+    fun unavailable(doc: Story): Book {
+        return Book(doc, [], emptyDocumentLayout(), [], true)
+    }
+
+    private fun untouched(
+        doc: Story,
+        edit: StoryEdit?,
+        i: Long,
+        range: ByteRange
+    ): ParagraphInput? {
+        val change = edit ?: return None
+        val tail = change.cut.end + doc.length - change.before.text.byteLength
+        val row = if (range.end < change.cut.start)
+            i
+        else if (range.start > tail) i + byRow.size - doc.formats.size else return None
+        if (row < 0L || row >= byRow.size) return None
+        return byRow[row]
+    }
+
+    fun layout(doc: Story, delivery: Delivery? = None, cancel: WorkControl? = None): Book {
+        val control: WorkControl? = when (delivery) {
+            case Some(val request) -> Some(request.control)
+            case None -> cancel
+        }
+        if (delivery?.firstPages != None && !canStream(doc))
+            throw IllegalArgumentException(Some("document requires a global solve"))
+        if (engine.isClosed) throw IllegalStateException(Some("closed engine"))
+        val old = display
+        when (old) {
+            case Some(val book) -> if (sameStory(doc, book.story)) return book
+            case None -> Unit
+        }
+        val edit: StoryEdit? = when (doc.edit) {
+            case Some(val splice) ->
+                if (old?.count !=
+                    None &&
+                    splice.before ===
+                    old!!.story.input &&
+                    splice.after ===
+                    doc.input &&
+                    splice.oldRules ===
+                    old!!.story.formats &&
+                    splice.newRules ===
+                    doc.formats
+                )
+                    Some(splice)
+                else
+                    None
+            case None -> None
+        }
+        val p = doc.paper
+        val sheet = p.sheet(engine)
+        val blocks = paragraphs(doc.input)
+        if (blocks.size != doc.formats.size)
+            throw IllegalArgumentException(Some("paragraph count mismatch"))
+        val labels = listMarkers(doc)
+        val owner = MutableArray<Long>(blocks.size) { _ -> 0L }
+        val columns = MutableArray<Long>(blocks.size) { _ -> 0L }
+        val sources = ArrayList<SourceBlock>()
+        val firstRows = ArrayList<Long>()
+        var i = 0L
+        var cols = p.columns
+        while (i < blocks.size) {
+            val f = doc.formats[i]
+            cols = f.sectionColumns ?: cols
+            var end = i + 1L
+            if (f.table) {
+                while (
+                    end <
+                        blocks.size &&
+                        doc.formats[end].table &&
+                        doc.formats[end].row?.first !=
+                        Some(true) &&
+                        doc.formats[end].sectionColumns ==
+                        None &&
+                        doc.formats[end].start ==
+                        Start.Flow
+                )
+                    end += 1L
+            }
+            for (r in i..<end) {
+                owner[r] = firstRows.size
+                columns[r] = cols
+            }
+            firstRows.add(i)
+            i = end
+        }
+        val starts = Array<ByteRange>(firstRows.size) { j -> blocks[firstRows[j]] }
+        val load: (Long) -> DocumentBlock = { j ->
+            when (control) {
+                case Some(val work) ->
+                    if (work.isCancelled())
+                        throw LayoutException(LayoutError.Cancelled, "cancelled")
+                case None -> Unit
+            }
+            val row = firstRows[j]
+            val end = if (j + 1L == firstRows.size) blocks.size else firstRows[j + 1L]
+            val f = doc.formats[row]
+            if (f.table)
+                sources
+                    .add(
+                        table(
+                            doc,
+                            blocks,
+                            row,
+                            end,
+                            sheet.columnWidth(columns[row]),
+                            j,
+                            delivery?.firstPages != None,
+                            control
+                        )
+                    )
+            else {
+                val current = when (untouched(doc, edit, row, blocks[row])) {
+                    case Some(val prior) -> prior
+
+                    case None -> {
+                        val fresh = subInput(doc.input, blocks[row], f.paragraph)
+                        retained(j, fresh) ?:
+                            retained(previous.size - (firstRows.size - j), fresh) ?:
+                            fresh
+                    }
+                }
+                val para = if (p.decor?.title == None) f else spaced(doc.formats, row)
+                val spec = DocumentBlock(
+                    BlockContent.Text(current),
+                    blockFormat(para, labels[row]).{keepInitialSpacing: p.decor?.title != None}
+                )
+                sources.add(SourceBlock(row, [[blocks[row]]], spec))
+            }
+            sources[j].block
+        }
+        val floats = Array<FloatingObject>(p.objects.size) { id ->
+            val box = p.objects[id]
+            when (box.anchor) {
+                case None -> FloatingObject(FloatAnchor.Page(box.page), box.bounds)
+
+                case Some(val offset) -> {
+                    val r = blockAt(blocks, offset)
+                    val width = sheet.columnWidth(columns[r])
+                    if (box.wrap != "") {
+                        val side = when (box.wrap) {
+                            case "wrapNone" -> WrapSide.Behind
+                            case "wrapTopAndBottom" -> WrapSide.AboveBelow
+                            else -> WrapSide.Both
+                        }
+                        val label = box.bounds
+                        val rawX = if (box.relativeX == "page") label.x - sheet.margin else label.x
+                        val x = if (side == WrapSide.Behind)
+                            rawX
+                        else if (rawX < 0.0)
+                            0.0
+                        else if (rawX + label.width > width) width - label.width else rawX
+                        val y = if (box.relativeY == "margin") label.y + sheet.top else label.y
+                        FloatingObject(
+                            FloatAnchor.Block(owner[r]), label.{x: x, y: y}, side = side,
+                            pageY = box.relativeY == "page" || box.relativeY == "margin"
+                        )
+                    } else {
+                        val inline = if (box.bounds.width < width * 0.66)
+                            box.bounds.width
+                        else
+                            width * 0.66
+                        val h = if (box.image == "")
+                            box.bounds.height
+                        else
+                            box.bounds.height * inline / box.bounds.width
+                        val rect = box.bounds.{x: width - inline, width: inline, height: h}
+                        FloatingObject(FloatAnchor.Block(owner[r]), rect, padding = 5.0)
+                    }
+                }
+            }
+        }
+        val result = when (delivery) {
+            case Some(val request) -> {
+                val source = DocumentSource(sheet, firstRows.size, floats, load = load)
+                pager
+                    .paginate(source, request.firstPages, control = control) { partial ->
+                        request.publish(snapshot(doc, sources, starts, partial))
+                    }
+            }
+
+            case None -> {
+                val data = Array<DocumentBlock>(firstRows.size) { j -> load(j) }
+                val notes = ArrayList<DocumentNote>()
+                val attached = ArrayList<Note>()
+                for (note in doc.notes)
+                    if (note.kind == NoteKind.Footnote || note.kind == NoteKind.Endnote)
+                        attached.add(note)
+                for (note in attached.sortedBy<Note, Long> { n -> n.range.start }) {
+                    val at = note.range.start
+                    val r = blockAt(blocks, at)
+                    val n = owner[r]
+                    val pos = sources[n].point(n, r, at)
+                    val content = plainParagraph(
+                        SourceStamp(-10L - notes.size, doc.input.stamp.revision),
+                        note.text,
+                        if (p.decor?.title == None)
+                            noteStyle
+                        else {
+                            val reference = doc.input.styleAt(at)
+                            note.face ?:
+                                reference.{
+                                    font: reference.font.{size: fromPoints(10.0)},
+                                    baselineShift: 0.0
+                                }
+                        }
+                    )
+                    notes
+                        .add(
+                            DocumentNote(
+                                pos,
+                                content,
+                                if (note.kind == NoteKind.Footnote)
+                                    NotePlacement.Foot
+                                else
+                                    NotePlacement.End,
+                                markerWidth = if (p.decor?.title == None)
+                                    24.0
+                                else {
+                                    val label = (notes.size + 1L).toString()
+                                    val mark = content
+                                        .base.{
+                                            font: content
+                                                .base
+                                                .font.{size: content.base.font.size * 0.65}
+                                        }
+                                    engine
+                                        .prepare(plainParagraph(SourceStamp(0L, 0L), label, mark))
+                                        .natural()
+                                        .size
+                                        .width +
+                                        content.base.font.size *
+                                        0.25
+                                }
+                            )
+                        )
+                }
+                val outline = if (p.contents) Some(Contents("目录", title, body)) else None
+                session
+                    .layout(DocumentInput(sheet, data, floats, notes.toArray(), outline), control)
+            }
+        }
+        val book = snapshot(doc, sources, starts, result)
+        val data = Array<DocumentBlock>(sources.size) { n -> sources[n].retained() }
+        byRow = Array<ParagraphInput?>(blocks.size) { row ->
+            when (data[owner[row]].content) {
+                case Text(val input) -> Some(input)
+                case Table(_) -> None
+            }
+        }
+        previous = data
+        display = Some(book)
+        return book
+    }
+
+    /** The foreground worker uses the same row adapter and original byte offsets
+     * as normal pagination. Only break estimates may use other rows' metrics. */
+    fun tablePreview(
+        doc: Story,
+        ranges: Array<ByteRange>,
+        lifetime: WorkControl
+    ): (Long, WorkControl) -> Book {
+        val p = doc.paper
+        val sheet = p.sheet(engine)
+        val source = table(doc, ranges, 0L, ranges.size, sheet.bodyWidth, 0L, true, Some(lifetime))
+        val spec = when (source.block.content) {
+            case Table(val grid) -> grid
+            case Text(_) -> throw IllegalStateException(Some("expected a table"))
+        }
+        val sources = ArrayList<SourceBlock>()
+        sources.add(source)
+        val index = TablePageIndex(
+            sheet, spec.columns, ranges.size, spec.headerRows,
+            { r -> rowShape(doc, source.cells[r], r) },
+            source.readRow!!, spec.offset
+        )
+        return { target, control ->
+            val first = if (target < 100000L) maxSize(0L, target - 3L) else target
+            val preview = index.preview(first, 11L, Some(control))
+            snapshot(doc, sources, [ranges[0L]], preview)
+        }
+    }
+
+    private fun snapshot(
+        doc: Story,
+        sources: ArrayList<SourceBlock>,
+        starts: Array<ByteRange>,
+        result: DocumentLayout
+    ): Book {
+        val pieces = Array<Piece>(result.pieces.size) { n ->
+            val item = result.pieces[n]
+            val source = sources[item.block]
+            val start = source.origin(item.row, item.cell)
+            val shaded = item.row < 0L && doc.formats[source.first].shaded
+            Piece(
+                item.page,
+                start,
+                item.fragment,
+                item.x,
+                item.y,
+                item.box,
+                item.cell >= 0L,
+                shaded,
+                item.marker,
+                item.repeated
+            )
+        }
+        val borders = Array<Border>(result.borders.size) { n ->
+            val item = result.borders[n]
+            val rule = doc.formats[sources[item.block].first + item.row]
+            val meta = rule.row
+            val fill = if (item.cell < (meta?.visible?.size ?: 0L))
+                meta!!.visible[item.cell].fill
+            else
+                ""
+            Border(
+                item.page,
+                item.box,
+                rule.shaded && meta?.first == None,
+                fill,
+                meta?.borders ?: true,
+                meta?.first != None,
+                meta?.borderColor ?: "", meta?.stroke ?: 0.8
+            )
+        }
+        var prepared = 0L
+        for (source in sources) {
+            when (source.block.content) {
+                case Table(val grid) -> prepared += source.loaded?.size ?: grid.rowCount
+                case Text(_) -> Unit
+            }
+        }
+        val styles = ArrayList<Decoration>()
+        if (doc.paper.decor?.title != None) {
+            for (j in 0L..<sources.size) {
+                val style = doc.formats[sources[j].first].section ?: continue
+                styles.add(Decoration(j, style))
+            }
+        }
+        return Book(
+            doc,
+            pieces,
+            result,
+            borders,
+            blockRanges = starts,
+            preparedRows = prepared,
+            decorations = styles.toArray()
+        )
+    }
+}
+
+/** A one-shot independent render used for export and as a reference for incremental tests. */
+internal class Typesetter(private val engine: LayoutEngine, private val story: Story) {
+    fun layout(): Book = WordLayout(engine).layout(story.staticControls(engine))
+}

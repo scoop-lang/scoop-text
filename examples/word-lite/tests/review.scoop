@@ -1,0 +1,172 @@
+package scoop.examples.wordlite
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.window.TextInputOperation
+import scoop.window.TextInputBatch
+import scoop.window.TextReplacement
+
+internal fun testEditor(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(1L, 1L), text, body))
+)
+
+@Test
+private class ReviewTests {
+    @Test
+    fun selectiveDecisionsPersistAndUndo() {
+        val e = testEditor("start end")
+        e.track()
+        e.review.author = "甲"
+        e.select(ByteRange(6L, 9L))
+        e.type("完成")
+        e.move(Position(0L))
+        e.type("★")
+        e.select(ByteRange(4L, 6L))
+        e.type("")
+        assertEquals("★srt 完成", e.doc.text())
+        assertEquals(3L, e.doc.changes.size)
+        val saved = saveStory(e.doc)
+        val r = Editor(readStory(saved))
+        assertEquals(saved, saveStory(r.doc))
+        assertEquals("甲", r.doc.changes[0L].author)
+        r.select(r.doc.changes[1L].range)
+        r.resolveReview(false)
+        assertEquals("★start 完成", r.doc.text())
+        assertEquals(2L, r.doc.changes.size)
+        assertEquals(9L, r.doc.changes[1L].range.start)
+        r.undo()
+        assertEquals(saved, saveStory(r.doc))
+        r.redo()
+        r.select(r.doc.changes[1L].range)
+        r.resolveReview(true)
+        r.resolveReview(false, true)
+        assertEquals("start 完成", r.doc.text())
+        assertEquals(0L, r.doc.changes.size)
+    }
+    @Test
+    fun overlappingEditsFoldAndRestoreRichText() {
+        val e = testEditor("abcdef")
+        e.select(ByteRange(1L, 3L))
+        e.format { r -> r.{paintId: 1L} }
+        e.track()
+        e.type("1234")
+        e.select(ByteRange(2L, 6L))
+        e.type("word")
+        assertEquals("a1wordef", e.doc.text())
+        assertEquals(1L, e.doc.changes.size)
+        e.resolveReview(false)
+        assertEquals("abcdef", e.doc.text())
+        assertEquals(1L, e.doc.input.styleAt(1L).paintId)
+        e.select(ByteRange(0L, 2L))
+        e.format { r -> r.{paintId: 3L} }
+        assertTrue(e.doc.changes[0L].formatting)
+        e.resolveReview(false)
+        assertEquals(1L, e.doc.input.styleAt(1L).paintId)
+        assertEquals(body.paintId, e.doc.input.styleAt(0L).paintId)
+    }
+    @Test
+    fun preeditAndGraphemeChanges() {
+        val e = testEditor("a")
+        e.move(Position(1L))
+        e.track()
+        e.type("\u{301}")
+        assertEquals(ByteRange(0L, 3L), e.doc.changes[0L].range)
+        e.resolveReview(false)
+        assertEquals("a", e.doc.text())
+        val at = TextReplacement.CurrentSelection
+        e.native(TextInputBatch(None, [TextInputOperation.Preedit("zh", None, at)]), 1L)
+        e.cancelPreedit()
+        assertEquals(0L, e.doc.changes.size)
+        e.native(TextInputBatch(None, [TextInputOperation.Preedit("zh", None, at)]), 2L)
+        e.native(TextInputBatch(None, [TextInputOperation.Commit("中", at)]), 3L)
+        assertEquals(1L, e.doc.changes.size)
+        e.resolveReview(false)
+        assertEquals("a", e.doc.text())
+    }
+    @Test
+    fun disjointBulkChanges() {
+        val e = testEditor("xx xx xx")
+        e.track()
+        e.replaceAll("xx", "字")
+        assertEquals(3L, e.doc.changes.size)
+        e.select(e.doc.changes[1L].range)
+        e.resolveReview(true)
+        e.resolveReview(false, true)
+        assertEquals("xx 字 xx", e.doc.text())
+        e.undo()
+        assertEquals("字 字 字", e.doc.text())
+        assertEquals(2L, e.doc.changes.size)
+    }
+    @Test
+    fun rejectPasteRemovesItsAttachments() {
+        val source = testEditor("source")
+        source.annotate(NoteKind.Footnote, "note")
+        Actions(source).run("锚定框", 0L, "attached")
+        source.select(ByteRange(0L, source.doc.length))
+        val e = testEditor("dest")
+        e.track()
+        e.paste(source.copy())
+        assertEquals(1L, e.doc.notes.size)
+        assertEquals(1L, e.doc.paper.objects.size)
+        e.resolveReview(false)
+        assertEquals("dest", e.doc.text())
+        assertEquals(0L, e.doc.paper.objects.size)
+        assertEquals(0L, e.doc.notes.size)
+    }
+
+    @Test
+    fun variedEditsRejectToOriginal() {
+        val original = "alpha 世界\nbeta"
+        val e = testEditor(original)
+        e.track()
+        val values = ["X", "汉", "", "\n", "e\u{301}", "👩‍🔧"]
+        for (first in [7147L, 1L, 19L, 308L]) {
+            var seed = first
+            for (_ in 0L..<80L) {
+                val edges = e.doc.input.index.graphemes
+                seed = (seed * 48271L) % 2147483647L
+                val a = seed % edges.size
+                seed = (seed * 48271L) % 2147483647L
+                val b = minSize(edges.size - 1L, a + seed % 4L)
+                e.select(ByteRange(edges[a], edges[b]))
+                e.type(values[(seed / 13L) % values.size])
+                val copy = Editor(readStory(saveStory(e.doc)))
+                copy.resolveReview(false, true)
+                assertEquals(original, copy.doc.text())
+            }
+        }
+    }
+
+    @Test
+    fun deletionPrecedesAdjacentInsertionAtSameByte() {
+        val e = testEditor("ab")
+        e.track()
+        e.move(Position(1L))
+        e.type("X")
+        e.select(ByteRange(0L, 1L))
+        e.type("")
+        val saved = Editor(readStory(saveStory(e.doc)))
+        assertEquals(ByteRange(0L, 0L), saved.doc.changes[0L].range)
+        assertEquals(ByteRange(0L, 1L), saved.doc.changes[1L].range)
+        saved.resolveReview(false)
+        assertEquals("aXb", saved.doc.text())
+        assertEquals(ByteRange(1L, 2L), saved.doc.changes[0L].range)
+        saved.resolveReview(false)
+        assertEquals("ab", saved.doc.text())
+    }
+
+    @Test
+    fun removedObjectCanReturnAfterRestart() {
+        val e = testEditor("A")
+        e.embed("控件", 80.0, 26.0)
+        e.track()
+        e.erase(false)
+        val other = Editor(readStory(saveStory(e.doc)))
+        other.move(Position(1L))
+        other.embed("新对象", 80.0, 26.0)
+        other.resolveReview(false, true)
+        assertEquals("控件A新对象", other.doc.text())
+        assertTrue(other.doc.input.objects[0L].key != other.doc.input.objects[1L].key)
+    }
+}

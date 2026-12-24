@@ -1,0 +1,90 @@
+package scoop.office.opc
+
+import scoop.archive.*
+import scoop.archive.zip.*
+import scoop.platform.io.*
+import scoop.test.*
+
+private fun fixture(link: String): Array<Byte> {
+    val sink = ArchiveByteSink()
+    ZipArchive
+        .create(sink)
+        .use { writer ->
+            writer
+                .addFile(
+                    "[Content_Types].xml",
+                    (
+                        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
+                            "<Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>"
+                    )
+                        .toByteArray()
+                )
+            writer
+                .addFile(
+                    "正文/_rels/main.xml.rels",
+                    (
+                        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+                            "<Relationship Id=\"a\" Target=\"" +
+                            link +
+                            "\" Type=\"part\"/></Relationships>"
+                    )
+                        .toByteArray()
+                )
+            writer.finish()
+        }
+    return sink.toByteArray()
+}
+
+@Test
+private class Parts {
+    @Test
+    fun contentTypesAndLinksAreScopedToTheirOwner() {
+        val p = OpcBuilder()
+        p.add("a/main.xml", "application/xml", "<a/>".toByteArray())
+        p.add("b/img.png", "image/png", [42.toByte()])
+        p.relate("", OpcRelationship("x", "main", "a/main.xml"))
+        p.relate("a/main.xml", OpcRelationship("x", "image", "b/img.png"))
+        p.relate("a/main.xml", OpcRelationship("url", "link", "https://example.com/?a=1&b=2", true))
+        val pkg = readOpc(p.build())
+        assertEquals("a/main.xml", pkg.relationships()[0L].target)
+        val links = pkg.relationships("a/main.xml")
+        assertEquals("image/png", pkg.contentType(links[0L].target))
+        assertEquals(42.toByte(), pkg.requireBytes(links[0L].target)[0L])
+        assertTrue(links[1L].external)
+        assertEquals("https://example.com/?a=1&b=2", links[1L].target)
+        assertEquals(None, pkg.bytes(links[1L].target)?.size)
+    }
+
+    @Test
+    fun resolvesRelativeUnicodePathsAndProtectsTheRoot() {
+        val pkg = readOpc(fixture("../other/./说明.xml"))
+        assertEquals("other/说明.xml", pkg.relationships("正文/main.xml")[0L].target)
+        assertEquals("application/xml", pkg.contentType("other/说明.xml"))
+        assertFailsWith<IllegalArgumentException> {
+            readOpc(fixture("../../outside")).relationships("正文/main.xml")
+        }
+    }
+
+    @Test
+    fun rejectsDuplicatesAndDanglingReferences() {
+        val builder = OpcBuilder()
+        builder.add("doc.xml", "application/xml", [])
+        assertFailsWith<IllegalArgumentException> { builder.add("doc.xml", "application/xml", []) }
+        assertFailsWith<IllegalArgumentException> { builder.add("../bad", "bad", []) }
+        builder.relate("", OpcRelationship("r", "part", "absent.xml"))
+        assertFailsWith<IllegalArgumentException> {
+            builder.relate("", OpcRelationship("r", "part", "doc.xml"))
+        }
+        assertFailsWith<IllegalArgumentException> { builder.build() }
+    }
+
+    @Test
+    fun enforcesBothArchiveAndExpandedBudgets() {
+        val bytes = fixture("test.xml")
+        assertFailsWith<ArchiveException> { readOpc(bytes, OpcLimits(entries = 1L)) }
+        assertFailsWith<ArchiveException> { readOpc(bytes, OpcLimits(partBytes = 4L)) }
+        assertFailsWith<ArchiveException> {
+            readOpc(bytes, OpcLimits(archiveBytes = bytes.size - 1L))
+        }
+    }
+}

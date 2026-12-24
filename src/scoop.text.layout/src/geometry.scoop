@@ -75,6 +75,9 @@ public fun ParagraphFragment.lineAt(position: Position): Long? {
         consumed.end &&
         position.affinity ==
         Affinity.Downstream &&
+        // A truncated final line may contain only the marker. Its downstream
+        // anchor belongs to this line even though the entire suffix is hidden.
+        !(hidden != None && lines[lines.size - 1L].range.start == offset) &&
         (offset < input.index.utf8Length || lines[lines.size - 1L].reason == BreakReason.Forced)
     )
         return None

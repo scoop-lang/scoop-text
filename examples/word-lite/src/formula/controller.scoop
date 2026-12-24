@@ -1,0 +1,116 @@
+package scoop.examples.wordlite
+
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.*
+
+internal val formulaType = InlineType("math") { source, engine ->
+    val box = when (engine) {
+        case Some(val layout) -> mathLayout(source, layout)
+        case None -> mathLayout(source)
+    }
+    InlineArt(box.width, box.height, box.baseline) { studio, c, x, y -> box.draw(studio, c, x, y) }
+}
+
+/** Draft edits have their own undo stack and input-method session. The parent
+ * sees one object replacement on commit, or no transaction on cancellation. */
+internal class FormulaPad(val original: ParagraphInput, val range: ByteRange, source: String) {
+    val input = Editor(story(plainParagraph(SourceStamp(0L, 1L), source, body)))
+    init {
+        input.select(ByteRange(0L, input.doc.length))
+    }
+
+    fun applyTemplate(name: String) {
+        val selected = input.doc.text(input.range)
+        input.type(mathTemplate(name, selected))
+    }
+    fun commit(e: Editor, host: LayoutEngine? = None): String {
+        if (original !== e.doc.input) throw IllegalArgumentException(Some("原文已变化，请重新选择公式"))
+        if (input.marked != None) throw IllegalArgumentException(Some("请先完成输入法组合"))
+        val source = input.doc.input.text
+        val art = embeddedArt("math", source, host)
+        val paper = e.doc.paper
+        val rows = paragraphs(e.doc.input)
+        val row = blockAt(rows, range.start)
+        var columns = paper.columns
+        for (i in 0L..row)
+            columns = e.doc.formats[i].sectionColumns ?: columns
+        val width = (paper.bodyWidth - (columns - 1L).toDouble() * paper.gap) / columns.toDouble()
+        if (art.width > width || art.height > paper.bodyHeight)
+            throw IllegalArgumentException(Some("公式大于当前栏，请缩短表达式或调整栏宽"))
+        e.select(range)
+        e.insertObject("math", source, art.width, art.height, art.baseline)
+        return "已写入公式，双击可继续编辑"
+    }
+}
+
+internal fun formulaAt(doc: Story, range: ByteRange): InlineItem? {
+    var prior: InlineItem? = None
+    for (item in doc.input.objects) {
+        if (doc.objectKind(item.key) != "math") continue
+        if (range == item.range || (range.start == range.end && range.start == item.range.start))
+            return Some(item)
+        if (range.start == range.end && range.start == item.range.end) prior = Some(item)
+    }
+    return prior
+}
+
+internal fun beginFormula(a: Actions, edit: Boolean): String {
+    if (a.pad?.range != None) return "公式正在编辑中"
+    val e = a.editor
+    e.cancelPreedit()
+    if (edit) {
+        val item = formulaAt(e.doc, e.range) ?: return "请选中公式或将光标放在公式旁"
+        a.pad = Some(FormulaPad(e.doc.input, item.range, item.alternateText))
+    } else {
+        val selected = e.doc.text(e.range)
+        if (selected.contains("\n") || selected.byteLength > 512L) return "请选中一行短表达式"
+        a.pad = Some(
+            FormulaPad(e.doc.input, e.range, if (selected == "") "sqrt(x^2+1)/2" else selected)
+        )
+    }
+    return "输入公式或套用模板，回车写入，Esc 取消"
+}
+
+internal fun endFormula(a: Actions, commit: Boolean): String {
+    val pad = a.pad ?: return "请先新建或编辑公式"
+    try {
+        val result = if (commit) pad.commit(a.editor, a.engine) else "已取消公式编辑"
+        a.pad = None
+        return result
+    } catch (ex: IllegalArgumentException) {
+        return ex.message ?: "请检查公式"
+    }
+}
+
+private fun templateCommand(id: String, title: String, name: String): EditCommand<Actions> =
+    EditCommand<Actions>("formula." + id, title) { a, _ ->
+        if (a.pad?.range == None) beginFormula(a, false)
+        when (a.pad) {
+            case None -> "请先新建公式"
+
+            case Some(val pad) -> {
+                pad.applyTemplate(name)
+                "已套用" + name + "，回车写入"
+            }
+        }
+    }
+
+internal fun formulaExtension(): EditExtension<Actions> = EditExtension<Actions>(
+    "formula",
+    "公式",
+    [
+        EditCommand<Actions>("formula.new", "新建公式") { a, _ -> beginFormula(a, false) },
+        EditCommand<Actions>("formula.open", "编辑公式") { a, _ -> beginFormula(a, true) },
+        templateCommand("fraction", "分式", "分式"),
+        templateCommand("root", "根号", "根号"),
+        templateCommand("power", "幂", "上标"),
+        templateCommand("index", "角标", "下标"),
+        templateCommand("sum", "求和", "求和"),
+        templateCommand("integral", "积分", "积分"),
+        templateCommand("group", "括号", "括号"),
+        templateCommand("greek", "希腊", "希腊"),
+        EditCommand<Actions>("formula.commit", "确认公式") { a, _ -> endFormula(a, true) },
+        EditCommand<Actions>("formula.cancel", "取消公式") { a, _ -> endFormula(a, false) }
+    ]
+)

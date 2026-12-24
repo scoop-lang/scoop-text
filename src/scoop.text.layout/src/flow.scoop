@@ -5,7 +5,12 @@ import scoop.text.layout.backend.Metrics
 
 public struct Interval(val start: Double, val end: Double)
 
-public struct BandQuery(val blockStart: Double, val blockExtent: Double)
+/** usable is the inline span remaining after paragraph and first-line indents. */
+public struct BandQuery(
+    val blockStart: Double,
+    val blockExtent: Double,
+    val usable: Interval? = None
+)
 
 public enum BandAnswer {
     Open(Array<Interval>), SkipTo(Double), End

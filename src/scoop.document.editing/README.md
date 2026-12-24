@@ -1,0 +1,33 @@
+# scoop.document.editing
+
+这是一个独立的编辑扩展包。它只依赖 `scoop.core`、`scoop.std` 与 `scoop.text`。宿主可以把状态、选择和操作上下文定义成自己的类型。此包无窗口、绘图库、文件格式和特定产品依赖。
+
+| 入口 | 合同 |
+| --- | --- |
+| [EditHistory<T>](src/history.scoop) | 管理宿主提供的不可变快照。`commit` 形成一个撤销步骤并清除重做分支，`amend` 更新当前选区或预编辑状态。多次预编辑完成时先还原起点，再提交一次。新建或打开文档调用 `reset`。默认保留 150 步。 |
+| [TextSplice](src/history.scoop) | 输入为编辑前的 UTF-8 字节半开区间和插入字节数。用 `map` 指定边界偏向，`untouched` 只映射不相交区间，交叠则返回 `None`。宿主自行决定交叠后合并、拆分或移除。拼接有可能改变邻近字素，使用新 `TextIndex` 核验边界。 |
+| [EditorKit<C>](src/extensions.scoop) | 接受一组 `EditExtension<C>`。每个扩展提供稳定 ID、标题、命令和可选的源范围标记。空 ID、重复扩展 ID、重复命令 ID、未知命令都会显式失败。宿主按 ID 分派命令，自己解释显示标签、载荷和返回的提示。 |
+| [TextInspector、Inspection](src/extensions.scoop) | 检查器只读输入，返回 `Finding` 列表。结果由 `Inspection` 汇总、验证字素边界并按源位置排序。使用 `get(current, i)` 前必须仍持有原来的文本索引。替换候选为空数组表示无自动处理，候选为空字符串表示可以删除。 |
+
+## 最小扩展示例
+
+```scoop
+import scoop.document.editing.*
+import scoop.text.*
+
+val command = EditCommand<String>("sample.append", "追加") { context, payload ->
+    context + payload
+}
+val module = EditExtension<String>("sample", "示例", [command]) { text ->
+    [SourceMark(ByteRange(0L, text.byteLength), "highlight")]
+}
+val kit = EditorKit([module])
+val next = kit.execute("A", "sample.append", "B")
+val marks = kit.marks(next, TextIndex(next))
+```
+
+业务宿主可以把 `String` 换成只含必要编辑能力的上下文。框架不会改变文档或把标记直接写进源文本。状态保存、标记颜色、键盘路由、扩展数据的序列化及冲突处理由应用负责。注册表由实例持有，可以给不同应用提供不同组合。
+
+[独立测试](tests/framework.scoop)使用自定义上下文和检查器。[Word Lite 接入](../../examples/word-lite/src/actions.scoop)展示如何从扩展生成工具栏并在用户操作中调用命令。[应用模块说明](../../examples/word-lite/EDITING.md)列出每层的职责和验收方法。
+
+在仓库根目录执行 `scoop test src/scoop.document.editing --release`。该包的测试无需图形环境。

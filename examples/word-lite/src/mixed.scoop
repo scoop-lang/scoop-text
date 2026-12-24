@@ -1,0 +1,111 @@
+package scoop.examples.wordlite
+
+import scoop.io.encoding.Base64
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Repeated headings, rows longer than a page, spanning cells, image anchors
+ * and live controls in both the body and tables. Saved as a normal native file. */
+internal fun mixedStory(groups: Long = 16L): Story {
+    val input = paragraphInput(SourceStamp(92L, 1L), body) {
+        for (g in 0L..<groups) {
+            val id = (g + 1L).toString()
+            if (g > 0L) text("\n")
+            span(subhead) { text("滨河慢行调查    /    第 " + id + " 区    ") }
+            objectItem(
+                ObjectKey.Text("status-" + id),
+                "审阅",
+                LogicalSize(80.0, 26.0),
+                ObjectAlignment.Center
+            )
+            for (i in 1L..<60L) {
+                text("\n")
+                if (i == 5L)
+                    span(accent) { text("观察点\t现场记录\t处理状态") }
+                else if (i > 5L && i < 37L) {
+                    if (i == 36L)
+                        text("分区小结\t沿河排水口与无障碍坡道衔接处需要复查。")
+                    else {
+                        text(id + "-" + (i - 5L).toString() + "    北岸\t")
+                        if (i == 17L)
+                            for (n in 1L..34L)
+                                text(n.toString() + " 号桥下的长椅在午后有树荫，骑行与步行交汇。")
+                        else
+                            text("步行 " + (i * 13L).toString() + " 米，记录等候时长。")
+                        text("\t")
+                        if (i == 6L)
+                            objectItem(
+                                ObjectKey.Text("row-" + id),
+                                "审阅",
+                                LogicalSize(80.0, 26.0),
+                                ObjectAlignment.Center
+                            )
+                        else
+                            text(if (i % 3L == 0L) "补充照片" else "记录完成")
+                    }
+                } else {
+                    span(accent) { text("站点 " + id + " · " + i.toString() + "    ") }
+                    text(
+                        "从石桥出发，沿河向东步行 300 米。街道转角有一排树，骑车的人在这里减速，行人穿过广场，来到下一座桥下。 River walk · " +
+                            (i * 3L).toString() +
+                            " m"
+                    )
+                }
+            }
+        }
+    }
+    val rules = Array<Format>(groups * 60L) { n ->
+        val i = n % 60L
+        if (i == 0L)
+            Format(heading = 1L, keepNext = true, start = Start.Page)
+        else if (i >= 5L && i < 37L)
+            Format(table = true, shaded = i == 5L, after = 0.0, keepTogether = i % 5L == 0L)
+        else
+            Format()
+    }
+    val image = Base64.Default.encode(visitChart())
+    val blocks = paragraphs(input)
+    val objects = Array<FloatBox>(groups) { i ->
+        FloatBox(
+            0L,
+            LayoutRect(0.0, 0.0, 172.0, 112.0),
+            "步行时间",
+            Some(blocks[i * 60L + 1L].start),
+            image
+        )
+    }
+    return Story(
+        input,
+        rules,
+        Paper(
+            header = "河岸观察   /   FIELD NOTES",
+            footer = "调查汇总  ·  第 {PAGE} 页，共 {NUMPAGES} 页", objects = objects
+        )
+    )
+}
+
+/** One original story, with the same table structure as the mixed sample.
+ * Vary line heights, spacing and keep constraints independently in each group.
+ * The opening section alone is a poor predictor of the later section heights. */
+internal fun irregularStory(groups: Long = 28L): Story {
+    val original = mixedStory(groups)
+    val formats = Array<Format>(original.formats.size) { r ->
+        val group = r / 60L
+        val row = r % 60L
+        val saved = original.formats[r]
+        if (group == 0L || row == 0L)
+            saved
+        else {
+            val extra = (group * 17L + row * row + row * 7L) % 13L
+            val high = if ((row + 3L * group) % 7L == 1L) 14L else 0L
+            val points = 24L + extra + (group % 4L) * 3L + high
+            val style = saved.paragraph.{lineHeight: LineHeight.Multiple(points.toDouble() / 22.0)}
+            saved.{
+                paragraph: style,
+                after: if (saved.table) 0.0 else 3.0 + extra.toDouble(),
+                keepTogether: if (row == 17L) false else saved.keepTogether
+            }
+        }
+    }
+    return original.{formats: formats}
+}

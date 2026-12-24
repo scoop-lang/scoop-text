@@ -1,0 +1,282 @@
+package scoop.examples.wordlite
+
+import scoop.text.contains
+
+/** A template replaces the selected source. Braces retain precedence without visible delimiters. */
+internal fun mathTemplate(name: String, selected: String = ""): String {
+    val part = if (selected == "") "x" else selected
+    val grouped = if (selected == "") part else "{" + part + "}"
+    return when (name) {
+        case "分式" -> "frac(" + part + ",2)"
+        case "根号" -> "sqrt(" + part + ")"
+        case "上标" -> grouped + "^2"
+        case "下标" -> grouped + "_i"
+        case "求和" -> "sum_(i=1)^n " + grouped
+        case "积分" -> "int_0^1 " + grouped + " dx"
+        case "括号" -> "(" + part + ")"
+        case "希腊" -> if (selected == "") "α" else "α " + grouped
+        case _ -> throw IllegalArgumentException(Some("未知公式模板"))
+    }
+}
+
+internal enum MathKind {
+    Text, Operator, Limits, Row, Group, Root, Fraction, Script
+}
+
+internal class MathPart(
+    val kind: MathKind,
+    val text: String = "",
+    val children: Array<MathPart> = [],
+    val above: MathPart? = None,
+    val below: MathPart? = None
+)
+
+private fun alias(token: String): String = when (token) {
+    case "alpha" -> "α"
+    case "beta" -> "β"
+    case "gamma" -> "γ"
+    case "delta" -> "δ"
+    case "epsilon" -> "ε"
+    case "zeta" -> "ζ"
+    case "eta" -> "η"
+    case "theta" -> "θ"
+    case "iota" -> "ι"
+    case "kappa" -> "κ"
+    case "lambda" -> "λ"
+    case "mu" -> "μ"
+    case "nu" -> "ν"
+    case "xi" -> "ξ"
+    case "omicron" -> "ο"
+    case "pi" -> "π"
+    case "rho" -> "ρ"
+    case "sigma" -> "σ"
+    case "tau" -> "τ"
+    case "upsilon" -> "υ"
+    case "phi" -> "φ"
+    case "chi" -> "χ"
+    case "psi" -> "ψ"
+    case "omega" -> "ω"
+    case "Gamma" -> "Γ"
+    case "Delta" -> "Δ"
+    case "Theta" -> "Θ"
+    case "Lambda" -> "Λ"
+    case "Xi" -> "Ξ"
+    case "Pi" -> "Π"
+    case "Sigma" -> "Σ"
+    case "Phi" -> "Φ"
+    case "Psi" -> "Ψ"
+    case "Omega" -> "Ω"
+    case "infty" -> "∞"
+    case "sum" -> "∑"
+    case "prod" -> "∏"
+    case "int" -> "∫"
+    case "sqrt" -> "√"
+    case "times" -> "×"
+    case "div" -> "÷"
+    case "pm" -> "±"
+    case "le" -> "≤"
+    case "ge" -> "≥"
+    case "ne" -> "≠"
+    case "approx" -> "≈"
+    case "to" -> "→"
+    case "*" -> "×"
+    case "-" -> "−"
+    case _ -> token
+}
+
+private fun letter(c: Char): Boolean = c in 'a'..'z' || c in 'A'..'Z'
+
+private fun binary(token: String): Boolean = token.charLength ==
+    1L &&
+    "+−±×÷=<>≤≥≠≈→".contains(token)
+
+private fun functionName(token: String): Boolean = when (token) {
+    case "frac" -> true
+    case "sin" -> true
+    case "cos" -> true
+    case "tan" -> true
+    case "ln" -> true
+    case "log" -> true
+    case "lim" -> true
+    case "min" -> true
+    case "max" -> true
+    case _ -> false
+}
+
+/** Parse before measuring. Even long slash chains and deeply nested incomplete inputs have bounded work. */
+private class MathReader(source: String) {
+    private val chars = ArrayList<Char>()
+    private var pos = 0L
+    private var token = ""
+    private var start = 0L
+    init {
+        if (source.byteLength > 512L) errorAt("公式过长，最多 512 字节")
+        for (c in source) {
+            if (c.code <
+                32 ||
+                c.code ==
+                127 ||
+                c ==
+                '\u{2028}' ||
+                c ==
+                '\u{2029}' ||
+                c ==
+                '\u{fffc}' ||
+                c ==
+                '\u{85}'
+            )
+                throw IllegalArgumentException(Some("公式须为单行纯文本"))
+            chars.add(c)
+        }
+        advance()
+    }
+
+    private fun errorAt(description: String): Nothing = throw IllegalArgumentException(
+        Some("公式第 " + (start + 1L).toString() + " 个字符 " + description)
+    )
+
+    private fun peek(): Char = if (pos == chars.size) '\u{0}' else chars[pos]
+
+    private fun advance() {
+        while (peek() == ' ' || peek() == '　')
+            pos += 1L
+        start = pos
+        val c = peek()
+        if (pos == chars.size) {
+            token = ""
+            return
+        }
+        if (letter(c) || c == '\\') {
+            if (c == '\\') pos += 1L
+            val b = StringBuilder()
+            while (letter(peek())) {
+                b.append(peek())
+                pos += 1L
+            }
+            val word = b.toString()
+            token = alias(word)
+            if (c == '\\' && word == token && !functionName(word)) errorAt("未知数学命令")
+            return
+        }
+        if (c in '0'..'9' || c == '.') {
+            val b = StringBuilder()
+            var dot = false
+            while (peek() in '0'..'9' || peek() == '.') {
+                if (peek() == '.') {
+                    if (dot) errorAt("数字中含有多个小数点")
+                    dot = true
+                }
+                b.append(peek())
+                pos += 1L
+            }
+            token = b.toString()
+            if (token == ".") errorAt("缺少数字")
+            return
+        }
+        pos += 1L
+        token = alias(c.toString())
+        if (peek() == '=' && (c == '<' || c == '>' || c == '!')) {
+            pos += 1L
+            token = if (c == '<') "≤" else if (c == '>') "≥" else "≠"
+        } else if (c == '-' && peek() == '>') {
+            pos += 1L
+            token = "→"
+        }
+    }
+
+    private fun take(expected: String) {
+        if (token != expected) errorAt("需要 " + expected)
+        advance()
+    }
+
+    private fun atom(depth: Int, argument: Boolean): MathPart {
+        if (depth > 24) errorAt("嵌套层级过多")
+        val t = token
+        if (t == "" || t.charLength == 1L && ")}],/^_".contains(t) || binary(t)) errorAt("需要表达式")
+        advance()
+        if (t == "(" || t == "{" || t == "[") {
+            val term = row(depth + 1)
+            take(if (t == "(") ")" else if (t == "[") "]" else "}")
+            return if (t == "{" || argument) term else MathPart(MathKind.Group, t, [term])
+        }
+        if (t == "√") {
+            val index = if (token == "[") Some(atom(depth + 1, true)) else None
+            return MathPart(MathKind.Root, children = [atom(depth + 1, true)], above = index)
+        }
+        if (t == "frac") {
+            if (token == "{") {
+                val top = atom(depth + 1, true)
+                if (token != "{") errorAt("分母需要花括号")
+                return MathPart(MathKind.Fraction, children = [top, atom(depth + 1, true)])
+            }
+            take("(")
+            val top = row(depth + 1)
+            take(",")
+            val bottom = row(depth + 1)
+            take(")")
+            return MathPart(MathKind.Fraction, children = [top, bottom])
+        }
+        return MathPart(if (t == "∑" || t == "∏" || t == "∫") MathKind.Limits else MathKind.Text, t)
+    }
+
+    private fun operand(depth: Int): MathPart {
+        val base = atom(depth, false)
+        if (token != "^" && token != "_") return base
+        var top: MathPart? = None
+        var bottom: MathPart? = None
+        while (token == "^" || token == "_") {
+            val up = token == "^"
+            if (up && top?.kind != None || !up && bottom?.kind != None) errorAt("上下标重复，请用括号嵌套")
+            advance()
+            val sign = token
+            val piece = if (sign == "−" || sign == "+" || sign == "±") {
+                advance()
+                MathPart(
+                    MathKind.Row,
+                    children = [MathPart(MathKind.Text, sign), atom(depth + 1, true)]
+                )
+            } else
+                atom(depth + 1, true)
+            if (up) top = Some(piece) else bottom = Some(piece)
+        }
+        return MathPart(MathKind.Script, children = [base], above = top, below = bottom)
+    }
+
+    private fun row(depth: Int): MathPart {
+        val parts = ArrayList<MathPart>()
+        var need = true
+        while (token != "" && token != ")" && token != "}" && token != "]" && token != ",") {
+            val t = token
+            if (binary(t)) {
+                if (need && t != "−" && t != "+" && t != "±") errorAt("运算符缺少左侧表达式")
+                parts.add(MathPart(MathKind.Operator, t))
+                need = true
+                advance()
+                continue
+            }
+            var term = operand(depth)
+            var divisions = 0
+            while (token == "/") {
+                divisions += 1
+                if (divisions > 12) errorAt("连续分式过多")
+                advance()
+                term = MathPart(MathKind.Fraction, children = [term, operand(depth)])
+            }
+            need = false
+            parts.add(term)
+        }
+        if (need) errorAt("表达式不完整")
+        return if (parts.size == 1L)
+            parts[0L]
+        else
+            MathPart(MathKind.Row, children = parts.toArray())
+    }
+
+    fun read(): MathPart {
+        val node = row(0)
+        if (token != "") errorAt("多余的分隔符 " + token)
+        return node
+    }
+}
+
+internal fun parseMath(source: String): MathPart = MathReader(source).read()

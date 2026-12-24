@@ -36,14 +36,32 @@ private fun floorAdvance(
 internal class WidthFloor(private val p: PreparedParagraph, private val first: Long) {
     private var stable = 0.0
     private var pending = 0.0
+    private var interior = 0.0
     private var previous: Item? = None
     private var changed = sensitive(p, first)
     fun include(i: Long): Double {
         val item = p.breaks.atoms[i].item
         if (i == item.first && i > first && !sensitive(p, i)) {
-            if (!changed) stable = measure(stable + pending)
+            stable = measure(stable + (if (changed) interior else pending))
             pending = 0.0
+            interior = 0.0
             changed = false
+        } else if (i >= first + 2L) {
+            // Only a backend guarantee permits counting part of an unsafe run. Delay the
+            // contribution until both neighbours are present, including during clipping.
+            val middle = p.breaks.atoms[i - 1L]
+            val m = middle.item
+            if (m.kind ==
+                Kind.Text &&
+                m.first ==
+                i -
+                1L &&
+                m.end ==
+                i &&
+                m.shaped?.stableInterior ==
+                Some(true)
+            )
+                interior = measure(interior + floorAdvance(p, middle, None, first))
         }
         if (i + 1L == item.end) {
             pending = measure(
@@ -51,7 +69,7 @@ internal class WidthFloor(private val p: PreparedParagraph, private val first: L
             )
             previous = Some(item)
         }
-        return stable
+        return measure(stable + interior)
     }
 }
 

@@ -1,0 +1,181 @@
+package scoop.examples.wordlite
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.document.editing.*
+
+@Test
+private class EditingFeatures {
+    @Test
+    fun mathDraftCommitsOnceOrCancels() {
+        val e = testEditor("A + B")
+        val a = Actions(e)
+        e.select(ByteRange(0L, 1L))
+        a.run("新建公式", 0L)
+        a.run("根号", 0L)
+        assertEquals("sqrt(A)", a.pad!!.input.doc.text())
+        a.run("取消公式", 0L)
+        assertEquals("A + B", e.doc.text())
+        a.run("新建公式", 0L)
+        a.pad!!.input.type("sqrt(")
+        a.run("确认公式", 0L)
+        assertEquals("A + B", e.doc.text())
+        assertTrue(a.pad?.range != None)
+        a.pad!!.input.type("x^2+1)/2")
+        a.run("确认公式", 0L)
+        val first = e.doc.input.objects[0L]
+        assertEquals("math", e.doc.objectKind(first.key))
+        assertEquals("sqrt(x^2+1)/2 + B", e.doc.text())
+        val saved = saveStory(e.doc)
+        assertEquals(saved, saveStory(readStory(saved)))
+        e.undo()
+        assertEquals("A + B", e.doc.text())
+        e.redo()
+        e.select(first.range)
+        a.run("编辑公式", 0L)
+        a.pad!!.input.type("alpha+beta")
+        a.run("确认公式", 0L)
+        assertEquals("alpha+beta + B", e.doc.text())
+        e.undo()
+        e.select(first.range)
+        val copy = e.copy()
+        e.move(Position(e.doc.length))
+        e.paste(copy)
+        assertEquals(2L, e.doc.embeds.size)
+        assertTrue(e.doc.embeds[0L].key != e.doc.embeds[1L].key)
+    }
+    @Test
+    fun localizedFindingsCanBeReplacedAndUndone() {
+        val e = testEditor("👩‍🔧 Teh paths. They is here. 因该。")
+        val a = Actions(e)
+        val proof = a.proof
+        proof.check(e, false)
+        assertEquals(3L, a.marks().size)
+        assertEquals("Teh", e.doc.text(e.range))
+        e.track()
+        a.run("应用建议", 0L)
+        assertEquals("👩‍🔧 The paths. They is here. 因该。", e.doc.text())
+        assertEquals("is", e.doc.text(e.range))
+        a.run("应用建议", 0L)
+        a.run("应用建议", 0L)
+        assertEquals("👩‍🔧 The paths. They are here. 应该。", e.doc.text())
+        assertEquals(3L, e.doc.changes.size)
+        e.undo()
+        assertEquals("👩‍🔧 The paths. They are here. 因该。", e.doc.text())
+        val before = e.doc.input
+        a.run("应用建议", 0L)
+        assertTrue(before === e.doc.input)
+        assertEquals(0L, proof.marks(e).size)
+        a.run("全部拒绝", 0L)
+        assertEquals("👩‍🔧 Teh paths. They is here. 因该。", e.doc.text())
+    }
+    @Test
+    fun customVocabularyAndGrammar() {
+        val words = Vocabulary()
+        words.addList("the\ncat\nword\nmouse")
+        val e = testEditor("moues cat cat")
+        val proof = ProofSession(words)
+        proof.check(e, false)
+        assertEquals(2L, proof.marks(e).size)
+        val scan = Inspection(e.doc.input.index, [Spelling(words)])
+        assertEquals("mouse", scan.findings[0L].replacements[0L])
+        proof.act(e, "加入词典")
+        assertEquals(1L, proof.marks(e).size)
+        assertEquals(" cat", e.doc.text(e.range))
+        proof.act(e, "应用建议")
+        assertEquals("moues cat", e.doc.text())
+        assertEquals(0L, proof.marks(e).size)
+        val typo = testEditor("teh")
+        proof.check(typo, false)
+        proof.act(typo, "忽略")
+        assertEquals(0L, proof.marks(typo).size)
+        assertEquals("teh", typo.doc.text())
+    }
+    @Test
+    fun ignoredIssueSurvivesTheNextCorrection() {
+        val e = testEditor("teh 因该")
+        val proof = ProofSession()
+        proof.check(e, false)
+        proof.act(e, "忽略")
+        proof.act(e, "应用建议")
+        assertEquals("teh 应该", e.doc.text())
+        assertEquals(0L, proof.marks(e).size)
+        proof.check(e, false)
+        assertEquals(1L, proof.marks(e).size)
+    }
+
+    @Test
+    fun threadRoundTripAndResolve() {
+        val e = testEditor("Comment")
+        val a = Actions(e)
+        e.select(ByteRange(0L, 7L))
+        a.run("批注", 0L, "初稿")
+        a.run("回复批注", 0L, "同意")
+        a.run("解决批注", 0L)
+        val copy = readStory(saveStory(e.doc))
+        assertTrue(copy.notes[0L].resolved)
+        assertEquals("同意", copy.notes[0L].replies)
+        a.run("删除批注", 0L)
+        assertEquals(0L, e.doc.notes.size)
+        e.undo()
+        assertTrue(e.doc.notes[0L].resolved)
+        a.run("回复批注", 0L, "请复查")
+        assertFalse(e.doc.notes[0L].resolved)
+        assertEquals("同意\n请复查", e.doc.notes[0L].replies)
+    }
+    @Test
+    fun advancedMatchingUsesSourceOffsets() {
+        val e = testEditor("Cat cat catalog 猫")
+        val a = Actions(e)
+        e.select(ByteRange(0L, 3L))
+        a.run("查找所选", 0L)
+        a.run("区分大小写", 0L)
+        a.run("全词匹配", 0L)
+        a.run("下一处", 0L)
+        assertEquals(ByteRange(4L, 7L), e.range)
+        a.run("替换当前", 0L, "猫")
+        assertEquals("Cat 猫 catalog 猫", e.doc.text())
+        a.run("全部替换", 0L, "猫")
+        assertEquals("猫 猫 catalog 猫", e.doc.text())
+    }
+    @Test
+    fun annotatedDocumentIntegration() {
+        val sample = editingStory()
+        val saved = saveStory(sample)
+        val doc = readStory(saved)
+        assertEquals(saved, saveStory(doc))
+        assertEquals(2L, doc.embeds.size)
+        assertEquals(3L, doc.changes.size)
+        val e = Editor(doc)
+        val a = Actions(e)
+        a.proof.check(e)
+        val issues = a.proof.marks(e)
+        assertEquals(2L, issues.size)
+        assertEquals("Teh", doc.text(issues[0L].range))
+        assertEquals("is", doc.text(issues[1L].range))
+        a.proof.clear()
+        e.move(Position(0L))
+        assertEquals(3L, a.marks().size)
+        a.run("下一修订", 0L)
+        assertEquals(doc.changes[0L].range, e.range)
+        a.run("下一修订", 0L)
+        assertEquals(doc.changes[1L].range, e.range)
+        a.run("拒绝", 0L)
+        assertTrue(e.doc.text().contains("足足"))
+        assertEquals(2L, e.doc.changes.size)
+        a.run("全部接受", 0L)
+        assertEquals(0L, e.doc.changes.size)
+        Studio()
+            .use { studio ->
+                val before = WordLayout(studio.layout).layout(doc)
+                val after = Typesetter(studio.layout, e.doc).layout()
+                assertTrue(studio.png(before, 0L).size > 5000L)
+                assertTrue(studio.png(after, 0L).size > 5000L)
+                var count = 0L
+                for (item in before.pieces)
+                    count += item.fragment.objects.size
+                assertEquals(2L, count)
+            }
+    }
+}

@@ -1,0 +1,230 @@
+package scoop.document.layout
+
+import scoop.collections.HashMap
+import scoop.text.lowercaseAscii
+import scoop.text.layout.*
+
+/** Resolved defaults for a paragraph. Distances use the same units as ParagraphFormat.
+ * A heading of zero denotes body text. The caller owns pagination and source ranges.
+ */
+public struct DocumentStyle(
+    val run: RunStyle,
+    val paragraph: ParagraphFormat = paragraphFormat(),
+    val before: Double = 0.0,
+    val after: Double = 0.0,
+    val keepNext: Boolean = false,
+    val keepTogether: Boolean = false,
+    val widows: Long = 2L,
+    val heading: Long = 0L
+)
+
+/** A definition transforms the inherited value once when the sheet is built.
+ * Use record updates to override individual properties, including false and zero.
+ */
+public struct NamedStyle(
+    val name: String,
+    val basedOn: String? = None,
+    val define: (DocumentStyle) -> DocumentStyle = { parent -> parent }
+)
+
+private fun checkedStyle(value: DocumentStyle): DocumentStyle {
+    if (!value.before.isFinite() ||
+        value.before <
+        0.0 ||
+        !value.after.isFinite() ||
+        value.after <
+        0.0 ||
+        value.widows <
+        1L ||
+        value.heading <
+        0L
+    )
+        throw IllegalArgumentException(Some("invalid document style"))
+    return value
+}
+
+/** Immutable snapshot. Definitions may appear in any order. Empty or duplicate names,
+ * unknown parents and cycles fail during construction, including in unused styles.
+ */
+public class StyleSheet public constructor(
+    public val base: DocumentStyle,
+    definitions: Array<NamedStyle>
+) {
+    private val values = HashMap<String, DocumentStyle>()
+    init {
+        checkedStyle(base)
+        val byName = HashMap<String, Long>()
+        for (i in 0L..<definitions.size) {
+            val name = definitions[i].name
+            if (name == "" || byName.put(name, i) != None)
+                throw IllegalArgumentException(Some("empty or duplicate style name: " + name))
+        }
+        // Walk unresolved branches iteratively so very deep imported style chains are safe.
+        val visited = MutableArray<Boolean>(definitions.size) { _ -> false }
+        val branch = ArrayList<NamedStyle>()
+        for (style in definitions) {
+            var inherited = base
+            var name = style.name
+            while (true) {
+                when (values[name]) {
+                    case Some(val found) -> {
+                        inherited = found
+                        break
+                    }
+
+                    case None -> Unit
+                }
+                val i = byName[name] ?:
+                    throw IllegalArgumentException(Some("unknown style: " + name))
+                if (visited[i]) throw IllegalArgumentException(Some("cyclic style: " + name))
+                visited[i] = true
+                val current = definitions[i]
+                branch.add(current)
+                name = current.basedOn ?: break
+            }
+            while (branch.size > 0L) {
+                val current = branch.removeAt(branch.size - 1L)
+                inherited = checkedStyle(current.define(inherited))
+                values.put(current.name, inherited)
+            }
+        }
+    }
+
+    /** A direct override applies only to the returned value. Unknown names are errors. */
+    public fun resolve(
+        name: String,
+        direct: (DocumentStyle) -> DocumentStyle = { inherited -> inherited }
+    ): DocumentStyle {
+        val value = values[name] ?: throw IllegalArgumentException(Some("unknown style: " + name))
+        return checkedStyle(direct(value))
+    }
+}
+
+public enum NumberFormat {
+    Decimal, UpperLetter, LowerLetter, UpperRoman, LowerRoman
+}
+
+/** Each positive counter has an independent starting value. An empty pattern produces
+ * a dotted outline. In custom patterns %1 through %9 refer to levels, %% prints '%'.
+ */
+public struct ListLevel(
+    val format: NumberFormat = NumberFormat.Decimal,
+    val start: Long = 1L,
+    val pattern: String = "",
+    val restartAfterParent: Boolean = true
+)
+
+private val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".toCharArray()
+
+private fun letters(value: Long): String {
+    var n = value
+    var label = ""
+    while (n > 0L) {
+        n -= 1L
+        label = alphabet[n % 26L].toString() + label
+        n /= 26L
+    }
+    return label
+}
+
+private val romanValues = [1000L, 900L, 500L, 400L, 100L, 90L, 50L, 40L, 10L, 9L, 5L, 4L, 1L]
+
+private val romanDigits = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+
+private fun roman(value: Long): String {
+    if (value > 3999L) return value.toString()
+    val out = StringBuilder()
+    var n = value
+    for (i in 0L..<romanValues.size) {
+        while (n >= romanValues[i]) {
+            n -= romanValues[i]
+            out.append(romanDigits[i])
+        }
+    }
+    return out.toString()
+}
+
+private fun label(value: Long, format: NumberFormat): String = when (format) {
+    case Decimal -> value.toString()
+    case UpperLetter -> letters(value)
+    case LowerLetter -> letters(value).lowercaseAscii()
+    case UpperRoman -> roman(value)
+    case LowerRoman -> roman(value).lowercaseAscii()
+}
+
+private fun markerText(pattern: String, level: Long, number: (Long) -> String): String {
+    val result = StringBuilder()
+    if (pattern == "") {
+        for (i in 0L..level) {
+            result.append(number(i))
+            result.append(".")
+        }
+        return result.toString()
+    }
+    var escaped = false
+    for (ch in pattern) {
+        if (escaped) {
+            val i = (ch.code - '1'.code).toLong()
+            if (ch == '%')
+                result.append("%")
+            else if (i in 0L..level)
+                result.append(number(i))
+            else
+                throw IllegalArgumentException(Some("invalid list level reference"))
+            escaped = false
+        } else if (ch == '%') escaped = true else result.append(ch.toString())
+    }
+    if (escaped) throw IllegalArgumentException(Some("unfinished list level reference"))
+    return result.toString()
+}
+
+/** One mutable cursor per logical list, with one to nine zero-based levels.
+ * Continue across page boundaries with the same cursor. Use separate instances
+ * for independent lists. Markers never become part of the source text.
+ */
+public class ListNumbering public constructor(public val levels: Array<ListLevel>) {
+    private val counters = MutableArray<Long>(levels.size) { _ -> 0L }
+    init {
+        if (levels.size !in 1L..9L) throw IllegalArgumentException(Some("invalid list depth"))
+        for (i in 0L..<levels.size) {
+            if (levels[i].start <= 0L) throw IllegalArgumentException(Some("invalid list start"))
+            markerText(levels[i].pattern, i) { _ -> "" }
+        }
+    }
+
+    public fun reset() {
+        for (i in 0L..<levels.size)
+            counters[i] = 0L
+    }
+
+    /** Advances the requested level, initializing any skipped parents. A positive
+     * restartAt sets this item's value. A nonempty pattern overrides just this marker.
+     * Invalid input and counter overflow leave all counters untouched.
+     */
+    public fun next(level: Long = 0L, restartAt: Long? = None, pattern: String = ""): String {
+        if (level < 0L || level >= levels.size)
+            throw IllegalArgumentException(Some("invalid list level"))
+        val rule = levels[level]
+        val previous = counters[level]
+        val value = restartAt ?:
+            if (previous == 0L)
+                rule.start
+            else if (previous == Long.MAX_VALUE)
+                throw IllegalStateException(Some("list counter overflow"))
+            else
+                previous + 1L
+        if (value <= 0L) throw IllegalArgumentException(Some("invalid list restart"))
+        val text = markerText(if (pattern == "") rule.pattern else pattern, level) { i ->
+            val n = if (i == level)
+                value
+            else if (counters[i] == 0L) levels[i].start else counters[i]
+            label(n, levels[i].format)
+        }
+        for (i in 0L..<level)
+            if (counters[i] == 0L) counters[i] = levels[i].start
+        counters[level] = value
+        for (i in level + 1L..<levels.size)
+            if (levels[i].restartAfterParent) counters[i] = 0L
+        return text
+    }
+}

@@ -1,0 +1,145 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.test.*
+import scoop.text.contains
+
+private fun validateRaster(studio: Studio, box: MathLayout) {
+    val w = box.width.toInt() + 25
+    val h = box.height.toInt() + 25
+    RasterSurface(w, h)
+        .use { surface ->
+            surface
+                .draw { c ->
+                    c.clear(Color.White)
+                    box.draw(studio, c, 12.0, 12.0)
+                }
+            val pixels = surface.readPixels()
+            var marks = 0L
+            val stride = w.toLong()
+            for (i in 0L..<(stride * h.toLong())) {
+                if ((pixels[i * 4L].toInt() and 255) == 255) continue
+                marks += 1L
+                val x = (i % stride).toDouble()
+                val y = (i / stride).toDouble()
+                assertTrue(x >= 12.0 && x <= box.width + 12.0)
+                assertTrue(y >= 12.0 && y <= box.height + 12.0)
+            }
+            assertTrue(marks > 12L)
+        }
+}
+
+@Test
+private class FormulaEditor {
+    @Test
+    fun parsingAndPrecedence() {
+        val row = parseMath("alpha+sqrt(x^2+1)/2")
+        assertEquals(MathKind.Row, row.kind)
+        assertEquals("α", row.children[0L].text)
+        val frac = row.children[2L]
+        assertEquals(MathKind.Fraction, frac.kind)
+        assertEquals(MathKind.Root, frac.children[0L].kind)
+        assertEquals("2", frac.children[1L].text)
+        val sum = parseMath("sum_(i=1)^n")
+        assertEquals(MathKind.Script, sum.kind)
+        assertEquals("n", sum.above!!.text)
+        assertEquals("=", sum.below!!.children[1L].text)
+        assertEquals("∑", sum.children[0L].text)
+        assertEquals("β", parseMath("\\frac{\\beta}{2}").children[0L].text)
+        assertEquals("≤", parseMath("a<=b").children[1L].text)
+        assertEquals("3", parseMath("\\sqrt[3]{x}").above!!.text)
+        assertEquals("−", parseMath("x^-2").above!!.children[0L].text)
+        assertEquals("sin", parseMath("\\sin(x)").children[0L].text)
+    }
+
+    @Test
+    fun templatesKeepSelectedSourceAndPrecedence() {
+        for (kind in ["分式", "根号", "上标", "下标", "求和", "积分", "括号", "希腊"]) {
+            val _ = parseMath(mathTemplate(kind))
+            val text = mathTemplate(kind, "x+1")
+            assertTrue(text.contains("x+1"))
+            val _ = parseMath(text)
+        }
+        val squared = parseMath(mathTemplate("上标", "x+1"))
+        assertEquals(MathKind.Row, squared.children[0L].kind)
+        assertEquals("2", squared.above!!.text)
+        assertFailsWith<IllegalArgumentException> { mathTemplate("未知") }
+    }
+
+    @Test
+    fun invalidAndUnboundedInputsAreRejected() {
+        for (
+            source in [
+                "",
+                " ",
+                "sqrt()",
+                "(x]",
+                "x+",
+                "x^",
+                "x^2^3",
+                "y_i_k",
+                "1//2",
+                "frac(a)",
+                "frac(a,)",
+                "\\unknown",
+                "\n1",
+                "a\tb",
+                "\u{fffc}",
+                "1.2.3",
+                "x)"
+            ]
+        )
+            assertFailsWith<IllegalArgumentException> { mathLayout(source) }
+        val nested = StringBuilder()
+        val long = StringBuilder()
+        for (_ in 0..<30)
+            nested.append("sqrt(")
+        for (_ in 0..<129)
+            long.append("1234")
+        assertFailsWith<IllegalArgumentException> { mathLayout(nested.toString()) }
+        assertFailsWith<IllegalArgumentException> { mathLayout(long.toString()) }
+        assertFailsWith<IllegalArgumentException> { mathLayout("1/2/3/4/5/6/7/8/9/1/2/3/4/5") }
+    }
+
+    @Test
+    fun nativeMetricsAndInkStayWithinTheObject() {
+        Studio()
+            .use { studio ->
+                val layout = studio.layout
+                val wide = StringBuilder()
+                for (_ in 0..<30)
+                    wide.append("WWWWWWWW")
+                assertFailsWith<IllegalArgumentException> { mathLayout(wide.toString(), layout) }
+                val plain = mathLayout("x", layout)
+                val up = mathLayout("x^2", layout)
+                val down = mathLayout("x_i", layout)
+                val both = mathLayout("x_i^2", layout)
+                val fraction = mathLayout("frac(x,2)", layout)
+                assertTrue(plain.baseline > 0.0 && plain.baseline < plain.height)
+                assertTrue(up.baseline > plain.baseline)
+                assertTrue(down.height - down.baseline > plain.height - plain.baseline)
+                assertTrue(both.height > up.height && both.width < up.width + down.width)
+                assertTrue(fraction.height > both.height)
+                assertEquals(fraction.width, mathLayout("x/2", layout).width)
+                for (
+                    source in [
+                        "x_i^2",
+                        "(-b±sqrt(b^2-4ac))/(2a)",
+                        "α≤π",
+                        "sum_(i=1)^n i^2",
+                        "int_0^1 x^2 dx",
+                        "frac(1,frac(2,3))",
+                        "sqrt(sqrt(3))",
+                        "sqrt[3]{x+1}"
+                    ]
+                )
+                    validateRaster(studio, mathLayout(source, layout))
+            }
+    }
+
+    @Test
+    fun standaloneMeasureCanDrawWithAnotherFontSnapshot() {
+        val measured = mathLayout("sqrt(x^2+1)/2")
+        Studio().use { studio -> validateRaster(studio, measured) }
+    }
+}

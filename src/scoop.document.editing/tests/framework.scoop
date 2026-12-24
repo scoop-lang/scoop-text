@@ -1,0 +1,70 @@
+package scoop.document.editing
+
+import scoop.test.*
+import scoop.text.*
+
+private class Probe : TextInspector {
+    public override fun inspect(source: TextIndex): Array<Finding> = [
+        Finding(ByteRange(0L, 1L), "test", "edit", ["α"])
+    ]
+}
+
+@Test
+private class FrameworkTest {
+    @Test
+    fun historyBoundAndPreview() {
+        val h = EditHistory("old", 2L)
+        h.commit("A")
+        h.commit("B")
+        h.commit("C")
+        assertTrue(h.undo())
+        assertTrue(h.undo())
+        assertEquals("A", h.current)
+        assertFalse(h.undo())
+        h.amend("preview")
+        assertTrue(h.redo())
+        assertEquals("B", h.current)
+        h.commit("D")
+        assertFalse(h.canRedo)
+        h.reset("new")
+        assertFalse(h.canUndo)
+        assertEquals("new", h.current)
+    }
+    @Test
+    fun edgeBiasAndIntersection() {
+        val op = TextSplice(ByteRange(3L, 3L), 4L)
+        assertEquals(3L, op.map(3L, Affinity.Upstream))
+        assertEquals(7L, op.map(3L))
+        assertEquals(Some(ByteRange(7L, 8L)), op.untouched(ByteRange(3L, 4L)))
+        assertEquals(Some(ByteRange(0L, 3L)), op.untouched(ByteRange(0L, 3L)))
+        assertEquals(None, op.untouched(ByteRange(0L, 4L)))
+        val cut = TextSplice(ByteRange(3L, 7L), 0L)
+        assertEquals(3L, cut.map(4L))
+        assertEquals(6L, cut.map(10L))
+        assertFailsWith<IllegalArgumentException> { TextSplice(ByteRange(4L, 3L), 1L) }
+    }
+    @Test
+    fun moduleUsesOnlyHostContext() {
+        val cmd = EditCommand<String>("demo.echo", "Echo") { ctx, p -> ctx + p }
+        val mod = EditExtension<String>("demo", "Demo", [cmd]) { value ->
+            [SourceMark(ByteRange(0L, value.byteLength), "demo")]
+        }
+        val kit = EditorKit([mod])
+        assertEquals("AB", kit.execute("A", "demo.echo", "B"))
+        assertEquals(3L, kit.marks("字", TextIndex("字"))[0L].range.end)
+        assertFailsWith<IllegalArgumentException> { EditorKit([mod, mod]) }
+        assertFailsWith<IllegalArgumentException> {
+            EditorKit([mod, EditExtension<String>("other", "Other", [cmd])])
+        }
+        assertFailsWith<IllegalArgumentException> { kit.execute("", "absent") }
+        assertFailsWith<IllegalArgumentException> { kit.marks("a", TextIndex("e\u{301}")) }
+    }
+    @Test
+    fun inspectionValidatesBoundariesAndSourceIdentity() {
+        val source = TextIndex("ab")
+        val scan = Inspection(source, [Probe()])
+        assertEquals("α", scan.get(source, 0L).replacements[0L])
+        assertFailsWith<IllegalStateException> { scan.get(TextIndex("ab"), 0L) }
+        assertFailsWith<IllegalArgumentException> { Inspection(TextIndex("e\u{301}"), [Probe()]) }
+    }
+}

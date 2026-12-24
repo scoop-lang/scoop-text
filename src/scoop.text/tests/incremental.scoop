@@ -1,0 +1,78 @@
+package scoop.text
+
+import scoop.test.*
+
+private fun equalEdges(a: Array<Long>, b: Array<Long>) {
+    assertEquals(a.size, b.size)
+    for (i in 0L..<a.size)
+        assertEquals(a[i], b[i])
+}
+
+private fun compareIndex(a: TextIndex, b: TextIndex) {
+    assertEquals(a.scalarCount, b.scalarCount)
+    assertEquals(a.utf16Length, b.utf16Length)
+    equalEdges(a.graphemes, b.graphemes)
+    equalEdges(a.words, b.words)
+    equalEdges(a.sentences, b.sentences)
+    for (i in 0L..a.scalarCount) {
+        assertEquals(a.byteAt(i), b.byteAt(i))
+        val at = a.byteAt(i)
+        assertEquals(a.utf16At(at), b.utf16At(at))
+    }
+}
+
+@Test
+private class IncrementalIndex {
+    @Test fun localBreaksMatchFullAnalysis() {
+        val fragments = [
+            "",
+            "a",
+            "\r",
+            "\n",
+            "\r\n",
+            "\u{301}中",
+            "a.b",
+            "🇨🇳🇸",
+            "\u{200d}🏞️",
+            "👩🏽‍🔬",
+            "e\n\n",
+            "\nβ\r\nב"
+        ]
+        val contexts = ["", "一段\n", "A.\r\n\u{301}e\n", "a\n\n🇨🇳\n", "a.\n🇦"]
+        for (left in contexts)
+            for (right in contexts)
+                for (before in fragments) {
+                    val prior = TextIndex(left + before + right)
+                    for (after in fragments) {
+                        val text = left + after + right
+                        compareIndex(TextIndex(text), TextIndex(text, previous = Some(prior)))
+                    }
+                }
+    }
+    @Test fun registrationsAreIndependent() {
+        val text = "\u{fffc}\u{301}\n\n🇵🇱\n"
+        val registered = TextIndex(text, objectOffsets = [0L])
+        val literal = TextIndex(text, previous = Some(registered))
+        compareIndex(TextIndex(text), literal)
+        compareIndex(registered, TextIndex(text, objectOffsets = [0L], previous = Some(literal)))
+        compareIndex(
+            TextIndex(text, WordMode.Dictionary),
+            TextIndex(text, WordMode.Dictionary, previous = Some(registered))
+        )
+        assertFailsWith<IllegalArgumentException> {
+            TextIndex(text, objectOffsets = [1L], previous = Some(registered))
+        }
+    }
+    @Test fun absoluteFieldsAndEmptyRows() {
+        val index = TextIndex("字\n\n1\t\t\n")
+        val rows = index.fields('\n')
+        assertEquals(4L, rows.size)
+        assertEquals(ByteRange(4L, 4L), rows[1L])
+        assertEquals(ByteRange(9L, 9L), rows[3L])
+        val cells = index.fields('\t', rows[2L])
+        assertEquals(3L, cells.size)
+        assertEquals(ByteRange(8L, 8L), cells[2L])
+        assertFailsWith<IllegalArgumentException> { index.fields('文') }
+        assertFailsWith<IllegalArgumentException> { index.fields('\t', ByteRange(2L, 4L)) }
+    }
+}

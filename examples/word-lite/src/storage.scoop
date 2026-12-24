@@ -1,0 +1,813 @@
+package scoop.examples.wordlite
+
+import scoop.json.*
+import scoop.office.docx.*
+import scoop.text.layout.host.CellInsets
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun str(x: String): JsonValue = JsonValue.fromString(x)
+
+private fun num(x: Long): JsonValue = JsonValue.fromLong(x)
+
+private fun real(x: Double): JsonValue = JsonValue.fromDouble(x)
+
+private fun flag(x: Boolean): JsonValue = JsonValue.fromBoolean(x)
+
+private fun JsonValue.field(name: String): JsonValue = this[name] ?:
+    throw IllegalArgumentException(Some("missing field " + name))
+
+private fun check(ok: Boolean) {
+    if (!ok) throw IllegalArgumentException(Some("invalid Word Lite document"))
+}
+
+private fun JsonValue.realAt(i: Long): Double = this[i].asDouble()
+
+private fun JsonValue.longAt(i: Long): Long = this[i].asLong()
+
+private fun JsonValue.index(i: Long, size: Long): Long {
+    val n = longAt(i)
+    check(n >= 0L && n < size)
+    return n
+}
+
+private fun JsonValue.range(): ByteRange = ByteRange(longAt(0L), longAt(1L))
+
+private val aligns = [
+    Alignment.Start,
+    Alignment.End,
+    Alignment.Center,
+    Alignment.Justify,
+    Alignment.Distribute
+]
+
+private val lists = [ListKind.None, ListKind.Bullet, ListKind.Decimal, ListKind.Check]
+
+private val starts = [Start.Flow, Start.Column, Start.Page]
+
+private val kinds = [
+    NoteKind.Comment,
+    NoteKind.Bookmark,
+    NoteKind.Link,
+    NoteKind.Footnote,
+    NoteKind.Endnote
+]
+
+private val modes = [WritingMode.HorizontalTb, WritingMode.VerticalRl, WritingMode.VerticalLr]
+
+private fun <T> tag(values: Array<T>, matches: (T) -> Boolean): JsonValue {
+    for (i in 0L..<values.size)
+        if (matches(values[i])) return num(i)
+    throw IllegalArgumentException(Some("unexpected tag"))
+}
+
+private fun style(s: RunStyle): JsonValue = jsonArray {
+    add(real(s.font.size))
+    add(num(s.font.weight.toLong()))
+    add(flag(s.font.slant == Slant.Italic))
+    add(num(s.paintId))
+    add(real(s.baselineShift))
+    add(str(s.language))
+    add(real(s.tracking))
+    add(real(s.wordSpacing))
+    if (s.features.size !=
+        0L ||
+        s.heightFactor !=
+        None ||
+        s.font.families.size !=
+        1L ||
+        s.font.families[0L] !=
+        "sans-serif"
+    )
+        add(
+            jsonArray {
+                for (name in s.font.families)
+                    add(str(name))
+            }
+        )
+    if (s.heightFactor != None || s.features.size != 0L) add(real(s.heightFactor ?: 0.0))
+    if (s.features.size != 0L)
+        add(
+            jsonArray {
+                for (f in s.features)
+                    add(
+                        jsonArray {
+                            add(str(f.tag))
+                            add(num(f.value.toLong()))
+                        }
+                    )
+            }
+        )
+}
+
+private fun readStyle(a: JsonValue): RunStyle {
+    check(a.realAt(0L) >= 1.0 && a.realAt(0L) <= 250.0 && a.longAt(1L) in 1L..1000L)
+    val f = face.{
+        families: if (a.size > 8L)
+            Array<String>(a[8L].size) { i -> a[8L][i].asString() }
+        else
+            face.families,
+        size: a.realAt(0L),
+        weight: a.longAt(1L).toInt(),
+        slant: if (a[2L].asBoolean()) Slant.Italic else Slant.Upright
+    }
+    return body.{
+        font: f,
+        paintId: a.longAt(3L),
+        baselineShift: a.realAt(4L),
+        language: a[5L].asString(),
+        tracking: a.realAt(6L),
+        wordSpacing: a.realAt(7L),
+        heightFactor: if (a.size > 9L && a.realAt(9L) != 0.0) Some(a.realAt(9L)) else None,
+        features: if (a.size > 10L)
+            Array<Feature>(a[10L].size) { i ->
+                Feature(a[10L][i][0L].asString(), a[10L][i].longAt(1L).toInt())
+            }
+        else
+            []
+    }
+}
+
+private fun storedLines(lines: Array<BandLine>): JsonValue = jsonArray {
+    for (line in lines)
+        add(
+            jsonArray {
+                add(str(line.text))
+                add(style(line.style))
+                add(str(line.align))
+                add(real(line.before))
+                add(real(line.after))
+                add(real(line.leading))
+                add(str(line.rule))
+                add(
+                    jsonArray {
+                        for (tab in line.tabs)
+                            add(
+                                jsonArray {
+                                    add(real(tab.distance))
+                                    add(str(tab.alignment))
+                                }
+                            )
+                    }
+                )
+                add(flag(line.positional))
+                add(flag(line.implicitSpacing))
+            }
+        )
+}
+
+private fun loadLines(value: JsonValue): Array<BandLine> = Array<BandLine>(value.size) { i ->
+    val a = value[i]
+    val line = BandLine(a[0L].asString(), readStyle(a[1L]), a[2L].asString())
+    if (a.size <= 3L)
+        line
+    else
+        line.{
+            before: a.realAt(3L),
+            after: a.realAt(4L),
+            leading: a.realAt(5L),
+            rule: a[6L].asString(),
+            tabs: Array<DocxTab>(a[7L].size) { j ->
+                DocxTab(a[7L][j].realAt(0L), a[7L][j][1L].asString())
+            },
+            positional: a[8L].asBoolean(),
+            implicitSpacing: a.size > 9L && a[9L].asBoolean()
+        }
+}
+
+private fun storedBand(b: PageBand): JsonValue = jsonArray {
+    add(storedLines(b.normal))
+    add(storedLines(b.first))
+    add(storedLines(b.even))
+}
+
+private fun loadBand(a: JsonValue): PageBand = PageBand(
+    loadLines(a[0L]),
+    loadLines(a[1L]),
+    loadLines(a[2L])
+)
+
+private fun decoration(d: PageDecor): JsonValue = jsonArray {
+    add(storedBand(d.header))
+    add(storedBand(d.footer))
+    add(flag(d.title))
+    add(flag(d.evenOdd))
+    add(real(d.above))
+    add(real(d.below))
+    if (d.firstNumber != None) add(num(d.firstNumber!!))
+}
+
+private fun loadDecoration(value: JsonValue?): PageDecor? {
+    val a = value ?: return None
+    return Some(
+        PageDecor(
+            loadBand(a[0L]), loadBand(a[1L]), a[2L].asBoolean(), a[3L].asBoolean(),
+            a.realAt(4L), a.realAt(5L), if (a.size > 6L) Some(a.longAt(6L)) else None
+        )
+    )
+}
+
+private fun numberingData(n: DocxNumbering): JsonValue = jsonArray {
+    add(str(n.id))
+    add(num(n.level))
+    add(
+        jsonArray {
+            for (l in n.levels)
+                add(
+                    jsonArray {
+                        add(num(l.start))
+                        add(str(l.format))
+                        add(str(l.pattern))
+                        add(num(l.restart))
+                        add(str(l.suffix))
+                    }
+                )
+        }
+    )
+}
+
+private fun loadNumbering(value: JsonValue?): DocxNumbering? {
+    val a = value ?: return None
+    val levels = a[2L]
+    check(levels.size in 1L..9L)
+    return Some(
+        DocxNumbering(
+            a[0L].asString(),
+            a.index(1L, levels.size),
+            Array<DocxLevel>(levels.size) { i ->
+                val l = levels[i]
+                DocxLevel(
+                    l.longAt(0L),
+                    l[1L].asString(),
+                    l[2L].asString(),
+                    l.longAt(3L),
+                    l[4L].asString()
+                )
+            }
+        )
+    )
+}
+
+private fun rowData(row: SheetRow): JsonValue = jsonArray {
+    add(flag(row.first))
+    add(real(row.indent))
+    add(str(row.alignment))
+    add(flag(row.borders))
+    add(real(row.height))
+    add(real(row.percent))
+    add(real(row.width))
+    add(
+        jsonArray {
+            for (width in row.grid)
+                add(real(width))
+        }
+    )
+    add(
+        jsonArray {
+            for (c in row.cells)
+                add(
+                    jsonArray {
+                        add(num(c.column))
+                        add(num(c.span))
+                        add(real(c.padding.start))
+                        add(real(c.padding.end))
+                        add(real(c.padding.before))
+                        add(real(c.padding.after))
+                        add(str(c.fill))
+                        add(str(c.vertical))
+                        add(rule(Format(c.paragraph)))
+                        add(str(c.merge))
+                        add(
+                            jsonArray {
+                                for (part in c.paragraphs)
+                                    add(
+                                        jsonArray {
+                                            add(rule(part.format))
+                                            add(style(part.mark))
+                                        }
+                                    )
+                            }
+                        )
+                    }
+                )
+        }
+    )
+    add(str(row.borderColor))
+    add(real(row.stroke))
+    add(flag(row.exact))
+}
+
+private fun loadRow(value: JsonValue?): SheetRow? {
+    val a = value ?: return None
+    val sizes = a[7L]
+    val cells = a[8L]
+    check(cells.size in 1L..4096L && sizes.size <= 4096L)
+    val geometry = Array<SheetCell>(cells.size) { i ->
+        val c = cells[i]
+        check(c.longAt(0L) in 0L..4095L && c.longAt(1L) in 1L..4096L && c[8L]["row"]?.size == None)
+        SheetCell(
+            c.longAt(0L), c.longAt(1L), CellInsets(
+                c.realAt(2L),
+                c.realAt(3L),
+                c.realAt(4L),
+                c.realAt(5L)
+            ),
+            c[6L].asString(), c[7L].asString(), readRule(c[8L]).paragraph, c[9L].asString(),
+            if (c.size <= 10L)
+                []
+            else
+                Array<CellParagraph>(c[10L].size) { k ->
+                    val item = c[10L][k]
+                    check(item[0L]["row"]?.size == None)
+                    CellParagraph(readRule(item[0L]), readStyle(item[1L]))
+                }
+        )
+    }
+    return Some(
+        SheetRow(
+            a[0L].asBoolean(), geometry, Array<Double>(sizes.size) { i -> sizes.realAt(i) },
+            a.realAt(1L), a[2L].asString(), a[3L].asBoolean(), a.realAt(4L), a.realAt(5L), a
+                .realAt(6L), if (a.size > 9L) a[9L].asString() else "",
+            if (a.size > 10L) a.realAt(10L) else fromPoints(0.5), a.size > 11L && a[11L].asBoolean()
+        )
+    )
+}
+
+private val tabTypes = [
+    TabAlignment.Start,
+    TabAlignment.End,
+    TabAlignment.Center,
+    TabAlignment.Decimal
+]
+
+private fun loadTabs(value: JsonValue?): Array<TabStop> {
+    val tabs = value ?: return []
+    return Array<TabStop>(tabs.size) { i ->
+        val tab = tabs[i]
+        TabStop(tab.realAt(0L), tabTypes[tab.index(1L, tabTypes.size)])
+    }
+}
+
+private fun rule(f: Format): JsonValue = jsonObject {
+    val p = f.paragraph
+    if (p.useRunMetrics) add("useRunMetrics", flag(true))
+    if (p.advanceQuantum != None) add("advanceQuantum", real(p.advanceQuantum!!))
+    if (p.leadingBefore != 0.5) add("leadingBefore", real(p.leadingBefore))
+    if (f.sourceStyle != "") add("sourceStyle", str(f.sourceStyle))
+    if (f.contextual) add("contextual", flag(true))
+    if (f.hanging != None) add("hanging", real(f.hanging!!))
+    if (f.leftOutset != 0.0) add("leftOutset", real(f.leftOutset))
+    if (f.rightOutset != 0.0) add("rightOutset", real(f.rightOutset))
+    if (p.whitespace == Whitespace.TrimEnd) add("trimEnd", flag(true))
+    if (p.tabs.size > 0L)
+        add(
+            "tabs",
+            jsonArray {
+                for (tab in p.tabs)
+                    add(
+                        jsonArray {
+                            add(real(tab.distance))
+                            add(tag(tabTypes) { candidate -> candidate == tab.alignment })
+                        }
+                    )
+            }
+        )
+    if (p.defaultTab != None) add("defaultTab", real(p.defaultTab!!))
+    if (p.tabOrigin != 0.0) add("tabOrigin", real(p.tabOrigin))
+    if (p.eastAsian.hanging > 0.0) add("punctuation", real(p.eastAsian.hanging))
+    if (p.eastAsian.extraHanging != "") add("extraHanging", str(p.eastAsian.extraHanging))
+    if (f.section?.title != None) add("section", decoration(f.section!!))
+    if (f.number?.id != None) add("listSource", numberingData(f.number!!))
+    if (f.markerWidth != None) add("markerWidth", real(f.markerWidth!!))
+    if (f.row?.first != None) add("row", rowData(f.row!!))
+    add(
+        "spacing",
+        jsonArray {
+            add(real(f.before))
+            add(real(f.after))
+            add(real(p.startIndent))
+            add(real(p.endIndent))
+            add(real(p.firstLineDelta))
+            add(
+                real(
+                    when (p.lineHeight) {
+                        case Natural -> 0.0
+                        case Multiple(val factor) -> factor
+                        case Exact(val pts) -> pts
+                        case AtLeast(val pts) -> pts
+                    }
+                )
+            )
+        }
+    )
+    add(
+        "flow",
+        jsonArray {
+            add(flag(f.keepNext))
+            add(flag(f.keepTogether))
+            add(num(f.widows))
+            add(tag(starts) { value -> f.start == value })
+            add(num(f.sectionColumns ?: 0L))
+            add(tag(modes) { value -> p.writingMode == value })
+        }
+    )
+    add(
+        "style",
+        jsonArray {
+            add(tag(aligns) { value -> value == p.alignment })
+            add(tag(aligns) { value -> value == p.lastAlignment })
+            add(tag(lists) { value -> value == f.list })
+            add(flag(f.table))
+            add(flag(f.shaded))
+            add(num(f.heading))
+        }
+    )
+    when (p.lineHeight) {
+        case Exact(_) -> add("lineRule", str("exact"))
+        case AtLeast(_) -> add("lineRule", str("atLeast"))
+        else -> Unit
+    }
+    if (f.styleName != "") add("styleName", str(f.styleName))
+    if (f.listLevel != 0L || f.listRestart || f.listContinue || f.listPattern != "")
+        add(
+            "numbering",
+            jsonArray {
+                add(num(f.listLevel))
+                add(flag(f.listRestart))
+                add(str(f.listPattern))
+                add(flag(f.listContinue))
+            }
+        )
+}
+
+private fun readRule(v: JsonValue): Format {
+    val s = v.field("spacing")
+    val f = v.field("flow")
+    val a = v.field("style")
+    val factor = s.realAt(5L)
+    check(s.realAt(0L) >= 0.0 && s.realAt(1L) >= 0.0 && factor >= 0.0 && f.longAt(2L) in 1L..64L)
+    val p = ParagraphFormat(
+        useRunMetrics = v["useRunMetrics"]?.asBoolean() ?: false, advanceQuantum = v[
+            "advanceQuantum"
+        ]
+            ?.asDouble(),
+        leadingBefore = v["leadingBefore"]?.asDouble() ?: 0.5,
+        whitespace = if (v["trimEnd"]?.asBoolean() == Some(true))
+            Whitespace.TrimEnd
+        else
+            Whitespace.Preserve,
+        tabs = loadTabs(v["tabs"]), defaultTab = v["defaultTab"]?.asDouble(),
+        tabOrigin = v["tabOrigin"]?.asDouble() ?: 0.0,
+        eastAsian = EastAsianRules(
+            hanging = v["punctuation"]?.asDouble() ?: 0.0,
+            extraHanging = v["extraHanging"]?.asString() ?: ""
+        ),
+        alignment = aligns[a.index(0L, aligns.size)], lastAlignment = aligns[
+            a.index(1L, aligns.size)
+        ],
+        writingMode = modes[f.index(5L, modes.size)], startIndent = s.realAt(2L), endIndent = s
+            .realAt(3L),
+        firstLineDelta = s.realAt(4L), lineHeight = if (factor == 0.0)
+            LineHeight.Natural
+        else
+            when (v["lineRule"]?.asString() ?: "") {
+                case "exact" -> LineHeight.Exact(factor)
+                case "atLeast" -> LineHeight.AtLeast(factor)
+                else -> LineHeight.Multiple(factor)
+            }
+    )
+    val styleName = v["styleName"]?.asString() ?: ""
+    if (styleName != "") wordStyles.resolve(styleName)
+    val rule = Format(
+        p, s.realAt(0L), s.realAt(1L), f[0L].asBoolean(), f[1L].asBoolean(), f.longAt(2L),
+        starts[f.index(3L, starts.size)], lists[a.index(2L, lists.size)], a[3L].asBoolean(), a[4L]
+            .asBoolean(), a.longAt(5L),
+        if (f.longAt(4L) == 0L) None else Some(f.longAt(4L)),
+        styleName, number = loadNumbering(v["listSource"]), markerWidth = v["markerWidth"]
+            ?.asDouble(),
+        row = loadRow(v["row"]), section = loadDecoration(v["section"]),
+        sourceStyle = v["sourceStyle"]?.asString() ?: "", contextual = v["contextual"]
+            ?.asBoolean() ?:
+            false, hanging = v["hanging"]?.asDouble(),
+        leftOutset = v["leftOutset"]?.asDouble() ?: 0.0, rightOutset = v["rightOutset"]
+            ?.asDouble() ?:
+            0.0
+    )
+    val n = v["numbering"] ?: return rule
+    check(rule.list == ListKind.Decimal && n.size == 4L)
+    val result = rule.{
+        listLevel: n.longAt(0L),
+        listRestart: n[1L].asBoolean(),
+        listPattern: n[2L].asString(),
+        listContinue: n[3L].asBoolean()
+    }
+    validateNumbering(result)
+    return result
+}
+
+/** Version one stores the formats produced by the editor, never native resources. */
+internal fun saveStory(doc: Story): String = Json.stringify(storyData(doc))
+
+private fun storyData(doc: Story): JsonValue {
+    val p = doc.paper
+    val source = doc.input
+    check(source.ruby.size == 0L && source.combined.size == 0L)
+    return jsonObject {
+        add("wordLite", num(1L))
+        add("text", str(source.text))
+        if (p.decor?.title != None) add("decoration", decoration(p.decor!!))
+        if (p.separators.size > 0L)
+            add(
+                "noteRules",
+                jsonArray {
+                    for (rule in p.separators)
+                        add(
+                            jsonArray {
+                                add(storedLines([rule.style]))
+                                add(flag(rule.endnote))
+                                add(flag(rule.continuation))
+                            }
+                        )
+                }
+            )
+        if (p.defaultTabStop != None) add("defaultTabStop", real(p.defaultTabStop!!))
+        if (p.compatibilityMode != None) add("compatibilityMode", num(p.compatibilityMode!!))
+        if (p.marginRight != None || p.marginTop != None || p.marginBottom != None)
+            add(
+                "edges",
+                jsonArray {
+                    add(real(p.right))
+                    add(real(p.top))
+                    add(real(p.bottom))
+                }
+            )
+        add("base", style(source.base))
+        add(
+            "runs",
+            jsonArray {
+                for (r in source.runs)
+                    add(
+                        jsonArray {
+                            add(num(r.range.start));
+                            add(num(r.range.end));
+                            add(style(r.style))
+                        }
+                    )
+            }
+        )
+        add(
+            "objects",
+            jsonArray {
+                for (o in source.objects)
+                    add(
+                        jsonArray {
+                            add(num(o.range.start))
+                            add(num(o.range.end))
+                            when (o.key) {
+                                case Text(val name) -> {
+                                    add(flag(true));
+                                    add(str(name))
+                                }
+
+                                case Number(val n) -> {
+                                    add(flag(false));
+                                    add(num(n))
+                                }
+                            }
+                            add(str(o.alternateText))
+                            add(real(o.size.inline))
+                            add(real(o.size.block))
+                            val kind = doc.objectKind(o.key)
+                            if (kind != "badge") add(str(kind))
+                        }
+                    )
+            }
+        )
+        add(
+            "paragraphs",
+            jsonArray {
+                for (r in doc.formats)
+                    add(rule(r))
+            }
+        )
+        add(
+            "paper",
+            jsonArray {
+                add(real(p.width));
+                add(real(p.height));
+                add(real(p.margin));
+                add(real(p.gap));
+                add(num(p.columns));
+                add(str(p.header));
+                add(str(p.footer))
+                if (p.contents) add(flag(true))
+            }
+        )
+        add(
+            "floats",
+            jsonArray {
+                for (item in p.objects)
+                    add(
+                        jsonArray {
+                            val r = item.bounds
+                            add(num(item.page));
+                            add(real(r.x));
+                            add(real(r.y));
+                            add(real(r.width));
+                            add(real(r.height));
+                            add(str(item.caption))
+                            when (item.anchor) {
+                                case Some(val offset) -> {
+                                    check(source.index.isBoundary(offset))
+                                    add(num(offset))
+                                }
+
+                                case None -> check(item.image == "")
+                            }
+                            if (item.image != "") add(str(item.image))
+                            if (item.wrap != "") {
+                                add(str(item.wrap))
+                                add(flag(item.foreground))
+                                add(str(item.relativeX))
+                                add(str(item.relativeY))
+                            }
+                        }
+                    )
+            }
+        )
+        add(
+            "notes",
+            jsonArray {
+                for (note in doc.notes)
+                    add(
+                        jsonArray {
+                            add(num(note.range.start));
+                            add(num(note.range.end));
+                            add(tag(kinds) { k -> k == note.kind });
+                            add(str(note.text))
+                            if (note.replies != "" || note.resolved || note.face?.language != None
+                            ) {
+                                add(str(note.replies));
+                                add(flag(note.resolved))
+                                if (note.face?.language != None) add(style(note.face!!))
+                            }
+                        }
+                    )
+            }
+        )
+        if (doc.changes.size > 0L)
+            add(
+                "changes",
+                jsonArray {
+                    for (entry in doc.changes) {
+                        check(entry.before.changes.size == 0L)
+                        add(
+                            jsonArray {
+                                add(num(entry.range.start))
+                                add(num(entry.range.end))
+                                add(str(entry.author))
+                                add(flag(entry.formatting))
+                                add(flag(entry.cut))
+                                add(storyData(entry.before))
+                            }
+                        )
+                    }
+                }
+            )
+    }
+}
+
+internal fun readStory(text: String): Story = decodeStory(Json.parse(text), true)
+
+private fun decodeStory(v: JsonValue, root: Boolean): Story {
+    check(v.field("wordLite").asLong() == 1L)
+    val spans = v.field("runs")
+    val runs = Array<StyleRun>(spans.size) { i ->
+        StyleRun(spans[i].range(), readStyle(spans[i][2L]))
+    }
+    val items = v.field("objects")
+    val embeds = ArrayList<Embed>()
+    val objects = Array<InlineItem>(items.size) { i ->
+        val a = items[i]
+        val key = if (a[2L].asBoolean())
+            ObjectKey.Text(a[3L].asString())
+        else
+            ObjectKey.Number(a.longAt(3L))
+        if (a.size > 7L) {
+            val kind = a[7L].asString()
+            val source = a[4L].asString()
+            val art = embeddedArt(kind, source)
+            embeds.add(Embed(key, kind))
+            InlineItem(
+                key,
+                a.range(),
+                source,
+                LogicalSize(art.width, art.height),
+                ObjectAlignment.Baseline(art.baseline)
+            )
+        } else
+            InlineItem(
+                key,
+                a.range(),
+                a[4L].asString(),
+                LogicalSize(a.realAt(5L), a.realAt(6L)),
+                ObjectAlignment.Center
+            )
+    }
+    val source = resolvedParagraph(
+        SourceStamp(1L, 1L),
+        v.field("text").asString(),
+        readStyle(v.field("base")),
+        runs,
+        objects
+    )
+    val rules = v.field("paragraphs")
+    check(rules.size == paragraphs(source).size)
+    val formats = Array<Format>(rules.size) { i -> readRule(rules[i]) }
+    val boxes = v.field("floats")
+    val floats = Array<FloatBox>(boxes.size) { i ->
+        val a = boxes[i]
+        check(a.realAt(3L) > 0.0 && a.realAt(4L) > 0.0 && a.longAt(0L) >= 0L)
+        val anchor = if (a.size > 6L) Some(a.longAt(6L)) else None
+        check(source.index.isBoundary(anchor ?: 0L))
+        FloatBox(
+            a.longAt(0L),
+            LayoutRect(a.realAt(1L), a.realAt(2L), a.realAt(3L), a.realAt(4L)),
+            a[5L].asString(),
+            anchor,
+            if (a.size > 7L) checkedImage(a[7L].asString()) else "",
+            if (a.size > 8L) a[8L].asString() else "", a.size > 9L && a[9L].asBoolean(),
+            if (a.size > 10L) a[10L].asString() else "column", if (a.size > 11L)
+                a[11L].asString()
+            else
+                "paragraph"
+        )
+    }
+    val p = v.field("paper")
+    check(
+        p.realAt(0L) >=
+            240.0 &&
+            p.realAt(0L) <=
+            4096.0 &&
+            p.realAt(1L) >=
+            240.0 &&
+            p.realAt(1L) <=
+            4096.0
+    )
+    val paper = Paper(
+        p.realAt(0L),
+        p.realAt(1L),
+        p.realAt(2L),
+        p.realAt(3L),
+        p.longAt(4L),
+        p[5L].asString(),
+        p[6L].asString(),
+        floats,
+        p.size > 7L && p[7L].asBoolean(), v["edges"]?.realAt(0L), v["edges"]?.realAt(1L),
+        v["edges"]?.realAt(2L), loadDecoration(v["decoration"]), v["compatibilityMode"]?.asLong(),
+        v["defaultTabStop"]?.asDouble(),
+        Array<NoteDivider>(v["noteRules"]?.size ?: 0L) { i ->
+            val rule = v.field("noteRules")[i]
+            NoteDivider(loadLines(rule[0L])[0L], rule[1L].asBoolean(), rule[2L].asBoolean())
+        }
+    )
+    val list = v.field("notes")
+    val notes = Array<Note>(list.size) { i ->
+        val r = list[i].range()
+        source.index.check(r)
+        Note(
+            r,
+            kinds[list[i].index(2L, kinds.size)],
+            list[i][3L].asString(),
+            if (list[i].size > 4L) list[i][4L].asString() else "",
+            if (list[i].size > 5L) list[i][5L].asBoolean() else false,
+            if (list[i].size > 6L) Some(readStyle(list[i][6L])) else None
+        )
+    }
+    val story = Story(source, formats, paper, notes, embeds.toArray())
+    val changes = v["changes"] ?: return story
+    check(root)
+    val pending = ArrayList<TrackedEdit>()
+    var end = 0L
+    for (i in 0L..<changes.size) {
+        val a = changes[i]
+        val r = a.range()
+        source.index.check(r)
+        check(r.start >= end && source.index.isGrapheme(r.start) && source.index.isGrapheme(r.end))
+        end = r.end
+        val part = decodeStory(a[5L], false)
+        if (a[3L].asBoolean()) check(part.input.text == source.index.slice(r))
+        for (obj in part.input.objects) {
+            when (source.objectItem(obj.key)) {
+                case Some(val present) ->
+                    check(present.range.start >= r.start && present.range.end <= r.end)
+                case None -> Unit
+            }
+            for (prior in pending)
+                for (existing in prior.before.input.objects)
+                    check(existing.key != obj.key)
+        }
+        pending.add(TrackedEdit(r, part, a[2L].asString(), a[3L].asBoolean(), a[4L].asBoolean()))
+    }
+    return story.{changes: pending.toArray()}
+}

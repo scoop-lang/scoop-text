@@ -16,7 +16,11 @@
 | 绘制与导出 | Canvas 变换、裁剪、光栅化、对象绘制、PDF 字体嵌入及语义 | 屏幕、打印、文件 |
 | 编辑与辅助技术 | 文档选区、输入法会话、撤销、焦点、屏幕阅读顺序 | 带版本的选区、预编辑投影、交互命令 |
 
-具体地说，列表编号可由上层生成首行前缀和悬挂缩进。公式引擎给出宽、高、基线与对象键，并自行处理公式内部的光标。图片锚点求解在文档层，文字内核只看排除后的区间。单元格列宽和文本框字号适配由宿主求解，文字层提供固有宽度、布局结果与溢出信息。
+[scoop.document.layout](../src/scoop.document.layout/README.md) 提供独立的文档布局层和可选的样式、编号工具。`scoop.text.layout.host` 中已有的单段适配、表格度量与区域接口继续可用。[Word Lite](../examples/word-lite/README.md) 负责把编辑模型投影到这些布局输入，再把输出的局部几何映射回正文。
+
+[scoop.document.editing](../src/scoop.document.editing/README.md) 单独提供通用的快照历史、位置变换、命令、检查器与标记接口。它只依赖文字索引和基础库。具体公式语法、修订记录、词典、语法规则与文件字段都由 [Word Lite 扩展](../examples/word-lite/EDITING.md) 持有，单独使用排版库的宿主无需引入编辑包。
+
+列表编号可由上层生成首行前缀和悬挂缩进。公式引擎给出宽、高、基线与对象键，并自行处理公式内部的光标。图片锚点求解在文档层，文字内核只看排除后的区间。单元格列宽和文本框字号适配由宿主求解，文字层提供固有宽度、布局结果与溢出信息。
 
 [WordprocessingML 的 Story 结构](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document)说明页眉、正文和脚注可有独立内容。不要把页号、段落样式继承或 OOXML 元素存进字形记录。
 

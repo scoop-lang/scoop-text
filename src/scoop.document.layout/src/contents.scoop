@@ -1,0 +1,130 @@
+package scoop.document.layout
+
+import scoop.text.*
+import scoop.text.layout.*
+
+internal struct FrontMatter(val count: Long, val items: Array<GeneratedText>)
+
+private class ContentsFlow(
+    val engine: LayoutEngine,
+    val input: DocumentInput,
+    val contents: Contents,
+    val body: BodyLayout,
+    val control: WorkControl?
+) {
+    private val paper = input.page
+    private val rows = ArrayList<GeneratedText>()
+    private var page = 0L
+    private var top = 0.0
+
+    private fun place(text: String, style: RunStyle, indent: Double, to: Long?) {
+        val width = paper.bodyWidth - indent - (if (to == None) 0.0 else contents.gutter)
+        if (width <= 0.0)
+            throw IllegalArgumentException(Some("contents indentation exceeds the sheet"))
+        val p = engine.prepare(plainParagraph(SourceStamp(-1L, rows.size), text, style), control)
+        var cursor = p.start
+        while (true) {
+            pollDocument(control)
+            checkPage(input, page)
+            if (top >= paper.bodyHeight) {
+                page += 1L
+                top = 0.0
+                continue
+            }
+            val result = p
+                .flow(cursor, rectRegion(width, Some(paper.bodyHeight - top)), control = control)
+            if (result.fragment.lines.size == 0L) {
+                if (top == 0.0)
+                    throw LayoutException(LayoutError.Unsupported, "contents line too tall")
+                page += 1L
+                top = 0.0
+                continue
+            }
+            val kind = if (to == None) GeneratedKind.ContentsTitle else GeneratedKind.ContentsEntry
+            rows
+                .add(
+                    GeneratedText(
+                        page,
+                        kind,
+                        result.fragment,
+                        paper.margin + indent,
+                        paper.top + top,
+                        target = to
+                    )
+                )
+            top += result.fragment.usedBlock
+            cursor = result.next ?: break
+            page += 1L
+            top = 0.0
+        }
+        top += if (to == None) 18.0 else 6.0
+    }
+
+    fun layout(): FrontMatter {
+        if (contents.depth <
+            1L ||
+            contents.indent <
+            0.0 ||
+            !contents.indent.isFinite() ||
+            contents.gutter <=
+            0.0 ||
+            !contents.gutter.isFinite()
+        )
+            throw IllegalArgumentException(Some("invalid contents options"))
+        place(contents.title, contents.titleStyle, 0.0, None)
+        for (entry in body.checkpoints) {
+            val f = entry.format
+            if (f.heading < 1L || f.heading > contents.depth) continue
+            val title = StringBuilder()
+            if (f.marker != "") title.append(f.marker + " ")
+            for (item in entry.result.pieces)
+                if (!item.repeated) title.append(item.fragment.copyText(item.fragment.consumed))
+            place(
+                title.toString(), contents.entryStyle, contents.indent *
+                    (f.heading - 1L).toDouble(),
+                Some(entry.result.first.page)
+            )
+        }
+        // Reserve the number gutter before paginating the titles, so page count has no cyclic dependency.
+        val count = page + 1L
+        val result = ArrayList<GeneratedText>()
+        for (row in rows) {
+            val target = when (row.target) {
+                case Some(val to) -> Some(to + count)
+                case None -> None
+            }
+            result.add(row.{target: target})
+            val to = target ?: continue
+            if (row.fragment.consumed.start != 0L) continue
+            val source = plainParagraph(
+                SourceStamp(-2L, to),
+                (to + 1L).toString(),
+                contents.entryStyle
+            )
+            val number = engine.prepare(source, control).natural()
+            if (number.size.width > contents.gutter)
+                throw LayoutException(
+                    LayoutError.Unsupported,
+                    "increase contents page number gutter"
+                )
+            result
+                .add(
+                    GeneratedText(
+                        row.page, GeneratedKind.PageReference, number,
+                        paper.width - paper.right - number.size.width, row.y, target = target
+                    )
+                )
+        }
+        return FrontMatter(count, result.toArray())
+    }
+}
+
+internal fun layoutContents(
+    engine: LayoutEngine,
+    input: DocumentInput,
+    body: BodyLayout,
+    control: WorkControl?
+): FrontMatter = when (input.contents) {
+    case Some(val c) -> ContentsFlow(engine, input, c, body, control).layout()
+    case None -> FrontMatter(0L, [])
+}

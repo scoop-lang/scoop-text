@@ -1,0 +1,227 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+
+/** Physical metrics relative to the upper-left corner of a single inline object. */
+internal class MathLayout(
+    val width: Double,
+    val height: Double,
+    val baseline: Double,
+    private val paint: (Studio, Canvas, Double, Double) -> Unit
+) {
+    fun draw(studio: Studio, c: Canvas, x: Double, y: Double) {
+        paint(studio, c, x, y)
+    }
+}
+
+private fun larger(a: Double, b: Double): Double = if (a > b) a else b
+
+private fun symbol(layout: LayoutEngine, text: String, em: Double, margin: Double): MathLayout {
+    val italic = text.charLength ==
+        1L &&
+        (text >= "A" && text <= "Z" || text >= "a" && text <= "z" || text >= "α" && text <= "ω")
+    val font = face.{size: em, slant: if (italic) Slant.Italic else Slant.Upright}
+    val input = plainParagraph(SourceStamp(0L, 0L), text, body.{font: font})
+    val fragment = layout.prepare(input).natural()
+    val bounds = fragment.inkBounds
+    val left = larger(0.0, -(bounds?.x ?: 0.0))
+    val top = larger(0.0, -(bounds?.y ?: 0.0))
+    val right = larger(fragment.size.width, (bounds?.x ?: 0.0) + (bounds?.width ?: 0.0))
+    val bottom = larger(fragment.size.height, (bounds?.y ?: 0.0) + (bounds?.height ?: 0.0))
+    val baseline = top + fragment.lines[0L].baseline
+    val palette = uniformPalette(PaintStyle(ink))
+    return MathLayout(left + right + 2.0 * margin, top + bottom, baseline) { studio, c, x, y ->
+        // A standalone measurement may have outlived its engine. Never draw its
+        // glyph IDs using a different font snapshot.
+        val f = if (fragment.environment.domain === studio.renderer.pack.domain)
+            fragment
+        else
+            studio.layout.prepare(input).natural()
+        studio.renderer.draw(c, f, Point(x + margin + left, y + top), palette)
+    }
+}
+
+private fun horizontal(parts: Array<MathLayout>): MathLayout {
+    var width = 0.0
+    var up = 0.0
+    var down = 0.0
+    for (p in parts) {
+        width += p.width
+        up = larger(up, p.baseline)
+        down = larger(down, p.height - p.baseline)
+    }
+    val baseline = up
+    return MathLayout(width, up + down, up) { studio, c, x, y ->
+        var at = x
+        for (p in parts) {
+            p.draw(studio, c, at, y + baseline - p.baseline)
+            at += p.width
+        }
+    }
+}
+
+private fun fraction(top: MathLayout, bottom: MathLayout, em: Double): MathLayout {
+    val width = larger(top.width, bottom.width) + 0.34 * em
+    val gap = em * 0.09
+    val stroke = larger(0.9, em * 0.061)
+    val rule = top.height + gap
+    val start = rule + stroke + gap
+    val baseline = rule + stroke / 2.0 + 0.27 * em
+    return MathLayout(width, start + bottom.height, baseline) { s, c, x, y ->
+        top.draw(s, c, x + (width - top.width) / 2.0, y)
+        c.drawRect(Rect(x, y + rule, width, stroke), Paint(ink))
+        bottom.draw(s, c, x + (width - bottom.width) / 2.0, y + start)
+    }
+}
+
+private fun radical(child: MathLayout, em: Double): MathLayout {
+    val indent = em * 0.83
+    val gap = em * 0.18
+    val w = indent + child.width + gap
+    val h = gap + child.height
+    val stroke = larger(0.9, 0.066 * em)
+    val pen = Paint(ink, PaintingStyle.Stroke, stroke, StrokeCap.Round)
+    return MathLayout(w, h, gap + child.baseline) { s, c, x, y ->
+        val a = Point(x + stroke, y + h * 0.56)
+        val b = Point(x + indent * 0.24, y + h * 0.49)
+        val d = Point(x + indent * 0.47, y + h - stroke)
+        val e = Point(x + indent * 0.94, y + stroke)
+        c.drawLine(a, b, pen)
+        c.drawLine(b, d, pen)
+        c.drawLine(d, e, pen)
+        c.drawLine(e, Point(x + w - stroke, y + stroke), pen)
+        child.draw(s, c, x + indent, y + gap)
+    }
+}
+
+private fun indexedRoot(root: MathLayout, index: MathLayout?, em: Double): MathLayout {
+    val degree = index ?: return root
+    val x = larger(0.0, degree.width - em * 0.21)
+    val y = larger(0.0, degree.height - root.height * 0.39)
+    val degreeY = larger(0.0, root.height * 0.39 - degree.height)
+    return MathLayout(x + root.width, y + root.height, y + root.baseline) { s, c, left, top ->
+        root.draw(s, c, left + x, top + y)
+        degree.draw(s, c, left, top + degreeY)
+    }
+}
+
+private fun fenced(layout: LayoutEngine, left: String, child: MathLayout, em: Double): MathLayout {
+    val open = symbol(layout, left, em, 0.0)
+    val close = symbol(layout, if (left == "(") ")" else "]", em, 0.0)
+    val offset = open.width + 0.05 * em
+    val right = offset + child.width + 0.05 * em
+    val height = larger(child.height, larger(open.height, close.height))
+    val dy = (height - child.height) / 2.0
+    return MathLayout(right + close.width, height, child.baseline + dy) { s, c, x, y ->
+        c
+            .withState { g ->
+                g.translate(x, y)
+                g.scale(1.0, height / open.height)
+                open.draw(s, g, 0.0, 0.0)
+            }
+        child.draw(s, c, x + offset, y + dy)
+        c
+            .withState { g ->
+                g.translate(x + right, y)
+                g.scale(1.0, height / close.height)
+                close.draw(s, g, 0.0, 0.0)
+            }
+    }
+}
+
+private fun limits(base: MathLayout, a: MathLayout?, b: MathLayout?): MathLayout {
+    val width = larger(base.width, larger(a?.width ?: 0.0, b?.width ?: 0.0))
+    val top = a?.height ?: 0.0
+    val end = top + base.height
+    return MathLayout(width, end + (b?.height ?: 0.0), top + base.baseline) { s, c, x, y ->
+        val mid = x + width / 2.0
+        when (a) {
+            case Some(val f) -> f.draw(s, c, mid - f.width / 2.0, y)
+            case None -> Unit
+        }
+        base.draw(s, c, mid - base.width / 2.0, y + top)
+        when (b) {
+            case Some(val f) -> f.draw(s, c, mid - f.width / 2.0, y + end)
+            case None -> Unit
+        }
+    }
+}
+
+/** Scripts share one column. If the superscript descends into the subscript,
+ * displace both equally while retaining the base's original baseline. */
+private fun scripts(base: MathLayout, a: MathLayout?, b: MathLayout?, em: Double): MathLayout {
+    val width = larger(a?.width ?: 0.0, b?.width ?: 0.0)
+    val high = base.baseline - larger(em * 0.44, base.baseline - em * 0.45) - (a?.baseline ?: 0.0)
+    val low = larger(base.height, base.baseline + em * 0.29) - (b?.baseline ?: 0.0)
+    val lift = if (a?.height != None && b?.height != None)
+        larger(0.0, high + a!!.height + 0.08 * em - low) / 2.0
+    else
+        0.0
+    val dy = if (a?.height == None) 0.0 else larger(0.0, lift - high)
+    val below = low + dy + lift
+    val end = if (b?.height == None) 0.0 else below + b!!.height
+    val x0 = base.width + em * 0.05
+    val height = larger(dy + base.height, larger(end, high + dy - lift + (a?.height ?: 0.0)))
+    return MathLayout(x0 + width, height, dy + base.baseline) { s, c, x, y ->
+        base.draw(s, c, x, y + dy)
+        when (a) {
+            case Some(val f) -> f.draw(s, c, x + x0, y + high + dy - lift)
+            case None -> Unit
+        }
+        when (b) {
+            case Some(val f) -> f.draw(s, c, x + x0, y + below)
+            case None -> Unit
+        }
+    }
+}
+
+private class MathTypesetter(private val engine: LayoutEngine) {
+    private fun small(part: MathPart?, em: Double): MathLayout? = when (part) {
+        case Some(val p) -> Some(measure(p, larger(9.0, em * 0.7)))
+        case None -> None
+    }
+    fun measure(p: MathPart, em: Double): MathLayout = when (p.kind) {
+        case Text -> symbol(engine, p.text, em, 0.0)
+        case Operator -> symbol(engine, p.text, em, em * 0.14)
+        case Limits -> symbol(engine, p.text, em * 1.35, em * 0.1)
+        case Row ->
+            horizontal(Array<MathLayout>(p.children.size) { i -> measure(p.children[i], em) })
+        case Group -> fenced(engine, p.text, measure(p.children[0L], em), em)
+        case Root -> indexedRoot(radical(measure(p.children[0L], em), em), small(p.above, em), em)
+
+        case Fraction -> {
+            val scale = larger(9.0, em * 0.86)
+            fraction(measure(p.children[0L], scale), measure(p.children[1L], scale), em)
+        }
+
+        case Script -> {
+            val base = measure(p.children[0L], em)
+            val top = small(p.above, em)
+            val bottom = small(p.below, em)
+            if (p.children[0L].kind == MathKind.Limits)
+                limits(base, top, bottom)
+            else
+                scripts(base, top, bottom, em)
+        }
+    }
+}
+
+private fun formulaBox(source: MathPart, layout: LayoutEngine): MathLayout {
+    val p = MathTypesetter(layout).measure(source, 18.0)
+    if (p.width > 1024.0 || p.height > 360.0) throw IllegalArgumentException(Some("公式过大，请分段输入"))
+    return MathLayout(p.width + 6.0, p.height + 4.0, p.baseline + 2.0) { s, c, x, y ->
+        p.draw(s, c, x + 3.0, y + 2.0)
+    }
+}
+
+internal fun mathLayout(source: String, layout: LayoutEngine): MathLayout = formulaBox(
+    parseMath(source),
+    layout
+)
+
+internal fun mathLayout(source: String): MathLayout {
+    val parsed = parseMath(source)
+    return engine(fonts()).use { layout -> formulaBox(parsed, layout) }
+}

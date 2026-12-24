@@ -1,0 +1,130 @@
+package scoop.text.layout
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.host.*
+
+private val stampForMovement = SourceStamp(72L, 1L)
+
+private val allAxes = [WritingMode.HorizontalTb, WritingMode.VerticalLr, WritingMode.VerticalRl]
+
+private fun logicalPoint(
+    mode: WritingMode,
+    inline: Double,
+    block: Double,
+    total: Double
+): LayoutPoint = when (mode) {
+    case HorizontalTb -> LayoutPoint(inline, block)
+    case VerticalLr -> LayoutPoint(block, inline)
+    case VerticalRl -> LayoutPoint(total - block, inline)
+}
+
+@Test
+private class MovementTest {
+    @Test
+    fun nearestRowAcrossAnExcludedBand() {
+        LayoutEngine(EditorProbe())
+            .use { engine ->
+                for (mode in allAxes) {
+                    val p = engine.paragraph("abcd", ParagraphFormat(writingMode = mode))
+                    val region = wrappedRegion(20.0, None, [Exclusion(0.0, 20.0, 10.0, 30.0)])
+                    val page = p.flow(p.start, region).fragment
+                    assertEquals(40.0, page.usedBlock)
+                    val near = logicalPoint(mode, 2.0, 11.0, page.usedBlock)
+                    val far = logicalPoint(mode, 2.0, 29.0, page.usedBlock)
+                    val middle = logicalPoint(mode, 2.0, 20.0, page.usedBlock)
+                    assertEquals(None, page.hitTest(near, HitMode.Strict))
+                    assertEquals(None, page.hitTest(far, HitMode.Strict))
+                    assertEquals(0L, page.hitTest(near)!!.line)
+                    assertEquals(0L, page.hitTest(middle)!!.line)
+                    assertEquals(1L, page.hitTest(far)!!.line)
+                }
+            }
+    }
+
+    @Test
+    fun verticalArrowExitsCombinedDigitsAndHorizontalArrowEditsThem() {
+        for (mode in [WritingMode.VerticalRl, WritingMode.VerticalLr]) {
+            val format = ParagraphFormat(writingMode = mode)
+            val input = paragraphInput(stampForMovement, probeStyle, format) {
+                text("甲")
+                combine("12")
+                text("乙")
+            }
+            val page = LayoutEngine(EditorProbe())
+                .use { e -> e.prepare(input).layout(40.0).fragment }
+            val inside = Position(4L)
+            val end = Position(5L, Affinity.Upstream)
+            assertEquals(MoveResult.Moved(end, None), page.move(inside, Move.Down))
+            assertEquals(MoveResult.Moved(end, None), page.move(inside, Move.Right))
+            assertEquals(MoveResult.Moved(Position(3L), None), page.move(inside, Move.Up))
+            assertEquals(MoveResult.Moved(Position(5L), None), page.move(end, Move.Down))
+            assertEquals(
+                MoveResult.Moved(Position(8L, Affinity.Upstream), None),
+                page.move(Position(5L), Move.Down)
+            )
+        }
+    }
+
+    @Test
+    fun softWrapKeepsAffinityAcrossBidiSegmentsAndObjects() {
+        LayoutEngine(EditorProbe())
+            .use { engine ->
+                for (mode in allAxes)
+                    for (rtl in [true, false]) {
+                        val direction = if (rtl) Direction.Rtl else Direction.Ltr
+                        val format = ParagraphFormat(writingMode = mode, baseDirection = direction)
+                        val id = ObjectKey.Number(70L)
+                        val prefix = "e\u{301}👩‍💻"
+                        val source = paragraphInput(stampForMovement, probeStyle, format) {
+                            text(prefix)
+                            objectItem(id, "√2", LogicalSize(15.0, 17.0), ObjectAlignment.Start)
+                            text("\u{301}אב\r\n")
+                        }
+                        val p = engine.prepare(source)
+                        val region = wrappedRegion(60.0, None, [Exclusion(20.0, 40.0, 0.0, 40.0)])
+                        val f = p.flow(p.start, region).fragment
+                        val o = f.objectAt(id)!!
+                        assertEquals(ByteRange(prefix.byteLength, prefix.byteLength + 3L), o.source)
+                        assertEquals(0L, o.line)
+                        assertEquals(1L, o.segment)
+                        assertEquals(2L, f.lines[0L].segments.size)
+                        assertEquals(3L, f.lines.size)
+                        assertEquals(o.source.end, f.lines[0L].range.end)
+                        assertEquals(prefix + "√2\u{301}אב\r\n", f.copyText(f.consumed))
+                        val point = logicalPoint(mode, if (rtl) 15.0 else 45.0, 5.0, f.usedBlock)
+                        assertEquals(Some(id), f.hitTest(point, HitMode.Strict)!!.objectKey)
+                        assertEquals(
+                            None,
+                            f.hitTest(logicalPoint(mode, 30.0, 5.0, f.usedBlock), HitMode.Strict)
+                        )
+                        val boundary = f.caret(Position(o.source.start))!!
+                        val upstream = f.caret(Position(o.source.start, Affinity.Upstream))!!
+                        assertEquals(Some(upstream.primary), boundary.secondary)
+                        assertEquals(2L, f.selection(f.lines[0L].range).size)
+                        val through = if (mode == WritingMode.HorizontalTb)
+                            (if (rtl) Move.Left else Move.Right)
+                        else
+                            (if (rtl) Move.Up else Move.Down)
+                        val back = if (mode == WritingMode.HorizontalTb)
+                            (if (rtl) Move.Right else Move.Left)
+                        else
+                            (if (rtl) Move.Down else Move.Up)
+                        val previous = Position(o.source.end, Affinity.Upstream)
+                        val following = Position(o.source.end)
+                        assertEquals(MoveResult.Moved(following, None), f.move(previous, through))
+                        assertEquals(MoveResult.Moved(previous, None), f.move(following, back))
+                        val split = p.flow(p.start, region, FlowOptions(maxLines = Some(1L)))
+                        assertEquals(
+                            MoveResult.AtBoundary(previous, None, through),
+                            split.fragment.move(previous, through)
+                        )
+                        val rest = p.flow(split.next!!, region).fragment
+                        assertEquals(None, rest.caret(previous))
+                        assertEquals(0L, rest.caret(following)!!.line)
+                        assertEquals(None, rest.objectAt(id))
+                        assertEquals("\u{301}אב\r\n", rest.copyText(rest.consumed))
+                    }
+            }
+    }
+}

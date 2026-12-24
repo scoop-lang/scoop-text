@@ -1,0 +1,322 @@
+package scoop.text.layout
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.backend.*
+
+private fun styledInput(
+    revision: Long,
+    base: RunStyle = probeStyle,
+    run: RunStyle = probeStyle,
+    note: RunStyle = probeStyle,
+    split: Long = 1L,
+    label: String = "sum",
+    extent: Double = 10.0,
+    tab: Double = 32.0
+): ParagraphInput {
+    val format = ParagraphFormat(writingMode = WritingMode.VerticalRl, tabs = [TabStop(tab)])
+    return paragraphInput(SourceStamp(18L, revision), base, format) {
+        span(run) { text("a") }
+        ruby("甲乙", "abc", note, breaks = [RubyBoundary(3L, split)])
+        combine("12", Some(extent))
+        objectItem(ObjectKey.Number(8L), label, LogicalSize(4.0, 10.0))
+    }
+}
+
+@Test
+private class InputIdentityTest {
+    @Test
+    fun fullIdentityIgnoresOnlyTheStamp() {
+        val left = styledInput(1L)
+        assertTrue(
+            left
+                .sameContent(
+                    styledInput(
+                        2L,
+                        run = RunStyle(FontRequest(["fixed"], 10.0), language = "en-US")
+                    )
+                )
+        )
+        assertTrue(!left.sameContent(styledInput(1L, base = probeStyle.{paintId: 2L})))
+        assertTrue(!left.sameContent(styledInput(1L, base = probeStyle.{heightFactor: Some(1.2)})))
+        assertTrue(!left.sameContent(styledInput(1L, run = probeStyle.{noBreak: true})))
+        assertTrue(
+            !left.sameContent(styledInput(1L, run = probeStyle.{features: [Feature("liga", 0)]}))
+        )
+        assertTrue(!left.sameContent(styledInput(1L, note = probeStyle.{paintId: 2L})))
+        assertTrue(!left.sameContent(styledInput(1L, note = probeStyle.{noBreak: true})))
+        assertTrue(!left.sameContent(styledInput(1L, split = 2L)))
+        assertTrue(!left.sameContent(styledInput(1L, label = "product")))
+        assertTrue(!left.sameContent(styledInput(1L, extent = 12.0)))
+        assertTrue(!left.sameContent(styledInput(1L, tab = 40.0)))
+    }
+}
+
+/** A contextual form contracts only at a distant boundary. All interior edges require shaping. */
+private class ContextualWidth(private val ordinary: Boolean) : LayoutBackend {
+    private val probe = Probe()
+    public override val environment = probe.environment
+    public override fun checkOwner() {}
+    public override fun close() {}
+    public override fun metrics(style: RunStyle): Metrics = probe.metrics(style)
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis {
+        val analysis = probe.analyze(index, direction)
+        return analysis.{
+            breakAfter: Array<Boolean>(analysis.levels.size) { i -> ordinary && i == 8L }
+        }
+    }
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
+        val clusters = probe.shape(request)
+        val width = if (clusters.size == 9L) 2.0 else 10.0
+        return Array<ShapedCluster>(clusters.size) { i ->
+            val c = clusters[i]
+            c.{advance: width, glyphs: [c.glyphs[0L].{advance: width}], unsafeBefore: i > 0L}
+        }
+    }
+}
+
+@Test
+private class ContextualSearchTest {
+    @Test
+    fun aLaterFittingEdgeSurvivesRepeatedOverflow() {
+        for (ordinary in [true, false]) {
+            LayoutEngine(ContextualWidth(ordinary))
+                .use { engine ->
+                    val p = engine.paragraph("a".repeat(24L))
+                    val result = p.layout(20.0, FlowOptions(maxLines = Some(1L)))
+                    val row = result.fragment.lines[0L]
+                    assertEquals(ByteRange(0L, 9L), row.range)
+                    assertEquals(
+                        if (ordinary) BreakReason.Soft else BreakReason.Emergency,
+                        row.reason
+                    )
+                    assertEquals(18.0, row.segments[0L].used)
+                    assertEquals(9L, result.next!!.offset)
+                    val rest = p.flow(result.next!!, rectRegion(20.0))
+                    assertEquals(ByteRange(9L, 18L), rest.fragment.lines[0L].range)
+                }
+        }
+    }
+}
+
+private val flowStamp = SourceStamp(24L, 1L)
+
+private val objectId = ObjectKey.Text("equation")
+
+private fun movingInput(mode: WritingMode, prefix: String, height: Double): ParagraphInput {
+    val format = ParagraphFormat(
+        writingMode = mode, baselineGrid = Some(7.25), gridPhase = 1.75,
+        lineHeight = LineHeight.AtLeast(10.5)
+    )
+    return paragraphInput(flowStamp, probeStyle, format) {
+        text(prefix)
+        text("ABCD")
+        objectItem(objectId, "x²", LogicalSize(9.5, height), ObjectAlignment.Baseline(9.25))
+        text("\u{301}e\u{301}👩‍💻甲乙丙丁\r\n123456\n")
+    }
+}
+
+/** A separately prepared, uncached engine is the geometry oracle for migrated fragments. */
+private fun compareCold(actual: ParagraphFragment, region: Region) {
+    val expected = LayoutEngine(EditorProbe(), EngineOptions(cacheBytes = Some(0L)))
+        .use { fresh ->
+            val p = fresh.prepare(actual.input)
+            p.flow(p.start, region).fragment
+        }
+    assertEquals(expected.consumed, actual.consumed)
+    assertEquals(expected.size, actual.size)
+    assertEquals(expected.overflow, actual.overflow)
+    assertEquals(expected.lines.size, actual.lines.size)
+    assertEquals(expected.objects.size, actual.objects.size)
+    for (i in 0L..<expected.objects.size)
+        assertEquals(expected.objects[i], actual.objects[i])
+    assertEquals(expected.sourceMap.size, actual.sourceMap.size)
+    for (i in 0L..<expected.sourceMap.size)
+        assertEquals(expected.sourceMap[i], actual.sourceMap[i])
+    assertEquals(expected.glyphRuns().size, actual.glyphRuns().size)
+    for (i in 0L..<expected.glyphRuns().size)
+        assertEquals(expected.glyphRuns()[i].glyphs[0L], actual.glyphRuns()[i].glyphs[0L])
+    for (i in 0L..<expected.lines.size) {
+        val left = expected.lines[i]
+        val right = actual.lines[i]
+        assertEquals(left.range, right.range)
+        assertEquals(left.lineOrdinal, right.lineOrdinal)
+        assertEquals(left.rect, right.rect)
+        assertEquals(left.baseline, right.baseline)
+        assertEquals(left.leading, right.leading)
+        assertEquals(left.reason, right.reason)
+        val a = expected.caretStops(i)
+        val b = actual.caretStops(i)
+        assertEquals(a.size, b.size)
+        for (j in 0L..<a.size)
+            assertEquals(a[j], b[j])
+    }
+}
+
+@Test
+private class RefitTest {
+    @Test
+    fun migratedLinesAreRefitToGridAndPageHeight() {
+        for (mode in [WritingMode.HorizontalTb, WritingMode.VerticalLr, WritingMode.VerticalRl]) {
+            LayoutEngine(EditorProbe())
+                .use { engine ->
+                    val old = engine.prepare(movingInput(mode, "", 18.75))
+                    old.layout(20.0)
+                    val prefix = "界😀"
+                    val edit = Change(
+                        ByteRange(0L, 0L),
+                        ByteRange(0L, prefix.byteLength),
+                        ChangeKind.Text
+                    )
+                    val updated = engine
+                        .update(old, movingInput(mode, prefix, 18.75), ChangeSet([edit]))
+                    val region = rectRegion(20.0, Some(150.0), gridOrigin = 3.5)
+                    val moved = updated.flow(updated.start, region).fragment
+                    assertTrue(engine.cacheStats().last.reusedLines >= 3L)
+                    compareCold(moved, region)
+                    val o = moved.objectAt(objectId)!!
+                    val center = LayoutPoint(
+                        o.rect.x + o.rect.width / 2.0,
+                        o.rect.y + o.rect.height / 2.0
+                    )
+                    assertEquals(Some(objectId), moved.hitTest(center, HitMode.Strict)!!.objectKey)
+                    assertEquals(o.rect, moved.selection(o.source, SelectionMode.Tight)[0L].rect)
+                    assertEquals("x²", moved.copyText(o.source))
+                    val resized = movingInput(mode, prefix, 26.125)
+                    val resize = Change(o.source, o.source, ChangeKind.ObjectMetrics)
+                    val changed = engine.update(updated, resized, ChangeSet([resize]))
+                    val smaller = rectRegion(20.0, Some(105.0), gridOrigin = -2.5)
+                    val result = changed.flow(changed.start, smaller)
+                    assertEquals(FlowStop.RegionFull, result.stop)
+                    assertTrue(engine.cacheStats().last.reusedLines > 0L)
+                    compareCold(result.fragment, smaller)
+                    assertTrue(result.fragment.objectAt(objectId)!!.rect != o.rect)
+                    assertEquals(o.rect, moved.objectAt(objectId)!!.rect)
+                }
+        }
+    }
+
+    @Test
+    fun cachedLineRespectsOverflowAndDeferredPlacement() {
+        LayoutEngine(EditorProbe())
+            .use { engine ->
+                val p = engine.prepare(movingInput(WritingMode.HorizontalTb, "", 18.75))
+                p.layout(20.0)
+                val tiny = rectRegion(20.0, Some(1.0))
+                val forced = p.flow(p.start, tiny, FlowOptions(fit = FitPolicy.AllowFirstOverflow))
+                assertTrue(forced.fragment.boxOverflow)
+                assertEquals(1L, engine.cacheStats().last.reusedLines)
+                assertEquals(FlowStop.NoSpace(NoSpaceReason.Height), p.flow(p.start, tiny).stop)
+                val next = forced.next!!
+                val room = rectRegion(20.0, Some(50.0), gridOrigin = 0.75)
+                val page = p.flow(next, room).fragment
+                assertEquals(next.offset, page.consumed.start)
+                assertTrue(page.usedBlock <= 50.0 && !page.boxOverflow)
+                assertEquals(page.lines.size, engine.cacheStats().last.reusedLines)
+            }
+    }
+
+    @Test
+    fun changeToStrutHeightInvalidatesRowsEvenWhenAllRunsOverrideIt() {
+        LayoutEngine(EditorProbe())
+            .use { engine ->
+                val runs = [StyleRun(ByteRange(0L, 1L), probeStyle)]
+                val old = engine.prepare(resolvedParagraph(flowStamp, "A", probeStyle, runs))
+                assertEquals(10.0, old.layout(20.0).fragment.usedBlock)
+                val input = resolvedParagraph(
+                    flowStamp,
+                    "A",
+                    probeStyle.{heightFactor: Some(2.0)},
+                    runs
+                )
+                val changed = engine.update(old, input, ChangeSet([]))
+                assertEquals(20.0, changed.layout(20.0).fragment.usedBlock)
+                assertEquals(0L, engine.cacheStats().last.reusedLines)
+            }
+    }
+}
+
+@Test
+private class ManyObjectsTest {
+    @Test
+    fun lookupResolvesLogicalKeysAfterVisualReorderingAndPaging() {
+        val rtl = ParagraphFormat(baseDirection = Direction.Rtl)
+        val source = paragraphInput(flowStamp, probeStyle, rtl) {
+            for (i in 0L..<128L) {
+                val width = if (i == 0L) 0.0 else 10.0
+                objectItem(ObjectKey.Number(i), f"n${i}", LogicalSize(width, 8.0))
+                objectItem(ObjectKey.Text(i.toString()), f"s${i}", LogicalSize(10.0, 8.0))
+            }
+            text("\u{fffc}")
+        }
+        val first = ObjectKey.Number(0L)
+        val last = ObjectKey.Text("127")
+        assertEquals(Some("s127"), source.objectItem(last)?.alternateText)
+        assertEquals(None, source.objectItem(ObjectKey.Number(128L)))
+        val finalPage = LayoutEngine(EditorProbe())
+            .use { engine ->
+                val p = engine.prepare(source)
+                val initial = p.layout(40.0, FlowOptions(maxLines = Some(1L)))
+                val f = initial.fragment
+                assertEquals(5L, f.objects.size)
+                assertEquals(0.0, f.objectAt(first)!!.rect.width)
+                assertEquals(10.0, f.objectAt(ObjectKey.Text("0"))!!.rect.width)
+                assertEquals(None, f.objectAt(last))
+                assertEquals("n0s0n1s1n2", f.copyText(f.consumed))
+                p.flow(initial.next!!, rectRegion(40.0)).fragment
+            }
+        assertEquals(None, finalPage.objectAt(first))
+        for (placement in finalPage.objects)
+            assertEquals(Some(placement), finalPage.objectAt(placement.key))
+        val tail = finalPage.objectAt(last)!!
+        assertEquals(
+            "s127\u{fffc}",
+            finalPage.copyText(ByteRange(tail.source.start, finalPage.consumed.end))
+        )
+        assertFailsWith<IllegalArgumentException> {
+            paragraphInput(flowStamp, probeStyle) {
+                objectItem(last, "first", LogicalSize(1.0, 1.0))
+                objectItem(last, "last", LogicalSize(1.0, 1.0))
+            }
+        }
+    }
+}
+
+/** The guard glyphs are equal across the edit, but a certificate is valid only
+ * for one complete request. Exercise both retained and freshly shaped clusters. */
+private class ScopedAdvances(private val partial: Boolean) : LayoutBackend {
+    private val probe = EditorProbe()
+    public override val environment = probe.environment
+    public override fun checkOwner() {}
+    public override fun close() {}
+    public override fun metrics(style: RunStyle): Metrics = probe.metrics(style)
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis = probe
+        .analyze(index, direction)
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
+        val items = probe.shape(request)
+        val mark = if (partial) request.first > 0L else request.index.text == "abcdefghij"
+        return Array<ShapedCluster>(items.size) { i -> items[i].{stableInterior: mark && i == 1L} }
+    }
+}
+
+@Test
+private class ScopedAdvancesTest {
+    @Test
+    fun splicedGlyphsCannotTransferAnInteriorWidthGuarantee() {
+        val range = ByteRange(5L, 6L)
+        val changes = ChangeSet([Change(range, range, ChangeKind.Text)])
+        for (partial in [true, false])
+            LayoutEngine(ScopedAdvances(partial))
+                .use { engine ->
+                    val previous = engine
+                        .prepare(plainParagraph(flowStamp, "abcdefghij", probeStyle))
+                    val next = plainParagraph(flowStamp, "abcdeXghij", probeStyle)
+                    val changed = engine.update(previous, next, changes)
+                    val stats = engine.cacheStats().last
+                    assertEquals(0L, stats.reusedClusters)
+                    assertEquals(Some(ReflowFallback.UnsafeJoin), stats.fallback)
+                    for (item in changed.items)
+                        assertTrue(!item.shaped!!.stableInterior)
+                }
+    }
+}

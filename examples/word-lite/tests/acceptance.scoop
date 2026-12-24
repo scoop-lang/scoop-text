@@ -1,0 +1,279 @@
+package scoop.examples.wordlite
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.window.TextInputBatch
+import scoop.window.Utf8Range
+import scoop.window.TextInputOperation
+import scoop.window.TextReplacement
+
+internal fun assertPlainNote(expected: Note, actual: Note) {
+    assertEquals(expected.range, actual.range)
+    assertEquals(expected.kind, actual.kind)
+    assertEquals(expected.text, actual.text)
+    assertEquals(expected.replies, actual.replies)
+    assertEquals(expected.resolved, actual.resolved)
+    assertTrue(expected.face?.language == None && actual.face?.language == None)
+}
+
+private fun edit(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(1L, 1L), text, body))
+)
+
+@Test
+private class Acceptance {
+    @Test
+    fun wordProcessing() {
+        val e = edit("first\nsecond\nthird")
+        e.select(ByteRange(6L, 12L))
+        e.format { s -> s.{font: s.font.{weight: 700}, paintId: 1L} }
+        e.formatParagraph { f -> f.{list: ListKind.Decimal} }
+        val clip = e.copy()
+        e.move(Position(e.doc.length))
+        e.type("\n")
+        e.paste(clip)
+        assertEquals("first\nsecond\nthird\nsecond", e.doc.text())
+        assertEquals(700, e.doc.input.styleAt(19L).font.weight)
+        assertEquals(ListKind.Decimal, e.doc.formats[1L].list)
+        assertEquals(2L, e.replaceAll("second", "二"))
+        assertEquals("first\n二\nthird\n二", e.doc.text())
+        e.undo()
+        assertEquals(2L, e.matches("second").size)
+        e.redo()
+        assertEquals(2L, e.matches("二").size)
+        e.track()
+        e.select(ByteRange(0L, 9L))
+        e.type("合并")
+        assertEquals("合并\nthird\n二", e.doc.text())
+        e.resolveReview(false)
+        assertEquals("first\n二\nthird\n二", e.doc.text())
+    }
+
+    @Test
+    fun objectAndGraphemeHistory() {
+        val e = edit("e\u{301}👩‍🔧")
+        e.move(Position(e.doc.length))
+        e.erase(false)
+        assertEquals("e\u{301}", e.doc.text())
+        e.embed("action", 66.0, 22.0)
+        e.select(ByteRange(3L, 6L))
+        val c = e.copy()
+        e.move(Position(6L))
+        e.paste(c)
+        assertEquals("e\u{301}actionaction", e.doc.text())
+        assertTrue(e.doc.input.objects[0L].key != e.doc.input.objects[1L].key)
+        e.erase(false)
+        assertEquals(1L, e.doc.input.objects.size)
+        e.undo()
+        assertEquals(2L, e.doc.input.objects.size)
+        e.undo()
+        e.undo()
+        e.undo()
+        assertEquals("e\u{301}👩‍🔧", e.doc.text())
+    }
+
+    @Test
+    fun inputMethodPreviewIsOneHistoryStep() {
+        val e = edit("abcd")
+        e.select(ByteRange(1L, 3L))
+        val at = TextReplacement.CurrentSelection
+        e.native(TextInputBatch(None, [TextInputOperation.Preedit("zh", None, at)]), 1L)
+        assertEquals("azhd", e.doc.text())
+        e.native(TextInputBatch(None, [TextInputOperation.Preedit("中", None, at)]), 2L)
+        assertEquals("a中d", e.doc.text())
+        e.native(TextInputBatch(None, [TextInputOperation.ClearPreedit]), 3L)
+        assertEquals("abcd", e.doc.text())
+        e.native(TextInputBatch(None, [TextInputOperation.Preedit("z", None, at)]), 4L)
+        e.native(TextInputBatch(None, [TextInputOperation.Commit("字", at)]), 5L)
+        assertEquals("a字d", e.doc.text())
+        e.undo()
+        assertEquals("abcd", e.doc.text())
+    }
+
+    @Test
+    fun officeStory() {
+        val doc = sample()
+        engine(fonts())
+            .use { layout ->
+                val result = Typesetter(layout, doc).layout()
+                assertTrue(result.count >= 2L)
+                val objects = ArrayList<ObjectPlacement>()
+                val cells = ArrayList<Piece>()
+                val columns = ArrayList<Piece>()
+                for (piece in result.pieces) {
+                    for (item in piece.fragment.objects)
+                        objects.add(item)
+                    if (piece.cell) cells.add(piece)
+                    if (piece.page > 0L && piece.x > 300.0) columns.add(piece)
+                    assertTrue(piece.fragment.lines.size > 0L)
+                    assertTrue(
+                        piece.box.y +
+                            piece.box.height <=
+                            doc.paper.height -
+                            doc.paper.margin +
+                            0.001
+                    )
+                    val c = piece.caret(Position(piece.range.start))!!
+                    val hit = result.hit(piece.page, LayoutPoint(c.x, c.y + c.height / 2.0))!!
+                    assertTrue(doc.input.index.isGrapheme(hit.offset))
+                }
+                assertEquals(1L, objects.size)
+                assertEquals(12L, cells.size)
+                assertTrue(columns.size > 0L)
+                for (edge in doc.input.index.graphemes)
+                    assertTrue(result.locate(Position(edge))!!.range.start <= edge)
+                val e = Editor(doc)
+                e.type("新增段落。\n")
+                val updated = Typesetter(layout, e.doc).layout()
+                assertTrue(updated.locate(e.selection.cursor)!!.page >= 0L)
+                e.undo()
+                val restored = Typesetter(layout, e.doc).layout()
+                assertEquals(result.pieces.size, restored.pieces.size)
+                for (i in 0L..<result.pieces.size) {
+                    assertEquals(result.pieces[i].range, restored.pieces[i].range)
+                    assertEquals(result.pieces[i].box, restored.pieces[i].box)
+                }
+            }
+    }
+}
+
+@Test
+private class Integration {
+    @Test
+    fun uprightComponentInVerticalParagraph() {
+        val e = edit("first\nsecond")
+        e.move(Position(6L))
+        e.embed("status", 80.0, 26.0)
+        engine(fonts())
+            .use { layout ->
+                for (mode in ["竖排", "横排"]) {
+                    Actions(e).run(mode, 0L)
+                    val doc = readStory(saveStory(e.doc))
+                    val book = Typesetter(layout, doc).layout()
+                    val piece = book.locate(Position(6L))!!
+                    val obj = piece.fragment.objects[0L]
+                    assertEquals(80.0, obj.rect.width)
+                    assertEquals(26.0, obj.rect.height)
+                    assertEquals(ByteRange(6L, 9L), obj.source.plusBytes(piece.start))
+                    assertEquals(LogicalSize(80.0, 26.0), doc.input.objects[0L].size)
+                }
+            }
+    }
+
+    @Test
+    fun roundTripRealDocument() {
+        val e = Editor(sample())
+        val commands = Actions(e)
+        e.select(ByteRange(0L, 6L))
+        commands.run("批注", 0L, "校对")
+        commands.run("加粗", 0L)
+        commands.run("下划线", 0L)
+        commands.run("高亮", 0L)
+        commands.run("文本框", 0L, "注意绕排")
+        val saved = saveStory(e.doc)
+        val other = readStory(saved)
+        assertEquals(saved, saveStory(other))
+        assertEquals(e.doc.text(), other.text())
+        assertPlainNote(e.doc.notes[0L], other.notes[0L])
+        assertEquals(e.doc.input.objects[0L], other.input.objects[0L])
+        engine(fonts())
+            .use { engine ->
+                val a = Typesetter(engine, e.doc).layout()
+                val b = Typesetter(engine, other).layout()
+                assertEquals(a.count, b.count)
+                assertEquals(a.pieces.size, b.pieces.size)
+                for (i in 0L..<a.pieces.size) {
+                    assertEquals(a.pieces[i].box, b.pieces[i].box)
+                    assertEquals(a.pieces[i].range, b.pieces[i].range)
+                    assertEquals(a.pieces[i].page, b.pieces[i].page)
+                }
+            }
+    }
+
+    @Test
+    fun disjointNativeEditsRetainComponents() {
+        val e = edit("abc")
+        e.move(Position(1L))
+        e.embed("button", 70.0, 20.0)
+        val key = e.doc.input.objects[0L].key
+        e
+            .native(
+                TextInputBatch(
+                    None,
+                    [
+                        TextInputOperation.Commit("A", TextReplacement.Range(Utf8Range(0L, 1L))),
+                        TextInputOperation.Commit("C", TextReplacement.Range(Utf8Range(5L, 6L)))
+                    ]
+                ),
+                1L
+            )
+        assertEquals("AbuttonbC", e.doc.text())
+        assertEquals(key, e.doc.input.objects[0L].key)
+        e.select(ByteRange(1L, 4L))
+        e.native(TextInputBatch(None, [TextInputOperation.DeleteSurrounding(1L, 2L)]), 2L)
+        assertEquals("button", e.doc.text())
+        e.undo()
+        e.undo()
+        assertEquals("abuttonbc", e.doc.text())
+    }
+
+    @Test
+    fun columnsAndPartialPagesPreserveText() {
+        val buffer = StringBuilder()
+        for (_ in 0L..<32L)
+            buffer.append("The quick brown fox crossed the river. ")
+        val e = edit(buffer.toString())
+        e.setPaper(Paper(400.0, 340.0, 45.0, 16.0, 2L))
+        engine(fonts())
+            .use { layout ->
+                val book = Typesetter(layout, e.doc).layout()
+                assertTrue(book.count > 1L)
+                val restored = StringBuilder()
+                var end = 0L
+                for (piece in book.pieces) {
+                    assertEquals(end, piece.range.start)
+                    assertTrue(piece.range.end > piece.range.start)
+                    assertTrue(piece.fragment.lines.size >= 2L)
+                    restored.append(piece.fragment.copyText(piece.fragment.consumed))
+                    end = piece.range.end
+                }
+                assertEquals(e.doc.text(), restored.toString())
+            }
+    }
+
+    @Test
+    fun controlsAndRendering() {
+        val e = edit("first\nsecond\nthird")
+        val actions = Actions(e)
+        Studio()
+            .use { studio ->
+                for (group in tools)
+                    for (name in group) {
+                        if (name ==
+                            "新建" ||
+                            name ==
+                            "打开" ||
+                            name ==
+                            "另存为" ||
+                            name ==
+                            "导出 RTF" ||
+                            name ==
+                            "导出本页"
+                        )
+                            continue
+                        val doc = edit("first\tsecond\nthird\nfourth")
+                        doc.select(ByteRange(0L, 5L))
+                        Actions(doc).run(name, 0L, "example")
+                        val result = Typesetter(studio.layout, doc.doc).layout()
+                        assertTrue(result.pieces.size > 0L)
+                        assertEquals(doc.doc.text(), readStory(saveStory(doc.doc)).text())
+                    }
+                actions.run("组件", 0L)
+                val book = Typesetter(studio.layout, e.doc).layout()
+                val bytes = studio.png(book, 0L)
+                assertTrue(bytes.size > 1000L)
+                assertEquals(137, bytes[0L].toInt() and 255)
+            }
+    }
+}

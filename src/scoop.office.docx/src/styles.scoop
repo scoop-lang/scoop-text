@@ -1,0 +1,282 @@
+package scoop.office.docx
+
+import scoop.collections.HashMap
+import scoop.text.*
+import scoop.xml.*
+
+internal val wordNS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+internal val linkNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+internal val strictLinkNS = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+
+private val strictWordNS = "http://purl.oclc.org/ooxml/wordprocessingml/main"
+
+internal val emptyElement = XmlElement("_")
+
+internal fun XmlElement.isWord(): Boolean = namespaceUri ==
+    Some(wordNS) ||
+    namespaceUri ==
+    Some(strictWordNS)
+
+internal fun XmlElement.child(key: String): XmlElement {
+    for (e in elements())
+        if (e.localName == key && e.isWord()) return e
+    return emptyElement
+}
+
+internal fun XmlElement.first(key: String): XmlElement {
+    if (localName == key) return this
+    for (e in elements()) {
+        val found = e.first(key)
+        if (found.name != "_") return found
+    }
+    return emptyElement
+}
+
+internal fun XmlElement.attr(key: String, fallback: String = ""): String = attributeNS(
+    Some(wordNS),
+    key
+) ?:
+    attributeNS(Some(strictWordNS), key) ?:
+    fallback
+
+internal fun XmlElement.link(key: String = "id"): String = attributeNS(Some(linkNS), key) ?:
+    attributeNS(Some(strictLinkNS), key) ?:
+    ""
+
+internal fun XmlElement.number(key: String, fallback: Long = 0L): Long = attr(key).toLongOrNone() ?:
+    fallback
+
+internal fun XmlElement.points(key: String, fallback: Double = 0.0): Double {
+    return (attr(key).toLongOrNone() ?: return fallback).toDouble() / 20.0
+}
+
+internal fun XmlElement.value(key: String, fallback: String = ""): String = child(key)
+    .attr("val", fallback)
+
+internal fun XmlElement.on(key: String, fallback: Boolean = false): Boolean {
+    val e = child(key)
+    if (e.name == "_") return fallback
+    val v = e.attr("val")
+    return v != "off" && v != "false" && v != "0" && v != "none"
+}
+
+internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement) {
+    private val styles = HashMap<String, XmlElement>()
+    private val defaults = root.child("docDefaults")
+    private val fonts = theme.first("fontScheme")
+    private val colors = theme.first("clrScheme")
+    private val levels = HashMap<String, XmlElement>()
+    private val instances = HashMap<String, XmlElement>()
+    private val lists = HashMap<String, Array<DocxLevel>>()
+    private var normal = ""
+    private var character = ""
+    var tableStyle = ""
+
+    init {
+        for (s in root.elements()) {
+            if (!s.isWord() || s.localName != "style") continue
+            val id = s.attr("styleId")
+            styles[id] = s
+            if (s.attr("default") == "1" || s.attr("default") == "true") {
+                when (s.attr("type")) {
+                    case "paragraph" -> normal = id
+                    case "character" -> character = id
+                    case "table" -> tableStyle = id
+                    else -> Unit
+                }
+            }
+        }
+        for (e in numbering.elements()) {
+            if (!e.isWord()) continue
+            if (e.localName == "abstractNum") levels[e.attr("abstractNumId")] = e
+            if (e.localName == "num") instances[e.attr("numId")] = e
+        }
+    }
+
+    fun chain(id: String): Array<XmlElement> {
+        val result = ArrayList<XmlElement>()
+        var key = id
+        while (key != "") {
+            val s = styles[key] ?: break
+            for (prior in result)
+                if (prior === s) throw IllegalArgumentException(Some("cyclic DOCX style " + id))
+            if (result.size >= 128L) throw IllegalArgumentException(Some("DOCX style depth"))
+            result.add(s)
+            key = s.value("basedOn")
+        }
+        return Array<XmlElement>(result.size) { i -> result[result.size - 1L - i] }
+    }
+
+    private fun family(key: String, fallback: String, east: Boolean): String {
+        if (key == "") return fallback
+        val group = fonts.first(if (key.startsWith("major")) "majorFont" else "minorFont")
+        val main = group.first(if (east) "ea" else "latin").attribute("typeface") ?: ""
+        if (main != "") return main
+        if (east)
+            for (item in group.elements())
+                if (item.attribute("script") == Some("Hans"))
+                    return item.attribute("typeface") ?: fallback
+        return fallback
+    }
+
+    private fun color(e: XmlElement, prior: String): String {
+        val v = e.attr("val")
+        if (v != "") return if (v == "auto") "" else v
+        val key = e.attr("themeColor")
+        if (key == "") return prior
+        val group = colors.first(key)
+        return group.first("srgbClr").attribute("val") ?:
+            group.first("sysClr").attribute("lastClr") ?:
+            prior
+    }
+
+    private fun applyFont(old: DocxFont, r: XmlElement, toggle: Boolean = false): DocxFont {
+        if (r.name == "_") return old
+        val f = r.child("rFonts")
+        val size = r.child("sz").number("val", -1L)
+        val kerning = r.child("kern").number("val", -1L)
+        val half = r.child("position").number("val", -100000L)
+        val language = r.child("lang")
+        val baseline = r.value("vertAlign")
+        val pts = if (size > 0L) size.toDouble() / 2.0 else old.size
+        val script = baseline == "superscript" || baseline == "subscript"
+        return old.{
+            latin: family(
+                f.attr("asciiTheme", f.attr("hAnsiTheme")),
+                f.attr("ascii", f.attr("hAnsi", old.latin)),
+                false
+            ),
+            eastAsia: family(f.attr("eastAsiaTheme"), f.attr("eastAsia", old.eastAsia), true),
+            bold: if (toggle) old.bold != r.on("b") else r.on("b", old.bold),
+            italic: if (toggle) old.italic != r.on("i") else r.on("i", old.italic),
+            highlight: r.value("highlight", old.highlight),
+            underline: r.on("u", old.underline),
+            strike: r.on("strike", old.strike),
+            size: if (script) pts * 0.65 else pts,
+            shift: if (baseline == "superscript")
+                pts * 0.35
+            else if (baseline == "subscript")
+                -pts * 0.2
+            else if (half != -100000L) half.toDouble() / 2.0 else old.shift,
+            tracking: r.child("spacing").points("val", old.tracking),
+            kerningFrom: if (kerning < 0L) old.kerningFrom else kerning.toDouble() / 2.0,
+            language: language.attr("val", language.attr("eastAsia", old.language)),
+            color: color(r.child("color"), old.color)
+        }
+    }
+
+    fun font(base: DocxFont, r: XmlElement): DocxFont {
+        var result = base
+        for (s in chain(r.value("rStyle", character)))
+            result = applyFont(result, s.child("rPr"), true)
+        return applyFont(result, r)
+    }
+
+    private fun applyParagraph(old: DocxParagraphStyle, p: XmlElement): DocxParagraphStyle {
+        if (p.name == "_") return old
+        val ind = p.child("ind")
+        val space = p.child("spacing")
+        val rule = space.attr("lineRule", old.lineRule)
+        val line = space.number("line", -1L)
+        val outline = p.child("outlineLvl").number("val", old.heading - 1L)
+        val items = ArrayList<DocxTab>()
+        for (tab in p.child("tabs").elements())
+            if (tab.localName == "tab" && tab.attr("val") != "clear")
+                items.add(DocxTab(tab.points("pos"), tab.attr("val")))
+        return old.{
+            alignment: p.value("jc", old.alignment),
+            tabs: if (items.size > 0L) items.toArray() else old.tabs,
+            keepNext: p.on("keepNext", old.keepNext),
+            keepLines: p.on("keepLines", old.keepLines),
+            pageBefore: p.on("pageBreakBefore", old.pageBefore),
+            widows: p.on("widowControl", old.widows),
+            contextual: p.on("contextualSpacing", old.contextual),
+            overflowPunctuation: p.on("overflowPunct", old.overflowPunctuation),
+            left: ind.points("start", ind.points("left", old.left)),
+            right: ind.points("end", ind.points("right", old.right)),
+            firstLine: -ind.points("hanging", -ind.points("firstLine", old.firstLine)),
+            before: space.points("before", old.before),
+            after: space.points("after", old.after),
+            lineRule: rule,
+            line: if (line <= 0L)
+                old.line
+            else
+                line.toDouble() / (if (rule == "auto") 240.0 else 20.0),
+            heading: if (outline >= 0L && outline < 9L) outline + 1L else 0L
+        }
+    }
+
+    private fun level(e: XmlElement, name: String, index: Long): XmlElement {
+        for (item in e.elements())
+            if (item.localName == name && item.number("ilvl") == index) return item
+        return emptyElement
+    }
+
+    private fun withNumbering(
+        base: DocxParagraphStyle,
+        id: String,
+        index: Long
+    ): DocxParagraphStyle {
+        if (id == "0" || index < 0L || index > 8L) return base
+        val instance = instances[id] ?: return base
+        val abstractList = levels[instance.value("abstractNumId")] ?: return base
+        val formats = lists[id] ?:
+            Array<DocxLevel>(9L) { i ->
+                val lvl = level(abstractList, "lvl", i)
+                val change = level(instance, "lvlOverride", i)
+                val replacement = change.child("lvl")
+                DocxLevel(
+                    change
+                        .child("startOverride")
+                        .number(
+                            "val",
+                            replacement
+                                .child("start")
+                                .number("val", lvl.child("start").number("val", 1L))
+                        ),
+                    replacement.value("numFmt", lvl.value("numFmt", "decimal")),
+                    replacement
+                        .value("lvlText", lvl.value("lvlText", "%" + (i + 1L).toString() + ".")),
+                    replacement
+                        .child("lvlRestart")
+                        .number("val", lvl.child("lvlRestart").number("val", -1L)),
+                    replacement.value("suff", lvl.value("suff", "tab"))
+                )
+            }
+        lists[id] = formats
+        val p = applyParagraph(base, level(abstractList, "lvl", index).child("pPr"))
+        val changed = applyParagraph(
+            p,
+            level(instance, "lvlOverride", index).child("lvl").child("pPr")
+        )
+        return changed.{numbering: Some(DocxNumbering(id, index, formats))}
+    }
+
+    fun paragraph(direct: XmlElement, table: Array<XmlElement>): DocxParagraphStyle {
+        val id = direct.value("pStyle", normal)
+        var p = applyParagraph(
+            DocxParagraphStyle(id = id),
+            defaults.child("pPrDefault").child("pPr")
+        )
+        var r = applyFont(p.font, defaults.child("rPrDefault").child("rPr"))
+        var num = ""
+        var index = 0L
+        for (s in table) {
+            p = applyParagraph(p, s.child("pPr"))
+            r = applyFont(r, s.child("rPr"), true)
+        }
+        for (s in chain(id)) {
+            val props = s.child("pPr")
+            p = applyParagraph(p, props)
+            r = applyFont(r, s.child("rPr"), true)
+            p = p.{name: s.value("name", id)}
+            num = props.child("numPr").value("numId", num)
+            index = props.child("numPr").child("ilvl").number("val", index)
+        }
+        num = direct.child("numPr").value("numId", num)
+        index = direct.child("numPr").child("ilvl").number("val", index)
+        return applyParagraph(withNumbering(p.{font: r}, num, index), direct)
+    }
+}

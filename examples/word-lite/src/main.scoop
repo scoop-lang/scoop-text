@@ -1,0 +1,128 @@
+package scoop.examples.wordlite
+
+import scoop.text.toLong
+import scoop.platform.fs.Path
+import scoop.platform.fs.writeAllBytes
+import scoop.platform.fs.writeText
+
+fun main(args: Array<String>) {
+    if (args.size == 4L && args[1L] == "--export-docx") {
+        val source = Path.fromString(args[2L])
+        val output = Path.fromString(args[3L])
+        if (source == output) throw IllegalArgumentException(Some("choose a separate output file"))
+        output.writeAllBytes(exportDocument(readDocument(source)))
+        return
+    }
+    if (args.size >= 2L && args[1L] == "--benchmark") {
+        benchmark(
+            if (args.size > 2L) args[2L].toLong() else 800L,
+            if (args.size > 3L) args[3L].toLong() else 40L
+        )
+        return
+    }
+    if (args.size == 3L && args[1L] == "--save-long") {
+        Path.fromString(args[2L]).writeText(saveStory(longStory()))
+        return
+    }
+    if (args.size == 3L && args[1L] == "--save-irregular") {
+        Path.fromString(args[2L]).writeText(saveStory(irregularStory()))
+        return
+    }
+    if (args.size == 3L && args[1L] == "--save-mixed") {
+        Path.fromString(args[2L]).writeText(saveStory(mixedStory()))
+        return
+    }
+    if (args.size == 3L && args[1L] == "--save-table") {
+        Path.fromString(args[2L]).writeText(saveStory(largeTableStory()))
+        return
+    }
+    val preview = args.size >= 3L && args[1L] == "--preview"
+    val reading = args.size > 1L && args[1L] == "--read-only"
+    val start = if (preview) 3L else if (reading) 2L else 1L
+    if (args.size == start + 2L && args[start] == "--continuity-benchmark") {
+        val watch = OpenProbe(false, reading, continuity = Some(ContinuityProbe(reading)))
+        val input = readDocument(Path.fromString(args[start + 1L]))
+        watch.loaded()
+        if (reading)
+            openReader(input, false, opening = Some(watch))
+        else
+            openEditor(input, false, opening = Some(watch))
+        return
+    }
+    if (args.size == start + 4L && args[start] == "--navigation-benchmark") {
+        val check = NavigationProbe(args[start + 1L], reading, args[start + 2L] == "table")
+        val watch = OpenProbe(false, reading, navigation = Some(check))
+        val input = readDocument(Path.fromString(args[start + 3L]))
+        watch.loaded()
+        if (reading)
+            openReader(input, false, opening = Some(watch))
+        else
+            openEditor(input, false, opening = Some(watch))
+        return
+    }
+    if (args.size ==
+        start +
+        3L &&
+        (args[start] == "--opening-benchmark" || args[start] == "--table-benchmark")
+    ) {
+        val probe = OpenProbe(
+            args[start + 1L] == "eager",
+            reading,
+            args[start + 1L] == "interactive",
+            args[start + 1L] == "stalled",
+            args[start] == "--table-benchmark"
+        )
+        val mixed = readDocument(Path.fromString(args[start + 2L]))
+        probe.loaded()
+        if (reading)
+            openReader(mixed, false, opening = Some(probe))
+        else
+            openEditor(mixed, false, opening = Some(probe))
+        return
+    }
+    if (args.size == start + 1L && args[start] == "--window-benchmark") {
+        if (reading)
+            openReader(longStory(), false, Some(WindowProbe(true)))
+        else
+            openEditor(longStory(), false, true)
+        return
+    }
+    val doc = if (args.size == start + 2L && args[start] == "--open")
+        readDocument(Path.fromString(args[start + 1L]))
+    else if (args.size == start + 1L && args[start] == "--irregular")
+        irregularStory()
+    else if (args.size == start + 1L && args[start] == "--large-table")
+        largeTableStory()
+    else if (args.size == start + 1L && args[start] == "--mixed")
+        mixedStory()
+    else if (args.size == start + 1L && args[start] == "--long")
+        longStory()
+    else if (args.size == start + 1L && args[start] == "--advanced")
+        advancedStory()
+    else if (args.size == start + 1L && args[start] == "--editing") editingStory() else sample()
+    if (preview) {
+        val prefix = args[2L]
+        if (args.size == start + 2L && args[start] == "--open") {
+            val source = Path.fromString(args[start + 1L])
+            for (ext in [".docx", ".wordlite.json", ".layout.json", ".rtf"])
+                if (Path.fromString(prefix + ext) == source)
+                    throw IllegalArgumentException(Some("preview must not replace the input file"))
+        }
+        Studio(documentFonts(doc))
+            .use { studio ->
+                val book = Typesetter(studio.layout, doc).layout()
+                Path.fromString(prefix + ".layout.json").writeText(layoutReport(book))
+                Path.fromString(prefix + ".docx").writeAllBytes(exportDocument(book.story))
+                Path.fromString(prefix + ".rtf").writeText(rtf(book.story))
+                Path.fromString(prefix + ".wordlite.json").writeText(saveStory(book.story))
+                for (page in 0L..<book.count) {
+                    val name = prefix + "-" + (page + 1L).toString() + ".png"
+                    Path.fromString(name).writeAllBytes(studio.png(book, page))
+                    println(name)
+                }
+            }
+        return
+    }
+    val smoke = args.size == start + 1L && args[start] == "--smoke"
+    if (reading) openReader(doc, smoke) else openEditor(doc, smoke)
+}

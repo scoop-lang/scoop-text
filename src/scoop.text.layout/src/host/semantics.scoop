@@ -67,18 +67,6 @@ private fun localEdges(edges: Array<Long>, range: ByteRange): Array<Long> {
     return result.toArray()
 }
 
-private fun alternate(input: ParagraphInput, range: ByteRange): String? {
-    var a = 0L
-    var b = input.objects.size
-    while (a < b) {
-        val mid = a + (b - a) / 2L
-        val item = input.objects[mid]
-        if (item.range == range) return Some(item.alternateText)
-        if (item.range.start < range.start) a = mid + 1L else b = mid
-    }
-    return None
-}
-
 /** Keep a backwards selection backwards. IME scalar endpoints expand to full accessible cells. */
 private fun localSelection(
     fragment: ParagraphFragment,
@@ -128,7 +116,10 @@ public fun EditorFrame.accessibilitySnapshot(): AccessibleText? {
     for (cell in page.cells) {
         if (cell.source.start == cell.source.end || cell.hard) continue
         if (cell.objectKey == None && (cell.rect.width == 0.0 || cell.rect.height == 0.0)) continue
-        val label = if (cell.objectKey == None) None else alternate(page.input, cell.source)
+        val label = when (cell.objectKey) {
+            case Some(val key) -> page.input.objectItem(key)?.alternateText
+            case None -> None
+        }
         val bounds = if (cell.objectKey == None) cell.rect else cell.tight
         cells
             .add(

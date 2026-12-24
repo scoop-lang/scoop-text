@@ -1,0 +1,173 @@
+package scoop.examples.wordlite
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** RTF uses signed UTF-16 units and one fallback character following each unit. */
+private fun unit(n: Int): String = "\\u" + (if (n > 32767) n - 65536 else n).toString() + "?"
+
+private fun quoted(value: String): String {
+    val result = StringBuilder()
+    for (ch in value) {
+        val n = ch.code
+        if (ch == '\\' || ch == '{' || ch == '}')
+            result.append("\\" + ch.toString())
+        else if (ch == '\t')
+            result.append("\\tab ")
+        else if (ch == '\n' || ch == '\r' || n == 0x2028)
+            result.append("\\line ")
+        else if (n >= 32 && n <= 126)
+            result.append(ch.toString())
+        else if (n < 65536)
+            result.append(unit(n))
+        else {
+            val value = n - 65536
+            result.append(unit(0xd800 + value / 1024))
+            result.append(unit(0xdc00 + value % 1024))
+        }
+    }
+    return result.toString()
+}
+
+private fun twips(distance: Double): String = (distance * 15.0).toLong().toString()
+
+private fun runFormat(s: RunStyle): String {
+    val out = StringBuilder()
+    out.append("\\fs" + (s.font.size * 1.5).toLong().toString())
+    if (s.font.weight >= 600) out.append("\\b")
+    if (s.font.slant != Slant.Upright) out.append("\\i")
+    if ((s.paintId and 8L) != 0L) out.append("\\ul")
+    if ((s.paintId and 16L) != 0L) out.append("\\strike")
+    if ((s.paintId and 32L) != 0L) out.append("\\highlight7")
+    out.append("\\cf" + ((s.paintId and 7L) + 1L).toString())
+    if (s.baselineShift > 0.0) out.append("\\super")
+    if (s.baselineShift < 0.0) out.append("\\sub")
+    return out.toString()
+}
+
+private fun paragraphFormat(f: Format): String {
+    val p = f.paragraph
+    val out = StringBuilder()
+    out.append("\\pard")
+    if (f.table) out.append("\\intbl")
+    out
+        .append(
+            when (p.alignment) {
+                case Center -> "\\qc"
+                case End -> "\\qr"
+                case Start -> "\\ql"
+                case _ -> "\\qj"
+            }
+        )
+    out
+        .append(
+            "\\li" +
+                twips(p.startIndent) +
+                "\\ri" +
+                twips(p.endIndent) +
+                "\\fi" +
+                twips(p.firstLineDelta)
+        )
+    out.append("\\sb" + twips(f.before) + "\\sa" + twips(f.after))
+    when (p.lineHeight) {
+        case Multiple(val factor) ->
+            out.append("\\sl" + (factor * 240.0).toLong().toString() + "\\slmult1")
+        case Exact(val value) -> out.append("\\sl-" + twips(value) + "\\slmult0")
+        case AtLeast(val value) -> out.append("\\sl" + twips(value) + "\\slmult0")
+        case Natural -> Unit
+    }
+    if (f.keepTogether) out.append("\\keep")
+    if (f.keepNext) out.append("\\keepn")
+    if (f.widows > 1L) out.append("\\widctlpar")
+    return out.toString() + " "
+}
+
+/** Layout positions and generated markers never become body text. */
+internal fun rtf(doc: Story): String {
+    val p = doc.paper
+    val out = StringBuilder()
+    out.append("{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1{\\fonttbl{\\f0\\fswiss Arial;}}")
+    out
+        .append(
+            "{\\colortbl;\\red46\\green54\\blue66;\\red0\\green102\\blue92;\\red27\\green41\\blue61;\\red94\\green110\\blue130;\\red25\\green77\\blue171;\\red200\\green43\\blue43;\\red255\\green235\\blue163;}"
+        )
+    out.append("\\paperw" + twips(p.width) + "\\paperh" + twips(p.height))
+    for (side in ["l", "r", "t", "b"])
+        out
+            .append(
+                "\\marg" +
+                    side +
+                    twips(
+                        when (side) {
+                            case "r" -> p.right
+                            case "t" -> p.top
+                            case "b" -> p.bottom
+                            else -> p.margin
+                        }
+                    )
+            )
+    out.append("\\cols" + p.columns.toString() + "\\colsx" + twips(p.gap))
+    out.append("{\\header\\pard\\fs17 " + quoted(p.header) + "\\par}")
+    out.append("{\\footer\\pard\\fs17 " + quoted(p.footer) + "\\tab \\chpgn\\par}")
+    val blocks = paragraphs(doc.input)
+    val index = doc.input.index
+    var columns = p.columns
+    val markers = listMarkers(doc)
+    for (i in 0L..<blocks.size) {
+        val f = doc.formats[i]
+        val part = blocks[i]
+        when (f.sectionColumns) {
+            case Some(val count) -> {
+                columns = count
+                if (i > 0L) out.append("\\sect")
+                out.append("\\sectd\\sbkpage\\cols" + count.toString() + "\\colsx" + twips(p.gap))
+            }
+
+            case None ->
+                when (f.start) {
+                    case Page -> out.append("\\page ")
+                    case Column -> out.append("\\column ")
+                    case Flow -> Unit
+                }
+        }
+        val cells = if (f.table) parts(index, part, "\t") else [part]
+        if (f.table) {
+            val w = (p.bodyWidth - (columns - 1L).toDouble() * p.gap) /
+                columns.toDouble() /
+                cells.size.toDouble()
+            out.append("\\trowd\\trgaph80")
+            for (n in 1L..cells.size)
+                out.append("\\cellx" + twips(w * n.toDouble()))
+        }
+        for (cell in cells) {
+            out.append(paragraphFormat(f))
+            if (markers[i] != "" && cell.start == part.start)
+                out.append(quoted(markers[i]) + "\\tab ")
+            val boundaries = ArrayList<Long>()
+            boundaries.add(cell.start)
+            for (run in doc.input.runs) {
+                if (run.range.start > cell.start && run.range.start < cell.end)
+                    boundaries.add(run.range.start)
+                if (run.range.end > cell.start && run.range.end < cell.end)
+                    boundaries.add(run.range.end)
+            }
+            boundaries.add(cell.end)
+            for (n in 1L..<boundaries.size) {
+                val r = ByteRange(boundaries[n - 1L], boundaries[n])
+                if (r.end > r.start)
+                    out
+                        .append(
+                            "{" +
+                                runFormat(doc.input.styleAt(r.start)) +
+                                " " +
+                                quoted(doc.text(r)) +
+                                "}"
+                        )
+            }
+            if (f.table) out.append("\\cell ")
+        }
+        if (f.table) out.append("\\row\n") else if (i + 1L < blocks.size) out.append("\\par\n")
+    }
+    out.append("}")
+    return out.toString()
+}

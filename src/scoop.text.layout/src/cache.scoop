@@ -36,7 +36,7 @@ public struct CacheStats(
 )
 
 internal enum Memo {
-    Unicode(String, Direction, Analysis),
+    Unicode(String, Array<Long>, Direction, Analysis),
     Font(RunStyle, Metrics),
     Shape(ShapeRequest, Array<ShapedCluster>),
     Line(SavedLine),
@@ -142,6 +142,13 @@ internal class CacheWork(val cache: LayoutCache) {
     }
 }
 
+private fun sameObjects(a: Array<Long>, b: Array<Long>): Boolean {
+    if (a.size != b.size) return false
+    for (i in 0L..<a.size)
+        if (a[i] != b[i]) return false
+    return true
+}
+
 internal fun cacheAnalysis(
     engine: LayoutEngine,
     index: TextIndex,
@@ -153,8 +160,13 @@ internal fun cacheAnalysis(
     when (work.peek(key)) {
         case Some(val saved) ->
             when (saved.data) {
-                case Unicode(val text, val dir, val analysis) ->
-                    if (direction == dir && text == index.text) {
+                case Unicode(val text, val objects, val dir, val analysis) ->
+                    if (direction ==
+                        dir &&
+                        text ==
+                        index.text &&
+                        sameObjects(objects, index.objectOffsets)
+                    ) {
                         work.hit(key, saved)
                         return analysis
                     }
@@ -169,8 +181,16 @@ internal fun cacheAnalysis(
         if (level < 0 || level > 126)
             throw LayoutException(LayoutError.BackendFailure, "invalid bidi level")
     work.analyses += 1L
-    val bytes = 160L + index.utf8Length + value.levels.size * 8L + value.paragraphRtl.size
-    work.pending.put(key, Entry(Memo.Unicode(index.text, direction, value), bytes))
+    val bytes = 160L +
+        index.utf8Length +
+        index.objectOffsets.size *
+        8L +
+        value.levels.size *
+        8L +
+        value.paragraphRtl.size
+    work
+        .pending
+        .put(key, Entry(Memo.Unicode(index.text, index.objectOffsets, direction, value), bytes))
     return value
 }
 
@@ -227,7 +247,18 @@ internal fun cacheShape(
                         old.startsWord ==
                         request.startsWord &&
                         sameShape(old.style, request.style) &&
-                        (old.index === request.index || old.index.text == request.index.text)
+                        (
+                            old.index ===
+                                request.index ||
+                                (
+                                    old.index.text ==
+                                        request.index.text &&
+                                        sameObjects(
+                                            old.index.objectOffsets,
+                                            request.index.objectOffsets
+                                        )
+                                )
+                        )
                     ) {
                         work.hit(key, saved)
                         work.reused += output.size
@@ -254,7 +285,7 @@ internal fun cacheShape(
     return result
 }
 
-internal fun clusterCharge(cluster: ShapedCluster): Long = 152L +
+internal fun clusterCharge(cluster: ShapedCluster): Long = 160L +
     cluster.font.family.byteLength +
     cluster.font.axes.size *
     48L +
@@ -271,8 +302,14 @@ public fun ParagraphFragment.estimatedBytes(): Long {
         bytes += line.segments.size * 160L
     for (style in input.runs)
         bytes += styleCharge(style.style) + 32L
-    for (item in input.objects)
+    for (item in input.objects) {
         bytes += 128L + item.alternateText.byteLength
+        if (input.objects.size > 1L) bytes += 80L
+        when (item.key) {
+            case Text(val name) -> bytes += name.byteLength
+            case Number(_) -> Unit
+        }
+    }
     for (annotation in input.ruby)
         bytes += 112L + annotation.text.byteLength + styleCharge(annotation.style)
     for (run in glyphRuns()) {

@@ -10,7 +10,22 @@ public struct Change(val oldRange: ByteRange, val newRange: ByteRange, val kind:
 
 public struct ChangeSet(val edits: Array<Change>)
 
-private fun canReuse(old: ParagraphInput, current: ParagraphInput): Boolean {
+internal fun sameRun(a: RunStyle, b: RunStyle, exact: Boolean = true): Boolean = (
+    !exact || (a.paintId == b.paintId && a.noBreak == b.noBreak)
+) &&
+    sameShape(a, b)
+
+/** Compare the complete source, styles, objects and group definitions by value, ignoring only
+ * the host stamp. A host reusing layout must separately check the engine and region constraints. */
+public fun ParagraphInput.sameContent(other: ParagraphInput): Boolean = this ===
+    other ||
+    (sameFormat(style, other.style) && sameGroups(this, other) && sameItems(this, other, true))
+
+private fun sameItems(
+    old: ParagraphInput,
+    current: ParagraphInput,
+    includePaintAndBreaks: Boolean
+): Boolean {
     if (old.text !=
         current.text ||
         old.style.baseDirection !=
@@ -19,7 +34,7 @@ private fun canReuse(old: ParagraphInput, current: ParagraphInput): Boolean {
         current.style.writingMode ||
         old.objects.size !=
         current.objects.size ||
-        !sameShape(old.base, current.base) ||
+        !sameRun(old.base, current.base, includePaintAndBreaks) ||
         old.runs.size !=
         current.runs.size
     )
@@ -29,7 +44,7 @@ private fun canReuse(old: ParagraphInput, current: ParagraphInput): Boolean {
     for (i in 0L..<old.runs.size) {
         if (old.runs[i].range !=
             current.runs[i].range ||
-            !sameShape(old.runs[i].style, current.runs[i].style)
+            !sameRun(old.runs[i].style, current.runs[i].style, includePaintAndBreaks)
         )
             return false
     }
@@ -51,7 +66,10 @@ internal fun updateSource(
     val projection = changes.verifiedMap(previous.input.index, input.index, Some(budget))
     budget.poll()
     val unchangedGroups = sameGroups(previous.input, input)
-    val prepared = if (input.groups.size == 0L && unchangedGroups && canReuse(previous.input, input)
+    val prepared = if (input.groups.size ==
+        0L &&
+        unchangedGroups &&
+        sameItems(previous.input, input, false)
     ) {
         budget.reserve(previous.count, 384L)
         val items = Array<Item>(previous.items.size) { i ->

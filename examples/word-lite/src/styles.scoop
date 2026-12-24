@@ -1,0 +1,249 @@
+package scoop.examples.wordlite
+
+import scoop.document.layout.*
+import scoop.text.*
+import scoop.text.layout.*
+
+internal val wordStyles = StyleSheet(
+    DocumentStyle(body, Format().paragraph, after = 8.0),
+    [
+        NamedStyle("正文"),
+        NamedStyle("标题 1", Some("正文")) { s ->
+            s.{run: title, before: 12.0, after: 10.0, keepNext: true, heading: 1L}
+        },
+        NamedStyle("标题 2", Some("标题 1")) { s ->
+            s.{run: s.run.{font: s.run.font.{size: subhead.font.size}}, before: 9.0, heading: 2L}
+        },
+        NamedStyle("引用", Some("正文")) { s ->
+            s.{
+                run: s.run.{font: s.run.font.{slant: Slant.Italic}, paintId: 3L},
+                paragraph: s.paragraph.{startIndent: 18.0},
+                before: 6.0
+            }
+        }
+    ]
+)
+
+private fun inherited(f: Format): DocumentStyle {
+    if (f.styleName != "") return wordStyles.resolve(f.styleName)
+    // The original sample predates named styles.
+    if (f.heading == 1L) return wordStyles.resolve("标题 1")
+    if (f.heading == 2L) return wordStyles.resolve("标题 2")
+    return wordStyles.base
+}
+
+/** An empty final paragraph has no source run, and the preceding line break belongs
+ * to its predecessor. Reconstruct its named typing style after a move or reload.
+ */
+internal fun typingAt(doc: Story, offset: Long): RunStyle {
+    val input = doc.input
+    if (offset != doc.length) return input.styleAt(offset)
+    val last = doc.formats[doc.formats.size - 1L]
+    val previous = input.index.graphemeAt(Position(offset))
+    if (last.styleName != "" && (previous == None || input.index.slice(previous!!) == "\n"))
+        return inherited(last).run
+    return input.styleAt(previous?.start ?: 0L)
+}
+
+// Native runs contain effective values. Keep direct differences and all decoration bits.
+private fun restyle(run: RunStyle, old: RunStyle, next: RunStyle): RunStyle {
+    val font = run.font
+    val color = run.paintId and 7L
+    return run.{
+        font: font.{
+            size: if (font.size == old.font.size) next.font.size else font.size,
+            weight: if (font.weight == old.font.weight) next.font.weight else font.weight,
+            slant: if (font.slant == old.font.slant) next.font.slant else font.slant
+        },
+        paintId: if (color == (old.paintId and 7L))
+            run.paintId - color + (next.paintId and 7L)
+        else
+            run.paintId
+    }
+}
+
+/** One immutable revision for both character and paragraph changes. Sweep paragraph
+ * and run boundaries together, including gaps where ParagraphInput uses its base style.
+ */
+internal fun styledRevision(
+    state: Revision,
+    name: String,
+    revision: Long,
+    current: RunStyle
+): Revision {
+    val doc = state.doc
+    val input = doc.input
+    val blocks = paragraphs(input)
+    val range = state.selection.range
+    val a = blockAt(blocks, range.start)
+    val b = blockAt(blocks, maxSize(range.start, range.end - 1L))
+    val next = wordStyles.resolve(name)
+    val formats = Array<Format>(blocks.size) { i ->
+        val f = doc.formats[i]
+        if (i < a || i > b)
+            f
+        else {
+            val old = inherited(f)
+            val indent = f.paragraph.startIndent
+            f.{
+                styleName: name,
+                heading: next.heading,
+                keepNext: next.keepNext,
+                before: next.before,
+                after: next.after,
+                paragraph: f
+                    .paragraph.{
+                        startIndent: if (indent == old.paragraph.startIndent)
+                            next.paragraph.startIndent
+                        else
+                            indent
+                    }
+            }
+        }
+    }
+    val runs = ArrayList<StyleRun>()
+    var at = 0L
+    var j = 0L
+    for (i in 0L..<blocks.size) {
+        val end = if (i + 1L < blocks.size) blocks[i + 1L].start else doc.length
+        val apply = i >= a && i <= b
+        val old = if (apply) inherited(doc.formats[i]).run else input.base
+        while (at < end) {
+            var stop = end
+            var run = input.base
+            var explicit = false
+            if (j < input.runs.size) {
+                val span = input.runs[j]
+                if (at < span.range.start)
+                    stop = minSize(end, span.range.start)
+                else {
+                    run = span.style
+                    explicit = true
+                    stop = minSize(end, span.range.end)
+                    if (stop == span.range.end) j += 1L
+                }
+            }
+            val result = if (apply) restyle(run, old, next.run) else run
+            if (apply || explicit) runs.add(StyleRun(ByteRange(at, stop), result))
+            at = stop
+        }
+    }
+    val fresh = resolvedParagraph(
+        input.stamp.{revision: revision}, input.text, input.base, runs.toArray(),
+        input.objects, input.style, input.ruby, input.combined
+    )
+    val typing = if (range.start == range.end)
+        Some(restyle(current, inherited(doc.formats[a]).run, next.run))
+    else
+        None
+    return state.{doc: doc.{input: fresh, formats: formats}, typing: typing}
+}
+
+private val outline = Array<ListLevel>(9L) { _ -> ListLevel() }
+
+/** A gap ends automatic numbering. Explicit continuation can resume across the gap. */
+internal fun listMarkers(doc: Story): Array<String> {
+    val imported = ImportedNumbers()
+    val numbers = ListNumbering(outline)
+    val result = ArrayList<String>()
+    var interrupted = false
+    for (f in doc.formats) {
+        if (f.number?.id != None && f.list != ListKind.None) {
+            result.add(imported.label(f.number!!))
+            continue
+        }
+        if (f.list == ListKind.Decimal) {
+            if (interrupted && !f.listContinue) numbers.reset()
+            result
+                .add(
+                    numbers.next(f.listLevel, if (f.listRestart) Some(1L) else None, f.listPattern)
+                )
+        } else {
+            result
+                .add(
+                    if (f.list == ListKind.Bullet)
+                        "•"
+                    else if (f.list == ListKind.Check) "□" else ""
+                )
+        }
+        interrupted = f.list != ListKind.Decimal
+    }
+    return result.toArray()
+}
+
+/** Reserve space for the 15-unit marker label and a nested hanging indent. */
+internal fun markerIndent(marker: String, level: Long): Double {
+    if (marker == "") return 0.0
+    var width = 7.0
+    for (ch in marker) {
+        if (ch == '.') width += 5.0 else if (ch in '0'..'9') width += 10.0 else width += 16.0
+    }
+    return (if (width < 25.0) 25.0 else width) + 12.0 * level.toDouble()
+}
+
+internal fun Format.withList(kind: ListKind): Format = this.{
+    number: None,
+    markerWidth: None,
+    list: kind,
+    listLevel: 0L,
+    listRestart: false,
+    listContinue: false,
+    listPattern: ""
+}
+
+internal fun validateNumbering(f: Format) {
+    if (f.listLevel !in 0L..<outline.size || (f.listRestart && f.listContinue))
+        throw IllegalArgumentException(Some("invalid paragraph numbering"))
+    if (f.listPattern == "") return
+    for (ch in f.listPattern)
+        if (ch.code < 32 || ch.code == 0x2028 || ch.code == 0x2029)
+            throw IllegalArgumentException(Some("multiline numbering pattern"))
+    ListNumbering(outline).next(f.listLevel, pattern = f.listPattern)
+}
+
+private fun markersFit(doc: Story): Boolean {
+    val p = doc.paper
+    val page = p.sheet()
+    val labels = listMarkers(doc)
+    var columns = p.columns
+    for (i in 0L..<doc.formats.size) {
+        val f = doc.formats[i]
+        columns = f.sectionColumns ?: columns
+        if (labels[i] == "" || f.table) continue
+        val available = page.columnWidth(columns) - f.paragraph.startIndent - f.paragraph.endIndent
+        if (markerIndent(labels[i], f.listLevel) >= available) return false
+    }
+    return true
+}
+
+internal fun numberingCommand(editor: Editor, name: String, clipboard: String): String {
+    if (name == "自定编号" && clipboard == "") return "先复制编号模板，如 第%1章 或 %1.%2"
+    try {
+        val accepted = editor
+            .formatSelected(::markersFit) { offset, f ->
+                val item = f.{list: ListKind.Decimal, number: None, markerWidth: None}
+                when (name) {
+                    case "降级" ->
+                        item.{
+                            listLevel: minSize(outline.size - 1L, f.listLevel + 1L),
+                            listPattern: ""
+                        }
+                    case "升级" -> item.{listLevel: maxSize(0L, f.listLevel - 1L), listPattern: ""}
+                    case "重新编号" -> item.{listRestart: offset == 0L, listContinue: false}
+                    case "继续编号" -> item.{listRestart: false, listContinue: offset == 0L}
+
+                    case "自定编号" -> {
+                        val custom = item.{listPattern: clipboard}
+                        validateNumbering(custom)
+                        custom
+                    }
+
+                    case _ -> item.{listPattern: ""}
+                }
+            }
+        if (!accepted) return "编号过宽，请缩短模板或减少缩进"
+    } catch (_: IllegalArgumentException) {
+        return "请用单行模板引用当前级或上级，如 第%1章。字面百分号写作 %%"
+    }
+    return ""
+}

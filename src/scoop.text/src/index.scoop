@@ -54,6 +54,125 @@ private fun mapIndices(indices: Array<Long>, bytes: Array<Long>): Array<Long> = 
     indices.size
 ) { i -> bytes[indices[i]] }
 
+private struct IndexData(
+    val scalars: Tables,
+    val clusters: Array<Long>,
+    val tokens: Array<Long>,
+    val stops: Array<Long>
+)
+
+private fun analyze(text: String, mode: WordMode): IndexData {
+    val table = buildTables(text)
+    val words = when (mode) {
+        case Unicode -> unicodeWordBoundaries(text)
+        case Dictionary -> dictionaryWords(text)
+    }
+    return IndexData(
+        table, mapIndices(graphemeBoundaries(text), table.bytes),
+        mapIndices(words, table.bytes), sentenceEdges(text, table.bytes)
+    )
+}
+
+// Both joins are mandatory breaks. Keep the two join boundaries exactly once.
+private fun spliceEdges(old: Array<Long>, first: Long, last: Long, local: Array<Long>): Array<
+    Long
+> {
+    val shift = old[first] + local[local.size - 1L] - old[last]
+    val tail = first + local.size
+    return Array<Long>(tail + old.size - last - 1L) { i ->
+        if (i < first)
+            old[i]
+        else if (i < tail) old[first] + local[i - first] else old[last + 1L + i - tail] + shift
+    }
+}
+
+private fun spliceBytes(old: Array<Long>, start: Long, end: Long, local: Array<Long>): Array<Long> =
+    spliceEdges(old, exact(old, start), exact(old, end), local)
+
+/** Compare bytes, not stamps. A complete LF resets UAX #29 state, including RI parity,
+ * Extend, and sentence lookahead. Include the LF itself on the left side of a join
+ * to handle edits between CR and LF. Dictionary tailoring is deliberately independent. */
+private fun analyzeEdit(
+    text: String,
+    bytes: Array<Byte>,
+    prior: Array<Byte>,
+    table: IndexData
+): IndexData {
+    val n = bytes.size
+    val m = prior.size
+    var prefix = 0L
+    var start = 0L
+    while (prefix < n && prefix < m && bytes[prefix] == prior[prefix]) {
+        prefix += 1L
+        if (bytes[prefix - 1L].toInt() == 10) start = prefix
+    }
+    if (prefix == n && n == m) return table
+    var after = n
+    var i = n
+    var j = m
+    while (i > prefix && j > prefix && bytes[i - 1L] == prior[j - 1L]) {
+        if (bytes[i - 1L].toInt() == 10) after = i
+        i -= 1L
+        j -= 1L
+    }
+    if (start == 0L && after == n) return analyze(text, WordMode.Unicode)
+    val end = m - (n - after)
+    val left = start
+    val part = String.fromUtf8(Array<Byte>(after - start) { at -> bytes[left + at] })
+    val local = analyze(part, WordMode.Unicode)
+    val x = exact(table.scalars.bytes, start)
+    val y = exact(table.scalars.bytes, end)
+    return IndexData(
+        Tables(
+            spliceEdges(table.scalars.bytes, x, y, local.scalars.bytes),
+            spliceEdges(table.scalars.units, x, y, local.scalars.units)
+        ),
+        spliceBytes(table.clusters, start, end, local.clusters),
+        spliceBytes(table.tokens, start, end, local.tokens),
+        spliceBytes(table.stops, start, end, local.stops)
+    )
+}
+
+/** Add both edges of each registered U+FFFC. A literal U+FFFC is ordinary text. */
+private fun objectEdges(bytes: Array<Byte>, offsets: Array<Long>): Array<Long> {
+    val result = ArrayList<Long>()
+    var end = 0L
+    for (start in offsets) {
+        if (start <
+            end ||
+            start >
+            bytes.size -
+            3L ||
+            (bytes[start].toInt() and 255) !=
+            0xef ||
+            (bytes[start + 1L].toInt() and 255) !=
+            0xbf ||
+            (bytes[start + 2L].toInt() and 255) !=
+            0xbc
+        )
+            throw IllegalArgumentException(Some("invalid or unordered object marker"))
+        if (start != end || result.size == 0L) result.add(start)
+        end = start + 3L
+        result.add(end)
+    }
+    return result.toArray()
+}
+
+private fun mergeEdges(edges: Array<Long>, extra: Array<Long>): Array<Long> {
+    if (extra.size == 0L) return edges
+    val out = ArrayList<Long>()
+    var i = 0L
+    for (edge in edges) {
+        while (i < extra.size && extra[i] < edge) {
+            out.add(extra[i])
+            i += 1L
+        }
+        if (i < extra.size && extra[i] == edge) i += 1L
+        out.add(edge)
+    }
+    return out.toArray()
+}
+
 /**
  * Immutable mapping for the original string. Never normalizes the source.
  * Offsets include both ends of the string. Invalid conversions throw
@@ -61,24 +180,47 @@ private fun mapIndices(indices: Array<Long>, bytes: Array<Long>): Array<Long> = 
  */
 public class TextIndex public constructor(
     public val text: String,
-    public val wordMode: WordMode = WordMode.Unicode
+    public val wordMode: WordMode = WordMode.Unicode,
+    /** Sorted UTF-8 positions of registered inline objects. */
+    public val objectOffsets: Array<Long> = [],
+    /** Optional optimization hint. Never retained. Incompatible segmenters use a full analysis. */
+    previous: TextIndex? = None
 ) {
     private val bytes = text.toByteArray()
-    private val tables = buildTables(text)
-    private val starts = tables.bytes
-    private val utf16 = tables.units
-    /** UTF-8 boundaries of extended graphemes, including 0 and utf8Length. */
-    public val graphemes = mapIndices(graphemeBoundaries(text), starts)
-    /** UTF-8 word boundaries, including whitespace and punctuation segments. */
-    public val words = mapIndices(
-        when (wordMode) {
-            case Unicode -> unicodeWordBoundaries(text)
-            case Dictionary -> dictionaryWords(text)
-        },
-        starts
-    )
-    /** Default Unicode sentence boundaries in UTF-8, retaining trailing whitespace. */
-    public val sentences = sentenceEdges(text, starts)
+    private val atomic = objectEdges(bytes, objectOffsets)
+    private val data: IndexData = when (previous) {
+        case Some(val old) ->
+            if (old.wordMode == WordMode.Unicode && wordMode == WordMode.Unicode)
+                analyzeEdit(text, bytes, old.bytes, old.data)
+            else
+                analyze(text, wordMode)
+        case None -> analyze(text, wordMode)
+    }
+    private val starts = data.scalars.bytes
+    private val utf16 = data.scalars.units
+    /** Raw Unicode edges can be shared. Object registrations belong only to this snapshot. */
+    public val graphemes = mergeEdges(data.clusters, atomic)
+    public val words = mergeEdges(data.tokens, atomic)
+    public val sentences = data.stops
+
+    /** Split on a single ASCII byte, retaining empty fields. Returns absolute UTF-8 ranges. */
+    public fun fields(separator: Char, range: ByteRange = ByteRange(0L, utf8Length)): Array<
+        ByteRange
+    > {
+        check(range)
+        val code = separator.code
+        if (code > 127) throw IllegalArgumentException(Some("expected ASCII separator"))
+        val result = ArrayList<ByteRange>()
+        var at = range.start
+        for (i in range.start..<range.end) {
+            if (bytes[i].toInt() == code) {
+                result.add(ByteRange(at, i))
+                at = i + 1L
+            }
+        }
+        result.add(ByteRange(at, range.end))
+        return result.toArray()
+    }
 
     public val scalarCount: Long get() = starts.size - 1L
     public val utf8Length: Long get() = bytes.size

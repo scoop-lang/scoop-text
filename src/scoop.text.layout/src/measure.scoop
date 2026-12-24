@@ -93,7 +93,10 @@ private fun tab(p: PreparedParagraph, first: Long, used: Double, budget: Budget)
     }
     val step = measure(f.defaultTab ?: (4.0 * p.input.base.font.size))
     val anchor = if (f.tabs.size == 0L) 0.0 else f.tabs[f.tabs.size - 1L].distance
-    val next = anchor + gridLine(larger(0.0, used - anchor), step, true)
+    // Negative positions can precede the tab origin in an outdented paragraph.
+    // A skipped explicit stop still takes precedence over the automatic grid.
+    val distance = if (f.tabs.size == 0L) used else larger(0.0, used - anchor)
+    val next = anchor + gridLine(distance, step, true)
     return TabMeasure(next - used, "", through)
 }
 
@@ -139,7 +142,7 @@ private class SegmentMeasure(
                 Kind.Space &&
                 (space || i >= trail)
             if (item.kind == Kind.Tab) {
-                val value = tab(p, item.end, interval.start + used, budget)
+                val value = tab(p, item.end, interval.start + used - f.tabOrigin, budget)
                 width = value.advance
                 ruler = Ruler(p)
                 if (value.readThrough > through) through = value.readThrough

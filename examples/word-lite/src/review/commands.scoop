@@ -1,0 +1,82 @@
+package scoop.examples.wordlite
+
+import scoop.text.*
+import scoop.document.editing.*
+
+internal fun reviewExtension(): EditExtension<Actions> = EditExtension<Actions>(
+    "review",
+    "修订",
+    [
+        EditCommand<Actions>("review.toggle", "修订") { a, _ ->
+            val review = a.editor.review
+            review.tracking = !review.tracking
+            if (review.tracking) "正在记录修订 · " + review.author else "已停止记录，未处理的修订仍保留"
+        },
+        EditCommand<Actions>("review.author", "设置作者") { a, p ->
+            if (p == "" || p.charLength > 30L || p.contains("\n"))
+                "先复制作者名，限 30 字"
+            else {
+                a.editor.review.author = p
+                "当前作者 · " + p
+            }
+        },
+        EditCommand<Actions>("review.prev", "上一修订") { a, _ -> jumpChange(a.editor, -1L) },
+        EditCommand<Actions>("review.next", "下一修订") { a, _ -> jumpChange(a.editor, 1L) },
+        EditCommand<Actions>("review.accept", "接受") { a, _ -> a.editor.resolveReview(true) },
+        EditCommand<Actions>("review.reject", "拒绝") { a, _ -> a.editor.resolveReview(false) },
+        EditCommand<Actions>("review.allYes", "全部接受") { a, _ ->
+            a.editor.resolveReview(true, true)
+        },
+        EditCommand<Actions>("review.allNo", "全部拒绝") { a, _ -> a.editor.resolveReview(false, true) }
+    ]
+) { a -> reviewMarks(a.editor) }
+
+internal fun noteSummary(note: Note): String {
+    if (note.kind != NoteKind.Comment) return note.text
+    val tag = if (note.resolved) "已解决" else "批注"
+    val thread = if (note.replies == "") "" else " ↳ " + note.replies.replace("\n", " ↳ ")
+    return tag + " · " + note.text + thread
+}
+
+internal fun commentAction(e: Editor, command: String, payload: String): String {
+    val notes = e.doc.notes
+    var active = -1L
+    var first = -1L
+    for (i in 0L..<notes.size) {
+        val note = notes[i]
+        if (note.kind != NoteKind.Comment) continue
+        if (first < 0L) first = i
+        val r = note.range
+        if (command == "下一批注") {
+            if (r.start >= e.range.end && r != e.range) {
+                active = i;
+                break
+            }
+        } else if (r.start <= e.range.start && r.end >= e.range.end) {
+            active = i;
+            break
+        }
+    }
+    if (command == "下一批注" && active < 0L) active = first
+    if (active < 0L) return "请先定位到批注"
+    val original = notes[active]
+    if (command == "下一批注") {
+        e.select(original.range)
+        return noteSummary(original)
+    }
+    if (command == "回复批注" && payload == "") return "请先复制回复内容"
+    val changed = when (command) {
+        case "回复批注" ->
+            original.{
+                resolved: false,
+                replies: if (original.replies == "") payload else original.replies + "\n" + payload
+            }
+        case "解决批注" -> original.{resolved: !original.resolved}
+        case _ -> original
+    }
+    val result = ArrayList<Note>()
+    for (i in 0L..<notes.size)
+        if (i != active) result.add(notes[i]) else if (command != "删除批注") result.add(changed)
+    e.updateNotes(result.toArray())
+    return if (command == "删除批注") "已删除批注" else noteSummary(changed)
+}

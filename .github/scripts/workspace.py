@@ -74,6 +74,9 @@ def test(projects, args, work):
             subprocess.run(
                 [driver, command, "--workspace", "--release", *sdk_args], check=True
             )
+        subprocess.run(
+            [driver, "test", "examples/word-lite", "--release", *sdk_args], check=True
+        )
     finally:
         workspace.write_bytes(original)
 

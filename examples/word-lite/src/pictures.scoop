@@ -1,0 +1,80 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.text.layout.*
+import scoop.io.encoding.Base64
+
+private fun decodePicture(data: Array<Byte>): Image {
+    if (data.size >=
+        6L &&
+        data[0L].toInt() ==
+        71 &&
+        data[1L].toInt() ==
+        73 &&
+        data[2L].toInt() ==
+        70
+    )
+        return GifDecoder.open(data).use { decoder -> decoder.decodeFrame(0L) }
+    return Image.decode(data)
+}
+
+/** Keep pixels out of the document layout snapshot. The native file owns the encoded bytes. */
+internal fun checkedImage(data: String): String {
+    if (data == "") throw IllegalArgumentException(Some("empty picture"))
+    decodePicture(Base64.Default.decode(data))
+        .use { img ->
+            if (img.width <= 0 || img.height <= 0)
+                throw IllegalArgumentException(Some("invalid picture"))
+            Unit
+        }
+    return data
+}
+
+private class Picture(val key: String, val resource: Image)
+
+internal class PictureCache : Closeable {
+    private val entries = ArrayList<Picture>()
+    fun get(key: String): Image {
+        for (entry in entries)
+            if (entry.key == key) return entry.resource
+        val image = decodePicture(Base64.Default.decode(key))
+        if (entries.size >= 8L) entries.removeAt(0L).resource.close()
+        entries.add(Picture(key, image))
+        return image
+    }
+    public override fun close() {
+        for (entry in entries)
+            entry.resource.close()
+        entries.clear()
+    }
+}
+
+/** Preserve aspect ratio. A second insertion at the same anchor replaces the previous picture. */
+internal fun insertPicture(editor: Editor, bytes: Array<Byte>) {
+    val at = editor.range.start
+    val paper = editor.doc.paper
+    val bounds = decodePicture(bytes)
+        .use { img ->
+            val aspect = img.width.toDouble() / img.height.toDouble()
+            val w = if (172.0 / aspect > 124.0) 124.0 * aspect else 172.0
+            val h = w / aspect
+            if (w <= 16.0 || h <= 16.0)
+                throw IllegalArgumentException(Some("image aspect ratio exceeds available space"))
+            LayoutRect(0.0, 0.0, w, h)
+        }
+    val next = ArrayList<FloatBox>()
+    for (box in paper.objects)
+        if (box.anchor != Some(at) || box.image == "") next.add(box)
+    next.add(FloatBox(0L, bounds, "图片", Some(at), Base64.Default.encode(bytes)))
+    editor.setPaper(paper.{objects: next.toArray()})
+}
+
+internal fun removePicture(editor: Editor) {
+    val doc = editor.doc
+    val blocks = paragraphs(doc.input)
+    val row = blockAt(blocks, editor.range.start)
+    val next = ArrayList<FloatBox>()
+    for (box in doc.paper.objects)
+        if (box.image == "" || blockAt(blocks, box.anchor!!) != row) next.add(box)
+    if (next.size != doc.paper.objects.size) editor.setPaper(doc.paper.{objects: next.toArray()})
+}

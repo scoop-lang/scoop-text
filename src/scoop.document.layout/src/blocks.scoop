@@ -1,0 +1,330 @@
+package scoop.document.layout
+
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+internal struct BlockOutput(
+    val first: Location,
+    val end: Location,
+    val pieces: Array<TextPlacement>,
+    val borders: Array<CellBox> = []
+)
+
+private fun noRoom(message: String): Nothing = throw LayoutException(
+    LayoutError.Unsupported,
+    message
+)
+
+/** An anchor must move if even the first region of its table was deferred. */
+private class RetryTableAnchor : Exception(Some("retry table with anchor"))
+
+internal class BlockComposer(
+    val space: Regions,
+    private val control: WorkControl?,
+    private val blocks: Blocks,
+    private val stream: PageStream?
+) {
+    private val spec = space.spec
+    private val paper = spec.page
+
+    fun begin(i: Long, pos: Location, keep: Double): Location {
+        val f = blocks[i].format
+        if (!f.before.isFinite() ||
+            f.before <
+            0.0 ||
+            !f.after.isFinite() ||
+            f.after <
+            0.0 ||
+            !f.leftOutset.isFinite() ||
+            f.leftOutset <
+            0.0 ||
+            !f.rightOutset.isFinite() ||
+            f.rightOutset <
+            0.0 ||
+            !f.markerWidth.isFinite() ||
+            f.markerWidth <
+            0.0 ||
+            f.widows <
+            1L
+        )
+            throw IllegalArgumentException(Some("invalid block format"))
+        var at = pos
+        when (f.columns) {
+            case Some(val count) -> {
+                val _ = paper.columnWidth(count)
+                at = if (i == 0L) pos.{columns: count} else space.newPage(pos, count)
+            }
+
+            case None ->
+                if (i != 0L) {
+                    at = when (f.start) {
+                        case Page -> space.newPage(pos, pos.columns)
+                        case Column -> space.next(pos)
+                        case Flow -> pos
+                    }
+                }
+        }
+        if (at.top > paper.top || (i == 0L && f.keepInitialSpacing))
+            at = at.{top: at.top + f.before}
+        val available = space.remaining(at)
+        if (available == 0.0 || (at.top > paper.top && keep > available && keep <= paper.bodyHeight)
+        )
+            at = space.next(at)
+        return at
+    }
+
+    fun compose(
+        i: Long,
+        at: Location,
+        prepared: PreparedParagraph?,
+        publish: (BlockOutput) -> Unit
+    ): BlockOutput {
+        var pos = at
+        val rows: TableRows? = when (blocks[i].content) {
+            case Table(val table) -> Some(TableRows(table, control))
+            case Text(_) -> None
+        }
+        val fixed = space.objects.size
+        val anchored = space.hasAnchor(i)
+        var attempts = 0L
+        while (true) {
+            pollDocument(control)
+            if (anchored) {
+                space.restore(fixed)
+                attempts += 1L
+                if (attempts > (spec.objects.size + spec.notes.size + 3L) * pos.columns)
+                    noRoom("could not keep object with its anchor")
+                if (!space.anchor(i, pos)) {
+                    pos = space.next(pos)
+                    continue
+                }
+            }
+            val output = when (blocks[i].content) {
+                case Text(_) -> paragraph(i, pos, prepared!!)
+                case Table(_) ->
+                    try {
+                        table(i, pos, rows!!, anchored, publish)
+                    } catch (_: RetryTableAnchor) {
+                        pos = space.next(pos)
+                        continue
+                    }
+            }
+            if (anchored && (output.first.page != pos.page || output.first.column != pos.column)) {
+                pos = space.next(pos)
+                continue
+            }
+            val end = output.end
+            return output.{end: end.{top: end.top + blocks[i].format.after}}
+        }
+    }
+
+    private fun table(
+        i: Long,
+        pos: Location,
+        rows: TableRows,
+        anchored: Boolean,
+        publish: (BlockOutput) -> Unit
+    ): BlockOutput {
+        val target = TablePlacements(space, i, pos, rows.table.offset)
+        val sink: ((Long, Array<TableCellFragment>) -> Unit)? = when (stream) {
+            case Some(val feed) ->
+                Some(
+                    { next, cells ->
+                        target.add(cells)
+                        val at = space.next(pos, next)
+                        // Retry immediately, before measuring the offscreen tail.
+                        if (anchored && target.first != 0L) throw RetryTableAnchor()
+                        if (at.page >= feed.threshold && target.first >= 0L)
+                            publish(target.output(at))
+                        Unit
+                    }
+                )
+            case None -> None
+        }
+        val result = composeTable(
+            rows, space.width(pos), { r -> space.remaining(space.clear(space.next(pos, r))) }, sink
+        )
+        target.add(result.cells)
+        val last = space.clear(space.next(pos, result.lastRegion))
+        if (!target.hasText()) noRoom("empty table")
+        return target.output(last.{top: last.top + result.usedHeight})
+    }
+
+    private fun vertical(i: Long, pos: Location, p: PreparedParagraph): BlockOutput {
+        var at = if (pos.top > paper.top) space.next(pos) else pos
+        val items = ArrayList<TextPlacement>()
+        var start = at
+        var cursor = p.start
+        while (true) {
+            pollDocument(control)
+            at = space.clear(at)
+            if (space.remaining(at) <= 0.0) {
+                at = space.next(at)
+                continue
+            }
+            val width = space.width(at)
+            val flow = p
+                .flow(cursor, rectRegion(space.remaining(at), Some(width)), control = control)
+            val f = flow.fragment
+            if (f.lines.size == 0L) {
+                if (at.top > paper.top || space.bottom(at.page) < paper.height - paper.bottom) {
+                    at = space.next(at)
+                    continue
+                }
+                noRoom("vertical line wider than column")
+            }
+            if (items.size == 0L) start = at
+            val x = if (p.input.style.writingMode == WritingMode.VerticalRl)
+                space.left(at) + width - f.size.width
+            else
+                space.left(at)
+            items
+                .add(
+                    TextPlacement(
+                        at.page,
+                        i,
+                        f,
+                        x,
+                        at.top,
+                        LayoutRect(x, at.top, f.size.width, space.remaining(at))
+                    )
+                )
+            cursor = flow.next ?: break
+            at = space.next(at)
+        }
+        return BlockOutput(start, at.{top: space.bottom(at.page)}, items.toArray())
+    }
+
+    private fun paragraph(i: Long, pos: Location, p: PreparedParagraph): BlockOutput {
+        if (p.input.style.writingMode != WritingMode.HorizontalTb) return vertical(i, pos, p)
+        val f = blocks[i].format
+        val width = space.width(pos) + f.leftOutset + f.rightOutset - f.markerWidth
+        if (width <= p.input.style.startIndent + p.input.style.endIndent || width <= 0.0)
+            noRoom("paragraph indents exceed column")
+        val gutter = if (p.baseRtl) 0.0 else f.markerWidth
+        val items = ArrayList<TextPlacement>()
+        var cursor = p.start
+        var at = pos
+        var start = at
+        while (true) {
+            pollDocument(control)
+            if (space.remaining(at) <= 0.0) {
+                at = space.next(at)
+                continue
+            }
+            val x = space.left(at) - f.leftOutset + gutter
+            val region = space.region(at, x, width, p.baseRtl)
+            var flow = p.flow(cursor, region, control = control)
+            val min = f.widows
+            if (flow.stop != FlowStop.Complete && flow.fragment.lines.size > 0L) {
+                // Moving the first line also moves its anchored objects. Retrying the
+                // same geometry at every column top cannot satisfy an oversized keep.
+                val attached = items.size == 0L && space.hasAnchor(i)
+                val fresh = at.top <=
+                    paper.top &&
+                    (
+                        attached ||
+                            (
+                                !space.obstructed(at.page, at.page) &&
+                                    space.remaining(at) >=
+                                    paper.bodyHeight -
+                                    0.0001
+                            )
+                    )
+                if (!fresh && (flow.fragment.lines.size < min || f.keepTogether)) {
+                    at = space.next(at)
+                    continue
+                }
+                if (min > 1L && flow.fragment.lines.size >= min) {
+                    val next = space.next(at)
+                    val band = space.region(next, space.left(next) + gutter, width, p.baseRtl)
+                    val probe = p
+                        .flow(flow.next!!, band, FlowOptions(maxLines = Some(min)), control)
+                    if (probe.stop == FlowStop.Complete && probe.fragment.lines.size < min) {
+                        val lines = flow.fragment.lines.size - (min - probe.fragment.lines.size)
+                        if (lines < min && !fresh) {
+                            at = next
+                            continue
+                        }
+                        if (lines >= min)
+                            flow = p
+                                .flow(cursor, region, FlowOptions(maxLines = Some(lines)), control)
+                    }
+                }
+            }
+            val fragment = flow.fragment
+            if (fragment.lines.size == 0L) {
+                if (at.top <=
+                    paper.top &&
+                    !space.obstructed(at.page, at.page) &&
+                    space.remaining(at) >=
+                    paper.bodyHeight -
+                    0.0001
+                )
+                    noRoom("paragraph cannot fit an empty column")
+                at = space.next(at)
+                continue
+            }
+            if (items.size == 0L) start = at
+            val marker = if (items.size == 0L) f.marker else ""
+            items
+                .add(
+                    TextPlacement(
+                        at.page, i, fragment, x, at.top,
+                        LayoutRect(x, at.top, width, fragment.usedBlock), marker = marker,
+                        markerWidth = f.markerWidth
+                    )
+                )
+            at = at.{top: at.top + fragment.usedBlock}
+            cursor = flow.next ?: break
+            at = space.next(at)
+        }
+        return BlockOutput(start, at, items.toArray())
+    }
+}
+
+/** Translate each region once, keeping source row and column identities across
+ * page boundaries. A snapshot owns copies of the visible prefix arrays. */
+internal class TablePlacements(
+    private val space: Regions,
+    private val block: Long,
+    private val start: Location,
+    private val offset: Double = 0.0
+) {
+    private val texts = ArrayList<TextPlacement>()
+    private val boxes = ArrayList<CellBox>()
+    var first = -1L
+    fun add(cells: Array<TableCellFragment>) {
+        for (cell in cells) {
+            if (first < 0L) first = cell.regionIndex
+            val ref = space.clear(space.next(start, cell.regionIndex))
+            val left = space.left(ref) + offset
+            val box = cell.box.{x: cell.box.x + left, y: cell.box.y + ref.top}
+            boxes
+                .add(
+                    CellBox(
+                        ref.page,
+                        block,
+                        cell.rowIndex,
+                        cell.cellIndex,
+                        box,
+                        cell.repeatedHeader
+                    )
+                )
+            val fragment = cell.fragment ?: continue
+            texts
+                .add(
+                    TextPlacement(
+                        ref.page, block, fragment, left + cell.textX, ref.top + cell.textY, box,
+                        cell.rowIndex, cell.cellIndex, cell.repeatedHeader
+                    )
+                )
+        }
+    }
+    fun hasText(): Boolean = texts.size > 0L
+    fun output(end: Location): BlockOutput {
+        if (first < 0L) noRoom("empty table")
+        return BlockOutput(space.next(start, first), end, texts.toArray(), boxes.toArray())
+    }
+}

@@ -29,6 +29,26 @@ when (first.next) {
 
 调用方应检查 `stop`。`NoSpace` 表示没有接受任何行，应换区、调整约束或显式允许首行超高。切勿用相同约束循环重试。`RegionFull` 与 `LineLimit` 都可在下一区域续排。`Truncated` 表示主动截断，只有未显示范围，无续排游标。`Complete` 包括硬换行产生的空末行。
 
+## 行高与制表位
+
+`ParagraphFormat` 的下列参数也可以从 `paragraphFormat` 设置。
+
+- `leadingBefore` 决定额外行距分配在基线上方的比例，取值为 0 到 1，默认均分。
+- `useRunMetrics` 让每一行依据该行实际文字计算度量。默认为关闭，空行仍使用段落基础字体。区域试排与缓存重用遵守相同的高度规则。
+- `advanceQuantum` 指定自然行距和多倍行距的取整步长。默认不做取整，指定时必须为正值。固定行距和最小行距不受该设置影响。
+- `tabOrigin` 表示制表原点相对于排版区域起点的偏移，默认为零。它使超出正文边界的段落仍可共享正文的制表网格。
+
+## 编辑与跨区复用
+
+- `old.sameContent(current)` 比较两个 `ParagraphInput` 的原文、段落格式、基础样式、样式段、对象、注音及分割点、纵中横定义。除了 `SourceStamp`，所有输入都按值比较。复用结果时还要核对排版环境、区域和输出所需的源版本。
+- `input.objectItem(key)` 查原始对象和替代文字，`fragment.objectAt(key)` 只返回当前片段里的放置结果。数字键和同形字符串键各自独立。零尺寸对象仍可查。复制选区按原文顺序替换对象，双向重排不改变这个顺序。
+- 矩形区同宽时，贪心排版可在换页、行起点变化或网格原点变化后复用已验证的断点，按新位置重算行高、基线和块向容量。自定义条带每次重新查询。可将 `engine.cacheStats().last.reusedLines` 与 `plannedLines` 对照。
+- 沿行内轴移动到软换行时，方向键可在当前片段内切换到相同字节位置的另一侧。越过片段边界会返回 `MoveResult.AtBoundary`。竖排中，左右键可进入纵中横内部，上下键按整组移动。点在两行之间的排除区时，`HitMode.Nearest` 选择距离更近的行，`Strict` 返回 `None`。
+
+## 自定义塑形后端
+
+重塑后，较远的断点可能比近处的断点更窄。贪心与最优分行都用可证明的宽度下限筛选候选，最后按实际行首行尾重塑和测量。默认的 `ShapedCluster.stableInterior = false` 适用于上下文敏感的字形。仅当后端能保证一个单字素簇与两侧相邻字素同时留在行内时，其推进量在任意切片中都保持不变，才能将该字段设为 `true`。`unsafeBefore` 仍独立决定边界是否重塑。对于没有稳定前缀的长串，宿主可通过 `WorkControl` 限制搜索工作量，超出预算会显式失败。
+
 ## 能力与边界
 
 - `SourceStamp` 标记源版本。`scoop.text.ByteRange`、`Position` 沿用原文的 UTF-8 字节位置。`ParagraphInput` 固化样式、物件尺寸和备用文字，单独登记的 U+FFFC 才是行内对象。

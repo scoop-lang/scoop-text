@@ -1,0 +1,167 @@
+package scoop.office.docx
+
+/** Physical measurements are in points. Offsets in the page and table models are zero based. */
+public struct DocxFont(
+    val latin: String = "Times New Roman",
+    val eastAsia: String = "",
+    val size: Double = 12.0,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val color: String = "",
+    val language: String = "und",
+    val tracking: Double = 0.0,
+    val shift: Double = 0.0,
+    val underline: Boolean = false,
+    val strike: Boolean = false,
+    val highlight: String = "",
+    /** Minimum point size for pair kerning. Zero disables it. */
+    val kerningFrom: Double = 0.0
+)
+
+public struct DocxPicture(
+    val part: String,
+    val data: Array<Byte>,
+    val width: Double,
+    val height: Double,
+    val description: String,
+    val floating: Boolean,
+    val wrap: String,
+    val behind: Boolean,
+    val horizontal: String,
+    val vertical: String,
+    val x: Double,
+    val y: Double,
+    val alignX: String,
+    val alignY: String
+)
+
+public struct DocxRun(
+    val text: String,
+    val font: DocxFont = DocxFont(),
+    val hyperlink: String = "",
+    val picture: DocxPicture? = None,
+    val note: String = "",
+    val endnote: Boolean = false,
+    val field: String = "",
+    val tag: String = "",
+    val breakType: String = "",
+    val noteFont: DocxFont? = None
+)
+
+public struct DocxLevel(
+    val start: Long = 1L,
+    val format: String = "decimal",
+    val pattern: String = "",
+    val restart: Long = -1L,
+    val suffix: String = "tab"
+)
+
+public struct DocxNumbering(val id: String, val level: Long, val levels: Array<DocxLevel>)
+
+public struct DocxTab(val distance: Double, val alignment: String)
+
+public struct DocxParagraphStyle(
+    val id: String = "",
+    val name: String = "",
+    val font: DocxFont = DocxFont(),
+    val alignment: String = "start",
+    val before: Double = 0.0,
+    val after: Double = 0.0,
+    val line: Double = 1.0,
+    val lineRule: String = "auto",
+    val left: Double = 0.0,
+    val right: Double = 0.0,
+    val firstLine: Double = 0.0,
+    val keepNext: Boolean = false,
+    val keepLines: Boolean = false,
+    val widows: Boolean = true,
+    val pageBefore: Boolean = false,
+    val contextual: Boolean = false,
+    val heading: Long = 0L,
+    val tabs: Array<DocxTab> = [],
+    val numbering: DocxNumbering? = None,
+    /** No spacing specified in a package without a style sheet. Preserve the host default. */
+    val implicitSpacing: Boolean = false,
+    val overflowPunctuation: Boolean = true
+)
+
+public struct DocxParagraph(val style: DocxParagraphStyle, val runs: Array<DocxRun>)
+
+public struct DocxCell(
+    val paragraphs: Array<DocxParagraph>,
+    val span: Long,
+    val width: Double,
+    val background: String,
+    val vertical: String,
+    val merge: String,
+    val left: Double,
+    val right: Double,
+    val top: Double,
+    val bottom: Double
+)
+
+public struct DocxRow(
+    val cells: Array<DocxCell>,
+    val header: Boolean,
+    val canSplit: Boolean,
+    val height: Double,
+    val exact: Boolean
+)
+
+public struct DocxTable(
+    val rows: Array<DocxRow>,
+    val grid: Array<Double>,
+    val width: Double,
+    val percent: Double,
+    val alignment: String,
+    val indent: Double,
+    val borders: Boolean,
+    val borderColor: String = "",
+    val borderWidth: Double = 0.5
+)
+
+public enum DocxBlock {
+    Paragraph(DocxParagraph), Table(DocxTable)
+}
+
+public struct DocxBand(
+    val normal: Array<DocxParagraph> = [],
+    val first: Array<DocxParagraph> = [],
+    val even: Array<DocxParagraph> = []
+)
+
+public struct DocxSection(
+    val firstBlock: Long = 0L,
+    val width: Double = 612.0,
+    val height: Double = 792.0,
+    val left: Double = 72.0,
+    val right: Double = 72.0,
+    val top: Double = 72.0,
+    val bottom: Double = 72.0,
+    val columns: Long = 1L,
+    val gap: Double = 36.0,
+    val start: String = "nextPage",
+    val firstNumber: Long? = None,
+    val headerDistance: Double = 36.0,
+    val footerDistance: Double = 36.0,
+    val titlePage: Boolean = false,
+    val header: DocxBand = DocxBand(),
+    val footer: DocxBand = DocxBand()
+)
+
+/** Formatting of a built-in footnote or endnote rule, separate from numbered notes. */
+public struct DocxNoteSeparator(
+    val style: DocxParagraphStyle,
+    val endnote: Boolean = false,
+    val continuation: Boolean = false
+)
+
+public struct DocxDocument(
+    val blocks: Array<DocxBlock>,
+    val sections: Array<DocxSection> = [DocxSection()],
+    val evenAndOdd: Boolean = false,
+    /** New documents use modern table geometry. A missing setting in an older file stays absent. */
+    val compatibilityMode: Long? = Some(15L),
+    val defaultTabStop: Double? = None,
+    val separators: Array<DocxNoteSeparator> = []
+)

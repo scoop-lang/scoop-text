@@ -1,0 +1,86 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.text.layout.*
+import scoop.ui.*
+import scoop.text.*
+
+/** Application codecs for inline content that has a source representation. Live
+ * widgets with private state keep their own implementation in WordRoot. */
+internal class InlineArt(
+    val width: Double,
+    val height: Double,
+    val baseline: Double,
+    val paint: (Studio, Canvas, Double, Double) -> Unit
+)
+
+internal class InlineType(val kind: String, val build: (String, LayoutEngine?) -> InlineArt)
+
+internal val inlineTypes = [formulaType]
+
+internal fun embeddedArt(kind: String, source: String, engine: LayoutEngine? = None): InlineArt {
+    if (kind.startsWith("image:")) {
+        val fields = kind.split(':')
+        if (fields.size != 4L) throw IllegalArgumentException(Some("invalid image"))
+        val w = fields[1L].toDouble()
+        val h = fields[2L].toDouble()
+        if (w <= 0.0 || h <= 0.0 || !w.isFinite() || !h.isFinite())
+            throw IllegalArgumentException(Some("invalid image size"))
+        val data = fields[3L]
+        return InlineArt(w, h, h) { studio, c, x, y ->
+            c.drawImage(studio.picture(data), Rect(x, y, w, h))
+        }
+    }
+    for (entry in inlineTypes)
+        if (entry.kind == kind) return entry.build(source, engine)
+    throw IllegalArgumentException(Some("unknown embedded content type"))
+}
+
+internal class ArtCache(private val engine: LayoutEngine) {
+    private class Entry(val kind: String, val text: String, val art: InlineArt)
+    private val entries = ArrayList<Entry>()
+    fun resolve(kind: String, text: String): InlineArt {
+        for (entry in entries)
+            if (entry.kind == kind && entry.text == text) return entry.art
+        val art = embeddedArt(kind, text, Some(engine))
+        if (entries.size == 64L) entries.removeAt(0L)
+        entries.add(Entry(kind, text, art))
+        return art
+    }
+}
+
+internal struct ArtProps(val studio: Studio, val content: InlineArt)
+
+internal class ArtView(private val props: Props<ArtProps>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val art = props.value.content
+        val limits = constraints.constrain(Size(art.width, art.height))
+        val factor = if (limits.width / art.width < limits.height / art.height)
+            limits.width / art.width
+        else
+            limits.height / art.height
+        val size = constraints.constrain(Size(art.width * factor, art.height * factor))
+        return LayoutResult(
+            LayoutMetrics(size, Some(art.baseline * size.height / art.height)),
+            Unit
+        )
+    }
+    public override fun scene(context: SceneContext, value: Unit) {
+        val data = props.value
+        val scale = context.size.width / data.content.width
+        context
+            .draw { paint ->
+                val c = paint.canvas
+                c.save()
+                try {
+                    c.scale(scale, scale)
+                    data.content.paint(data.studio, c, 0.0, 0.0)
+                } finally {
+                    c.restore()
+                }
+            }
+    }
+}

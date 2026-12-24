@@ -1,0 +1,159 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.text.*
+import scoop.text.layout.*
+
+internal fun longStory(count: Long = 800L): Story {
+    val input = paragraphInput(SourceStamp(81L, 1L), body) {
+        for (i in 0L..<count) {
+            if (i > 0L) text("\n")
+            if (i % 20L == 0L)
+                span(subhead) { text("河岸调查记录   /   第 " + (i / 20L + 1L).toString() + " 组") }
+            else {
+                span(accent) { text("站点 " + i.toString() + "   ") }
+                text(
+                    "从石桥出发，沿河向东步行 300 米。街道转角有一排树，骑车的人在这里减速，行人穿过广场，来到下一座桥下。  River walk · " +
+                        (i * 3L).toString() +
+                        " m"
+                )
+            }
+        }
+    }
+    return Story(
+        input,
+        Array<Format>(count) { i ->
+            if (i % 20L == 0L) Format(heading = 1L, keepNext = true) else Format()
+        }
+    )
+}
+
+internal fun benchmark(count: Long, frames: Long) {
+    if (count < 4L || frames < 1L || count > 100000L || frames > 10000L)
+        throw IllegalArgumentException(Some("invalid workload"))
+    val start = MonotonicTimeSource.now()
+    val doc = longStory(count)
+    val e = Editor(doc)
+    val middle = paragraphs(doc.input)[count / 2L + 1L].start
+    e.move(Position(middle))
+    Studio()
+        .use { studio ->
+            val pages = WordLayout(studio.layout)
+            val p = doc.paper
+            RasterSurface(p.width.toInt(), p.height.toInt())
+                .use { surface ->
+                    val original = pages.layout(doc)
+                    println(
+                        f"init ${count} ${doc.length} ${original.count} ${
+                            (MonotonicTimeSource.now() - start).inWholeNanoseconds
+                        }"
+                    )
+                    for (step in 0L..<(frames * 2L + 6L)) {
+                        val edit = step >= frames + 3L
+                        val i = if (edit) step - frames - 3L else step
+                        val begin = MonotonicTimeSource.now()
+                        if (edit) {
+                            if (i % 2L == 0L) e.type("行") else e.erase(false)
+                        }
+                        val ready = MonotonicTimeSource.now()
+                        val book = pages.forDisplay(e.doc)
+                        if (book.unavailable) throw IllegalStateException(Some("layout failed"))
+                        val page = if (edit)
+                            book.locate(e.selection.cursor)!!.page
+                        else
+                            (i * 7L) % book.count
+                        val placed = MonotonicTimeSource.now()
+                        surface
+                            .draw { c ->
+                                studio.sheet(c, book, page, Some(e.selection), None, false)
+                            }
+                        val finish = MonotonicTimeSource.now()
+                        val work = if (book === original) 0L else book.layout.stats.composedBlocks
+                        val mode = if (edit) "edit" else "scroll"
+                        if (i >= 3L)
+                            println(
+                                f"${mode} ${page} ${(ready - begin).inWholeNanoseconds} ${
+                                    (placed - ready).inWholeNanoseconds
+                                } ${(finish - placed).inWholeNanoseconds} ${
+                                    (finish - begin).inWholeNanoseconds
+                                } ${work}"
+                            )
+                    }
+                    val split = Editor(doc)
+                    split.move(Position(middle))
+                    val _ = pages.layout(doc)
+                    for (i in 0L..<(frames + 4L)) {
+                        val begin = MonotonicTimeSource.now()
+                        if (i % 2L == 0L) split.type("\n") else split.erase(false)
+                        val ready = MonotonicTimeSource.now()
+                        val book = pages.layout(split.doc)
+                        val page = book.locate(split.selection.cursor)!!.page
+                        val placed = MonotonicTimeSource.now()
+                        surface
+                            .draw { c ->
+                                studio.sheet(c, book, page, Some(split.selection), None, false)
+                            }
+                        val finish = MonotonicTimeSource.now()
+                        if (i >= 4L)
+                            println(
+                                f"split ${page} ${(ready - begin).inWholeNanoseconds} ${
+                                    (placed - ready).inWholeNanoseconds
+                                } ${(finish - placed).inWholeNanoseconds} ${
+                                    (finish - begin).inWholeNanoseconds
+                                } ${book.layout.stats.composedBlocks}"
+                            )
+                    }
+                    Reader(studio, original)
+                        .use { reader ->
+                            for (phase in 0L..1L) {
+                                reader.pages.clear()
+                                val mode = if (phase == 0L) "cold" else "warm"
+                                val sample = minSize(6L, reader.book.count)
+                                if (phase == 1L)
+                                    for (page in 0L..<sample)
+                                        surface.draw { c -> reader.pages.draw(c, page) }
+                                for (i in 3L..<(frames + 3L)) {
+                                    if (phase == 0L) reader.pages.clear()
+                                    val begin = MonotonicTimeSource.now()
+                                    val number = if (phase == 0L)
+                                        (i * 7L) % reader.book.count
+                                    else
+                                        i % sample
+                                    reader.scroll.go(number)
+                                    val view = pageFrame(
+                                        reader.book,
+                                        reader.scroll,
+                                        Size(p.width + 32.0, p.height + 46.0),
+                                        0.0
+                                    )
+                                    val placed = MonotonicTimeSource.now()
+                                    surface
+                                        .draw { c ->
+                                            c.save()
+                                            try {
+                                                c.translate(-view.x, 0.0)
+                                                reader.draw(c, view)
+                                            } finally {
+                                                c.restore()
+                                            }
+                                        }
+                                    val finish = MonotonicTimeSource.now()
+                                    println(
+                                        f"${mode} ${number} 0 ${
+                                            (placed - begin).inWholeNanoseconds
+                                        } ${(finish - placed).inWholeNanoseconds} ${
+                                            (finish - begin).inWholeNanoseconds
+                                        } 0"
+                                    )
+                                }
+                            }
+                            println(
+                                f"cache ${reader.pages.hits} ${reader.pages.misses} ${
+                                    reader.pages.retained
+                                }"
+                            )
+                        }
+                }
+        }
+}

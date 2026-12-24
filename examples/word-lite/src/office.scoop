@@ -1,0 +1,651 @@
+package scoop.examples.wordlite
+
+import scoop.collections.HashMap
+import scoop.document.layout.*
+import scoop.io.encoding.Base64
+import scoop.office.docx.*
+import scoop.platform.fs.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+internal fun readDocument(path: Path): Story = if (path
+    .decodeUtf8Lossy()
+    .lowercaseAscii()
+    .endsWith(".docx")
+)
+    importDocument(readDocx(path.readAllBytes()))
+else
+    readStory(path.readText())
+
+// The nominal margins stay on Paper so that exporting never writes the measured header extent.
+internal fun Paper.sheet(): PageFormat = PageFormat(
+    width,
+    height,
+    margin,
+    gap,
+    columns,
+    marginRight,
+    marginTop,
+    marginBottom
+)
+
+internal fun Paper.sheet(engine: LayoutEngine): PageFormat {
+    val area = decor
+    var inset = marginTop
+    if (area?.title != None) {
+        var extent = area!!.above
+        for (line in area!!.header.normal)
+            extent += line.measureHeight(engine) + fromPoints(line.before + line.after)
+        if (area!!.header.normal.size > 0L && extent > top && extent < height - bottom)
+            inset = Some(extent)
+    }
+    return PageFormat(
+        width,
+        height,
+        margin,
+        gap,
+        columns,
+        marginRight,
+        inset,
+        marginBottom
+    )
+}
+
+// The band keeps paragraph spacing and tab positions in points, like its DOCX source.
+internal struct BandLine(
+    val text: String,
+    val style: RunStyle,
+    val align: String,
+    val before: Double = 0.0,
+    val after: Double = 0.0,
+    val leading: Double = 1.0,
+    val rule: String = "auto",
+    val tabs: Array<DocxTab> = [],
+    val positional: Boolean = false,
+    val implicitSpacing: Boolean = false
+) {
+    fun measureHeight(engine: LayoutEngine): Double {
+        val natural = engine
+            .prepare(plainParagraph(SourceStamp(0L, 0L), " ", style))
+            .natural()
+            .usedBlock
+        return when (rule) {
+            case "exact" -> fromPoints(leading)
+            case "atLeast" -> if (natural < fromPoints(leading)) fromPoints(leading) else natural
+            else -> natural * leading
+        }
+    }
+}
+
+internal struct NoteDivider(val style: BandLine, val endnote: Boolean, val continuation: Boolean)
+
+internal struct PageBand(
+    val normal: Array<BandLine>,
+    val first: Array<BandLine>,
+    val even: Array<BandLine>
+)
+
+internal class PageDecor(
+    val header: PageBand,
+    val footer: PageBand,
+    val title: Boolean,
+    val evenOdd: Boolean,
+    val above: Double,
+    val below: Double,
+    val firstNumber: Long?
+)
+
+internal struct SheetCell(
+    val column: Long,
+    val span: Long,
+    val padding: CellInsets,
+    val fill: String,
+    val vertical: String,
+    val paragraph: ParagraphFormat,
+    val merge: String,
+    val paragraphs: Array<CellParagraph> = []
+)
+
+internal struct CellParagraph(val format: Format, val mark: RunStyle)
+
+internal class SheetRow(
+    val first: Boolean,
+    val cells: Array<SheetCell>,
+    val grid: Array<Double>,
+    val indent: Double,
+    val alignment: String,
+    val borders: Boolean,
+    val height: Double,
+    val percent: Double,
+    val width: Double,
+    val borderColor: String = "",
+    val stroke: Double = fromPoints(0.5),
+    val exact: Boolean = false
+) {
+    // Continuation cells keep their original byte ranges for saving. The layout engine
+    // sees only the start of a vertical merge and the corresponding row span.
+    val visible = primaryCells()
+    private fun primaryCells(): Array<SheetCell> {
+        val items = ArrayList<SheetCell>()
+        for (c in cells)
+            if (c.merge != "continue") items.add(c)
+        return if (items.size == cells.size) cells else items.toArray()
+    }
+}
+
+internal class ImportedNumbers {
+    private val cursors = HashMap<String, ListNumbering>()
+    fun label(n: DocxNumbering): String {
+        val level = n.levels[n.level]
+        if (level.format == "bullet") {
+            if (level.pattern == "\u{f0b7}" || level.pattern == "") return "•"
+            return level.pattern
+        }
+        if (level.format == "none") return ""
+        val cursor = cursors[n.id] ?:
+            ListNumbering(
+                Array<ListLevel>(n.levels.size) { i ->
+                    val l = n.levels[i]
+                    val kind = when (l.format) {
+                        case "lowerLetter" -> NumberFormat.LowerLetter
+                        case "upperLetter" -> NumberFormat.UpperLetter
+                        case "lowerRoman" -> NumberFormat.LowerRoman
+                        case "upperRoman" -> NumberFormat.UpperRoman
+                        else -> NumberFormat.Decimal
+                    }
+                    ListLevel(kind, maxSize(1L, l.start), l.pattern, l.restart != 0L)
+                }
+            )
+        cursors[n.id] = cursor
+        return cursor.next(n.level)
+    }
+}
+
+internal fun fromPoints(pts: Double): Double = pts * 4.0 / 3.0
+
+private fun fontStyle(f: DocxFont): RunStyle {
+    val asian = if (f.eastAsia == "" && f.language.startsWith("zh")) "DengXian" else f.eastAsia
+    val primary = if (asian == "DengXian" && f.latin == "Times New Roman")
+        asian
+    else if (f.latin.lowercaseAscii() == "times") "Times New Roman" else f.latin
+    val families = if (asian == "" || asian == primary)
+        [primary, "sans-serif"]
+    else
+        [primary, asian, "sans-serif"]
+    // Word's automatic leading includes the East Asian line gap. Skia exposes
+    // only the ascent and descent of these faces to the paragraph engine.
+    val factor: Double? = when (primary) {
+        case "DengXian" -> Some(1.30)
+        case "Times New Roman" -> Some(1.04)
+        else -> None
+    }
+    val rgb = f.color.toLongOrNone(16) ?: 0L
+    val inkId = ((0x1000000L + (rgb and 0xffffffL)) * 64L) +
+        (if (f.underline) 8L else 0L) +
+        (if (f.strike) 16L else 0L) +
+        (if (f.highlight != "" && f.highlight != "none") 32L else 0L)
+    return RunStyle(
+        FontRequest(
+            families, fromPoints(f.size), weight = if (f.bold) 700 else 400,
+            slant = if (f.italic) Slant.Italic else Slant.Upright
+        ), language = f.language,
+        features = [Feature("kern", if (f.kerningFrom > 0.0 && f.size >= f.kerningFrom) 1 else 0)],
+        heightFactor = factor, tracking = fromPoints(f.tracking), baselineShift = fromPoints(
+            f.shift
+        ), paintId = inkId
+    )
+}
+
+private fun bandLines(paragraphs: Array<DocxParagraph>): Array<BandLine> = Array<BandLine>(
+    paragraphs.size
+) { i ->
+    val p = paragraphs[i]
+    val text = StringBuilder()
+    var positional = false
+    for (r in p.runs) {
+        if (r.field == "center" || r.field == "right") positional = true
+        if (r.field == "PAGE")
+            text.append("{PAGE}")
+        else if (r.field == "NUMPAGES")
+            text.append("{NUMPAGES}")
+        else if (r.field == "right" && !text.toString().contains('\t'))
+            text.append("\t\t")
+        else
+            text.append(r.text)
+    }
+    BandLine(
+        text.toString(),
+        fontStyle(if (p.runs.size == 0L) p.style.font else p.runs[0L].font),
+        p.style.alignment, p.style.before, if (p.style.implicitSpacing) 10.0 else p.style.after, p
+            .style
+            .line, p.style.lineRule, p
+            .style
+            .tabs, positional, p.style.implicitSpacing
+    )
+}
+
+private fun pageBand(b: DocxBand): PageBand = PageBand(
+    bandLines(b.normal),
+    bandLines(b.first),
+    bandLines(b.even)
+)
+
+private fun decor(s: DocxSection, even: Boolean): PageDecor = PageDecor(
+    pageBand(s.header), pageBand(s.footer),
+    s.titlePage, even, fromPoints(s.headerDistance), fromPoints(s.footerDistance), s.firstNumber
+)
+
+private fun leftOutset(p: DocxParagraphStyle): Double {
+    if (p.numbering?.id != None) return 0.0
+    val edge = p.left + (if (p.firstLine < 0.0) p.firstLine else 0.0)
+    return if (edge < 0.0) fromPoints(-edge) else 0.0
+}
+
+private fun paraFormat(p: DocxParagraphStyle, step: Double): ParagraphFormat {
+    val align = when (p.alignment) {
+        case "center" -> Alignment.Center
+        case "end" -> Alignment.End
+        case "right" -> Alignment.End
+        case "both" -> Alignment.Justify
+        case "distribute" -> Alignment.Distribute
+        else -> Alignment.Start
+    }
+    val height = when (p.lineRule) {
+        case "exact" -> LineHeight.Exact(fromPoints(p.line))
+        case "atLeast" -> LineHeight.AtLeast(fromPoints(p.line))
+        else -> LineHeight.Multiple(p.line)
+    }
+    val tabs = ArrayList<TabStop>()
+    var last = 0.0
+    for (tab in p.tabs) {
+        if (tab.distance <= last) continue
+        last = tab.distance
+        tabs
+            .add(
+                TabStop(
+                    fromPoints(last),
+                    when (tab.alignment) {
+                        case "center" -> TabAlignment.Center
+                        case "right" -> TabAlignment.End
+                        case "decimal" -> TabAlignment.Decimal
+                        else -> TabAlignment.Start
+                    }
+                )
+            )
+    }
+    val list = p.numbering?.id != None
+    val left = if (list) 0.0 else fromPoints(p.left)
+    val delta = if (list) 0.0 else fromPoints(p.firstLine)
+    return ParagraphFormat(
+        whitespace = Whitespace.TrimEnd, alignment = align, lastAlignment = if (align ==
+            Alignment.Justify
+        )
+            Alignment.Start
+        else
+            align,
+        startIndent = left + leftOutset(p), endIndent = if (p.right < 0.0)
+            0.0
+        else
+            fromPoints(p.right),
+        firstLineDelta = delta, lineHeight = height,
+        tabs = tabs.toArray(), defaultTab = Some(step), tabOrigin = leftOutset(p),
+        eastAsian = if (p.overflowPunctuation)
+            EastAsianRules(hanging = 1.0, extraHanging = ",.;:!?")
+        else
+            EastAsianRules(),
+        advanceQuantum = Some(fromPoints(1.0 / 20.0)), useRunMetrics = true,
+        leadingBefore = if (p.lineRule == "auto" && p.line >= 1.0) 0.0 else 0.5
+    )
+}
+
+private fun format(p: DocxParagraphStyle, step: Double): Format {
+    val n = p.numbering
+    val list = when (n) {
+        case Some(val v) ->
+            if (v.levels[v.level].format == "bullet") ListKind.Bullet else ListKind.Decimal
+        case None -> ListKind.None
+    }
+    return Format(
+        paraFormat(p, step), fromPoints(p.before), fromPoints(p.after), p.keepNext, p.keepLines,
+        if (p.widows) 2L else 1L, if (p.pageBefore) Start.Page else Start.Flow, list,
+        heading = p.heading, number = n, listLevel = if (list == ListKind.Decimal)
+            n?.level ?: 0L
+        else
+            0L,
+        markerWidth = if (n?.id != None && p.left >= 0.0) Some(fromPoints(p.left)) else None,
+        leftOutset = leftOutset(p), rightOutset = if (p.right < 0.0) fromPoints(-p.right) else 0.0,
+        sourceStyle = p.id, contextual = p.contextual, hanging = if (n?.id == None)
+            None
+        else
+            Some(-fromPoints(p.firstLine))
+    )
+}
+
+private class Importer(val doc: DocxDocument) {
+    private val step = fromPoints(doc.defaultTabStop ?: 36.0)
+    val formats = ArrayList<Format>()
+    val floats = ArrayList<FloatBox>()
+    val notes = ArrayList<Note>()
+    val embeds = ArrayList<Embed>()
+    var offset = 0L
+    var section = 0L
+    var newSection = false
+    var previous = DocxParagraphStyle()
+    var next = Start.Flow
+
+    private fun append(b: ParagraphBuilder, text: String, style: RunStyle) {
+        b.span(style) { text(text) }
+        offset += text.byteLength
+    }
+
+    private fun begin(b: ParagraphBuilder, f: Format, p: DocxParagraphStyle) {
+        var rule = f
+        if (formats.size != 0L) {
+            append(b, "\n", fontStyle(previous.font))
+        }
+        if (newSection) {
+            val s = doc.sections[section]
+            rule = rule.{
+                section: Some(decor(s, doc.evenAndOdd)),
+                sectionColumns: if (s.start ==
+                    "continuous" &&
+                    s.columns ==
+                    doc.sections[section - 1L].columns
+                )
+                    None
+                else
+                    Some(s.columns)
+            }
+            newSection = false
+        }
+        if (next != Start.Flow) rule = rule.{start: next}
+        next = Start.Flow
+        formats.add(rule)
+        previous = p
+    }
+
+    private fun objectRun(b: ParagraphBuilder, r: DocxRun, image: DocxPicture?) {
+        val key = ObjectKey.Text("import-" + offset.toString())
+        if (image?.part != None) {
+            val p = image!!
+            val w = fromPoints(p.width)
+            val h = fromPoints(p.height)
+            if (w <= 0.0 || h <= 0.0) return
+            val encoded = Base64.Default.encode(p.data)
+            if (p.floating) {
+                val sheet = doc.sections[section]
+                val width = fromPoints(sheet.width - sheet.left - sheet.right)
+                val height = fromPoints(sheet.height - sheet.top - sheet.bottom)
+                val x = aligned(
+                    p.alignX,
+                    if (p.horizontal == "page") fromPoints(sheet.width) else width,
+                    w,
+                    fromPoints(p.x)
+                )
+                val y = aligned(
+                    p.alignY,
+                    if (p.vertical == "page") fromPoints(sheet.height) else height,
+                    h,
+                    fromPoints(p.y)
+                )
+                floats
+                    .add(
+                        FloatBox(
+                            0L, LayoutRect(x, y, w, h), p.description, Some(offset), encoded,
+                            p.wrap, !p.behind, p.horizontal, p.vertical
+                        )
+                    )
+                return
+            }
+            val kind = "image:" + w.toString() + ":" + h.toString() + ":" + encoded
+            embeds.add(Embed(key, kind))
+            b.objectItem(key, p.description, LogicalSize(w, h), ObjectAlignment.Baseline(h))
+        } else if (r.tag == "scoop.math") {
+            val art = embeddedArt("math", r.text)
+            embeds.add(Embed(key, "math"))
+            b
+                .objectItem(
+                    key,
+                    r.text,
+                    LogicalSize(art.width, art.height),
+                    ObjectAlignment.Baseline(art.baseline)
+                )
+        } else
+            b
+                .span(fontStyle(r.font)) {
+                    objectItem(key, r.text, LogicalSize(80.0, 26.0), ObjectAlignment.Center)
+                }
+        offset += 3L
+    }
+
+    private fun aligned(key: String, extent: Double, size: Double, distance: Double): Double {
+        if (key == "center") return (extent - size) / 2.0
+        if (key == "right" || key == "bottom" || key == "outside") return extent - size
+        return distance
+    }
+
+    private fun content(b: ParagraphBuilder, p: DocxParagraph, table: Boolean) {
+        var hasText = false
+        var blank = true
+        for (r in p.runs)
+            if (r.text.trim() != "" || r.picture?.part != None || r.field != "") blank = false
+        for (r in p.runs) {
+            if (!table && (r.breakType == "page" || r.breakType == "column")) {
+                next = if (r.breakType == "page") Start.Page else Start.Column
+                continue
+            }
+            if (next != Start.Flow) {
+                if (hasText)
+                    begin(
+                        b,
+                        format(p.style, step).{before: 0.0, list: ListKind.None, number: None},
+                        p.style
+                    )
+                else {
+                    val i = formats.size - 1L
+                    formats[i] = formats[i].{start: next}
+                    next = Start.Flow
+                }
+            }
+            val start = offset
+            if (r.picture?.part != None || r.tag == "scoop.math" || r.tag == "scoop.review")
+                objectRun(b, r, r.picture)
+            else {
+                val raw = r.text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\u{2028}")
+                val text = if (table) raw.replace("\t", "    ") else raw
+                var style = fontStyle(if (blank) p.style.font else r.font)
+                if (r.note != "" && style.baselineShift == 0.0)
+                    style = style.{
+                        font: style.font.{size: style.font.size * 0.65},
+                        baselineShift: style.font.size * 0.35
+                    }
+                append(b, text, style)
+            }
+            if (offset > start) {
+                hasText = true
+                val range = ByteRange(start, offset)
+                if (r.note != "")
+                    notes
+                        .add(
+                            Note(
+                                range,
+                                if (r.endnote) NoteKind.Endnote else NoteKind.Footnote,
+                                r.note, face = if (r.noteFont?.size == None)
+                                    None
+                                else
+                                    Some(fontStyle(r.noteFont!!))
+                            )
+                        )
+                if (r.hyperlink != "") notes.add(Note(range, NoteKind.Link, r.hyperlink))
+            }
+        }
+    }
+
+    private fun table(b: ParagraphBuilder, t: DocxTable) {
+        val grid = Array<Double>(t.grid.size) { i -> fromPoints(t.grid[i]) }
+        for (i in 0L..<t.rows.size) {
+            val row = t.rows[i]
+            val cells = ArrayList<SheetCell>()
+            var column = 0L
+            for (c in row.cells) {
+                var representative = c.paragraphs[0L]
+                for (p in c.paragraphs)
+                    if (p.runs.size > 0L) {
+                        representative = p
+                        break
+                    }
+                val pad = CellInsets(
+                    fromPoints(c.left),
+                    fromPoints(c.right),
+                    fromPoints(c.top),
+                    fromPoints(c.bottom)
+                )
+                cells
+                    .add(
+                        SheetCell(
+                            column,
+                            c.span,
+                            pad,
+                            c.background,
+                            c.vertical,
+                            paraFormat(representative.style, step),
+                            c.merge,
+                            Array<CellParagraph>(c.paragraphs.size) { k ->
+                                val part = c.paragraphs[k]
+                                CellParagraph(format(part.style, step), fontStyle(part.style.font))
+                            }
+                        )
+                    )
+                column += c.span
+            }
+            val data = SheetRow(
+                i == 0L, cells.toArray(), grid, fromPoints(t.indent), t.alignment, t.borders,
+                fromPoints(row.height), t.percent, fromPoints(t.width), t.borderColor, fromPoints(
+                    t.borderWidth
+                ), row.exact
+            )
+            val initial = row.cells[0L].paragraphs[0L].style
+            begin(
+                b,
+                Format(
+                    cells[0L].paragraph, after = 0.0, table = true, shaded = row.header,
+                    keepTogether = !row.canSplit, row = Some(data)
+                ),
+                initial
+            )
+            for (j in 0L..<row.cells.size) {
+                val cell = row.cells[j]
+                if (j > 0L) append(b, "\t", fontStyle(initial.font))
+                for (k in 0L..<cell.paragraphs.size) {
+                    val p = cell.paragraphs[k]
+                    if (k > 0L) append(b, "\u{2028}", fontStyle(cell.paragraphs[k - 1L].style.font))
+                    content(b, p, true)
+                }
+            }
+        }
+    }
+
+    private fun load(builder: ParagraphBuilder) {
+        for (i in 0L..<doc.blocks.size) {
+            if (section + 1L < doc.sections.size && doc.sections[section + 1L].firstBlock == i) {
+                section += 1L
+                newSection = true
+            }
+            when (doc.blocks[i]) {
+                case Paragraph(val p) -> {
+                    begin(builder, format(p.style, step), p.style)
+                    content(builder, p, false)
+                }
+
+                case Table(val t) -> table(builder, t)
+            }
+        }
+        if (formats.size == 0L) formats.add(Format())
+    }
+
+    fun build(): Story {
+        val s = doc.sections[0L]
+        val importer = this
+        val input = paragraphInput(SourceStamp(1L, 1L), body) { importer.load(this) }
+        val settings = decor(s, doc.evenAndOdd)
+        val paper = Paper(
+            fromPoints(s.width), fromPoints(s.height), fromPoints(s.left), fromPoints(s.gap),
+            s.columns, if (settings.header.normal.size > 0L)
+                settings.header.normal[0L].text
+            else
+                "",
+            if (settings.footer.normal.size > 0L) settings.footer.normal[0L].text else "", floats
+                .toArray(),
+            marginRight = Some(fromPoints(s.right)), marginTop = Some(fromPoints(s.top)),
+            marginBottom = Some(fromPoints(s.bottom)), decor = Some(settings), compatibilityMode =
+                doc.compatibilityMode, defaultTabStop = doc.defaultTabStop,
+            separators = Array<NoteDivider>(doc.separators.size) { i ->
+                val rule = doc.separators[i]
+                NoteDivider(
+                    bandLines([DocxParagraph(rule.style, [])])[0L],
+                    rule.endnote,
+                    rule.continuation
+                )
+            }
+        )
+        return Story(input, formats.toArray(), paper, notes.toArray(), embeds.toArray())
+    }
+}
+
+internal fun importDocument(document: DocxDocument): Story = Importer(document).build()
+
+// An imported content control has a text presentation in the file. Static views and the
+// inactive child use the same glyphs, advance and baseline. Its source remains one object.
+internal fun Story.controlText(
+    engine: LayoutEngine,
+    key: ObjectKey,
+    f: ParagraphFormat
+): ParagraphFragment? {
+    if (paper.decor?.title == None) return None
+    val obj = input.objectItem(key) ?: return None
+    if (obj.alternateText.trim() == "") return None
+    val run = input.styleAt(obj.range.start)
+    // An inactive text control contributes the same line advance as its text. Do not
+    // repeat the outside paragraph's indents, tabs or alignment inside the child.
+    val shape = ParagraphFormat(
+        lineHeight = f.lineHeight, leadingBefore = f.leadingBefore,
+        advanceQuantum = f.advanceQuantum, useRunMetrics = f.useRunMetrics
+    )
+    return Some(
+        engine.prepare(plainParagraph(input.stamp, obj.alternateText, run, shape)).natural()
+    )
+}
+
+internal fun Story.staticControls(engine: LayoutEngine): Story {
+    if (paper.decor?.title == None || input.objects.size == 0L || input.objects.size == embeds.size)
+        return this
+    val ranges = paragraphs(input)
+    val items = Array<InlineItem>(input.objects.size) { i ->
+        val o = input.objects[i]
+        val label = if (objectKind(o.key) == "badge")
+            controlText(engine, o.key, formats[blockAt(ranges, o.range.start)].paragraph)
+        else
+            None
+        when (label) {
+            case None -> o
+            case Some(val f) ->
+                o.{
+                    size: LogicalSize(f.size.width, f.usedBlock),
+                    alignment: ObjectAlignment.Baseline(f.lines[0L].baseline)
+                }
+        }
+    }
+    val source = resolvedParagraph(
+        input.stamp,
+        input.text,
+        input.base,
+        input.runs,
+        items,
+        input.style,
+        input.ruby,
+        input.combined,
+        Some(input.index)
+    )
+    return this.{input: source}
+}

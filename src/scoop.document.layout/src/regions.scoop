@@ -1,0 +1,231 @@
+package scoop.document.layout
+
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+internal struct Location(val page: Long, val column: Long, val columns: Long, val top: Double)
+
+internal fun checkPage(spec: DocumentInput, page: Long) {
+    if (page < 0L || page >= spec.maxPages)
+        throw LayoutException(LayoutError.LimitExceeded, "document page limit reached")
+}
+
+private fun validRect(r: LayoutRect): Boolean = r.x.isFinite() &&
+    r.y.isFinite() &&
+    r.width >
+    0.0 &&
+    r.height >
+    0.0 &&
+    (r.x + r.width).isFinite() &&
+    (r.y + r.height).isFinite()
+
+private fun overlaps(a: LayoutRect, b: LayoutRect, gap: Double): Boolean = a.x <
+    b.x +
+    b.width +
+    gap &&
+    b.x <
+    a.x +
+    a.width +
+    gap &&
+    a.y <
+    b.y +
+    b.height +
+    gap &&
+    b.y <
+    a.y +
+    a.height +
+    gap
+
+/** All page furniture is in physical coordinates, before conversion to logical line bands. */
+internal class Regions(
+    val spec: DocumentInput,
+    private val reserve: Array<Double>,
+    blockCount: Long
+) {
+    val paper = spec.page
+    val objects = ArrayList<FloatPlacement>()
+    private val anchored = ArrayList<Long>()
+    init {
+        for (i in 0L..<spec.objects.size) {
+            val obj = spec.objects[i]
+            if (!validRect(obj.bounds) || obj.padding < 0.0 || !obj.padding.isFinite())
+                throw IllegalArgumentException(Some("invalid float"))
+            for (rect in obj.contour)
+                if (!validRect(rect) ||
+                    rect.x <
+                    0.0 ||
+                    rect.y <
+                    0.0 ||
+                    rect.x +
+                    rect.width >
+                    obj.bounds.width ||
+                    rect.y +
+                    rect.height >
+                    obj.bounds.height
+                )
+                    throw IllegalArgumentException(Some("contour outside object"))
+            when (obj.anchor) {
+                case Page(val page) -> {
+                    checkPage(spec, page)
+                    objects.add(FloatPlacement(i, page, obj.bounds))
+                }
+
+                case Block(val block) -> {
+                    if (block <
+                        0L ||
+                        block >=
+                        blockCount ||
+                        (obj.bounds.y < 0.0 && obj.side != WrapSide.Behind)
+                    )
+                        throw IllegalArgumentException(Some("invalid block anchor"))
+                    anchored.add(i)
+                }
+            }
+        }
+    }
+
+    fun width(pos: Location): Double = paper.columnWidth(pos.columns)
+    fun left(pos: Location): Double = paper.margin +
+        pos.column.toDouble() *
+        (width(pos) + paper.gap)
+    fun bottom(page: Long): Double = paper.height -
+        paper.bottom -
+        (if (page < reserve.size) reserve[page] else 0.0)
+    fun remaining(pos: Location): Double {
+        val d = bottom(pos.page) - pos.top
+        return if (d > 0.0) d else 0.0
+    }
+    fun next(pos: Location, count: Long = 1L): Location {
+        if (count == 0L) return pos
+        val index = pos.column + count
+        val page = pos.page + index / pos.columns
+        checkPage(spec, page)
+        return Location(page, index % pos.columns, pos.columns, paper.top)
+    }
+    fun newPage(pos: Location, columns: Long): Location {
+        checkPage(spec, pos.page + 1L)
+        return Location(pos.page + 1L, 0L, columns, paper.top)
+    }
+    fun obstructed(first: Long, last: Long): Boolean {
+        for (obj in objects)
+            if (obj.page >= first && obj.page <= last) return true
+        return false
+    }
+    fun hasAnchor(block: Long): Boolean {
+        for (i in anchored)
+            if (spec.objects[i].anchor == FloatAnchor.Block(block)) return true
+        return false
+    }
+
+    fun restore(size: Long) {
+        while (objects.size > size)
+            objects.removeAt(objects.size - 1L)
+    }
+
+    /** Pack anchored objects downwards. The entire set is rolled back if the anchor must move. */
+    fun anchor(block: Long, at: Location): Boolean {
+        for (i in anchored) {
+            val obj = spec.objects[i]
+            if (obj.anchor != FloatAnchor.Block(block)) continue
+            val r = obj.bounds
+            // Non-wrapping overlays may extend into the margins without pushing the anchor.
+            if (obj.side == WrapSide.Behind) {
+                objects
+                    .add(
+                        FloatPlacement(
+                            i,
+                            at.page,
+                            r.{x: left(at) + r.x, y: if (obj.pageY) r.y else at.top + r.y}
+                        )
+                    )
+                continue
+            }
+            if (r.x < 0.0 || r.x + r.width > width(at) + 0.0001 || r.y + r.height > paper.bodyHeight
+            )
+                throw LayoutException(LayoutError.Unsupported, "object does not fit anchor column")
+            var box = r.{x: left(at) + r.x, y: if (obj.pageY) r.y else at.top + r.y}
+            if (obj.side != WrapSide.Behind) {
+                var changed = true
+                while (changed) {
+                    changed = false
+                    for (prior in objects) {
+                        if (prior.page != at.page) continue
+                        val sibling = spec.objects[prior.index]
+                        if (sibling.side == WrapSide.Behind) continue
+                        val gap = obj.padding + sibling.padding
+                        if (!overlaps(box, prior.box, gap)) continue
+                        val y = prior.box.y + prior.box.height + gap
+                        if (y > box.y) {
+                            changed = true
+                            box = box.{y: y}
+                        }
+                    }
+                }
+            }
+            if (box.y + box.height > bottom(at.page) + 0.0001) return false
+            objects.add(FloatPlacement(i, at.page, box))
+        }
+        return true
+    }
+
+    /** Tables and vertical blocks use a full column below intersecting decorations. */
+    fun clear(pos: Location): Location {
+        var y = pos.top
+        val x = left(pos)
+        for (p in objects) {
+            if (p.page != pos.page) continue
+            val obj = spec.objects[p.index]
+            if (obj.side ==
+                WrapSide.Behind ||
+                p.box.x -
+                obj.padding >=
+                x +
+                width(pos) ||
+                p.box.x +
+                p.box.width +
+                obj.padding <=
+                x
+            )
+                continue
+            val edge = p.box.y + p.box.height + obj.padding
+            if (edge > y) y = edge
+        }
+        return pos.{top: y}
+    }
+
+    fun region(pos: Location, x: Double, extent: Double, rtl: Boolean): Region {
+        val exclusions = ArrayList<Exclusion>()
+        for (p in objects) {
+            if (p.page != pos.page) continue
+            val obj = spec.objects[p.index]
+            if (obj.side == WrapSide.Behind) continue
+            val pad = obj.padding
+            val shapes = if (obj.contour.size == 0L || obj.side == WrapSide.AboveBelow)
+                [LayoutRect(0.0, 0.0, p.box.width, p.box.height)]
+            else
+                obj.contour
+            for (shape in shapes) {
+                val x0 = p.box.x + shape.x - pad - x
+                val x1 = p.box.x + shape.x + shape.width + pad - x
+                if (x0 >= extent || x1 <= 0.0) continue
+                val a = if (rtl) extent - x1 else x0
+                val b = if (rtl) extent - x0 else x1
+                val y = p.box.y + shape.y - pos.top
+                val lo = if (obj.side == WrapSide.AboveBelow || obj.side == WrapSide.After)
+                    0.0
+                else
+                    a
+                val hi = if (obj.side == WrapSide.AboveBelow || obj.side == WrapSide.Before)
+                    extent
+                else
+                    b
+                exclusions.add(Exclusion(lo, hi, y - pad, y + shape.height + pad))
+            }
+        }
+        val origin = pos.top - paper.top
+        return if (exclusions.size == 0L)
+            rectRegion(extent, Some(remaining(pos)), origin)
+        else
+            wrappedRegion(extent, Some(remaining(pos)), exclusions.toArray(), origin)
+    }
+}

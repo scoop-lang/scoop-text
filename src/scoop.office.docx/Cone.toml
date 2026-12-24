@@ -1,0 +1,25 @@
+schema = 1
+
+[cone]
+group = "scoop"
+name = "scoop.office.docx"
+version = "0.1.0"
+kind = "library"
+description = "DOCX 读写、样式解析与文档结构"
+categories = ["text"]
+keywords = ["文字", "排版", "Unicode", "text", "layout"]
+authors = [{ name = "Chen Xu", email = "windoze@0d0a.com" }]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/scoop-lang/scoop-text"
+homepage = "https://scoop-lang.org/"
+documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.docx/README.md"
+readme = "README.md"
+
+[dependencies]
+"scoop:scoop.core" = "0.1.0"
+"scoop:scoop.std" = "0.1.0"
+"scoop:scoop.office.opc" = { path = "../scoop.office.opc", version = "0.1.0" }
+"scoop:scoop.xml" = "0.1.0"
+
+[test-dependencies]
+"scoop:scoop.test" = "0.1.0"

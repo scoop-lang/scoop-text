@@ -1,0 +1,53 @@
+package scoop.examples.wordlite
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Exactly one uninterrupted table. All rows including the two repeating
+ * headings are normal Word Lite paragraphs, so an edit exercises real reflow. */
+internal fun largeTableStory(bodyRows: Long = 2048L): Story {
+    val input = paragraphInput(SourceStamp(93L, 1L), body) {
+        span(subhead) { text("河岸步行调查    /    沿线设施复核表") }
+        span(accent) { text("\n路段与点位\t现场记录\t复核状态") }
+        for (n in 1L..bodyRows) {
+            text("\n")
+            val id = n.toString()
+            if (n % 32L == 0L) {
+                span(accent) { text("分段小结  " + (n / 32L).toString()) }
+                text("\t回访本段沿线的坡道、候车点和休息区，核对标志位置。")
+            } else {
+                text("北岸  " + id + "\t")
+                if (n % 48L == 9L) {
+                    for (j in 1L..32L)
+                        text(j.toString() + " 号桥下，步行道与自行车道在长椅旁汇合。")
+                } else if (n % 3L == 0L)
+                    text("过街等候 " + (12L + n % 13L).toString() + " 秒，雨后坡脚有积水。")
+                else
+                    text("步行 " + (120L + n % 67L).toString() + " 米，记录到沿途两处遮阴。")
+                text("\t")
+                if (n % 32L == 1L)
+                    objectItem(
+                        ObjectKey.Text("audit-" + id),
+                        "审阅",
+                        LogicalSize(80.0, 26.0),
+                        ObjectAlignment.Center
+                    )
+                else if (n % 3L == 0L) span(accent) { text("待回访") } else text("已记录")
+            }
+        }
+    }
+    val rows = Array<Format>(bodyRows + 2L) { r ->
+        Format(
+            table = true, shaded = r < 2L, after = 0.0,
+            keepTogether = r < 2L || ((r - 1L) % 5L == 0L && (r - 1L) % 48L != 9L)
+        )
+    }
+    return Story(
+        input,
+        rows,
+        Paper(
+            header = "沿线设施   /   FIELD SURVEY",
+            footer = "现场复核  ·  第 {PAGE} 页，共 {NUMPAGES} 页"
+        )
+    )
+}

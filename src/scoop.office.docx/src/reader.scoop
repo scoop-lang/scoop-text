@@ -1,0 +1,408 @@
+package scoop.office.docx
+
+import scoop.collections.HashMap
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private fun target(rels: Array<OpcRelationship>, kind: String, id: String = ""): String {
+    for (r in rels) {
+        if (r.external || (id != "" && r.id != id)) continue
+        if (r.type == linkNS + "/" + kind || r.type == strictLinkNS + "/" + kind) return r.target
+    }
+    return ""
+}
+
+private fun XmlElement.emu(key: String): Double = ((attribute(key) ?: "").toLongOrNone() ?: 0L)
+    .toDouble() /
+    12700.0
+
+private fun XmlElement.offset(): Double = (first("posOffset").textContent.toLongOrNone() ?: 0L)
+    .toDouble() /
+    12700.0
+
+private struct NoteBody(val text: String, val font: DocxFont?)
+
+private class Reader(val pkg: OpcPackage) {
+    private val main = target(pkg.relationships(), "officeDocument")
+    private val links = pkg.relationships(main)
+    private val sheet = part("styles")
+    private val styles = Styles(sheet, part("theme"), part("numbering"))
+    private val settings = part("settings")
+    private fun mode(): Long? {
+        for (e in settings.child("compat").elements()) {
+            if (e.isWord() &&
+                e.localName ==
+                "compatSetting" &&
+                e.attr("name") ==
+                "compatibilityMode"
+            )
+                return e.attr("val").toLongOrNone()
+        }
+        return None
+    }
+    private val separators = ArrayList<DocxNoteSeparator>()
+    private val footnotes = HashMap<String, NoteBody>()
+    private val endnotes = HashMap<String, NoteBody>()
+    private val sections = ArrayList<DocxSection>()
+    private val blocks = ArrayList<DocxBlock>()
+    private var firstBlock = 0L
+    private var headers = DocxBand()
+    private var footers = DocxBand()
+    private var footIndex = 0L
+    private var endIndex = 0L
+
+    private fun part(kind: String): XmlElement {
+        val path = target(links, kind)
+        if (path == "") return emptyElement
+        return Xml.parse(pkg.requireBytes(path)).root
+    }
+
+    private fun collectNotes(root: XmlElement, notes: HashMap<String, NoteBody>, end: Boolean) {
+        for (note in root.elements()) {
+            if (!note.isWord()) continue
+            val kind = note.attr("type", "normal")
+            if (kind == "separator" || kind == "continuationSeparator") {
+                val p = note.child("p")
+                val r = p.child("r")
+                if (r.child(kind).name != "_") {
+                    val style = paragraph(p, [], []).style
+                    val face = styles.font(style.font, r.child("rPr"))
+                    separators
+                        .add(
+                            DocxNoteSeparator(
+                                style.{font: face},
+                                end,
+                                kind == "continuationSeparator"
+                            )
+                        )
+                }
+            }
+            if (kind != "normal") continue
+            val text = StringBuilder()
+            var font: DocxFont? = None
+            for (p in note.elements()) {
+                if (p.localName != "p") continue
+                for (r in paragraph(p, [], []).runs) {
+                    if (font?.size == None && r.text.trim() != "") font = Some(r.font)
+                    text.append(r.text)
+                }
+                text.append("\n")
+            }
+            notes[note.attr("id")] = NoteBody(text.toString().trim(), font)
+        }
+    }
+
+    private fun picture(node: XmlElement, rels: Array<OpcRelationship>): DocxPicture? {
+        val floating = node.first("anchor")
+        val anchor = if (floating.name == "_") node.first("inline") else floating
+        val embed = anchor.first("blip").link("embed")
+        if (embed == "") return None
+        val path = target(rels, "image", embed)
+        if (path == "") return None
+        val extent = anchor.first("extent")
+        val h = anchor.first("positionH")
+        val v = anchor.first("positionV")
+        val props = anchor.first("docPr")
+        var wrap = "wrapNone"
+        for (e in anchor.elements())
+            if (e.localName.startsWith("wrap")) wrap = e.localName
+        val behind = anchor.attribute("behindDoc") ?: ""
+        return Some(
+            DocxPicture(
+                path, pkg.requireBytes(path), extent.emu("cx"), extent.emu("cy"),
+                props.attribute("descr") ?: props.attribute("name") ?: "", floating.name != "_",
+                wrap,
+                behind == "1" || behind == "true", h.attribute("relativeFrom") ?: "column",
+                v.attribute("relativeFrom") ?: "paragraph", h.offset(), v.offset(),
+                h.first("align").textContent, v.first("align").textContent
+            )
+        )
+    }
+
+    private fun reference(e: XmlElement, font: DocxFont): DocxRun {
+        val end = e.localName == "endnoteReference"
+        if (end) endIndex += 1L else footIndex += 1L
+        val notes = if (end) endnotes else footnotes
+        val note = notes[e.attr("id")] ?: NoteBody("", None)
+        return DocxRun(
+            (if (end) endIndex else footIndex).toString(),
+            font,
+            note = note.text,
+            endnote = end, noteFont = note.font
+        )
+    }
+
+    private fun inlineContent(
+        parent: XmlElement,
+        font: DocxFont,
+        rels: Array<OpcRelationship>,
+        out: ArrayList<DocxRun>,
+        url: String = "",
+        tag: String = ""
+    ) {
+        for (e in parent.elements()) {
+            if (!e.isWord()) {
+                if (e.localName == "AlternateContent") {
+                    val choice = e.first("Choice")
+                    inlineContent(
+                        if (choice.name != "_") choice else e.first("Fallback"),
+                        font,
+                        rels,
+                        out,
+                        url,
+                        tag
+                    )
+                }
+                continue
+            }
+            when (e.localName) {
+                case "r" -> inlineContent(e, styles.font(font, e.child("rPr")), rels, out, url, tag)
+                case "t" -> out.add(DocxRun(e.textContent, font, url, tag = tag))
+                case "tab" -> out.add(DocxRun("\t", font, url))
+                case "ptab" -> out.add(DocxRun("\t", font, field = e.attr("alignment")))
+                case "noBreakHyphen" -> out.add(DocxRun("‑", font, url))
+                case "softHyphen" -> out.add(DocxRun("­", font, url))
+                case "cr" -> out.add(DocxRun("\n", font, url))
+                case "br" ->
+                    out.add(DocxRun("\n", font, url, breakType = e.attr("type", "textWrapping")))
+
+                case "drawing" -> {
+                    val image = picture(e, rels)
+                    if (image?.part != None)
+                        out.add(DocxRun("", font, url, image))
+                    else
+                        out.add(DocxRun("[图形]", font, url))
+                }
+
+                case "footnoteReference" -> out.add(reference(e, font))
+                case "endnoteReference" -> out.add(reference(e, font))
+
+                case "hyperlink" -> {
+                    var dest = if (e.attr("anchor") != "") "#" + e.attr("anchor") else ""
+                    for (r in rels)
+                        if (r.id == e.link()) dest = r.target
+                    inlineContent(e, font, rels, out, dest, tag)
+                }
+
+                case "sdt" ->
+                    inlineContent(
+                        e.child("sdtContent"),
+                        font,
+                        rels,
+                        out,
+                        url,
+                        e.child("sdtPr").value("tag")
+                    )
+
+                case "fldSimple" -> {
+                    val field = e.attr("instr").trim().substringBefore(' ')
+                    if (field == "PAGE" || field == "NUMPAGES")
+                        out.add(DocxRun("", font, field = field))
+                    else
+                        inlineContent(e, font, rels, out, url, tag)
+                }
+
+                case "fldChar" -> out.add(DocxRun("", font, field = e.attr("fldCharType")))
+                case "instrText" ->
+                    out.add(DocxRun("", font, field = e.textContent.trim().substringBefore(' ')))
+                case "ins" -> inlineContent(e, font, rels, out, url, tag)
+                case "smartTag" -> inlineContent(e, font, rels, out, url, tag)
+                case "customXml" -> inlineContent(e, font, rels, out, url, tag)
+                case "moveTo" -> inlineContent(e, font, rels, out, url, tag)
+                else -> Unit
+            }
+        }
+    }
+
+    private fun paragraph(
+        p: XmlElement,
+        table: Array<XmlElement>,
+        rels: Array<OpcRelationship>
+    ): DocxParagraph {
+        val props = p.child("pPr")
+        var style = styles.paragraph(props, table)
+        if (sheet.name == "_" && props.child("spacing").name == "_" && style.numbering?.id == None)
+            style = style.{implicitSpacing: true}
+        val runs = ArrayList<DocxRun>()
+        inlineContent(p, style.font, rels, runs)
+        // Paragraph-mark formatting is independent of the formatting of text in the runs.
+        if (props.child("rPr").name != "_")
+            style = style.{font: styles.font(style.font, props.child("rPr"))}
+        val result = ArrayList<DocxRun>()
+        var field = ""
+        var skip = false
+        for (r in runs) {
+            when (r.field) {
+                case "begin" -> field = "?"
+
+                case "end" -> {
+                    field = "";
+                    skip = false
+                }
+
+                case "separate" -> {
+                    skip = field == "PAGE" || field == "NUMPAGES"
+                    if (skip) result.add(r.{field: field})
+                    field = ""
+                }
+
+                else -> {
+                    if (field != "" && r.field != "") field = r.field else if (!skip) result.add(r)
+                }
+            }
+        }
+        return DocxParagraph(style, result.toArray())
+    }
+
+    private fun cell(tc: XmlElement, chain: Array<XmlElement>, margins: XmlElement): DocxCell {
+        val props = tc.child("tcPr")
+        val paras = ArrayList<DocxParagraph>()
+        for (p in tc.elements())
+            if (p.localName == "p" && p.isWord()) paras.add(paragraph(p, chain, links))
+        if (paras.size == 0L) paras.add(paragraph(emptyElement, chain, links))
+        val pad = props.child("tcMar")
+        val inset = if (sheet.name == "_") 0.0 else 5.4
+        val merge = props.child("vMerge")
+        val span = props.child("gridSpan").number("val", 1L)
+        if (span < 1L || span > 4096L) throw IllegalArgumentException(Some("invalid cell span"))
+        return DocxCell(
+            paras.toArray(), span, props.child("tcW").points("w"),
+            props.child("shd").attr("fill"), props.value("vAlign", "top"),
+            if (merge.name == "_") "" else merge.attr("val", "continue"),
+            pad.child("left").points("w", margins.child("left").points("w", inset)),
+            pad.child("right").points("w", margins.child("right").points("w", inset)),
+            pad.child("top").points("w", margins.child("top").points("w")),
+            pad.child("bottom").points("w", margins.child("bottom").points("w"))
+        )
+    }
+
+    private fun table(t: XmlElement): DocxTable {
+        val props = t.child("tblPr")
+        val chain = styles.chain(props.value("tblStyle", styles.tableStyle))
+        var borders = emptyElement
+        var margins = emptyElement
+        var align = "start"
+        val layers = Array<XmlElement>(chain.size + 1L) { i ->
+            if (i == chain.size) props else chain[i].child("tblPr")
+        }
+        for (s in layers) {
+            if (s.child("tblBorders").name != "_") borders = s.child("tblBorders")
+            if (s.child("tblCellMar").name != "_") margins = s.child("tblCellMar")
+            align = s.value("jc", align)
+        }
+        val cols = ArrayList<Double>()
+        for (c in t.child("tblGrid").elements())
+            if (c.localName == "gridCol") cols.add(c.points("w"))
+        val rows = ArrayList<DocxRow>()
+        for (tr in t.elements()) {
+            if (!tr.isWord() || tr.localName != "tr") continue
+            val info = tr.child("trPr")
+            val height = info.child("trHeight")
+            val cells = ArrayList<DocxCell>()
+            for (tc in tr.elements())
+                if (tc.isWord() && tc.localName == "tc") cells.add(cell(tc, chain, margins))
+            if (cells.size > 0L)
+                rows
+                    .add(
+                        DocxRow(
+                            cells.toArray(), info.on("tblHeader"), !info.on("cantSplit"),
+                            height.points("val"), height.attr("hRule") == "exact"
+                        )
+                    )
+        }
+        val w = props.child("tblW")
+        val unit = w.attr("type", "dxa")
+        var visible = false
+        for (b in borders.elements())
+            if (b.attr("val") != "none" && b.attr("val") != "nil") visible = true
+        return DocxTable(
+            rows.toArray(), cols.toArray(), if (unit == "dxa") w.points("w") else 0.0,
+            if (unit == "pct") w.number("w").toDouble() / 5000.0 else 0.0,
+            align, props.child("tblInd").points("w"), visible, borders.child("top").attr("color"),
+            borders.child("top").number("sz", 4L).toDouble() / 8.0
+        )
+    }
+
+    private fun band(e: XmlElement, kind: String, base: DocxBand): DocxBand {
+        val path = target(links, kind, e.link())
+        if (path == "") return base
+        val rels = pkg.relationships(path)
+        val paragraphs = ArrayList<DocxParagraph>()
+        for (p in Xml.parse(pkg.requireBytes(path)).root.elements())
+            if (p.localName == "p" && p.isWord()) paragraphs.add(paragraph(p, [], rels))
+        return when (e.attr("type")) {
+            case "first" -> base.{first: paragraphs.toArray()}
+            case "even" -> base.{even: paragraphs.toArray()}
+            else -> base.{normal: paragraphs.toArray()}
+        }
+    }
+
+    private fun section(s: XmlElement) {
+        val size = s.child("pgSz")
+        val m = s.child("pgMar")
+        val columns = s.child("cols")
+        for (e in s.elements()) {
+            if (!e.isWord()) continue
+            if (e.localName == "headerReference") headers = band(e, "header", headers)
+            if (e.localName == "footerReference") footers = band(e, "footer", footers)
+        }
+        sections
+            .add(
+                DocxSection(
+                    firstBlock, size.points("w", 612.0), size.points("h", 792.0),
+                    m.points("left", 72.0) + m.points("gutter"), m.points("right", 72.0), m
+                        .points("top", 72.0),
+                    m.points("bottom", 72.0), columns.number("num", 1L), columns
+                        .points("space", 36.0),
+                    s.value("type", "nextPage"), s.child("pgNumType").attr("start").toLongOrNone(),
+                    m.points("header", 36.0), m.points("footer", 36.0), s.on("titlePg"), headers,
+                    footers
+                )
+            )
+        firstBlock = blocks.size
+    }
+
+    private fun body(container: XmlElement) {
+        for (e in container.elements()) {
+            if (!e.isWord()) continue
+            when (e.localName) {
+                case "p" -> {
+                    blocks.add(DocxBlock.Paragraph(paragraph(e, [], links)))
+                    val sect = e.child("pPr").child("sectPr")
+                    if (sect.name != "_") section(sect)
+                }
+
+                case "tbl" -> blocks.add(DocxBlock.Table(table(e)))
+                case "sdt" -> body(e.child("sdtContent"))
+                case "customXml" -> body(e)
+                case "ins" -> body(e)
+                case "sectPr" -> section(e)
+                else -> Unit
+            }
+        }
+    }
+
+    fun read(): DocxDocument {
+        val doc = Xml.parse(pkg.requireBytes(main)).root
+        val content = doc.child("body")
+        if (!doc.isWord() || doc.localName != "document" || content.name == "_")
+            throw IllegalArgumentException(Some("missing WordprocessingML body"))
+        collectNotes(part("footnotes"), footnotes, false)
+        collectNotes(part("endnotes"), endnotes, true)
+        body(content)
+        if (sections.size == 0L || firstBlock < blocks.size) section(emptyElement)
+        val tab = settings.child("defaultTabStop").points("val")
+        return DocxDocument(
+            blocks.toArray(),
+            sections.toArray(),
+            settings.on("evenAndOddHeaders"), mode(), if (tab > 0.0) Some(tab) else None, separators
+                .toArray()
+        )
+    }
+}
+
+public fun readDocx(data: Array<Byte>, limits: OpcLimits = OpcLimits()): DocxDocument = Reader(
+    readOpc(data, limits)
+)
+    .read()

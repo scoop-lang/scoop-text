@@ -48,6 +48,8 @@ internal fun western(c: Char): Boolean = latin(c) ||
 
 internal fun joining(c: Char): Boolean {
     val n = c.code
+    // Arabic-Indic and extended Arabic-Indic decimal digits never connect.
+    if ((n >= 0x660 && n <= 0x669) || (n >= 0x6f0 && n <= 0x6f9)) return false
     return (n >= 0x600 && n <= 0x8ff) ||
         (n >= 0x1800 && n <= 0x18af) ||
         (n >= 0xfb50 && n <= 0xfdff) ||

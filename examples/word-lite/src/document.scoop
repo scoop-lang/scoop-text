@@ -1,0 +1,404 @@
+package scoop.examples.wordlite
+
+import scoop.text.*
+import scoop.office.docx.DocxNumbering
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+internal fun minSize(a: Long, b: Long): Long = if (a < b) a else b
+
+internal fun maxSize(a: Long, b: Long): Long = if (a > b) a else b
+
+internal enum ListKind {
+    None, Bullet, Decimal, Check
+}
+
+internal enum Start {
+    Flow, Column, Page
+}
+
+internal struct Format(
+    val paragraph: ParagraphFormat = paragraphFormat { lineHeight = LineHeight.Multiple(1.28) },
+    val before: Double = 0.0,
+    val after: Double = 8.0,
+    val keepNext: Boolean = false,
+    val keepTogether: Boolean = false,
+    val widows: Long = 2L,
+    val start: Start = Start.Flow,
+    val list: ListKind = ListKind.None,
+    val table: Boolean = false,
+    val shaded: Boolean = false,
+    val heading: Long = 0L,
+    val sectionColumns: Long? = None,
+    val styleName: String = "",
+    val listLevel: Long = 0L,
+    val listRestart: Boolean = false,
+    val listPattern: String = "",
+    val listContinue: Boolean = false,
+    val number: DocxNumbering? = None,
+    val markerWidth: Double? = None,
+    val row: SheetRow? = None,
+    val section: PageDecor? = None,
+    val sourceStyle: String = "",
+    val contextual: Boolean = false,
+    val hanging: Double? = None,
+    val leftOutset: Double = 0.0,
+    val rightOutset: Double = 0.0
+)
+
+internal struct Paper(
+    val width: Double = 660.0,
+    val height: Double = 820.0,
+    val margin: Double = 54.0,
+    val gap: Double = 24.0,
+    val columns: Long = 1L,
+    val header: String = "WORD LITE",
+    val footer: String = "SCOOP TEXT",
+    val objects: Array<FloatBox> = [],
+    val contents: Boolean = false,
+    val marginRight: Double? = None,
+    val marginTop: Double? = None,
+    val marginBottom: Double? = None,
+    val decor: PageDecor? = None,
+    val compatibilityMode: Long? = None,
+    val defaultTabStop: Double? = None,
+    val separators: Array<NoteDivider> = []
+) {
+    val right: Double get() = marginRight ?: margin
+    val top: Double get() = marginTop ?: margin
+    val bottom: Double get() = marginBottom ?: margin
+    val bodyWidth: Double get() = width - margin - right
+    val bodyHeight: Double get() = height - top - bottom
+}
+
+internal struct FloatBox(
+    val page: Long,
+    val bounds: LayoutRect,
+    val caption: String,
+    val anchor: Long? = None,
+    val image: String = "",
+    val wrap: String = "",
+    val foreground: Boolean = false,
+    val relativeX: String = "column",
+    val relativeY: String = "paragraph"
+)
+
+internal enum NoteKind {
+    Comment, Bookmark, Link, Footnote, Endnote
+}
+
+internal struct Note(
+    val range: ByteRange,
+    val kind: NoteKind,
+    val text: String,
+    val replies: String = "",
+    val resolved: Boolean = false,
+    val face: RunStyle? = None
+)
+
+internal struct Embed(val key: ObjectKey, val kind: String)
+
+internal fun retainEmbeds(
+    input: ParagraphInput,
+    previous: Array<Embed>,
+    added: Array<Embed>
+): Array<Embed> {
+    if (previous.size == 0L && added.size == 0L) return []
+    val result = ArrayList<Embed>()
+    for (obj in input.objects) {
+        var kind = ""
+        for (item in previous)
+            if (item.key == obj.key) kind = item.kind
+        for (item in added)
+            if (item.key == obj.key) kind = item.kind
+        if (kind != "") result.add(Embed(obj.key, kind))
+    }
+    return result.toArray()
+}
+
+internal fun parts(index: TextIndex, range: ByteRange, separator: String): Array<ByteRange> {
+    return when (separator) {
+        case "\n" -> index.fields('\n', range)
+        case "\t" -> index.fields('\t', range)
+        case _ -> throw IllegalArgumentException(Some("unknown field separator"))
+    }
+}
+
+internal fun paragraphs(p: ParagraphInput): Array<ByteRange> = parts(
+    p.index,
+    ByteRange(0L, p.text.byteLength),
+    "\n"
+)
+
+internal fun blockAt(blocks: Array<ByteRange>, offset: Long): Long {
+    var a = 0L
+    var b = blocks.size
+    while (a + 1L < b) {
+        val m = a + (b - a) / 2L
+        if (blocks[m].start <= offset) a = m else b = m
+    }
+    return a
+}
+
+/** Provenance only for the immediately preceding splice. Do not chain entire stories. */
+internal class StoryEdit(
+    val before: ParagraphInput,
+    val after: ParagraphInput,
+    val cut: ByteRange,
+    val oldRules: Array<Format>,
+    val newRules: Array<Format>
+)
+
+internal struct Story(
+    val input: ParagraphInput,
+    val formats: Array<Format>,
+    val paper: Paper = Paper(),
+    val notes: Array<Note> = [],
+    val embeds: Array<Embed> = [],
+    val changes: Array<TrackedEdit> = [],
+    val edit: StoryEdit? = None
+) {
+    fun objectKind(key: ObjectKey): String {
+        for (entry in embeds)
+            if (entry.key == key) return entry.kind
+        return "badge"
+    }
+    val length: Long get() = input.text.byteLength
+    fun text(range: ByteRange = ByteRange(0L, length)): String {
+        val result = StringBuilder()
+        var at = range.start
+        for (item in input.objects) {
+            if (item.range.start < range.start || item.range.end > range.end) continue
+            result.append(input.index.slice(ByteRange(at, item.range.start)))
+            result.append(item.alternateText)
+            at = item.range.end
+        }
+        result.append(input.index.slice(ByteRange(at, range.end)))
+        return result.toString()
+    }
+}
+
+internal fun story(input: ParagraphInput): Story = Story(
+    input,
+    Array<Format>(paragraphs(input).size) { _ -> Format() }
+)
+
+internal fun ByteRange.plusBytes(delta: Long): ByteRange = ByteRange(start + delta, end + delta)
+
+internal fun intersect(a: ByteRange, b: ByteRange): ByteRange? {
+    val start = maxSize(a.start, b.start)
+    val end = minSize(a.end, b.end)
+    return if (end > start) Some(ByteRange(start, end)) else None
+}
+
+/** Compose typed text, rich clipboard slices and retained content in source order. */
+internal class RichBuffer {
+    private val bytes = StringBuilder()
+    private val spans = ArrayList<StyleRun>()
+    private val objects = ArrayList<InlineItem>()
+    private val ruby = ArrayList<RubySpan>()
+    private val combined = ArrayList<CombinedSpan>()
+    private var at = 0L
+
+    private fun run(range: ByteRange, style: RunStyle) {
+        if (range.end > range.start) spans.add(StyleRun(range, style))
+    }
+
+    fun add(input: ParagraphInput, part: ByteRange, change: (RunStyle) -> RunStyle = { s -> s }) {
+        input.index.check(part)
+        if (part.end == part.start) return
+        val delta = at - part.start
+        bytes.append(input.index.slice(part))
+        var next = part.start
+        // Do not scan every preceding style on every paragraph slice.
+        var left = 0L
+        var right = input.runs.size
+        while (left < right) {
+            val mid = left + (right - left) / 2L
+            if (input.runs[mid].range.end <= part.start) left = mid + 1L else right = mid
+        }
+        for (i in left..<input.runs.size) {
+            val span = input.runs[i]
+            if (span.range.start >= part.end) break
+            val r = intersect(part, span.range) ?: continue
+            if (next < r.start) run(ByteRange(next, r.start).plusBytes(delta), change(input.base))
+            run(r.plusBytes(delta), change(span.style))
+            next = r.end
+        }
+        if (next < part.end) run(ByteRange(next, part.end).plusBytes(delta), change(input.base))
+        for (o in input.objects) {
+            val r = intersect(part, o.range) ?: continue
+            if (r != o.range) throw IllegalArgumentException(Some("split object"))
+            objects.add(o.{range: r.plusBytes(delta)})
+        }
+        // Retain complete annotations. An edit splitting the base removes its annotation.
+        for (r in input.ruby)
+            if (r.range.start >= part.start && r.range.end <= part.end)
+                ruby.add(r.{range: r.range.plusBytes(delta)})
+        for (r in input.combined)
+            if (r.range.start >= part.start && r.range.end <= part.end)
+                combined.add(r.{range: r.range.plusBytes(delta)})
+        at += part.end - part.start
+    }
+    fun build(
+        stamp: SourceStamp,
+        base: RunStyle,
+        format: ParagraphFormat,
+        swapAxes: Boolean = false,
+        previousIndex: TextIndex? = None
+    ): ParagraphInput = resolvedParagraph(
+        stamp,
+        bytes.toString(),
+        base,
+        spans.toArray(),
+        if (swapAxes)
+            Array<InlineItem>(objects.size) { i ->
+                val item = objects[i]
+                item.{
+                    size: LogicalSize(item.size.block, item.size.inline),
+                    alignment: ObjectAlignment.Center
+                }
+            }
+        else
+            objects.toArray(),
+        format,
+        ruby.toArray(),
+        combined.toArray(), previousIndex
+    )
+}
+
+internal fun subInput(
+    input: ParagraphInput,
+    range: ByteRange,
+    style: ParagraphFormat
+): ParagraphInput {
+    val result = RichBuffer()
+    result.add(input, range)
+    // The host measures a child once in document coordinates. Only the
+    // paragraph's inline and block axes change when the writing mode changes.
+    val swap = (input.style.writingMode == WritingMode.HorizontalTb) !=
+        (style.writingMode == WritingMode.HorizontalTb)
+    return result
+        .build(input.stamp.{paragraphId: range.start}, input.styleAt(range.start), style, swap)
+}
+
+/** Adjacent selections share a boundary. Only the final selection includes the end of the story. */
+internal fun selectedAnchor(at: Long, range: ByteRange, end: Long): Boolean = range.start <
+    range.end &&
+    at >=
+    range.start &&
+    (at < range.end || (at == end && at == range.end))
+
+internal fun Story.replace(
+    cut: ByteRange,
+    insert: ParagraphInput,
+    revision: Long,
+    rich: Story? = None,
+    removeAnchors: Boolean = false,
+    recorder: ReviewSession? = None
+): Story {
+    val buffer = RichBuffer()
+    buffer.add(input, ByteRange(0L, cut.start))
+    buffer.add(insert, ByteRange(0L, insert.text.byteLength))
+    buffer.add(input, ByteRange(cut.end, length))
+    val next = buffer
+        .build(
+            input.stamp.{revision: revision},
+            input.base,
+            input.style,
+            previousIndex = Some(input.index)
+        )
+    val blocks = paragraphs(input)
+    val fresh = paragraphs(next)
+    val delta = next.text.byteLength - length
+    val inserted = paragraphs(insert)
+    val replacement = cut.start + insert.text.byteLength
+    val styles = Array<Format>(fresh.size) { i ->
+        val at = fresh[i].start
+        if (at <= cut.start)
+            formats[blockAt(blocks, at)]
+        else if (at <= replacement)
+            rich?.formats?.get(blockAt(inserted, at - cut.start)) ?:
+                formats[blockAt(blocks, cut.start)].{
+                    start: Start.Flow,
+                    sectionColumns: None,
+                    listRestart: false,
+                    listContinue: false
+                }
+        else
+            formats[blockAt(blocks, at - delta)]
+    }
+    val notesOut = ArrayList<Note>()
+    for (note in notes) {
+        val r = note.range
+        if (r.start == r.end && removeAnchors && selectedAnchor(r.start, cut, length)) continue
+        if (r.start == r.end && r.start >= cut.end)
+            notesOut.add(note.{range: r.plusBytes(delta)})
+        else if (r.end <= cut.start)
+            notesOut.add(note)
+        else if (r.start >= cut.end)
+            notesOut.add(note.{range: r.plusBytes(delta)})
+        else if (r.start < cut.start || r.end > cut.end) {
+            val end = if (r.end > cut.end) r.end + delta else cut.start
+            notesOut.add(note.{range: ByteRange(minSize(r.start, cut.start), end)})
+        }
+    }
+    for (note in rich?.notes ?: [])
+        notesOut.add(note.{range: note.range.plusBytes(cut.start)})
+    val boxes = ArrayList<FloatBox>()
+    for (box in paper.objects) {
+        when (box.anchor) {
+            case None -> boxes.add(box)
+
+            case Some(val old) -> {
+                if (removeAnchors && selectedAnchor(old, cut, length)) continue
+                val moved = if (old < cut.start)
+                    old
+                else if (old >= cut.end) old + delta else replacement
+                boxes.add(box.{anchor: Some(next.index.snap(Position(moved)).offset)})
+            }
+        }
+    }
+    for (box in rich?.paper?.objects ?: []) {
+        val anchor = box.anchor ?: continue
+        boxes.add(box.{anchor: Some(next.index.snap(Position(cut.start + anchor)).offset)})
+    }
+    val result = Story(
+        next, styles, paper.{objects: boxes.toArray()}, notesOut.toArray(),
+        retainEmbeds(next, embeds, rich?.embeds ?: []), edit = Some(
+            StoryEdit(input, next, cut, formats, styles)
+        )
+    )
+    return when (recorder) {
+        case Some(val owner) -> owner.changed(this, result, cut, false, removeAnchors)
+        case None -> result
+    }
+}
+
+internal fun Story.sliceStory(range: ByteRange, completeNotes: Boolean = false): Story {
+    val clip = subInput(this.input, range, this.input.style)
+    val start = blockAt(paragraphs(this.input), range.start)
+    val notes = ArrayList<Note>()
+    for (n in this.notes) {
+        if (n.range.start == n.range.end && selectedAnchor(n.range.start, range, this.length)) {
+            notes.add(n.{range: n.range.plusBytes(-range.start)})
+            continue
+        }
+        if (completeNotes && (n.range.start < range.start || n.range.end > range.end)) continue
+        val r = intersect(range, n.range) ?: continue
+        notes.add(n.{range: r.plusBytes(-range.start)})
+    }
+    val floats = ArrayList<FloatBox>()
+    for (item in this.paper.objects) {
+        val at = item.anchor ?: continue
+        if (selectedAnchor(at, range, this.length))
+            floats.add(item.{anchor: Some(at - range.start)})
+    }
+    return Story(
+        clip,
+        Array<Format>(paragraphs(clip).size) { i -> this.formats[start + i] },
+        this.paper.{objects: floats.toArray()},
+        notes.toArray(),
+        retainEmbeds(clip, this.embeds, [])
+    )
+}

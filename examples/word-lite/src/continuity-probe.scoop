@@ -1,0 +1,173 @@
+package scoop.examples.wordlite
+
+import scoop.platform.time.MonotonicTimeSource
+import scoop.platform.time.sleep
+import scoop.text.layout.*
+import scoop.time.Duration
+
+private fun distance(y: Double): Double = if (y < 0.0) -y else y
+
+/** Sample an actual painted line, ignoring repeated headings. Use source ranges
+ * and independently scan the resulting fragments to check every replacement. */
+private struct SampleLine(val byte: Long, val y: Double, val page: Long)
+
+private fun sampleLine(frame: Frame): SampleLine {
+    val v = frame.viewport
+    var best = Double.MAX_VALUE
+    var chosen: SampleLine? = None
+    for (p in v.first..<v.limit) {
+        for (n in frame.book.layout.page(p).pieces) {
+            val part = frame.book.pieces[n]
+            if (part.repeated) continue
+            for (line in part.fragment.lines) {
+                if (line.visibleRanges.size == 0L) continue
+                val y = v.top(p) + (part.y + line.rect.y + line.rect.height * 0.5) * frame.scale
+                val d = distance(y - v.extent * 0.5)
+                if (d < best && y >= 0.0 && y < v.extent) {
+                    best = d
+                    chosen = Some(SampleLine(part.start + line.visibleRanges[0L].start, y, p))
+                }
+            }
+        }
+    }
+    return chosen ?: throw IllegalStateException(Some("no visible source line"))
+}
+
+private fun findSample(frame: Frame, sample: SampleLine): SampleLine? {
+    for (piece in frame.book.pieces) {
+        if (piece.repeated || piece.range.start > sample.byte || sample.byte >= piece.range.end)
+            continue
+        for (line in piece.fragment.lines) {
+            val at = sample.byte - piece.start
+            if (at < line.range.start || at >= line.range.end) continue
+            val y = frame.viewport.top(piece.page) +
+                (piece.y + line.rect.y + line.rect.height * 0.5) *
+                frame.scale
+            return Some(SampleLine(sample.byte, y, piece.page))
+        }
+    }
+    return None
+}
+
+/** An identical input trace for both modes. The main worker cannot issue
+ * page two until all scroll destinations have submitted nonblank content. */
+internal class ContinuityProbe(reading: Boolean) {
+    private val mode = if (reading) "reader" else "editor"
+    private val gate = AtomicBoolean(true)
+    private var step = -1L
+    private var awaiting = true
+    private var started = MonotonicTimeSource.now()
+    private var previous: Book? = None
+    private var target = 108L
+    private var stride = 0.0
+    private var sample: SampleLine? = None
+    private var missing = 0L
+    private var changes = 0L
+    private var drift = 0.0
+    private var crossed = 0L
+    private var skipped = 0L
+    var finished = false
+
+    fun pause(part: Book, control: WorkControl) {
+        if (part.count != 1L) return
+        val limit = MonotonicTimeSource.now() + Duration.seconds(12L)
+        while (gate.load() && !control.isCancelled()) {
+            if (MonotonicTimeSource.now() > limit)
+                throw IllegalStateException(Some("independent scrolling did not finish"))
+            sleep(Duration.milliseconds(1L))
+        }
+    }
+    fun drive(scroll: ScrollPosition, repaint: () -> Unit) {
+        if (finished || awaiting || !gate.load()) return
+        skipped = 0L
+        step += 1L
+        awaiting = true
+        started = MonotonicTimeSource.now()
+        if (step == 0L)
+            scroll.go(target)
+        else if (step == 63L) {
+            target += 2L
+            val _ = scroll.scroll(stride * 2.25)
+        } else {
+            // First follow neighbouring sheets. Then outrun a single
+            // preview band with eight coalesced two-sheet wheel events.
+            val sign = if (step <= 24L || step > 48L && step <= 55L) 1L else -1L
+            val jump = if (step <= 48L) 2L else 16L
+            target += jump * sign
+            for (_ in 0L..<8L) {
+                val _ = scroll.scroll(stride * sign.toDouble() * jump.toDouble() / 8.0)
+            }
+        }
+        repaint()
+    }
+    fun accepted(frame: Frame, wake: () -> Unit) {
+        if (finished) return
+        if (frame.book.waiting) {
+            if (!gate.load()) missing += 1L
+            return
+        }
+        val book = frame.book
+        if (book.unavailable) throw IllegalStateException(Some("layout unavailable"))
+        if (!gate.load()) {
+            val original = sample!!
+            val line = findSample(frame, original)
+            if (!book.preview) changes += 1L
+            when (line) {
+                case None -> missing += 1L
+
+                case Some(val match) -> {
+                    val shift = distance(original.y - match.y)
+                    if (shift > drift) drift = shift
+                }
+            }
+            if (book.complete) {
+                val end = line ?: throw IllegalStateException(Some("lost source"))
+                println(
+                    f"handoff ${mode} ${original.page} ${end.page} ${original.byte} ${original.y} ${
+                        end.y
+                    } ${missing} ${drift} ${changes} ${crossed}"
+                )
+                var objects = 0L
+                for (item in book.pieces)
+                    if (!item.repeated) objects += item.fragment.objects.size
+                println(
+                    f"coverage ${book.count} ${book.borders.size} ${book.layout.objects.size} ${
+                        objects
+                    }"
+                )
+                finished = true
+                wake()
+            }
+            return
+        }
+        if (!awaiting) return
+        if (step < 0L) {
+            if (book.count != 1L || book.complete)
+                throw IllegalStateException(Some("expected one page"))
+            stride = frame.viewport.stride
+        } else {
+            if (!book.preview ||
+                frame.page !=
+                target ||
+                !book.contains(target) ||
+                book.layout.page(target).pieces.size ==
+                0L
+            ) {
+                skipped += 1L
+                return
+            }
+            val elapsed = (MonotonicTimeSource.now() - started).inWholeNanoseconds
+            val edge = previous?.contains(target) != Some(true)
+            if (edge && step > 0L && step <= 48L) crossed += 1L
+            val line = sampleLine(frame)
+            println(f"motion ${mode} ${step} ${target} ${edge} ${elapsed} ${line.byte} ${skipped}")
+            if (step == 63L) {
+                sample = Some(line)
+                gate.store(false)
+            }
+        }
+        previous = Some(book)
+        awaiting = false
+        wake()
+    }
+}

@@ -370,3 +370,32 @@ private class MigrationTest {
             }
     }
 }
+
+@Test
+private class InlineBoundaryTest {
+    @Test
+    fun combiningMarkAfterRegisteredObject() {
+        val pair = pairedContent(stamp, style()) {
+            text("e\u{301}")
+            inlineObject(InlineMetrics(InlineKey.Number(1L), Size(20.0, 25.0)), "a")
+            text("\u{301}")
+            inlineObject(InlineMetrics(InlineKey.Number(2L), Size(30.0, 15.0)), "b")
+            text("😀")
+        }
+        val current = pair
+            .select(
+                { value -> value.input },
+                { _, _, _, _ -> throw IllegalStateException(Some("unexpected fallback")) }
+            )
+        val expected = [0L, 3L, 6L, 8L, 11L, 15L]
+        assertEquals(expected.size, current.index.graphemes.size)
+        for (i in 0L..<expected.size)
+            assertEquals(expected[i], current.index.graphemes[i])
+        skiaEngine(pack())
+            .use { engine ->
+                val f = engine.prepare(current).natural()
+                assertEquals(2L, f.objects.size)
+                assertEquals(6L, f.caretStops(0L)[3L].position.offset)
+            }
+    }
+}

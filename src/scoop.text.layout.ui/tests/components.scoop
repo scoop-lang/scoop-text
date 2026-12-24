@@ -1,0 +1,111 @@
+package scoop.text.layout.ui
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+import scoop.graphics.*
+import scoop.graphics.text.InlineKey
+import scoop.ui.*
+import scoop.ui.text.*
+
+private val body = RunStyle(FontRequest(["sans-serif"], 14.0))
+
+private val a = ObjectKey.Number(1L)
+
+private val b = ObjectKey.Text("1")
+
+private val first = inlineView(InlineKey.Number(1L), empty())
+
+private val second = inlineView(InlineKey.Text("1"), empty()) { size = Some(Size(40.0, 12.0)) }
+
+private fun source(): ParagraphInput = paragraphInput(SourceStamp(1L, 1L), body) {
+    objectItem(a, "counter", LogicalSize(0.0, 0.0))
+    text("\n")
+    objectItem(b, "badge", LogicalSize(0.0, 0.0))
+}
+
+@Test
+private class ComponentsTest {
+    @Test
+    fun metricsFollowKeysAndRealMeasurements() {
+        val input = source()
+        assertFailsWith<IllegalArgumentException> { InlineComponents(input, [first]) }
+        assertFailsWith<IllegalArgumentException> { InlineComponents(input, [first, first]) }
+        val content = InlineComponents(input, [second, first])
+        assertEquals(2L, content.children.size)
+        assertEquals(0L, content.childIndex(a, input.objects[0L].range))
+        assertEquals(1L, content.childIndex(b, input.objects[1L].range))
+        assertFailsWith<IllegalArgumentException> { content.childIndex(a, input.objects[1L].range) }
+        assertFailsWith<IllegalArgumentException> {
+            content.childIndex(ObjectKey.Number(7L), input.objects[0L].range)
+        }
+        val m = content
+            .resolve(Some(100.0)) { i, c ->
+                if (i == 0L) {
+                    assertEquals(Some(100.0), c.maxWidth)
+                    LayoutMetrics(Size(26.0, 22.0), Some(15.0))
+                } else {
+                    assertEquals(Constraints.tight(Size(40.0, 12.0)), c)
+                    LayoutMetrics(Size(40.0, 12.0))
+                }
+            }
+        assertEquals(ObjectAlignment.Baseline(15.0), m.objects[0L].alignment)
+        assertEquals(LogicalSize(26.0, 22.0), m.objects[0L].size)
+        assertEquals(ObjectAlignment.Baseline(12.0), m.objects[1L].alignment)
+        assertEquals(0.0, input.objects[0L].size.inline)
+        val vertical = resolvedParagraph(
+            input.stamp,
+            input.text,
+            body,
+            objects = input.objects,
+            style = paragraphFormat { writingMode = WritingMode.VerticalRl }
+        )
+        val column = InlineComponents(vertical, [first, second])
+            .resolve(Some(60.0)) { i, c ->
+                if (i == 0L) assertEquals(Some(60.0), c.maxHeight)
+                LayoutMetrics(c.constrain(Size(33.0, 15.0)))
+            }
+        assertEquals(LogicalSize(15.0, 33.0), column.objects[0L].size)
+        assertEquals(ObjectAlignment.Center, column.objects[0L].alignment)
+    }
+    @Test
+    fun visibleChildAcrossPagesAndAfterResize() {
+        val content = InlineComponents(source(), [second, first])
+        val pack = platformFontPack(body.font)
+        skiaEngine(pack, EngineOptions(fontMode = FontMode.Platform))
+            .use { engine ->
+                for (width in [30.0, 60.0]) {
+                    val m = content
+                        .resolve(Some(90.0)) { _, c ->
+                            LayoutMetrics(c.constrain(Size(width, 20.0)))
+                        }
+                    val p = engine.prepare(m)
+                    val left = p.layout(90.0, FlowOptions(maxLines = Some(1L)))
+                    val right = p.flow(left.next!!, rectRegion(90.0)).fragment
+                    assertEquals(width, left.fragment.objects[0L].rect.width)
+                    assertEquals("badge", right.copyText(right.consumed))
+                    val placed = ArrayList<Long>()
+                    content
+                        .placements(right, Point(12.0, 40.0)) { i, point ->
+                            assertEquals(1L, i)
+                            val box = right.objects[0L].rect
+                            assertEquals(Point(box.x + 12.0, box.y + 40.0), point)
+                            assertEquals(
+                                Some(b),
+                                right
+                                    .hitTest(
+                                        LayoutPoint(box.x + 1.0, box.y + 1.0),
+                                        HitMode.Strict
+                                    )!!
+                                    .objectKey
+                            )
+                            placed.add(i)
+                        }
+                    assertEquals(1L, placed.size)
+                    val clip = p.layout(1.0, FlowOptions(onLimit = LimitAction.Clip)).fragment
+                    content.placements(clip, Point(0.0, 0.0)) { _, _ -> assertTrue(false) }
+                }
+            }
+    }
+}

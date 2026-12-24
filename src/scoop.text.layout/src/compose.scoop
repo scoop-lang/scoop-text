@@ -27,12 +27,23 @@ internal fun composeLine(
     // Conservative at an obstacle. A positive end indent is not proof of open space.
     val outerEdge = if (rectangular) right else region.inlineExtent
     if (right < left || (right == left && !empty)) return Step.Stop(NoSpaceReason.Width, None)
-    var available = [Interval(left, right)]
-    var extent = height(p, [], top, region.gridOrigin).advance
+    val usable = Interval(left, right)
+    var available = [usable]
+    // A rectangular band is independent of the row's height. In a shaped band,
+    // probe using the first actual run so that a smaller continuation can fit.
+    var extent = if (!f.useRunMetrics || from.item >= p.count) {
+        height(p, [], top, region.gridOrigin).advance
+    } else if (rectangular)
+        0.0
+    else {
+        val probe = Envelope(p)
+        probe.add(p.breaks.atoms[from.item].item)
+        probe.solve(top, region.gridOrigin).advance
+    }
     for (_ in 0..<32) {
         if (top + extent > limit && !allow) return Step.Stop(NoSpaceReason.Height, Some(extent))
         if (!empty || !rectangular) {
-            when (query(region, top, extent, budget)) {
+            when (query(region, top, extent, usable, budget)) {
                 case SkipTo(val block) -> return Step.Skip(block)
                 case End -> return Step.Stop(NoSpaceReason.Obstacle, None)
                 case Open(val intervals) -> if (!empty) available = narrow(available, intervals)
@@ -72,22 +83,32 @@ internal fun composeLine(
         val h = height(p, parts, top, region.gridOrigin)
         if (h.advance > extent) {
             extent = h.advance
-            continue
+            if (!rectangular) continue
+            if (top + extent > limit && !allow) return Step.Stop(NoSpaceReason.Height, Some(extent))
         }
-        val bottom = measure(top + extent)
-        if (bottom <= top) throw LayoutException(LayoutError.LimitExceeded, "line cannot advance")
-        var overflow = h.overflow || bottom > limit
-        for (part in parts)
-            if (part.used > part.interval.end - part.interval.start) overflow = true
-        val last = pieces[pieces.size - 1L]
-        val baseline = measure(top + h.baseline)
-        return Step
-            .Row(
-                RowPlan(
-                    from.lineOrdinal, from.item, last.end, top, baseline, bottom,
-                    parts, last.reason, overflow, leading = h.leading + (extent - h.advance)
-                )
-            )
+        return Step.Row(finishRow(from, parts, top, extent, limit, h))
     }
     throw LayoutException(LayoutError.LimitExceeded, "line band did not stabilize")
+}
+
+/** Placement is shared with cached rectangular rows. Recompute from the new block start
+ * to avoid carrying rounding errors, obsolete grid phases or stale overflow flags. */
+internal fun finishRow(
+    from: LineCursor,
+    parts: Array<SegmentPlan>,
+    top: Double,
+    extent: Double,
+    limit: Double,
+    h: Height
+): RowPlan {
+    val bottom = measure(top + extent)
+    if (bottom <= top) throw LayoutException(LayoutError.LimitExceeded, "line cannot advance")
+    var overflow = h.overflow || bottom > limit
+    for (part in parts)
+        if (part.used > part.interval.end - part.interval.start) overflow = true
+    val last = parts[parts.size - 1L]
+    return RowPlan(
+        from.lineOrdinal, from.item, last.end, top, measure(top + h.baseline), bottom,
+        parts, last.reason, overflow, leading = h.leading + (extent - h.advance)
+    )
 }

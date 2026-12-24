@@ -45,10 +45,11 @@ internal struct Height(
 
 /** Collect independent constraints above and below the baseline. Top/center/bottom-aligned
  * objects provide only a height constraint, so changing object order cannot move the baseline. */
-private class Envelope(private val p: PreparedParagraph) {
+internal class Envelope(private val p: PreparedParagraph) {
     private val base = p.base
     private val line = measure(base.ascent + base.descent)
     private val half = measure(((p.input.base.heightFactor ?: 1.0) - 1.0) * line / 2.0)
+    private var hasText = false
     private var ascent = base.ascent + half
     private var descent = base.descent + half
     private var before: Double? = None
@@ -80,10 +81,32 @@ private class Envelope(private val p: PreparedParagraph) {
                 val m = item.metrics
                 val factor = item.style.heightFactor ?: 1.0
                 val extra = measure((factor - 1.0) * (m.ascent + m.descent) / 2.0)
-                ascent = larger(ascent, measure(m.ascent + extra + shift))
-                descent = larger(descent, measure(m.descent + extra - shift))
+                val top = measure(m.ascent + extra + shift)
+                val bottom = measure(m.descent + extra - shift)
+                if (p.input.style.useRunMetrics &&
+                    !hasText &&
+                    m.ascent +
+                    m.descent >
+                    0.0 &&
+                    shift ==
+                    0.0
+                ) {
+                    ascent = top
+                    descent = bottom
+                } else {
+                    ascent = larger(ascent, top)
+                    descent = larger(descent, bottom)
+                }
+                if (m.ascent + m.descent > 0.0) hasText = true
             }
         }
+    }
+
+    private fun rounded(value: Double): Double {
+        val q = p.input.style.advanceQuantum ?: return value
+        val units = value / q
+        if (!units.isFinite() || units >= Long.MAX_VALUE.toDouble()) return value
+        return measure(larger(objectHeight, larger(1.0, (units + 0.5).toLong().toDouble()) * q))
     }
 
     fun solve(top: Double, origin: Double): Height {
@@ -94,21 +117,30 @@ private class Envelope(private val p: PreparedParagraph) {
         val natural = measure(larger(high + low + reserve, objectHeight))
         // Multiple scales the base line rather than imposing another minimum. Preserve added
         // space for superscripts and compound runs, then include object constraints once.
+        val basis = if (format.useRunMetrics) ascent + descent else line + 2.0 * half
         val leading = when (format.lineHeight) {
-            case Multiple(val scale) -> measure((scale - 1.0) * (line + 2.0 * half) / 2.0)
+            case Multiple(val scale) -> measure((scale - 1.0) * basis / 2.0)
             case _ -> 0.0
         }
-        val a = measure(larger(ascent + leading, before ?: (ascent + leading)) + reserve)
-        val d = measure(larger(descent + leading, after ?: (descent + leading)))
+        val offset = leading * (format.leadingBefore * 2.0 - 1.0)
+        val above = ascent + leading + offset
+        val below = descent + leading - offset
+        val a = measure(larger(above, before ?: above) + reserve)
+        val d = measure(larger(below, after ?: below))
         val nominal = when (format.lineHeight) {
-            case Natural -> natural
-            case Multiple(_) -> measure(larger(a + d, objectHeight))
+            case Natural -> rounded(natural)
+            case Multiple(_) -> rounded(measure(larger(a + d, objectHeight)))
             case AtLeast(val value) -> larger(value, natural)
             case Exact(val value) -> value
         }
         if (nominal <= 0.0)
             throw LayoutException(LayoutError.LimitExceeded, "line spacing cannot advance")
-        val baseline = measure(a + (nominal - a - d) / 2.0)
+        val distribution = when (format.lineHeight) {
+            case AtLeast(_) -> format.leadingBefore
+            case Exact(_) -> format.leadingBefore
+            else -> 0.5
+        }
+        val baseline = measure(a + (nominal - a - d) * distribution)
         val fit = when (format.baselineGrid) {
             case None -> 0.0
 

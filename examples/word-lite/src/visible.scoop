@@ -1,0 +1,233 @@
+package scoop.examples.wordlite
+
+import scoop.document.layout.*
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Predict break behaviour from row metadata. All displayed cells are still
+ * prepared from their true source, with the original style, metrics and key. */
+internal fun rowShape(doc: Story, cells: Array<ByteRange>, row: Long): Long {
+    val f = doc.formats[row]
+    var value = if (f.keepTogether) 1L else 2L
+    for (cell in cells) {
+        val length = cell.end - cell.start
+        value = (value * 257L + minSize(4096L, length)) % 2147483647L
+    }
+    return value
+}
+
+/** One instance per document revision, on an independent engine thread.
+ * Explicit page starts are safe local layout origins. The number of sheets
+ * before such a start remains an estimate until the final pager reaches it. */
+internal class VisiblePages(
+    private val engine: LayoutEngine,
+    private val doc: Story,
+    lifetime: WorkControl
+) {
+    private val rows = paragraphs(doc.input)
+    private val breaks = ArrayList<Long>()
+    private var table: ((Long, WorkControl) -> Book)? = None
+    private var groupPages = 0L
+    private var absoluteFloats = false
+    init {
+        breaks.add(0L)
+        for (box in doc.paper.objects)
+            if (box.anchor == None) absoluteFloats = true
+        var grid = doc.paper.objects.size == 0L && doc.paper.columns == 1L
+        for (r in 0L..<rows.size) {
+            val f = doc.formats[r]
+            if (!f.table || f.sectionColumns != None || f.start != Start.Flow) grid = false
+            if (r != 0L && (f.start == Start.Page || f.sectionColumns != None)) breaks.add(r)
+        }
+        breaks.add(rows.size)
+        table = if (grid) Some(WordLayout(engine).tablePreview(doc, rows, lifetime)) else None
+    }
+
+    private fun section(
+        first: Long,
+        limit: Long,
+        estimate: Long,
+        control: WorkControl,
+        index: Long = -1L,
+        before: Long? = None
+    ): Book {
+        val range = ByteRange(rows[first].start, rows[limit - 1L].end)
+        val input = subInput(doc.input, range, doc.input.style)
+        val formats = Array<Format>(limit - first) { n -> doc.formats[first + n] }
+        val images = ArrayList<FloatBox>()
+        val original = ArrayList<Long>()
+        for (i in 0L..<doc.paper.objects.size) {
+            val box = doc.paper.objects[i]
+            when (box.anchor) {
+                case Some(val pos) -> {
+                    if (pos < range.start || pos > range.end) continue
+                    images.add(box.{anchor: Some(pos - range.start)})
+                }
+
+                case None -> {
+                    if (box.page < estimate) continue
+                    images.add(box.{page: box.page - estimate})
+                }
+            }
+            original.add(i)
+        }
+        var columns = doc.paper.columns
+        for (i in 0L..<first)
+            columns = doc.formats[i].sectionColumns ?: columns
+        val paper = doc.paper.{columns: columns, objects: images.toArray()}
+        val part = WordLayout(engine).layout(Story(input, formats, paper), cancel = Some(control))
+        var span = part.count
+        if (index >= 0L && breaks[index + 1L] < limit) {
+            val cut = rows[breaks[index + 1L]].start - range.start
+            for (piece in part.pieces) {
+                if (!piece.repeated && piece.start >= cut) {
+                    span = piece.page
+                    break
+                }
+            }
+        }
+        // Anchor adjacent sections to the measured boundary, including when
+        // walking backwards. Page-anchored objects require a known origin.
+        val page = when (before) {
+            case Some(val end) -> maxSize(0L, end - span)
+            case None -> estimate
+        }
+        val band = if (index < 0L)
+            None
+        else
+            Some(SectionBand(index, page + span, index + 2L == breaks.size))
+        val layout = previewSection(part.layout, page, original.toArray())
+        val pieces = Array<Piece>(part.pieces.size) { i ->
+            val p = part.pieces[i]
+            p.{page: page + p.page, start: range.start + p.start}
+        }
+        val borders = Array<Border>(part.borders.size) { i ->
+            val b = part.borders[i]
+            b.{page: page + b.page}
+        }
+        val ranges = Array<ByteRange>(part.blockRanges.size) { i ->
+            part.blockRanges[i].plusBytes(range.start)
+        }
+        return Book(
+            doc,
+            pieces,
+            layout,
+            borders,
+            blockRanges = ranges,
+            preparedRows = part.preparedRows,
+            section = band
+        )
+    }
+
+    private fun flow(target: Long, prefix: Book, control: WorkControl): Book {
+        // Continuous prose has no reset point. Estimate density from the
+        // closed prefix and include context on either side of the viewport.
+        val visible = if (prefix.pieces.size == 0L)
+            0L
+        else
+            prefix.pieces[prefix.pieces.size - 1L].range.end
+        val known = blockAt(rows, visible) + 1L
+        val density = maxSize(1L, minSize(128L, known / maxSize(1L, prefix.count)))
+        val page = minSize(target, (rows.size - 1L) / density)
+        val start = maxSize(0L, page - 1L)
+        var i = start * density
+        while (i > 0L && doc.formats[i - 1L].keepNext)
+            i -= 1L
+        val end = minSize(rows.size, (page + 5L) * density)
+        return section(i, end, start, control)
+    }
+
+    private fun group(index: Long, page: Long, control: WorkControl, before: Long? = None): Book {
+        val first = breaks[index]
+        val next = breaks[index + 1L]
+        // Some of the next section is needed for a straddling viewport.
+        val limit = if (index + 2L < breaks.size) minSize(breaks[index + 2L], next + 12L) else next
+        return section(first, limit, page, control, index, before)
+    }
+
+    private fun compose(target: Long, prefix: Book, control: WorkControl, origin: Book?): Book {
+        when (table) {
+            case Some(val locate) -> return locate(target, control)
+            case None -> Unit
+        }
+        if (breaks.size < 3L || breaks[1L] > 128L) return flow(target, prefix, control)
+        // Calibrate once, then go directly to the destination. Never load
+        // every intervening section in order to service a viewport request.
+        if (groupPages == 0L) {
+            val sample = section(0L, breaks[1L], 0L, control, 0L)
+            groupPages = sample.count
+            if (target + 1L < sample.count) return sample
+        }
+        when (origin) {
+            case Some(val old) -> {
+                val start = old.layout.previewStart ?: 0L
+                when (old.section) {
+                    case Some(val band) -> {
+                        if (!band.last &&
+                            target >=
+                            band.end &&
+                            target <
+                            band.end +
+                            groupPages &&
+                            breaks[band.index + 2L] -
+                            breaks[band.index + 1L] <=
+                            192L
+                        ) {
+                            val next = group(band.index + 1L, band.end, control)
+                            if (next.covers(target, target) || next.section?.last == Some(true))
+                                return next
+                        }
+                        if (band.index >
+                            0L &&
+                            target <
+                            start &&
+                            target >=
+                            start -
+                            groupPages &&
+                            !absoluteFloats &&
+                            breaks[band.index] -
+                            breaks[band.index - 1L] <=
+                            192L
+                        ) {
+                            val previous = group(band.index - 1L, 0L, control, Some(start))
+                            if (previous.covers(target, target)) return previous
+                        }
+                    }
+
+                    case None -> Unit
+                }
+            }
+
+            case None -> Unit
+        }
+        val guess = minSize(rows.size - 1L, target * breaks[1L] / groupPages)
+        var a = 0L
+        var b = breaks.size - 1L
+        while (a + 1L < b) {
+            val middle = a + (b - a) / 2L
+            if (breaks[middle] <= guess) a = middle else b = middle
+        }
+        val first = breaks[a]
+        val page = first * groupPages / breaks[1L]
+        if (breaks[a + 1L] - first > 192L) return flow(target, prefix, control)
+        val result = group(a, page, control)
+        if (target <
+            result.boundary ||
+            a +
+            2L >=
+            breaks.size ||
+            breaks[a + 2L] -
+            breaks[a + 1L] >
+            192L
+        )
+            return result
+        return group(a + 1L, result.boundary, control)
+    }
+
+    fun locate(target: Long, prefix: Book, control: WorkControl, origin: Book? = None): Book {
+        if (control.isCancelled()) throw LayoutException(LayoutError.Cancelled, "stale preview")
+        val next = compose(target, prefix, control, origin)
+        if (control.isCancelled()) throw LayoutException(LayoutError.Cancelled, "stale preview")
+        return next
+    }
+}

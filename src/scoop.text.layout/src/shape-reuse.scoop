@@ -12,6 +12,10 @@ internal fun sameGlyphs(a: ShapedCluster, b: ShapedCluster): Boolean {
         b.metrics ||
         a.unsafeBefore !=
         b.unsafeBefore ||
+        a.unsafeToConcatBefore !=
+        b.unsafeToConcatBefore ||
+        a.stableInterior !=
+        b.stableInterior ||
         a.missing !=
         b.missing ||
         a.fallback !=
@@ -118,6 +122,9 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
         for (i in a..<b) {
             budget.poll()
             if (!compatible(items[i], request)) return None
+            // The width guarantee concerns the original shape request. A splice can
+            // change its scope even if the guard glyphs happen to compare equal.
+            if (items[i].shaped!!.stableInterior) return None
         }
         val prefixDelta = start - oldStart
         val suffixDelta = end - oldEnd
@@ -150,6 +157,7 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
                 a &&
                 (
                     items[left].shaped!!.unsafeBefore ||
+                        items[left].shaped!!.unsafeToConcatBefore ||
                         !map.after.isGrapheme(items[left].range.start + prefixDelta)
                 )
         )
@@ -160,6 +168,7 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
                 b &&
                 (
                     items[right].shaped!!.unsafeBefore ||
+                        items[right].shaped!!.unsafeToConcatBefore ||
                         !map.after.isGrapheme(items[right].range.start + suffixDelta)
                 )
         )
@@ -200,6 +209,8 @@ internal class EditSession(val old: PreparedParagraph, val map: PositionMap) {
             budget
         )
         if (middle.size == 0L) return None
+        for (cluster in middle)
+            if (cluster.stableInterior) return None
         if (left > a && !matches(middle[0L], left, prefixDelta)) return None
         if (right < b && !matches(middle[middle.size - 1L], right - 1L, suffixDelta)) return None
         val head = left - a

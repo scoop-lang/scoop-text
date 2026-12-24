@@ -9,5 +9,5 @@ kind = "executable"
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.1.1" }
+"scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.1.2" }
 "scoop:scoop.platform" = "0.1.0"

@@ -1,0 +1,460 @@
+package scoop.document.layout
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+
+private val face = FontRequest(["sans-serif"], 14.0)
+
+private val normal = RunStyle(face)
+
+private val page = PageFormat(400.0, 320.0, 30.0, 16.0)
+
+private fun text(id: Long, s: String, revision: Long = 1L): ParagraphInput = plainParagraph(
+    SourceStamp(id, revision),
+    s,
+    normal
+)
+
+private fun para(
+    id: Long,
+    s: String,
+    f: BlockFormat = BlockFormat(),
+    rev: Long = 1L
+): DocumentBlock = DocumentBlock(BlockContent.Text(text(id, s, rev)), f)
+
+private fun repeatText(s: String, times: Long): String {
+    val b = StringBuilder()
+    for (_ in 0L..<times)
+        b.append(s)
+    return b.toString()
+}
+
+private fun withLayout(run: (LayoutEngine) -> Unit) {
+    val pack = platformFontPack(face, "abc123XYZ漢字。مرحبا")
+    skiaEngine(pack, EngineOptions(fontMode = FontMode.Platform)).use { engine -> run(engine) }
+}
+
+private fun compare(a: DocumentLayout, b: DocumentLayout) {
+    assertEquals(a.pageCount, b.pageCount)
+    var count = 0L
+    for (number in 0L..<a.pageCount) {
+        val page = a.page(number)
+        for (n in page.pieces) {
+            assertEquals(number, a.pieces[n].page)
+            count += 1L
+        }
+        for (n in page.borders)
+            assertEquals(number, a.borders[n].page)
+        for (n in page.objects)
+            assertEquals(number, a.objects[n].page)
+        for (n in page.generated)
+            assertEquals(number, a.generated[n].page)
+        for (n in page.references)
+            assertEquals(number, a.references[n].page)
+    }
+    assertEquals(a.pieces.size, count)
+    assertEquals(a.pieces.size, b.pieces.size)
+    for (i in 0L..<a.pieces.size) {
+        val x = a.pieces[i]
+        val y = b.pieces[i]
+        assertEquals(x.block, y.block)
+        assertEquals(x.page, y.page)
+        assertEquals(x.box, y.box)
+        assertEquals(x.x, y.x)
+        assertEquals(x.y, y.y)
+        assertEquals(x.fragment.consumed, y.fragment.consumed)
+        assertEquals(
+            x.fragment.copyText(x.fragment.consumed),
+            y.fragment.copyText(y.fragment.consumed)
+        )
+        assertEquals(x.fragment.lines.size, y.fragment.lines.size)
+        for (n in 0L..<x.fragment.lines.size) {
+            assertEquals(x.fragment.lines[n].range, y.fragment.lines[n].range)
+            assertEquals(x.fragment.lines[n].rect, y.fragment.lines[n].rect)
+            assertEquals(x.fragment.lines[n].baseline, y.fragment.lines[n].baseline)
+        }
+    }
+}
+
+private class Loading {
+    var calls = 0L
+    var stop = false
+}
+
+@Test
+private class PagedStory {
+    @Test fun textCanExtendIntoMarginsAfterAnEdit() {
+        withLayout { engine ->
+            val session = DocumentSession(engine)
+            val f = BlockFormat(leftOutset = 12.0, rightOutset = 5.0)
+            val tail = para(2L, "second", f)
+            val input = DocumentInput(page, [para(1L, "A"), tail])
+            val first = session.layout(input)
+            assertEquals(18.0, first.pieces[1L].x)
+            assertEquals(357.0, first.pieces[1L].box.width)
+            val moved = input.{blocks: [para(1L, repeatText("line ", 60L), rev = 2L), tail]}
+            val after = session.layout(moved)
+            assertEquals(18.0, after.pieces[1L].x)
+            compare(after, layoutDocument(engine, moved))
+            assertFailsWith<IllegalArgumentException> {
+                layoutDocument(
+                    engine,
+                    DocumentInput(page, [para(1L, "invalid", f.{leftOutset: -1.0})])
+                )
+            }
+        }
+    }
+
+    @Test
+    fun streamedPagesMatchFullLayoutAndStayImmutable() {
+        withLayout { engine ->
+            val pager = DocumentPager(engine)
+            val blocks = Array<DocumentBlock>(104L) { i ->
+                para(
+                    i, "row " + i.toString() + repeatText(" river", 18L),
+                    BlockFormat(keepNext = i % 5L < 2L, after = 4.0)
+                )
+            }
+            val paper = page.{columns: 2L}
+            val objects = [
+                FloatingObject(FloatAnchor.Block(2L), LayoutRect(0.0, 0.0, 48.0, 57.0)),
+                FloatingObject(FloatAnchor.Page(8L), LayoutRect(30.0, 32.0, 46.0, 42.0))
+            ]
+            val state = Loading()
+            val source = DocumentSource(paper, blocks.size, objects) { i ->
+                assertEquals(state.calls, i)
+                state.calls += 1L
+                blocks[i]
+            }
+            val prefixes = ArrayList<DocumentLayout>()
+            val complete = pager
+                .paginate(source, firstPages = 2L, step = 2L) { snapshot ->
+                    if (prefixes.size == 0L) {
+                        assertTrue(state.calls < blocks.size / 2L)
+                        assertEquals(2L, snapshot.pageCount)
+                        assertFailsWith<IllegalStateException> { pager.clear() }
+                    }
+                    assertTrue(!snapshot.isComplete)
+                    assertEquals("1 / …", snapshot.expand("{PAGE} / {NUMPAGES}", 0L))
+                    assertFailsWith<IllegalArgumentException> { snapshot.page(snapshot.pageCount) }
+                    prefixes.add(snapshot)
+                }
+            assertEquals(blocks.size, state.calls)
+            assertTrue(complete.isComplete)
+            assertTrue(prefixes.size > 2L)
+            compare(complete, layoutDocument(engine, DocumentInput(paper, blocks, objects)))
+            assertTrue(prefixes[1L].extendsPrefix(prefixes[0L]))
+            assertTrue(!prefixes[0L].extendsPrefix(prefixes[1L]))
+            assertTrue(!complete.extendsPrefix(prefixes[0L]))
+            assertTrue(prefixes[0L].knownBlocks < blocks.size)
+            var count = 0L
+            for (snap in prefixes) {
+                assertTrue(snap.pageCount > count && snap.pageCount < complete.pageCount)
+                count = snap.pageCount
+                for (item in snap.objects)
+                    assertTrue(item.page < count)
+                for (item in snap.pieces)
+                    assertTrue(item.page < count)
+                for (n in 0L..<count) {
+                    val closed = snap.page(n)
+                    assertEquals(complete.page(n).pieces.size, closed.pieces.size)
+                    assertEquals(complete.page(n).objects.size, closed.objects.size)
+                    for (k in closed.pieces) {
+                        val piece = snap.pieces[k]
+                        assertEquals(complete.pieces[k].box, piece.box)
+                        assertTrue(complete.pieces[k].fragment === piece.fragment)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun cancelledDeliveryCanRestartWithoutPublishingStaleRows() {
+        withLayout { engine ->
+            val blocks = Array<DocumentBlock>(130L) { i -> para(i, "A") }
+            val pager = DocumentPager(engine)
+            val state = Loading()
+            val source = DocumentSource(page, blocks.size) { i ->
+                state.calls += 1L;
+                blocks[i]
+            }
+            assertFailsWith<LayoutException> {
+                pager
+                    .paginate(source, control = Some(WorkControl({ state.stop }))) { _ ->
+                        state.stop = true
+                    }
+            }
+            assertTrue(state.calls < blocks.size)
+            val changed = Array<DocumentBlock>(blocks.size) { i ->
+                if (i == 0L) para(0L, "new " + repeatText("x ", 75L), rev = 2L) else blocks[i]
+            }
+            val next = DocumentSource(page, changed.size) { i -> changed[i] }
+            val after = pager.paginate(next) { _ -> Unit }
+            compare(after, layoutDocument(engine, DocumentInput(page, changed)))
+            assertTrue(after.stats.reusedBlocks > 0L)
+            assertFailsWith<IllegalArgumentException> {
+                pager.paginate(next, step = 0L) { _ -> Unit }
+            }
+            pager.clear()
+            val blank = DocumentSource(page, 0L) { _ -> blocks[0L] }
+            assertEquals(1L, pager.paginate(blank) { _ -> assertTrue(false) }.pageCount)
+        }
+    }
+
+    @Test
+    fun keepMeasurementsFollowPreparedTextAndWidth() {
+        withLayout { engine ->
+            val session = DocumentSession(engine)
+            val lead = para(1L, repeatText("lead ", 65L))
+            val heading = para(2L, repeatText("title ", 14L), BlockFormat(keepNext = true))
+            val next = para(3L, repeatText("line ", 30L))
+            val input = DocumentInput(page, [lead, heading, next])
+            val before = session.layout(input)
+            val planned = engine.trimCaches(0L).total.plannedLines
+            val replay = session.layout(input)
+            assertEquals(planned, engine.cacheStats().total.plannedLines)
+            compare(replay, before)
+            val narrow = input.{page: page.{width: 246.0}}
+            compare(session.layout(narrow), layoutDocument(engine, narrow))
+            val changed = narrow.{
+                blocks: [
+                    lead,
+                    heading,
+                    para(3L, "x", BlockFormat(before = 8.0, keepTogether = true), 2L)
+                ]
+            }
+            compare(session.layout(changed), layoutDocument(engine, changed))
+            compare(session.layout(input), layoutDocument(engine, input))
+        }
+    }
+
+    @Test
+    fun shortBlocksRespectBothWidowMinima() {
+        withLayout { engine ->
+            for (length in 3L..4L) {
+                val lead = para(1L, "a")
+                val target = para(2L, "a" + repeatText("\na", length - 1L))
+                val session = DocumentSession(engine)
+                val doc = DocumentInput(page, [lead, target])
+                val initial = session.layout(doc)
+                val fragment = initial.pieces[1L].fragment
+                assertEquals(length, fragment.lines.size)
+                val line = initial.pieces[0L].box.height
+                val gap = page.bodyHeight - line * 3.5
+                val moved = doc.{
+                    blocks: [DocumentBlock(lead.content, BlockFormat(after = gap)), target]
+                }
+                val result = session.layout(moved)
+                compare(result, layoutDocument(engine, moved))
+                if (length == 3L) {
+                    assertEquals(1L, result.pageOf(1L))
+                    assertTrue(result.pieces[1L].fragment === fragment)
+                } else {
+                    assertEquals(0L, result.pageOf(1L))
+                    assertEquals(2L, result.pieces[1L].fragment.lines.size)
+                }
+                val withFloat = moved.{
+                    objects: [
+                        FloatingObject(FloatAnchor.Page(1L), LayoutRect(30.0, 30.0, 80.0, 48.0))
+                    ]
+                }
+                val _ = session.layout(doc)
+                compare(session.layout(withFloat), layoutDocument(engine, withFloat))
+            }
+        }
+    }
+
+    @Test fun movingWholeBlocksReusesLocalGeometry() {
+        withLayout { engine ->
+            val session = DocumentSession(engine)
+            val items = Array<DocumentBlock>(160L) { i ->
+                para(i, "row " + i.toString(), BlockFormat(after = 4.0))
+            }
+            val input = DocumentInput(page.{columns: 2L}, items)
+            val before = session.layout(input)
+            val added = Array<DocumentBlock>(items.size + 1L) { i ->
+                if (i == 0L) para(501L, "new") else items[i - 1L]
+            }
+            val after = input.{blocks: added}
+            val changed = session.layout(after)
+            assertTrue(changed.stats.reusedBlocks > 125L)
+            assertTrue(changed.pieces[1L].fragment === before.pieces[0L].fragment)
+            assertTrue(changed.pieces[1L].y > before.pieces[0L].y)
+            compare(changed, layoutDocument(engine, after))
+            val floating = after.{
+                objects: [FloatingObject(FloatAnchor.Page(0L), LayoutRect(30.0, 30.0, 85.0, 35.0))]
+            }
+            compare(session.layout(floating), layoutDocument(engine, floating))
+            compare(session.layout(input), layoutDocument(engine, input))
+        }
+    }
+
+    @Test
+    fun oneEditInLongStory() {
+        withLayout { engine ->
+            val blocks = Array<DocumentBlock>(420L) { i ->
+                para(i, "Paragraph " + i.toString(), BlockFormat(after = 6.0))
+            }
+            val session = DocumentSession(engine)
+            val first = session.layout(DocumentInput(page, blocks))
+            assertTrue(first.pageCount > 20L)
+            val changed = Array<DocumentBlock>(blocks.size) { i ->
+                if (i == 187L) para(i, "Different words", blocks[i].format, 2L) else blocks[i]
+            }
+            val doc = DocumentInput(page, changed)
+            val edit = session.layout(doc)
+            assertEquals(1L, edit.stats.composedBlocks)
+            assertEquals(Some(187L), edit.stats.firstChanged)
+            assertEquals(Some(187L), edit.stats.lastChanged)
+            assertTrue(edit.pieces[188L].fragment === first.pieces[188L].fragment)
+            assertEquals("Paragraph 187", first.pieces[187L].fragment.input.text)
+            compare(edit, layoutDocument(engine, doc))
+            val extra = Array<DocumentBlock>(blocks.size + 1L) { i ->
+                if (i < 120L)
+                    changed[i]
+                else if (i == 120L) para(900L, repeatText("long word ", 150L)) else changed[i - 1L]
+            }
+            val longer = doc.{blocks: extra}
+            compare(session.layout(longer), layoutDocument(engine, longer))
+            compare(session.layout(doc), layoutDocument(engine, doc))
+            val resized = doc.{page: page.{columns: 2L}}
+            compare(session.layout(resized), layoutDocument(engine, resized))
+        }
+    }
+
+    @Test
+    fun atomicPublicationAndReentry() {
+        withLayout { engine ->
+            val session = DocumentSession(engine)
+            val doc = DocumentInput(page, [para(1L, "one"), para(2L, "two")])
+            val _ = session.layout(doc)
+            assertFailsWith<IllegalArgumentException> {
+                session.layout(doc.{page: page.{columns: 0L}})
+            }
+            assertFailsWith<LayoutException> { session.layout(doc, Some(WorkControl({ true }))) }
+            assertFailsWith<IllegalStateException> {
+                session
+                    .layout(
+                        doc,
+                        Some(
+                            WorkControl(
+                                {
+                                    session.clear();
+                                    false
+                                }
+                            )
+                        )
+                    )
+            }
+            assertEquals(2L, session.layout(doc).stats.reusedBlocks)
+            session.clear()
+            assertEquals(0L, session.layout(doc).stats.reusedBlocks)
+        }
+    }
+
+    @Test
+    fun referencesFollowTextAndNotesContinue() {
+        withLayout { engine ->
+            val long = repeatText("text with footnote ", 80L)
+            val note = repeatText("footnote detail ", 120L)
+            val first = para(1L, "A title", BlockFormat(heading = 1L, keepNext = true))
+            val other = para(3L, "A second heading", BlockFormat(heading = 2L, columns = Some(2L)))
+            val doc = DocumentInput(
+                page, [first, para(2L, long), other, para(4L, "end")],
+                notes = [
+                    DocumentNote(DocumentPosition(1L, 35L), text(100L, note)),
+                    DocumentNote(
+                        DocumentPosition(3L, 1L),
+                        text(101L, "final note"),
+                        NotePlacement.End
+                    )
+                ], contents = Some(Contents("Contents", normal, normal))
+            )
+            val result = layoutDocument(engine, doc)
+            assertEquals(1L, result.contentsPages)
+            assertEquals(1L, result.pageOf(0L))
+            assertTrue(result.stats.passes >= 2L)
+            assertEquals("2", result.expand("{PAGEREF:0}", 0L))
+            assertEquals(
+                "1 / " + result.pageCount.toString(),
+                result.expand("{PAGE} / {NUMPAGES}", 0L)
+            )
+            val read = StringBuilder()
+            var titles = 0L
+            var ends = 0L
+            var feet = 0L
+            for (f in result.generated) {
+                if (f.kind == GeneratedKind.ContentsEntry) {
+                    assertEquals(Some(result.pageOf(if (titles == 0L) 0L else 2L)), f.target)
+                    titles += 1L
+                }
+                if (f.kind == GeneratedKind.Endnote) {
+                    assertEquals(result.pageCount - 1L, f.page)
+                    ends += 1L
+                }
+                if (f.kind == GeneratedKind.Footnote) {
+                    if (feet == 0L) assertEquals(result.references[0L].page, f.page)
+                    read.append(f.fragment.copyText(f.fragment.consumed))
+                    feet += 1L
+                    for (piece in result.pieces)
+                        if (piece.page == f.page)
+                            assertTrue(piece.box.y + piece.box.height <= f.y + 0.001)
+                }
+            }
+            assertEquals(note, read.toString())
+            assertTrue(feet > 1L)
+            assertEquals(1L, ends)
+            assertEquals(2L, titles)
+        }
+    }
+
+    @Test
+    fun oversizedKeepStaysWithItsAnchor() {
+        withLayout { engine ->
+            val value = repeatText("keep this paragraph with the diagram ", 65L)
+            val block = para(1L, value, BlockFormat(keepTogether = true))
+            val image = FloatingObject(FloatAnchor.Block(0L), LayoutRect(0.0, 0.0, 140.0, 160.0))
+            val doc = DocumentInput(page, [block], [image])
+            val result = layoutDocument(engine, doc)
+            assertTrue(result.pageCount > 1L)
+            assertEquals(0L, result.pageOf(0L))
+            assertEquals(result.pieces[0L].page, result.objects[0L].page)
+            val all = StringBuilder()
+            for (f in result.pieces)
+                all.append(f.fragment.copyText(f.fragment.consumed))
+            assertEquals(value, all.toString())
+        }
+    }
+
+    @Test
+    fun anchorAndContourMoveAfterSectionEdit() {
+        withLayout { engine ->
+            val session = DocumentSession(engine)
+            val first = para(1L, "Before")
+            val second = para(2L, repeatText("wrapped story ", 30L))
+            val floats = [
+                FloatingObject(
+                    FloatAnchor.Block(1L),
+                    LayoutRect(112.0, 0.0, 90.0, 40.0),
+                    contour = [LayoutRect(0.0, 0.0, 90.0, 20.0), LayoutRect(0.0, 20.0, 60.0, 20.0)]
+                ),
+                FloatingObject(FloatAnchor.Block(1L), LayoutRect(112.0, 0.0, 90.0, 25.0))
+            ]
+            val base = DocumentInput(page, [first, second], floats)
+            val a = session.layout(base)
+            assertTrue(a.objects[1L].box.y >= a.objects[0L].box.y + 40.0)
+            assertTrue(a.pieces[1L].fragment.lines[0L].segments.size >= 2L)
+            val edit = base.{
+                blocks: [para(1L, repeatText("prior content ", 150L), rev = 2L), second]
+            }
+            val result = session.layout(edit)
+            assertEquals(result.pageOf(1L), result.objects[0L].page)
+            assertTrue(result.objects[0L].page > a.objects[0L].page)
+            compare(result, layoutDocument(engine, edit))
+            compare(session.layout(base.{objects: []}), layoutDocument(engine, base.{objects: []}))
+        }
+    }
+}

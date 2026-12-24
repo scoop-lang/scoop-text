@@ -1,0 +1,82 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.text.*
+import scoop.text.layout.*
+
+/** A static chart is encoded once, inserted via the same path as a local picture and saved in the file. */
+internal fun visitChart(): Array<Byte> = Studio()
+    .use { studio ->
+        RasterSurface(516, 336, 3.0)
+            .use { surface ->
+                surface
+                    .draw { c ->
+                        c.clear(tint)
+                        studio.label(c, "步行时间   /   分钟", 12.0, 11.0, 11.5, teal, true)
+                        val names = ["石桥", "树廊", "码头"]
+                        val minutes = [6L, 12L, 8L]
+                        for (i in 0L..<3L) {
+                            val y = 37.0 + i.toDouble() * 22.0
+                            val span = minutes[i].toDouble() * 6.5
+                            studio.label(c, names[i], 12.0, y - 2.0, 11.0, ink)
+                            c.drawRoundRect(Rect(49.0, y, span, 10.0), 2.0, 2.0, Paint(teal))
+                            studio
+                                .label(
+                                    c,
+                                    minutes[i].toString(),
+                                    54.0 + span,
+                                    y - 2.0,
+                                    11.0,
+                                    teal,
+                                    true
+                                )
+                        }
+                    }
+                surface.snapshot().use { img -> img.encodePng() }
+            }
+    }
+
+/** A self-contained acceptance document with actual ranges for every editable item. */
+internal fun advancedStory(): Story {
+    val draft = sample()
+    val tail = paragraphInput(SourceStamp(10L, 1L), body) {
+        span(title) { text("\n附录   步行观察表\n") }
+        span(accent) { text("记录序号\t观察时段\t所在区段\t经停人数") }
+        val sites = ["石桥北侧", "河岸树廊", "老码头", "市场入口"]
+        val hours = ["07:30", "09:00", "12:15", "17:30"]
+        for (i in 0L..<28L) {
+            val site = i % 4L
+            val hour = (i / 4L) % 4L
+            text(
+                "\n" +
+                    (i + 1L).toString() +
+                    "\t" +
+                    hours[hour] +
+                    "\t" +
+                    sites[site] +
+                    "\t" +
+                    (6L + (i * 17L) % 29L).toString()
+            )
+        }
+    }
+    val story = draft.replace(ByteRange(draft.length, draft.length), tail, 2L)
+    val last = draft.formats.size
+    val formats = Array<Format>(story.formats.size) { i ->
+        if (i == last)
+            Format(heading = 1L, keepNext = true, sectionColumns = Some(1L), after = 18.0)
+        else if (i > last)
+            Format(table = true, shaded = i == last + 1L, after = 0.0)
+        else if (i == 12L) story.formats[i].{listLevel: 1L} else story.formats[i]
+    }
+    val blocks = paragraphs(story.input)
+    val paper = story.paper.{contents: true, footer: "河岸街区    ·    第 {PAGE} 页，共 {NUMPAGES} 页"}
+    val editor = Editor(story.{formats: formats, paper: paper})
+    editor.move(Position(blocks[3L].start))
+    insertPicture(editor, visitChart())
+    editor.annotate(NoteKind.Footnote, "步行时间按当日现场记录计算，不含停留和等候红灯的时间。")
+    editor.move(Position(blocks[17L].start))
+    editor.annotate(NoteKind.Footnote, "观察组采用同一条沿河路线，在两个工作日重复走访。")
+    editor.move(Position(blocks[last].start))
+    editor.annotate(NoteKind.Endnote, "记录说明　附表为排版演示数据。各时段的人数仅用于展示表格分页和重复表头。")
+    return editor.doc
+}

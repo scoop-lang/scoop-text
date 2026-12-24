@@ -1,0 +1,51 @@
+package scoop.examples.wordlite
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** All changes, annotations and objects are created using the interactive commands. */
+internal fun editingStory(): Story {
+    val input = paragraphInput(SourceStamp(1L, 1L), body) {
+        span(accent) { text("数学笔记    /    校订稿      01\n") }
+        span(title) { text("两点之间，有多远？\n") }
+        text("从河边的小亭出发，沿着街道向东走 300 米，再向北走 400 米。目的地是图书馆。假如能穿过广场，直走有多远？\n")
+        span(subhead) { text("01    直角三角形\n") }
+        text("把这两段路看作直角边，斜边的长度是\n")
+        text("        距离公式\n")
+        text("走街道一共需要 700 米。穿过广场约走 500 米，可以省下 足足 200 米。\n")
+        span(subhead) { text("02    换一个起点\n") }
+        text("在平面上，任意两点之间的距离也可以用同样的方法计算。\n")
+        text("        坐标公式\n")
+        span(subhead) { text("03    课堂练习\n") }
+        text("请画出两条路线，再用英文写下结论。\n")
+        text("Teh two paths is different. The shortcut saves 200 meters.")
+    }
+    val e = Editor(
+        story(input).{
+            paper: Paper(header = "几何    /    课堂笔记", footer = "教学示例      ·      第 {PAGE} 页")
+        }
+    )
+    fun select(text: String) {
+        e.select(e.matches(text)[0L])
+    }
+    fun equation(target: String, value: String) {
+        select(target)
+        val pad = FormulaPad(e.doc.input, e.range, value)
+        pad.commit(e)
+    }
+    equation("距离公式", "d=sqrt(300^2+400^2)=500")
+    equation("坐标公式", "d=sqrt((x_2-x_1)^2+(y_2-y_1)^2)")
+    select("图书馆")
+    e.annotate(NoteKind.Comment, "需要在地图上标出图书馆入口吗？")
+    commentAction(e, "回复批注", "建议标出，方便同学核对终点。")
+    e.review.author = "林老师"
+    e.track()
+    select("直走")
+    e.type("沿直线走")
+    select("足足 ")
+    e.type("")
+    e.review.author = "编辑"
+    select("两条路线")
+    e.format { style -> style.{font: style.font.{weight: 700}, paintId: 1L} }
+    return e.doc
+}

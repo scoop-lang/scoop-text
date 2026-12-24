@@ -1,0 +1,225 @@
+package scoop.examples.wordlite
+
+import scoop.test.*
+import scoop.document.layout.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun sameBook(a: Book, b: Book) {
+    assertEquals(a.count, b.count)
+    assertEquals(a.pieces.size, b.pieces.size)
+    for (i in 0L..<a.pieces.size) {
+        val x = a.pieces[i]
+        val y = b.pieces[i]
+        assertEquals(x.range, y.range)
+        assertEquals(x.page, y.page)
+        assertEquals(x.box, y.box)
+        assertEquals(x.marker, y.marker)
+        assertEquals(x.fragment.lines.size, y.fragment.lines.size)
+        assertEquals(x.fragment.input.text, y.fragment.input.text)
+        for (k in 0L..<x.fragment.lines.size) {
+            assertEquals(x.fragment.lines[k].range, y.fragment.lines[k].range)
+            assertEquals(x.fragment.lines[k].rect, y.fragment.lines[k].rect)
+        }
+    }
+    assertEquals(a.layout.references.size, b.layout.references.size)
+    assertEquals(a.layout.generated.size, b.layout.generated.size)
+    for (i in 0L..<a.layout.generated.size) {
+        assertEquals(a.layout.generated[i].page, b.layout.generated[i].page)
+        assertEquals(a.layout.generated[i].target, b.layout.generated[i].target)
+        assertEquals(a.layout.generated[i].y, b.layout.generated[i].y)
+    }
+}
+
+@Test
+private class WordPages {
+    @Test
+    fun advancedFileAndProof() {
+        val story = advancedStory()
+        val saved = saveStory(story)
+        val copy = readStory(saved)
+        assertEquals(saved, saveStory(copy))
+        assertTrue(copy.paper.objects[0L].image != "")
+        Studio()
+            .use { studio ->
+                val session = WordLayout(studio.layout)
+                val book = session.layout(copy)
+                sameBook(book, Typesetter(studio.layout, story).layout())
+                assertTrue(book.layout.contentsPages > 0L)
+                assertEquals(3L, book.layout.references.size)
+                assertEquals(1L, book.layout.objects.size)
+                assertEquals(
+                    book.locate(Position(copy.paper.objects[0L].anchor!!))!!.page,
+                    book.layout.objects[0L].page
+                )
+                var repeated = 0L
+                var endnotes = 0L
+                var nested = false
+                for (item in book.layout.generated) {
+                    if (item.kind == GeneratedKind.PageReference)
+                        assertEquals((item.target!! + 1L).toString(), item.fragment.input.text)
+                    if (item.kind == GeneratedKind.Endnote) endnotes += 1L
+                }
+                for (p in book.pieces) {
+                    if (p.repeated) repeated += 1L
+                    if (p.marker == "1.1.") nested = true
+                }
+                assertTrue(repeated >= 4L)
+                assertEquals(1L, endnotes)
+                assertTrue(nested)
+                for (i in 0L..<book.count)
+                    assertTrue(studio.png(book, i).size > 1000L)
+                val edit = Editor(copy)
+                edit.type("增加一段\n")
+                val changed = session.layout(edit.doc)
+                sameBook(changed, Typesetter(studio.layout, edit.doc).layout())
+                assertEquals(
+                    Some(copy.paper.objects[0L].anchor!! + "增加一段\n".byteLength),
+                    edit.doc.paper.objects[0L].anchor
+                )
+                edit.undo()
+                sameBook(book, session.layout(edit.doc))
+            }
+    }
+
+    @Test
+    fun incrementalEditsMatchFreshDocument() {
+        val source = StringBuilder()
+        for (i in 0L..<100L) {
+            if (i > 0L) source.append("\n")
+            source.append("Section " + i.toString() + " 文字")
+        }
+        val editor = Editor(story(plainParagraph(SourceStamp(1L, 1L), source.toString(), body)))
+        val commands = Actions(editor)
+        engine(fonts())
+            .use { engine ->
+                val session = WordLayout(engine)
+                val initial = session.layout(editor.doc)
+                val r = paragraphs(editor.doc.input)[42L]
+                editor.select(ByteRange(r.start, r.start + 1L))
+                editor.type("T")
+                val local = session.layout(editor.doc)
+                assertTrue(local.layout.stats.reusedBlocks >= 98L)
+                assertTrue(initial.pieces[0L].fragment === local.pieces[0L].fragment)
+                sameBook(local, Typesetter(engine, editor.doc).layout())
+                for (command in ["标题 1", "多级编号", "目录", "脚注", "锚定框", "双栏", "组件", "撤销", "重做"]) {
+                    commands.run(command, 0L, "Note")
+                    val updated = session.layout(editor.doc)
+                    sameBook(updated, Typesetter(engine, editor.doc).layout())
+                }
+            }
+    }
+
+    @Test
+    fun cutAndUndoMovesTheAnchorOnce() {
+        val e = Editor(story(plainParagraph(SourceStamp(10L, 3L), "甲乙丙丁", body)))
+        e.move(Position(3L))
+        val a = Actions(e)
+        a.run("锚定框", 0L, "caption")
+        a.run("脚注", 0L, "ref")
+        e.select(ByteRange(3L, 6L))
+        val clip = e.copy()
+        assertEquals(1L, clip.notes.size)
+        e.finishCut()
+        assertEquals(0L, e.doc.paper.objects.size)
+        assertEquals(0L, e.doc.notes.size)
+        e.move(Position(e.doc.length))
+        e.paste(clip)
+        assertEquals("甲丙丁乙", e.doc.text())
+        assertEquals(1L, e.doc.paper.objects.size)
+        assertEquals(Some(9L), e.doc.paper.objects[0L].anchor)
+        assertEquals(ByteRange(9L, 9L), e.doc.notes[0L].range)
+        e.undo()
+        e.undo()
+        assertEquals("甲乙丙丁", e.doc.text())
+        assertEquals(Some(3L), e.doc.paper.objects[0L].anchor)
+        e.redo()
+        e.redo()
+        assertEquals(1L, e.doc.paper.objects.size)
+    }
+
+    @Test
+    fun notesInSourceOrderAndBodyPagesAfterContents() {
+        val editor = Editor(story(plainParagraph(SourceStamp(1L, 1L), "Alpha\nBeta", body)))
+        editor.move(Position(6L))
+        editor.annotate(NoteKind.Footnote, "second")
+        editor.move(Position(0L))
+        editor.annotate(NoteKind.Footnote, "first")
+        editor.setPaper(Paper(contents = true))
+        engine(fonts())
+            .use { engine ->
+                val session = WordLayout(engine)
+                val first = session.layout(editor.doc)
+                assertEquals(None, first.bodyPage(0L))
+                val page = first.layout.contentsPages
+                assertEquals(Some(0L), first.bodyPage(page))
+                val notes = StringBuilder()
+                for (item in first.layout.generated)
+                    if (item.kind == GeneratedKind.Footnote) notes.append(item.fragment.input.text)
+                assertEquals("firstsecond", notes.toString())
+                Actions(editor).run("文本框", first.bodyPage(page)!!, "Caption")
+                assertEquals(page, session.layout(editor.doc).layout.objects[0L].page)
+            }
+    }
+
+    @Test
+    fun invalidGeometryCanBeUndoneWithoutStaleHitTargets() {
+        val editor = Editor(story(plainParagraph(SourceStamp(1L, 1L), "Alpha", body)))
+        engine(fonts())
+            .use { engine ->
+                val session = WordLayout(engine)
+                val first = session.forDisplay(editor.doc)
+                editor.formatParagraph { f -> f.{paragraph: f.paragraph.{startIndent: 1000.0}} }
+                val blocked = session.forDisplay(editor.doc)
+                assertTrue(blocked.unavailable)
+                assertTrue(blocked.locate(Position(0L))?.page == None)
+                assertFailsWith<LayoutException> { Typesetter(engine, editor.doc).layout() }
+                editor.undo()
+                sameBook(first, session.forDisplay(editor.doc))
+            }
+    }
+
+    @Test
+    fun splitTableEditableRangesAreUnique() {
+        val buffer = StringBuilder()
+        for (_ in 0L..<90L)
+            buffer.append("text with space ")
+        val editor = Editor(
+            story(
+                plainParagraph(
+                    SourceStamp(1L, 1L),
+                    "Title\tStatus\n" + buffer.toString() + "\tDone",
+                    body
+                )
+            )
+        )
+        val commands = Actions(editor)
+        commands.run("表头", 0L)
+        editor.move(Position(editor.doc.length))
+        commands.run("表格", 0L)
+        editor.setPaper(Paper(400.0, 320.0, 45.0))
+        engine(fonts())
+            .use { engine ->
+                val result = Typesetter(engine, editor.doc).layout()
+                val s = StringBuilder()
+                var repeats = 0L
+                for (item in result.pieces) {
+                    assertTrue(item.cell)
+                    if (item.repeated) {
+                        repeats += 1L
+                        continue
+                    }
+                    if (item.start == 13L) s.append(item.fragment.copyText(item.fragment.consumed))
+                }
+                val before = result.locate(Position(13L))!!
+                val edge = before.range.end
+                assertEquals(before.page, result.locate(Position(edge, Affinity.Upstream))!!.page)
+                assertTrue(result.locate(Position(edge, Affinity.Downstream))!!.page > before.page)
+                assertTrue(result.count > 2L)
+                assertTrue(repeats > 0L)
+                assertEquals(buffer.toString(), s.toString())
+                for (at in editor.doc.input.index.graphemes)
+                    assertTrue(result.locate(Position(at))!!.range.start <= at)
+            }
+    }
+}

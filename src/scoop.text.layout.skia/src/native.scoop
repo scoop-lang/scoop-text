@@ -16,7 +16,7 @@ internal struct NativeGlyph(
     val width: Double,
     val height: Double,
     val id: Int,
-    val unsafeBefore: Int
+    val boundaryFlags: Int
 )
 
 @CLayout
@@ -32,6 +32,9 @@ private struct Measure(
 
 @Extern(name = "scoop_tl_new")
 private fun open(): Ptr<Unit>?
+
+@Extern(name = "scoop_tl_fork")
+private fun forkContext(source: Ptr<Unit>): Ptr<Unit>?
 
 @Extern(name = "scoop_tl_drop")
 private fun drop(handle: Ptr<Unit>)
@@ -104,16 +107,50 @@ internal fun checkNative(status: Int, message: String) {
     if (status == 0) throw LayoutException(LayoutError.BackendFailure, message)
 }
 
-private fun newContext(): Ptr<Unit> {
+internal fun newContext(): Ptr<Unit> {
     @Unsafe {
         return open() ?:
             throw LayoutException(LayoutError.BackendFailure, "create Skia layout context")
     }
 }
 
-internal class Context : Closeable {
+private fun fork(source: Ptr<Unit>): Ptr<Unit> {
+    @Unsafe {
+        return forkContext(source) ?:
+            throw LayoutException(LayoutError.BackendFailure, "copy font faces")
+    }
+}
+
+/** A native template is never used for shaping. Reject close while a clone is
+ * being made. Returned contexts own references independent of this template. */
+internal class FontTemplate(context: Context) : Closeable {
+    private val template = fork(context.pointer())
+    private val borrowers = AtomicLong(0L)
+
+    fun create(): Context {
+        while (true) {
+            val n = borrowers.load()
+            if (n < 0L) throw IllegalStateException(Some("closed font set"))
+            if (borrowers.compareAndSet(n, n + 1L)) break
+        }
+        try {
+            return Context(fork(template))
+        } finally {
+            borrowers.fetchSub(1L)
+        }
+    }
+
+    public override fun close() {
+        if (borrowers.compareAndSet(0L, -1L)) {
+            @Unsafe {
+                drop(template)
+            }
+        } else if (borrowers.load() >= 0L) throw IllegalStateException(Some("opening font context"))
+    }
+}
+
+internal class Context(private val handle: Ptr<Unit> = newContext()) : Closeable {
     private val thread = currentThreadId()
-    private val handle = newContext()
     var closed = false
     fun checkOwner() {
         if (thread != currentThreadId()) throw IllegalStateException(Some("wrong layout thread"))

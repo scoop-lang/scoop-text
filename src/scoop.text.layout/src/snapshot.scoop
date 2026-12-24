@@ -181,9 +181,14 @@ public class ParagraphFragment internal constructor(
     }
 
     public fun objectAt(key: ObjectKey): ObjectPlacement? {
-        for (o in objects)
-            if (o.key == key) return Some(o)
-        return None
+        if (objects.size == 0L) return None
+        if (objects.size == 1L) return if (objects[0L].key == key) Some(objects[0L]) else None
+        val item = input.objectItem(key) ?: return None
+        val position = Position(item.range.start)
+        val line = lineAt(position) ?: return None
+        val cell = geometry.rows[line].adjacent(position, true) ?: return None
+        val index = cell.objectIndex ?: return None
+        return Some(objects[index])
     }
 
     /** Returns logical text, replacing only enrolled object markers with their alternative. */
@@ -193,10 +198,19 @@ public class ParagraphFragment internal constructor(
             range.start >= consumed.start && range.end <= consumed.end,
             "copy range outside fragment"
         )
+        // A selection near the end of a long paragraph need not visit objects on prior pages.
+        var first = 0L
+        var last = input.objects.size
+        while (first < last) {
+            val mid = first + (last - first) / 2L
+            if (input.objects[mid].range.start < range.start) first = mid + 1L else last = mid
+        }
+        if (first == input.objects.size || input.objects[first].range.start >= range.end)
+            return input.index.slice(range)
         val result = StringBuilder()
         var start = range.start
-        for (o in input.objects) {
-            if (o.range.start < range.start) continue
+        for (i in first..<input.objects.size) {
+            val o = input.objects[i]
             if (o.range.end > range.end) break
             result.append(input.index.slice(ByteRange(start, o.range.start)))
             result.append(o.alternateText)

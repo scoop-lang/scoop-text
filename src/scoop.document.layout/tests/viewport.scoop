@@ -1,0 +1,32 @@
+package scoop.document.layout
+
+import scoop.test.*
+
+@Test
+private class ScrollViewport {
+    @Test fun clippedPagesAndGaps() {
+        val view = PageViewport(30000L, 100.0, 90.0, 20.0, 60.0)
+        assertEquals(0L, view.first)
+        assertEquals(2L, view.limit)
+        assertEquals(Some(0L), view.pageAt(39.0))
+        assertEquals(None, view.pageAt(40.0))
+        assertEquals(None, view.pageAt(59.5))
+        assertEquals(Some(1L), view.pageAt(60.0))
+        assertEquals(None, view.pageAt(90.0))
+        val between = PageViewport(3L, 100.0, 20.0, 20.0, 100.0)
+        assertEquals(1L, between.first)
+        assertEquals(1L, between.limit)
+        assertEquals(0.0, view.scrollBy(-500.0).offset)
+        assertEquals(29999L, view.scrollBy(1e9).current)
+        assertEquals(0.0, view.show(1252L).top(1252L))
+        val zero = PageViewport(5L, 100.0, 0.0, 1.0, 73.0)
+        assertEquals(zero.first, zero.limit)
+        val short = PageViewport(1L, 100.0, 300.0)
+        assertEquals(None, short.pageAt(200.0))
+        assertEquals(1L, short.limit)
+        assertFailsWith<IllegalArgumentException> { view.show(30000L) }
+        assertFailsWith<IllegalArgumentException> { PageViewport(0L, 40.0, 200.0) }
+        assertFailsWith<IllegalArgumentException> { PageViewport(2L, 0.0, 200.0) }
+        assertFailsWith<IllegalArgumentException> { view.scrollBy(Double.NaN) }
+    }
+}

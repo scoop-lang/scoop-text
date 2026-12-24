@@ -1,0 +1,150 @@
+package scoop.examples.wordlite
+
+import scoop.text.*
+import scoop.document.editing.*
+
+internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
+    private var data: Inspection? = None
+    private val ignored = ArrayList<ByteRange>()
+    private var current = -1L
+    private var choice = 0L
+
+    fun clear() {
+        data = None
+        current = -1L
+        choice = 0L
+        ignored.clear()
+    }
+
+    private fun ignoredAt(range: ByteRange): Boolean {
+        for (r in ignored)
+            if (r == range) return true
+        return false
+    }
+    fun marks(editor: Editor): Array<SourceMark> {
+        val scan = data ?: return []
+        if (scan.source !== editor.doc.input.index) return []
+        val marks = ArrayList<SourceMark>()
+        for (issue in scan.findings)
+            if (!ignoredAt(issue.range))
+                marks.add(SourceMark(issue.range, issue.category, issue.message))
+        return marks.toArray()
+    }
+
+    fun check(editor: Editor, loadLocal: Boolean = true, from: Long = 0L): String {
+        clear()
+        return scan(editor, loadLocal, from)
+    }
+    private fun scan(editor: Editor, loadLocal: Boolean, from: Long): String {
+        current = -1L
+        choice = 0L
+        if (loadLocal) dictionary.local()
+        val scan = Inspection(editor.doc.input.index, [Spelling(dictionary), Grammar()])
+        data = Some(scan)
+        for (i in 0L..<scan.findings.size)
+            if (scan.findings[i].range.start < from) current = i
+        val message = jump(editor, 1L)
+        return if (dictionary.size == 0L) "基础规则 · " + message else message
+    }
+
+    private fun describe(scan: Inspection): String {
+        val issue = scan.findings[current]
+        val text = shortLabel(scan.source.slice(issue.range), 15L)
+        val fix = if (issue.replacements.size == 0L)
+            "可忽略或加入词典"
+        else {
+            val value = issue.replacements[choice]
+            if (value == "") "建议删除" else "建议 " + value
+        }
+        return (current + 1L).toString() +
+            " / " +
+            scan.findings.size.toString() +
+            "　" +
+            issue.message +
+            "「" +
+            text +
+            "」  " +
+            fix
+    }
+
+    fun jump(e: Editor, step: Long): String {
+        val scan = data ?: return check(e)
+        if (scan.source !== e.doc.input.index) return check(e, false, e.range.start)
+        val n = scan.findings.size
+        for (_ in 0L..<n) {
+            current = if (current < 0L && step < 0L) n - 1L else (current + n + step) % n
+            val issue = scan.get(e.doc.input.index, current)
+            if (ignoredAt(issue.range)) continue
+            choice = 0L
+            e.select(issue.range)
+            return describe(scan)
+        }
+        current = -1L
+        return "没有待处理的校对建议"
+    }
+
+    fun act(e: Editor, action: String): String {
+        val scan = data ?: return "请先检查文档"
+        if (current < 0L) return "没有待处理的校对建议"
+        if (scan.source !== e.doc.input.index) {
+            clear()
+            return "正文已变化，请重新检查"
+        }
+        val item = scan.get(e.doc.input.index, current)
+        if (e.range != item.range) {
+            e.select(item.range)
+            return describe(scan)
+        }
+        when (action) {
+            case "忽略" -> {
+                ignored.add(item.range)
+                return jump(e, 1L)
+            }
+
+            case "加入词典" -> {
+                if (item.category != "spelling") return "只能添加拼写词条"
+                dictionary.allow(scan.source.slice(item.range))
+            }
+
+            case "其他建议" -> {
+                if (item.replacements.size < 2L) return "没有其他建议"
+                choice = (choice + 1L) % item.replacements.size
+                return describe(scan)
+            }
+
+            case "应用建议" -> {
+                if (item.replacements.size == 0L) return "此项需自行修改，或加入词典"
+                val value = item.replacements[choice]
+                val splice = TextSplice(item.range, value.byteLength)
+                val before = ignored.toArray()
+                ignored.clear()
+                for (r in before) {
+                    val moved = splice.untouched(r) ?: continue
+                    ignored.add(moved)
+                }
+                e.type(value)
+            }
+
+            case _ -> throw IllegalArgumentException(Some("unknown proof action"))
+        }
+        return this.scan(e, false, item.range.start)
+    }
+}
+
+internal fun proofExtension(): EditExtension<Actions> = EditExtension<Actions>(
+    "proof",
+    "校对",
+    [
+        EditCommand<Actions>("proof.check", "检查文档") { a, _ -> a.proof.check(a.editor) },
+        EditCommand<Actions>("proof.previous", "上个问题") { a, _ -> a.proof.jump(a.editor, -1L) },
+        EditCommand<Actions>("proof.next", "下个问题") { a, _ -> a.proof.jump(a.editor, 1L) },
+        EditCommand<Actions>("proof.apply", "应用建议") { a, _ -> a.proof.act(a.editor, "应用建议") },
+        EditCommand<Actions>("proof.cycle", "其他建议") { a, _ -> a.proof.act(a.editor, "其他建议") },
+        EditCommand<Actions>("proof.ignore", "忽略") { a, _ -> a.proof.act(a.editor, "忽略") },
+        EditCommand<Actions>("proof.allow", "加入词典") { a, _ -> a.proof.act(a.editor, "加入词典") },
+        EditCommand<Actions>("proof.stop", "清除标记") { a, _ ->
+            a.proof.clear();
+            "已清除校对标记"
+        }
+    ]
+) { a -> a.proof.marks(a.editor) }

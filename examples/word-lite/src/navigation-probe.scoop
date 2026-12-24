@@ -1,0 +1,192 @@
+package scoop.examples.wordlite
+
+import scoop.text.layout.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.platform.time.sleep
+import scoop.time.Duration
+
+/** Compare visible source, object keys, cell continuations and geometry with
+ * the authoritative result. Page counters intentionally differ while loading. */
+internal fun compareVisiblePage(a: Book, b: Book, page: Long) {
+    if (!a.contains(page) || !b.contains(page))
+        throw IllegalStateException(Some(f"missing page ${page}"))
+    val x = a.layout.page(page)
+    val y = b.layout.page(page)
+    if (x.pieces.size ==
+        0L ||
+        x.pieces.size !=
+        y.pieces.size ||
+        x.borders.size !=
+        y.borders.size ||
+        x.objects.size !=
+        y.objects.size
+    )
+        throw IllegalStateException(
+            Some(
+                f"page ${page} pieces ${x.pieces.size} vs ${y.pieces.size}, borders ${
+                    x.borders.size
+                } vs ${y.borders.size}"
+            )
+        )
+    for (i in 0L..<x.pieces.size) {
+        val p = a.pieces[x.pieces[i]]
+        val q = b.pieces[y.pieces[i]]
+        if (p.range !=
+            q.range ||
+            p.box !=
+            q.box ||
+            p.x !=
+            q.x ||
+            p.y !=
+            q.y ||
+            p.repeated !=
+            q.repeated ||
+            p.shaded !=
+            q.shaded ||
+            p.marker !=
+            q.marker ||
+            !p.fragment.input.sameContent(q.fragment.input) ||
+            p.fragment.objects.size !=
+            q.fragment.objects.size
+        )
+            throw IllegalStateException(
+                Some(f"page ${page} at ${i}: source ${p.range.start} vs ${q.range.start}")
+            )
+        for (n in 0L..<p.fragment.objects.size) {
+            val m = p.fragment.objects[n]
+            val v = q.fragment.objects[n]
+            if (m.rect != v.rect || m.key != v.key)
+                throw IllegalStateException(Some("different embedded object"))
+        }
+    }
+    for (i in 0L..<x.borders.size) {
+        val p = a.layout.borders[x.borders[i]]
+        val q = b.layout.borders[y.borders[i]]
+        if (p.{block: q.block} != q || a.borders[x.borders[i]] != b.borders[y.borders[i]])
+            throw IllegalStateException(Some(f"page ${page} border ${i}"))
+    }
+    for (i in 0L..<x.objects.size)
+        if (a.layout.objects[x.objects[i]] != b.layout.objects[y.objects[i]])
+            throw IllegalStateException(Some(f"page ${page} image ${i}"))
+}
+
+/** Start all policies with exactly one committed page. The sequential and
+ * priority runs release the pager on the same input event. A third run
+ * withholds page two until all jumps and wheel bursts have been painted. */
+internal class NavigationProbe(
+    private val policy: String,
+    private val reading: Boolean,
+    private val table: Boolean
+) {
+    val sequential: Boolean get() = policy == "sequential"
+    private val blocked = AtomicBoolean(true)
+    private val held = policy == "paused"
+    private val anchor = if (table) 300L else 126L
+    private val total = if (table) 347L else 144L
+    private val mode = if (reading) "reader" else "editor"
+    private val fixture = if (table) "table" else "mixed"
+    private val captured = ArrayList<Frame>()
+    private var step = -1L
+    private var awaiting = true
+    private var desired = 0L
+    private var stride = 0.0
+    private var started = MonotonicTimeSource.now()
+    private var resuming = false
+    private var warm = false
+    var finished = false
+
+    fun pause(part: Book, control: WorkControl) {
+        if (part.count != 1L || !blocked.load()) return
+        val deadline = MonotonicTimeSource.now() + Duration.seconds(12L)
+        while (blocked.load() && !control.isCancelled()) {
+            if (MonotonicTimeSource.now() >= deadline)
+                throw IllegalStateException(Some("target never appeared independently"))
+            sleep(Duration.milliseconds(1L))
+        }
+    }
+
+    fun drive(scroll: ScrollPosition, repaint: () -> Unit) {
+        if (awaiting || resuming || finished) return
+        step += 1L
+        awaiting = true
+        started = MonotonicTimeSource.now()
+        if (step == 0L) {
+            desired = anchor
+            scroll.go(desired)
+            if (!held) blocked.store(false)
+        } else if (!warm && step == 17L) {
+            desired = total - 1L
+            scroll.end()
+        } else if (!warm && step == 18L) {
+            desired = anchor
+            scroll.go(desired)
+        } else {
+            val span = if (warm) 12L else 8L
+            val direction = if (step <= span) 1L else -1L
+            val distance = if (warm) 1L else 2L
+            desired += distance * direction
+            for (_ in 0L..<8L) {
+                val _ = scroll.scroll(direction.toDouble() * stride * distance.toDouble() / 8.0)
+            }
+        }
+        repaint()
+    }
+
+    fun accepted(frame: Frame, wake: () -> Unit) {
+        if (finished || frame.book.waiting) return
+        val book = frame.book
+        if (book.unavailable) throw IllegalStateException(Some("unavailable during jump"))
+        if (resuming) {
+            if (!book.complete) return
+            if (frame.page != anchor || book.count != total)
+                throw IllegalStateException(Some(f"final page ${frame.page} count ${book.count}"))
+            for (shown in captured)
+                compareVisiblePage(shown.book, book, shown.page)
+            println(f"verified ${fixture} ${mode} ${policy} ${captured.size} ${book.count}")
+            captured.clear()
+            resuming = false
+            if (held) {
+                warm = true
+                step = 0L
+                awaiting = false
+            } else
+                finished = true
+            wake()
+            return
+        }
+        if (!awaiting) return
+        if (step < 0L) {
+            if (book.complete || book.count != 1L)
+                throw IllegalStateException(Some("missing first page"))
+            stride = frame.viewport.stride
+        } else {
+            if (frame.page !=
+                desired ||
+                !book.contains(desired) ||
+                book.layout.page(desired).pieces.size ==
+                0L
+            )
+                return
+            val elapsed = (MonotonicTimeSource.now() - started).inWholeNanoseconds
+            if (held && !warm && !book.preview)
+                throw IllegalStateException(Some("sequential dependency during preview"))
+            val action = if (warm) "warm" else if (step == 0L || step > 16L) "jump" else "scroll"
+            println(
+                f"seek ${fixture} ${mode} ${policy} ${action} ${step} ${desired} ${book.preview} ${
+                    elapsed
+                }"
+            )
+            if (!warm) captured.add(frame)
+            if (!held || (!warm && step == 18L)) {
+                blocked.store(false)
+                resuming = true
+                if (book.complete) {
+                    accepted(frame, wake)
+                    return
+                }
+            } else if (warm && step == 24L) finished = true
+        }
+        awaiting = false
+        wake()
+    }
+}

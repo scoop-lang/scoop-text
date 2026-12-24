@@ -1,10 +1,16 @@
 package scoop.text.layout
 
-internal fun query(region: Region, top: Double, extent: Double, budget: Budget): BandAnswer {
+internal fun query(
+    region: Region,
+    top: Double,
+    extent: Double,
+    usable: Interval,
+    budget: Budget
+): BandAnswer {
     budget.query()
     val result = when (region.source) {
         case None -> BandAnswer.Open([Interval(0.0, region.inlineExtent)])
-        case Some(val source) -> source.available(BandQuery(top, extent))
+        case Some(val source) -> source.available(BandQuery(top, extent, Some(usable)))
     }
     when (result) {
         case SkipTo(val block) -> verify(positive(block) && block > top, "band skip must advance")

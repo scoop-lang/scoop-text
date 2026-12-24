@@ -1,0 +1,81 @@
+package scoop.examples.wordlite
+
+import scoop.json.*
+import scoop.text.*
+
+/** Logical page geometry before device scaling. The diagnostic is never a document input. */
+internal fun layoutReport(book: Book): String {
+    val doc = book.story
+    val paper = doc.paper
+    return Json
+        .stringify(
+            jsonObject {
+                add("pages", JsonValue.fromLong(book.count))
+                add(
+                    "margins",
+                    jsonArray {
+                        for (value in [paper.margin, paper.top, paper.right, paper.bottom])
+                            add(JsonValue.fromDouble(value))
+                    }
+                )
+                add(
+                    "markers",
+                    jsonArray {
+                        for (label in listMarkers(doc))
+                            if (label != "") add(JsonValue.fromString(label))
+                    }
+                )
+                add(
+                    "pieces",
+                    jsonArray {
+                        for (item in book.pieces) {
+                            val rect = item.box
+                            add(
+                                jsonArray {
+                                    add(JsonValue.fromLong(item.page + 1L))
+                                    add(JsonValue.fromLong(item.fragment.lines.size))
+                                    for (v in [rect.x, rect.y, rect.width, rect.height])
+                                        add(JsonValue.fromDouble(v))
+                                    add(JsonValue.fromString(doc.input.index.slice(item.range)))
+                                }
+                            )
+                        }
+                    }
+                )
+                add(
+                    "cells",
+                    jsonArray {
+                        for (b in book.borders)
+                            add(
+                                jsonArray {
+                                    add(JsonValue.fromLong(b.page + 1L))
+                                    for (v in [b.box.x, b.box.y, b.box.width, b.box.height])
+                                        add(JsonValue.fromDouble(v))
+                                    add(JsonValue.fromString(b.fill))
+                                }
+                            )
+                    }
+                )
+                add(
+                    "images",
+                    jsonArray {
+                        for (o in book.layout.objects)
+                            add(
+                                jsonArray {
+                                    add(JsonValue.fromLong(o.page + 1L))
+                                    for (v in [o.box.x, o.box.y, o.box.width, o.box.height])
+                                        add(JsonValue.fromDouble(v))
+                                }
+                            )
+                    }
+                )
+                add(
+                    "notes",
+                    jsonArray {
+                        for (note in book.layout.generated)
+                            if (note.note >= 0L) add(JsonValue.fromString(note.fragment.input.text))
+                    }
+                )
+            }
+        )
+}

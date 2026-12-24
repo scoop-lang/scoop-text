@@ -1,0 +1,174 @@
+package scoop.document.view
+
+import scoop.collections.LinkedHashMap
+import scoop.document.layout.*
+import scoop.graphics.*
+import scoop.ui.*
+
+/** A bounded cache of vector drawings bound to one immutable layout. No editor, text input
+ * or mounted object children. The callback paints page-local content on a borrowed canvas.
+ * Create a new owner for a new document. Clear the cache when external artwork changes. */
+public class ReadOnlyPages public constructor(
+    layout: DocumentLayout,
+    public val size: Size,
+    public val capacity: Long = 12L,
+    render: (Canvas, Long) -> Unit
+) : Closeable {
+    private var snapshot = layout
+    private var paintPage = render
+    public val layout: DocumentLayout get() = snapshot
+    private val drawings = LinkedHashMap<Long, Drawing>()
+    private var closed = false
+    private var active = false
+    private var recorded = 0L
+    private var reused = 0L
+    public val hits: Long get() = reused
+    public val misses: Long get() = recorded
+    public val retained: Long get() = drawings.size
+    public val isClosed: Boolean get() = closed
+    init {
+        if (!size.width.toFloat().isFinite() ||
+            !size.height.toFloat().isFinite() ||
+            size.width <=
+            0.0 ||
+            size.height <=
+            0.0 ||
+            capacity <
+            0L
+        )
+            throw IllegalArgumentException(Some("invalid page size or capacity"))
+    }
+
+    private fun idle() {
+        if (active || closed) throw IllegalStateException(Some("inactive or busy page view"))
+    }
+    private fun discard(page: Long) {
+        drawings.remove(page)?.close()
+    }
+    /** Retain static drawings only across sealed prefixes from a single solve.
+     * The caller must keep the rendering of previously available pages unchanged. */
+    public fun extend(next: DocumentLayout, render: (Canvas, Long) -> Unit) {
+        idle()
+        if (!next.extendsPrefix(snapshot))
+            throw IllegalArgumentException(Some("expected a longer prefix of this pagination"))
+        snapshot = next
+        paintPage = render
+    }
+
+    public fun clear() {
+        idle()
+        while (drawings.size > 0L)
+            discard(drawings.keys.iterator().next()!!)
+    }
+    public override fun close() {
+        if (closed) return
+        clear()
+        closed = true
+    }
+
+    /** Draw into a caller-transformed canvas. The cache key is a page in this snapshot.
+     * Capacity zero bypasses recording. Selection and hover overlays belong to the caller. */
+    public fun draw(canvas: Canvas, page: Long) {
+        idle()
+        val _ = layout.page(page)
+        active = true
+        try {
+            canvas
+                .withState { c ->
+                    val bounds = Rect(0.0, 0.0, size.width, size.height)
+                    c.clipRect(bounds)
+                    if (capacity == 0L) {
+                        recorded += 1L
+                        paintPage(c, page)
+                    } else {
+                        when (drawings.remove(page)) {
+                            case Some(val saved) -> {
+                                reused += 1L
+                                drawings.put(page, saved)
+                                c.drawDrawing(saved)
+                            }
+
+                            case None -> {
+                                val drawing = recordDrawing(bounds) { target ->
+                                    paintPage(target, page)
+                                }
+                                try {
+                                    c.drawDrawing(drawing)
+                                    if (drawings.size == capacity)
+                                        discard(drawings.keys.iterator().next()!!)
+                                    drawings.put(page, drawing)
+                                    recorded += 1L
+                                } catch (ex: Throwable) {
+                                    drawing.close()
+                                    throw ex
+                                }
+                            }
+                        }
+                    }
+                }
+        } finally {
+            active = false
+        }
+    }
+
+    /** Page-relative transforms and clipping are shared by the UI component and custom hosts. */
+    public fun drawVisible(canvas: Canvas, viewport: PageViewport, x: Double = 0.0) {
+        idle()
+        if (viewport.count != layout.pageCount || !x.isFinite())
+            throw IllegalArgumentException(Some("incompatible page viewport"))
+        val scale = viewport.height / size.height
+        if (viewport.extent > 0.0)
+            canvas
+                .withState { target ->
+                    target.clipRect(Rect(x, 0.0, size.width * scale, viewport.extent))
+                    for (p in viewport.first..<viewport.limit) {
+                        target
+                            .withState { page ->
+                                page.translate(x, viewport.top(p))
+                                page.scale(scale, scale)
+                                draw(page, p)
+                            }
+                    }
+                }
+    }
+}
+
+private struct ReadProps(val pages: ReadOnlyPages, val viewport: PageViewport)
+
+private class ReadView(private val props: Props<ReadProps>, scope: ComponentScope) :
+    Element<Unit>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        val item = props.value
+        val w = item.pages.size.width * item.viewport.height / item.pages.size.height
+        return LayoutResult(
+            LayoutMetrics(constraints.constrain(Size(w, item.viewport.extent))),
+            Unit
+        )
+    }
+    public override fun scene(context: SceneContext, value: Unit) {
+        val item = props.value
+        context
+            .draw { paint ->
+                val w = item.pages.size.width * item.viewport.height / item.pages.size.height
+                paint
+                    .canvas
+                    .withState { c ->
+                        c.clipRect(Rect(0.0, 0.0, paint.size.width, paint.size.height))
+                        item.pages.drawVisible(c, item.viewport, (paint.size.width - w) / 2.0)
+                    }
+            }
+    }
+}
+
+/** Passive component. Supply a new viewport on scroll and keep pages alive until unmounted. */
+public fun readOnlyDocument(
+    pages: ReadOnlyPages,
+    viewport: PageViewport,
+    key: ViewKey = ViewKey.Position
+): View = element(
+    ReadProps(pages, viewport),
+    { props, mount -> ReadView(props, scope = mount) },
+    key = key
+)

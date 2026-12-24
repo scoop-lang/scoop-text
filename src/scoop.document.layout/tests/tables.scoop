@@ -1,0 +1,862 @@
+package scoop.document.layout
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.backend.*
+import scoop.text.layout.host.*
+
+/** Stable ten-unit cells and line boxes, independent of installed fonts. */
+private class TableFont : LayoutBackend {
+    public override val environment = EnvironmentInfo(
+        FontDomain(), "table tests", "fixed", [Capability.Basic]
+    )
+    public override fun checkOwner() {}
+    public override fun close() {}
+    public override fun analyze(index: TextIndex, direction: Direction): Analysis {
+        val count = index.graphemes.size - 1L
+        val rtl = direction == Direction.Rtl
+        return Analysis(
+            rtl, Array<Int>(count) { _ -> if (rtl) 1 else 0 },
+            Array<Boolean>(count) { _ -> true }
+        )
+    }
+    public override fun metrics(style: RunStyle): Metrics = Metrics(8.0, 2.0)
+    public override fun shape(request: ShapeRequest): Array<ShapedCluster> {
+        val edges = request.index.graphemes
+        return Array<ShapedCluster>(request.end - request.first) { i ->
+            val pos = request.first + i
+            ShapedCluster(
+                ByteRange(edges[pos], edges[pos + 1L]), FontKey(0L, "grid"),
+                metrics(request.style), 10.0, [ShapedGlyph(1, LayoutPoint(0.0, 0.0), 10.0)]
+            )
+        }
+    }
+}
+
+private fun gridText(
+    engine: LayoutEngine,
+    text: String,
+    format: ParagraphFormat = ParagraphFormat()
+): PreparedParagraph = engine
+    .prepare(
+        plainParagraph(SourceStamp(21L, 5L), text, RunStyle(FontRequest(["grid"], 10.0)), format)
+    )
+
+@Test
+private class TableLayoutTest {
+    @Test fun asymmetricMarginsAndTableOffsetApplyToBothTextAndCells() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val sheet = PageFormat(
+                    120.0,
+                    100.0,
+                    10.0,
+                    marginRight = Some(20.0),
+                    marginTop = Some(15.0),
+                    marginBottom = Some(25.0)
+                )
+                assertEquals(90.0, sheet.bodyWidth)
+                assertEquals(60.0, sheet.bodyHeight)
+                val cols = [ColumnConstraint(40.0, Some(40.0))]
+                val row = TableRow([TableCell(gridText(engine, "AB"), 0L)])
+                val table = DocumentBlock(BlockContent.Table(TableSpec(cols, [row], offset = 25.0)))
+                val book = DocumentSession(engine).layout(DocumentInput(sheet, [table]))
+                assertEquals(35.0, book.borders[0L].box.x)
+                assertEquals(35.0, book.pieces[0L].x)
+                assertEquals(15.0, book.pieces[0L].y)
+                assertFailsWith<IllegalArgumentException> {
+                    sheet.{marginRight: Some(-1.0)}.columnWidth(1L)
+                }
+            }
+    }
+
+    @Test fun keepNextReservesTheSmallestLegalFollowingFragment() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val sheet = PageFormat(60.0, 60.0, 10.0)
+                val intro = DocumentBlock(BlockContent.Text(gridText(engine, "AAAA\nBBBB").input))
+                val title = DocumentBlock(
+                    BlockContent.Text(gridText(engine, "CC").input),
+                    BlockFormat(keepNext = true)
+                )
+                val content = BlockContent.Text(gridText(engine, "DD\nEE").input)
+                val session = DocumentSession(engine)
+                val whole = session
+                    .layout(
+                        DocumentInput(
+                            sheet,
+                            [intro, title, DocumentBlock(content, BlockFormat(widows = 2L))]
+                        )
+                    )
+                assertEquals(1L, whole.pageOf(1L))
+                assertEquals(1L, whole.pageOf(2L))
+                val changed = session
+                    .layout(
+                        DocumentInput(
+                            sheet,
+                            [intro, title, DocumentBlock(content, BlockFormat(widows = 1L))]
+                        )
+                    )
+                assertEquals(0L, changed.pageOf(1L))
+                assertEquals(0L, changed.pageOf(2L))
+            }
+    }
+
+    @Test fun independentTableNavigationSkipsPriorCellsAndRetainsSource() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val paper = PageFormat(60.0, 60.0, 10.0)
+                val columns = [ColumnConstraint(40.0, Some(40.0))]
+                val seen = ArrayList<Long>()
+                val index = TablePageIndex(paper, columns, 1002L, 1L, { _ -> 0L }) { r ->
+                    seen.add(r)
+                    TableRow([TableCell(gridText(engine, r.toString()), 0L)])
+                }
+                val far = index.preview(300L, 2L)
+                assertTrue(seen.size < 16L)
+                for (r in seen)
+                    assertTrue(r < 2L || r > 890L)
+                assertEquals(Some(300L), far.previewStart)
+                assertTrue(!far.isComplete)
+                assertEquals(302L, far.pageCount)
+                assertEquals(0L, far.page(50L).pieces.size)
+                assertEquals("301 / …", far.expand("{PAGE} / {NUMPAGES}", 300L))
+                for (page in 300L..<302L) {
+                    val list = far.page(page).pieces
+                    assertEquals(4L, list.size)
+                    assertTrue(far.pieces[list[0L]].repeated)
+                    for (i in 1L..3L) {
+                        val text = far.pieces[list[i]]
+                        assertEquals(page * 3L + i, text.row)
+                        assertEquals(text.row.toString(), text.fragment.input.text)
+                    }
+                }
+                val breakAt = index.indexedRows
+                val back = index.preview(10L)
+                assertEquals(breakAt, index.indexedRows)
+                assertTrue(!far.extendsPrefix(back))
+                assertEquals(None, index.estimatedPages)
+                val tail = index.preview(100000L)
+                assertEquals(Some(334L), index.estimatedPages)
+                assertEquals(1001L, tail.pieces[tail.pieces.size - 1L].row)
+                assertTrue(seen.size < 40L)
+            }
+    }
+
+    @Test fun navigationPreservesSplitCursorsAndCancellation() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val paper = PageFormat(60.0, 60.0, 10.0)
+                val cols = [ColumnConstraint(40.0, Some(40.0))]
+                val heading = TableRow([TableCell(gridText(engine, "H"), 0L)])
+                val longRow = TableRow(
+                    [TableCell(gridText(engine, "甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸"), 0L)]
+                )
+                val shortRow = TableRow([TableCell(gridText(engine, "S"), 0L)], allowSplit = false)
+                val rows = Array<TableRow>(90L) { r ->
+                    if (r == 0L) heading else if (r % 3L == 1L) longRow else shortRow
+                }
+                val abort = AtomicBoolean(false)
+                val index = TablePageIndex(
+                    paper,
+                    cols,
+                    rows.size,
+                    1L,
+                    { r ->
+                        if (r == 12L) abort.store(true)
+                        r % 3L
+                    }
+                ) { r -> rows[r] }
+                val fault = assertFailsWith<LayoutException> {
+                    index.preview(42L, control = Some(WorkControl({ abort.load() })))
+                }
+                assertEquals(LayoutError.Cancelled, fault.kind)
+                val block = DocumentBlock(BlockContent.Table(TableSpec(cols, rows, 1L)))
+                val ref = layoutDocument(engine, DocumentInput(paper, [block]))
+                for (n in 0L..<ref.pageCount) {
+                    val win = index.preview(n, 1L)
+                    val page = ref.page(n)
+                    assertEquals(page.pieces.size, win.pieces.size)
+                    assertEquals(page.borders.size, win.borders.size)
+                    for (i in 0L..<win.borders.size)
+                        assertEquals(ref.borders[page.borders[i]], win.borders[i])
+                    for (i in 0L..<win.pieces.size) {
+                        val a = ref.pieces[page.pieces[i]]
+                        val b = win.pieces[i]
+                        assertEquals(a.box, b.box)
+                        assertEquals(a.fragment.consumed, b.fragment.consumed)
+                        assertEquals(a.repeated, b.repeated)
+                    }
+                }
+            }
+    }
+
+    @Test fun rowSourceStopsAtVisiblePageAndCanRestart() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val pager = DocumentPager(engine)
+                val paper = PageFormat(60.0, 60.0, 10.0)
+                val columns = [
+                    ColumnConstraint(20.0, Some(20.0)),
+                    ColumnConstraint(20.0, Some(20.0))
+                ]
+                val cell = TableCell(gridText(engine, "A"), 0L)
+                val heading = TableRow([cell.{columnSpan: 2L}])
+                val row = TableRow([cell, cell.{column: 1L}])
+                val loaded = ArrayList<Long>()
+                val stop = AtomicBoolean(false)
+                val provider = TableRowSource(1002L) { r ->
+                    assertEquals(loaded.size, r)
+                    loaded.add(r)
+                    if (r == 0L) heading else row
+                }
+                val block = DocumentBlock(
+                    BlockContent
+                        .Table(
+                            TableSpec(columns, headerRows = 1L, source = Some(provider))
+                        )
+                )
+                val source = DocumentSource(paper, 1L) { _ -> block }
+                val err = assertFailsWith<LayoutException> {
+                    pager
+                        .paginate(source, control = Some(WorkControl({ stop.load() }))) { prefix ->
+                            assertEquals(1L, prefix.pageCount)
+                            assertTrue(!prefix.isComplete)
+                            assertEquals(1L, prefix.knownBlocks)
+                            assertEquals(0L, prefix.pageOf(0L))
+                            assertEquals(7L, prefix.borders.size)
+                            assertEquals(7L, prefix.pieces.size)
+                            assertTrue(loaded.size <= 5L)
+                            stop.store(true)
+                        }
+                }
+                assertEquals(LayoutError.Cancelled, err.kind)
+                assertTrue(loaded.size <= 5L)
+                loaded.clear()
+                val prefixes = ArrayList<DocumentLayout>()
+                val done = pager
+                    .paginate(source, firstPages = 3L, step = 2L) { p -> prefixes.add(p) }
+                assertEquals(334L, done.pageCount)
+                assertEquals(1002L, loaded.size)
+                assertTrue(prefixes.size > 4L)
+                assertEquals(3L, prefixes[0L].pageCount)
+                for (p in prefixes) {
+                    assertTrue(p.pageCount < done.pageCount)
+                    assertEquals(7L * p.pageCount, p.pieces.size)
+                    assertEquals(p.pieces.size, p.borders.size)
+                    for (i in 0L..<p.pieces.size) {
+                        assertTrue(p.pieces[i].page < p.pageCount)
+                        assertTrue(p.pieces[i].fragment === done.pieces[i].fragment)
+                        assertEquals(done.borders[i], p.borders[i])
+                    }
+                }
+                assertEquals(1001L, done.pieces[done.pieces.size - 1L].row)
+            }
+    }
+    @Test fun retryTableAnchorBeforeReadingTheTail() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val paper = PageFormat(60.0, 60.0, 10.0)
+                val before = DocumentBlock(BlockContent.Text(gridText(engine, "X").input))
+                val row = TableRow([TableCell(gridText(engine, "A"), 0L)])
+                val columns = [ColumnConstraint(40.0, Some(40.0))]
+                val seen = ArrayList<Long>()
+                val lazy = TableRowSource(100L) { r ->
+                    assertEquals(seen.size, r)
+                    seen.add(r)
+                    row
+                }
+                val floats = [
+                    FloatingObject(FloatAnchor.Block(1L), LayoutRect(0.0, 0.0, 20.0, 15.0))
+                ]
+                val spec = TableSpec(columns, headerRows = 1L, source = Some(lazy))
+                val table = DocumentBlock(BlockContent.Table(spec))
+                val source = DocumentSource(paper, 2L, floats) { i ->
+                    if (i == 0L) before else table
+                }
+                val partial = ArrayList<DocumentLayout>()
+                val done = DocumentPager(engine)
+                    .paginate(source) { p ->
+                        if (partial.size == 0L) assertTrue(seen.size < 10L)
+                        partial.add(p)
+                    }
+                assertTrue(partial.size > 1L)
+                assertEquals(100L, seen.size)
+                assertEquals(1L, done.pageOf(1L))
+                assertEquals(1L, done.objects[0L].page)
+                for (p in partial) {
+                    for (i in 0L..<p.borders.size)
+                        assertEquals(done.borders[i], p.borders[i])
+                    for (i in 0L..<p.objects.size)
+                        assertEquals(done.objects[i], p.objects[i])
+                }
+            }
+    }
+
+    @Test fun mergedGroupsAcrossColumnsAndSplitRowsMatchFullLayout() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val paper = PageFormat(106.0, 63.0, 10.0, 6.0, 2L)
+                val col = ColumnConstraint(20.0, Some(20.0))
+                val a = TableCell(gridText(engine, "A"), 0L)
+                val b = TableCell(gridText(engine, "B"), 1L)
+                val merge = TableCell(gridText(engine, "甲乙丙丁戊己庚辛壬癸"), 0L, rowSpan = 3L)
+                val side = TableCell(gridText(engine, "甲乙丙丁戊己"), 1L, rowSpan = 2L)
+                val body = Array<TableRow>(401L) { i ->
+                    if (i == 0L)
+                        TableRow([a.{columnSpan: 2L}])
+                    else if (i % 4L == 1L)
+                        TableRow([merge, b])
+                    else if (i % 4L == 2L)
+                        TableRow([side])
+                    else if (i % 4L == 3L)
+                        TableRow([])
+                    else
+                        TableRow([a, b], minHeight = 16.0, allowSplit = false)
+                }
+                val floats = [
+                    FloatingObject(FloatAnchor.Page(2L), LayoutRect(10.0, 10.0, 30.0, 14.0))
+                ]
+                val grid = TableSpec([col, col], body, 1L)
+                val before = DocumentBlock(BlockContent.Text(gridText(engine, "S").input))
+                val after = DocumentBlock(BlockContent.Text(gridText(engine, "T").input))
+                val full = layoutDocument(
+                    engine,
+                    DocumentInput(
+                        paper,
+                        [before, DocumentBlock(BlockContent.Table(grid)), after], floats
+                    )
+                )
+                val seen = ArrayList<Long>()
+                val lazy = TableRowSource(body.size) { r ->
+                    assertEquals(seen.size, r)
+                    seen.add(r)
+                    body[r]
+                }
+                val blocks = [
+                    before,
+                    DocumentBlock(BlockContent.Table(grid.{rows: [], source: Some(lazy)})),
+                    after
+                ]
+                val partial = ArrayList<DocumentLayout>()
+                val source = DocumentSource(paper, blocks.size, floats) { n -> blocks[n] }
+                val end = DocumentPager(engine)
+                    .paginate(source) { p ->
+                        if (partial.size == 0L) {
+                            assertTrue(seen.size < 12L)
+                            assertEquals(1L, p.pageCount)
+                        }
+                        partial.add(p)
+                    }
+                assertEquals(body.size, seen.size)
+                assertEquals(full.pageCount, end.pageCount)
+                assertEquals(full.borders.size, end.borders.size)
+                assertEquals(full.pieces.size, end.pieces.size)
+                partial.add(end)
+                for (p in partial) {
+                    for (n in 0L..<p.pageCount) {
+                        assertEquals(full.page(n).borders.size, p.page(n).borders.size)
+                        assertEquals(full.page(n).pieces.size, p.page(n).pieces.size)
+                    }
+                    for (i in 0L..<p.borders.size)
+                        assertEquals(full.borders[i], p.borders[i])
+                    for (i in 0L..<p.pieces.size) {
+                        val x = p.pieces[i]
+                        val y = full.pieces[i]
+                        assertEquals(y.box, x.box)
+                        assertEquals(y.x, x.x)
+                        assertEquals(y.y, x.y)
+                        assertEquals(y.cell, x.cell)
+                        assertEquals(y.row, x.row)
+                        assertEquals(y.repeated, x.repeated)
+                        assertEquals(y.fragment.consumed, x.fragment.consumed)
+                        assertTrue(end.pieces[i].fragment === x.fragment)
+                    }
+                }
+            }
+    }
+
+    @Test fun lateInvalidRowsDoNotCorruptPublishedPages() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val cell = TableCell(gridText(engine, "A"), 0L)
+                val good = TableRow([cell])
+                val paper = PageFormat(50.0, 60.0, 10.0)
+                val col = ColumnConstraint(30.0, Some(30.0))
+                val snapshots = ArrayList<DocumentLayout>()
+                val pager = DocumentPager(engine)
+                for (
+                    bad in [
+                        TableRow([cell, cell]),
+                        TableRow([cell.{rowSpan: 2L}]),
+                        TableRow([cell.{padding: CellInsets(-1.0)}])
+                    ]
+                ) {
+                    val provider = TableRowSource(21L) { r -> if (r == 20L) bad else good }
+                    val block = DocumentBlock(
+                        BlockContent.Table(TableSpec([col], source = Some(provider)))
+                    )
+                    snapshots.clear()
+                    assertFailsWith<IllegalArgumentException> {
+                        pager
+                            .paginate(DocumentSource(paper, 1L) { _ -> block }) { p ->
+                                snapshots.add(p)
+                            }
+                    }
+                    assertTrue(snapshots.size > 0L)
+                    assertEquals(4L, snapshots[0L].pieces.size)
+                    val fixed = TableSpec([col], [good])
+                    val repaired = DocumentBlock(BlockContent.Table(fixed))
+                    val ready = pager
+                        .paginate(DocumentSource(paper, 1L) { _ -> repaired }) { _ -> Unit }
+                    assertEquals(1L, ready.pieces.size)
+                    assertEquals(4L, snapshots[0L].pieces.size)
+                }
+            }
+    }
+
+    @Test
+    fun columnsAndMergedRows() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val merged = TableCell(
+                    gridText(engine, "abc"), 0L, 2L, 2L,
+                    CellInsets(1.0, 3.0, 2.0, 2.0), CellAlignment.Center
+                )
+                val label = TableCell(gridText(engine, "B"), 2L)
+                val spec = TableSpec(
+                    [
+                        ColumnConstraint(20.0, Some(20.0)),
+                        ColumnConstraint(30.0, Some(30.0)),
+                        ColumnConstraint()
+                    ],
+                    [TableRow([merged, label]), TableRow([label], minHeight = 20.0)]
+                )
+                val result = layoutTable(spec, 80.0, { _ -> 100.0 })
+                assertEquals(80.0, result.columns.width)
+                assertEquals(3L, result.cells.size)
+                assertEquals(0L, result.lastRegion)
+                assertEquals(30.0, result.usedHeight)
+                assertEquals(LayoutRect(0.0, 0.0, 50.0, 30.0), result.cells[0L].box)
+                assertEquals(1.0, result.cells[0L].textX)
+                assertEquals(10.0, result.cells[0L].textY)
+                assertEquals(LayoutRect(50.0, 0.0, 30.0, 10.0), result.cells[1L].box)
+                assertEquals(LayoutRect(50.0, 10.0, 30.0, 20.0), result.cells[2L].box)
+            }
+    }
+
+    @Test
+    fun successiveRegionsKeepOriginalByteRanges() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val text = TableCell(gridText(engine, "甲乙丙丁戊"), 0L)
+                val spec = TableSpec([ColumnConstraint()], [TableRow([text])])
+                val result = layoutTable(spec, 10.0, { i -> if (i == 0L) 10.0 else 20.0 })
+                assertEquals(3L, result.cells.size)
+                assertEquals(2L, result.lastRegion)
+                assertEquals(20.0, result.usedHeight)
+                assertEquals(ByteRange(0L, 3L), result.cells[0L].fragment!!.consumed)
+                assertEquals(ByteRange(3L, 9L), result.cells[1L].fragment!!.consumed)
+                assertEquals(ByteRange(9L, 15L), result.cells[2L].fragment!!.consumed)
+            }
+    }
+
+    @Test
+    fun repeatingHeaderAndBlankContinuationBoxes() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val heading = TableCell(gridText(engine, "H"), 0L, columnSpan = 2L)
+                val body = TableCell(gridText(engine, "甲乙丙丁戊"), 0L)
+                val label = TableCell(gridText(engine, "A"), 1L)
+                val table = TableSpec(
+                    [ColumnConstraint(), ColumnConstraint()],
+                    [TableRow([heading]), TableRow([body, label])],
+                    headerRows = 1L
+                )
+                val heights = [15.0, 30.0, 20.0, 40.0]
+                val result = layoutTable(table, 20.0, { i -> heights[i] })
+                assertEquals(3L, result.lastRegion)
+                assertEquals(30.0, result.usedHeight)
+                assertEquals(9L, result.cells.size)
+                val original = StringBuilder()
+                for (i in 0L..<3L) {
+                    val head = result.cells[i * 3L]
+                    val text = result.cells[i * 3L + 1L]
+                    val side = result.cells[i * 3L + 2L]
+                    assertEquals(i + 1L, head.regionIndex)
+                    assertEquals(i != 0L, head.repeatedHeader)
+                    assertEquals(LayoutRect(0.0, 0.0, 20.0, 10.0), head.box)
+                    assertEquals(ByteRange(0L, 1L), head.fragment!!.consumed)
+                    assertEquals(1L, text.rowIndex)
+                    assertEquals(0L, text.cellIndex)
+                    assertEquals(10.0, text.textY)
+                    assertEquals(i == 0L, side.first)
+                    assertEquals(i == 2L, side.last)
+                    assertEquals(i == 0L, (side.fragment?.lines?.size ?: 0L) > 0L)
+                    assertEquals(text.box.height, side.box.height)
+                    val part = text.fragment!!
+                    original.append(part.copyText(part.consumed))
+                }
+                assertEquals("甲乙丙丁戊", original.toString())
+            }
+    }
+
+    @Test
+    fun splitAndDeferredVerticalMerge() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val merged = TableCell(gridText(engine, "甲乙丙丁戊己"), 0L, rowSpan = 2L)
+                val side = TableCell(gridText(engine, "A"), 1L)
+                for (split in [true, false]) {
+                    val table = TableSpec(
+                        [ColumnConstraint(), ColumnConstraint()],
+                        [TableRow([merged, side]), TableRow([side], allowSplit = split)]
+                    )
+                    val result = layoutTable(table, 20.0, { _ -> 40.0 })
+                    val expected = if (split) 40.0 else 30.0
+                    val edge = if (split) 12L else 9L
+                    val first = result.cells[0L]
+                    val last = result.cells[if (split) 3L else 2L]
+                    assertEquals(0L, last.rowIndex)
+                    assertEquals(0L, last.cellIndex)
+                    assertEquals(LayoutRect(0.0, 0.0, 10.0, expected), first.box)
+                    assertEquals(LayoutRect(0.0, 0.0, 10.0, 60.0 - expected), last.box)
+                    assertEquals(ByteRange(0L, edge), first.fragment!!.consumed)
+                    assertEquals(ByteRange(edge, 18L), last.fragment!!.consumed)
+                    assertTrue(first.first && !first.last && !last.first && last.last)
+                    assertEquals(1L, result.lastRegion)
+                    assertEquals(60.0 - expected, result.usedHeight)
+                }
+            }
+    }
+
+    @Test
+    fun nonSplittingRowsMoveFirstAndRelaxOnlyWhenOversized() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val cell = TableCell(gridText(engine, "甲乙丙"), 0L)
+                val spec = TableSpec([ColumnConstraint()], [TableRow([cell], allowSplit = false)])
+                val moved = layoutTable(spec, 10.0, { i -> if (i == 0L) 20.0 else 30.0 })
+                assertEquals(1L, moved.cells.size)
+                assertEquals(1L, moved.cells[0L].regionIndex)
+                assertEquals(30.0, moved.usedHeight)
+                val split = layoutTable(spec, 10.0, { i -> if (i == 0L) 10.0 else 20.0 })
+                assertEquals(2L, split.cells.size)
+                assertEquals(1L, split.cells[0L].regionIndex)
+                assertEquals(ByteRange(0L, 6L), split.cells[0L].fragment!!.consumed)
+                assertEquals(ByteRange(6L, 9L), split.cells[1L].fragment!!.consumed)
+            }
+    }
+
+    @Test
+    fun forcedBlankLineIsNotLostAndRepeatedHeaderCannotStarveBody() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val head = TableCell(gridText(engine, "H"), 0L)
+                val body = TableCell(gridText(engine, "A\nB\n"), 0L)
+                val table = TableSpec(
+                    [ColumnConstraint()],
+                    [TableRow([head]), TableRow([body])], headerRows = 1L
+                )
+                val result = layoutTable(table, 20.0, { i -> if (i == 0L) 20.0 else 15.0 })
+                assertEquals(4L, result.cells.size)
+                assertEquals(2L, result.lastRegion)
+                assertEquals(10.0, result.usedHeight)
+                assertEquals(ByteRange(0L, 2L), result.cells[1L].fragment!!.consumed)
+                assertEquals(ByteRange(2L, 4L), result.cells[2L].fragment!!.consumed)
+                val tail = result.cells[3L].fragment!!
+                assertEquals(ByteRange(4L, 4L), tail.consumed)
+                assertEquals(1L, tail.lines.size)
+                assertEquals(2L, tail.lines[0L].lineOrdinal)
+            }
+    }
+
+    @Test
+    fun tooTallLineAndHardColumnMaximumStillExposeSource() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val cell = TableCell(gridText(engine, "汉"), 0L)
+                val spec = TableSpec([ColumnConstraint(0.0, Some(0.0))], [TableRow([cell])])
+                val result = layoutTable(spec, 10.0, { i -> if (i < 2L) 0.0 else 3.0 })
+                assertEquals(2L, result.lastRegion)
+                assertEquals(0L, result.columns.unmet[0L])
+                assertEquals(0.0, result.cells[0L].box.width)
+                assertEquals(10.0, result.usedHeight)
+                val text = result.cells[0L].fragment!!
+                assertEquals(ByteRange(0L, 3L), text.consumed)
+                assertTrue(text.boxOverflow)
+            }
+    }
+
+    @Test
+    fun minimumHeightAlignmentPaddingAndDirection() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val rtl = gridText(engine, "א", ParagraphFormat(baseDirection = Direction.Rtl))
+                val cell = TableCell(
+                    rtl, 0L, padding = CellInsets(1.0, 7.0, 1.0, 3.0),
+                    alignment = CellAlignment.End
+                )
+                val spec = TableSpec([ColumnConstraint()], [TableRow([cell], minHeight = 32.0)])
+                val whole = layoutTable(spec, 20.0, { _ -> 50.0 })
+                assertEquals(7.0, whole.cells[0L].textX)
+                assertEquals(19.0, whole.cells[0L].textY)
+                val partial = layoutTable(spec, 20.0, { _ -> 16.0 })
+                assertEquals(2L, partial.cells.size)
+                assertEquals(16.0, partial.usedHeight)
+                assertEquals(1.0, partial.cells[0L].textY)
+                assertEquals(None, partial.cells[1L].fragment?.usedBlock)
+            }
+    }
+
+    @Test
+    fun invalidGridsAndBoundedFailure() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val cell = TableCell(gridText(engine, "x"), 0L)
+                val merged = cell.{rowSpan: 2L}
+                val table = TableSpec([ColumnConstraint()], [TableRow([cell])])
+                val invalid = [
+                    table.{rows: [TableRow([merged]), TableRow([cell])]},
+                    table.{rows: [TableRow([merged]), TableRow([])], headerRows: 1L},
+                    table.{rows: [TableRow([cell.{rowSpan: Long.MAX_VALUE}])]},
+                    table.{rows: [TableRow([cell.{columnSpan: 0L}])]},
+                    table.{rows: [TableRow([cell], minHeight = -1.0)]},
+                    table.{headerRows: 2L}
+                ]
+                for (spec in invalid)
+                    assertFailsWith<IllegalArgumentException> {
+                        layoutTable(spec, 10.0, { _ -> 30.0 })
+                    }
+                assertFailsWith<IllegalArgumentException> {
+                    layoutTable(table, 10.0, { _ -> -1.0 })
+                }
+                val exhausted = assertFailsWith<LayoutException> {
+                    layoutTable(table, 10.0, { _ -> 0.0 })
+                }
+                assertEquals(LayoutError.LimitExceeded, exhausted.kind)
+                val cancelled = assertFailsWith<LayoutException> {
+                    layoutTable(
+                        table,
+                        10.0,
+                        { _ -> 30.0 },
+                        Some(WorkControl(isCancelled = { true }))
+                    )
+                }
+                assertEquals(LayoutError.Cancelled, cancelled.kind)
+                val empty = layoutTable(table.{rows: []}, 10.0, { _ -> -1.0 })
+                assertEquals(0L, empty.cells.size)
+                assertEquals(0.0, empty.usedHeight)
+            }
+    }
+
+    @Test
+    fun oversizedOriginalHeaderAndEqualRegionsConsumeFromTheStart() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val heading = TableCell(gridText(engine, "甲乙丙"), 0L)
+                val body = TableCell(gridText(engine, "丁戊己"), 0L)
+                val table = TableSpec(
+                    [ColumnConstraint()],
+                    [TableRow([heading]), TableRow([body])], headerRows = 1L
+                )
+                val calls = ArrayList<Long>()
+                val result = layoutTable(
+                    table,
+                    10.0,
+                    { i ->
+                        calls.add(i)
+                        20.0
+                    }
+                )
+                assertEquals(3L, calls.size)
+                for (i in 0L..<calls.size)
+                    assertEquals(i, calls[i])
+                assertEquals(4L, result.cells.size)
+                assertEquals(0L, result.cells[0L].regionIndex)
+                assertEquals(2L, result.lastRegion)
+                assertEquals(ByteRange(0L, 6L), result.cells[0L].fragment!!.consumed)
+                assertEquals(ByteRange(6L, 9L), result.cells[1L].fragment!!.consumed)
+                assertEquals(ByteRange(0L, 3L), result.cells[2L].fragment!!.consumed)
+                assertEquals(ByteRange(3L, 9L), result.cells[3L].fragment!!.consumed)
+                for (cell in result.cells)
+                    assertTrue(!cell.repeatedHeader)
+            }
+    }
+
+    @Test
+    fun aVerticalMergeDoesNotOpenTheNextRowForAnUnusableSliver() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val merged = TableCell(gridText(engine, "甲乙"), 0L, rowSpan = 2L)
+                val side = TableCell(gridText(engine, "X"), 1L)
+                val table = TableSpec(
+                    [ColumnConstraint(), ColumnConstraint()],
+                    [TableRow([merged, side]), TableRow([side])]
+                )
+                val result = layoutTable(table, 20.0, { _ -> 15.0 })
+                assertEquals(4L, result.cells.size)
+                assertEquals(10.0, result.cells[0L].box.height)
+                assertEquals(1L, result.cells[3L].rowIndex)
+                assertEquals(1L, result.cells[3L].regionIndex)
+                assertTrue(result.cells[3L].first && result.cells[3L].last)
+                assertEquals(10.0, result.usedHeight)
+            }
+    }
+
+    @Test
+    fun largeInlineObjectAndKeepRowFindTheFirstTallEnoughRegion() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val request = RunStyle(FontRequest(["grid"], 10.0))
+                val input = paragraphInput(SourceStamp(81L, 1L), request) {
+                    objectItem(
+                        ObjectKey.Number(8L),
+                        "图",
+                        LogicalSize(10.0, 60.0),
+                        ObjectAlignment.Start
+                    )
+                }
+                val objectCell = TableCell(engine.prepare(input), 0L)
+                val heights = [2.0, 0.0, 9.0, 17.0, 64.0]
+                val simple = TableSpec([ColumnConstraint()], [TableRow([objectCell])])
+                val vertical = simple.{rows: [TableRow([objectCell.{rowSpan: 2L}]), TableRow([])]}
+                for (spec in [simple, vertical]) {
+                    val result = layoutTable(spec, 20.0, { i -> heights[i] })
+                    assertEquals(1L, result.cells.size)
+                    assertEquals(4L, result.lastRegion)
+                    assertEquals(60.0, result.usedHeight)
+                    val fragment = result.cells[0L].fragment!!
+                    assertEquals(SourceStamp(81L, 1L), fragment.stamp)
+                    assertEquals(1L, fragment.objects.size)
+                    assertTrue(!fragment.boxOverflow)
+                }
+                val keep = TableRow(
+                    [TableCell(gridText(engine, "A\nB\nC"), 0L)],
+                    allowSplit = false
+                )
+                val moved = layoutTable(simple.{rows: [keep]}, 20.0, { i -> heights[i] })
+                assertEquals(1L, moved.cells.size)
+                assertEquals(4L, moved.lastRegion)
+                assertEquals(30.0, moved.usedHeight)
+            }
+    }
+
+    @Test
+    fun longTablePreservesRowIndicesAndDoesNotRequestAnExtraRegion() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val cell = TableCell(gridText(engine, "A"), 0L)
+                val rows = Array<TableRow>(1002L) { _ -> TableRow([cell]) }
+                val spec = TableSpec([ColumnConstraint()], rows, headerRows = 1L)
+                val calls = ArrayList<Long>()
+                val result = layoutTable(
+                    spec,
+                    10.0,
+                    { i ->
+                        calls.add(i)
+                        50.0
+                    }
+                )
+                assertEquals(251L, calls.size)
+                assertEquals(250L, result.lastRegion)
+                assertEquals(20.0, result.usedHeight)
+                assertEquals(1252L, result.cells.size)
+                var row = 0L
+                for (item in result.cells) {
+                    if (item.repeatedHeader) {
+                        assertEquals(0L, item.rowIndex)
+                        assertEquals(0.0, item.box.y)
+                    } else {
+                        assertEquals(row, item.rowIndex)
+                        row += 1L
+                    }
+                }
+                assertEquals(rows.size, row)
+            }
+    }
+
+    @Test
+    fun boundedLookaheadCannotWaitForeverForOneUnusuallyTallLine() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val cell = TableCell(
+                    gridText(engine, "A", ParagraphFormat(lineHeight = LineHeight.Exact(90.0))),
+                    0L
+                )
+                val table = TableSpec([ColumnConstraint()], [TableRow([cell])])
+                val result = layoutTable(table, 10.0, { i -> 1.0 + i.toDouble() })
+                assertEquals(1L, result.cells.size)
+                assertTrue(result.lastRegion < 10L)
+                assertEquals(90.0, result.usedHeight)
+                assertTrue(result.cells[0L].fragment!!.boxOverflow)
+                val large = table.{rows: [TableRow([cell], minHeight = Double.MAX_VALUE)]}
+                val error = assertFailsWith<LayoutException> {
+                    layoutTable(large, 10.0, { _ -> 100.0 })
+                }
+                assertEquals(LayoutError.LimitExceeded, error.kind)
+            }
+    }
+
+    @Test
+    fun mergedSourceIsConservedAcrossVariableHeights() {
+        LayoutEngine(TableFont())
+            .use { engine ->
+                val fixed = ColumnConstraint(12.0, Some(12.0))
+                val header = TableCell(gridText(engine, "x"), 0L, columnSpan = 2L)
+                val merged = TableCell(
+                    gridText(engine, "甲乙丙丁戊己庚辛\n"), 0L,
+                    rowSpan = 3L, padding = CellInsets(1.0, 1.0, 2.0, 2.0)
+                )
+                val table = TableSpec(
+                    [fixed, fixed],
+                    [
+                        TableRow([header]),
+                        TableRow([merged, TableCell(gridText(engine, ""), 1L)]),
+                        TableRow([TableCell(gridText(engine, "a\nb"), 1L)], allowSplit = false),
+                        TableRow([TableCell(gridText(engine, "Z"), 1L)])
+                    ],
+                    headerRows = 1L
+                )
+                for (first in [0.0, 1.0, 11.0, 24.0, 42.0, 70.0])
+                    for (next in [5.0, 14.0, 23.0, 38.0, 55.0]) {
+                        val layout = layoutTable(
+                            table,
+                            24.0,
+                            { i -> if (i == 0L) first else if (i % 2L == 0L) 37.0 else next }
+                        )
+                        for (r in 0L..<table.rows.size)
+                            for (c in 0L..<table.rows[r].cells.size)
+                                checkGridSource(table.rows[r].cells[c], layout, r, c)
+                    }
+            }
+    }
+}
+
+private fun checkGridSource(cell: TableCell, layout: TableLayout, row: Long, index: Long) {
+    var previous = -1L
+    var end = 0L
+    var ordinal = 0L
+    var closed = false
+    for (item in layout.cells) {
+        if (item.rowIndex != row || item.cellIndex != index || item.repeatedHeader) continue
+        assertTrue(!closed && item.regionIndex > previous)
+        assertEquals(previous < 0L, item.first)
+        closed = item.last
+        previous = item.regionIndex
+        assertTrue(item.box.height > 0.0)
+        val fragment = item.fragment ?: continue
+        assertTrue(fragment.input === cell.paragraph.input)
+        assertEquals(end, fragment.consumed.start)
+        end = fragment.consumed.end
+        assertTrue(item.textY + fragment.usedBlock <= item.box.y + item.box.height + 0.0001)
+        for (line in fragment.lines) {
+            assertEquals(ordinal, line.lineOrdinal)
+            ordinal += 1L
+        }
+    }
+    assertTrue(closed)
+    assertEquals(cell.paragraph.input.index.utf8Length, end)
+    assertEquals(cell.paragraph.layout(10.0).fragment.lines.size, ordinal)
+}

@@ -1,0 +1,43 @@
+package scoop.examples.wordlite
+
+import scoop.text.*
+import scoop.text.layout.*
+
+internal fun documentCommand(editor: Editor, name: String, page: Long, clipboard: String): String {
+    val doc = editor.doc
+    val paper = doc.paper
+    val at = editor.range.start
+    when (name) {
+        case "目录" -> {
+            editor.setPaper(paper.{contents: !paper.contents})
+            return if (paper.contents) "已移除目录" else "目录已生成，请翻至首页"
+        }
+
+        case "脚注" -> {
+            if (clipboard == "") return "先复制注释内容"
+            editor.annotate(NoteKind.Footnote, clipboard)
+            return "已添加脚注"
+        }
+
+        case "尾注" -> {
+            if (clipboard == "") return "先复制注释内容"
+            editor.annotate(NoteKind.Endnote, clipboard)
+            return "已添加" + name
+        }
+
+        case "锚定框" -> {
+            val boxes = ArrayList<FloatBox>()
+            for (box in paper.objects)
+                if (box.anchor != Some(at) || box.image != "") boxes.add(box)
+            val insert = boxes.size == paper.objects.size
+            if (insert) {
+                val text = if (clipboard == "") "随段落移动" else clipboard
+                boxes.add(FloatBox(page, LayoutRect(0.0, 0.0, 142.0, 64.0), text, Some(at)))
+            }
+            editor.setPaper(paper.{objects: boxes.toArray()})
+            return if (insert) "已锚定至段首" else "已移除锚定框"
+        }
+
+        case _ -> throw IllegalArgumentException(Some("unknown document command"))
+    }
+}

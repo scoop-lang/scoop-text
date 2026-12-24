@@ -1,0 +1,44 @@
+schema = 1
+
+[cone]
+group = "scoop"
+name = "scoop.text.layout.ui"
+version = "0.1.0"
+kind = "library"
+description = "基于 scoop.ui 真实子控件的行内组件排版"
+categories = ["text"]
+keywords = ["文字", "排版", "Unicode", "text", "layout"]
+authors = [{ name = "Chen Xu", email = "windoze@0d0a.com" }]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/scoop-lang/scoop-text"
+homepage = "https://scoop-lang.org/"
+documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.text.layout.ui/README.md"
+readme = "README.md"
+supported-targets = [
+    "aarch64-apple-darwin",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-sim",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-ohos",
+    "wasm32-unknown-wasmgc",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc-ucrt",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-w64-windows-llvm-mingw-msvcrt",
+    "x86_64-w64-windows-llvm-mingw-ucrt",
+]
+
+[dependencies]
+"scoop:scoop.core" = "0.1.0"
+"scoop:scoop.std" = "0.1.0"
+"scoop:scoop.text" = { path = "../scoop.text", version = "0.1.2" }
+"scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.1.2" }
+"scoop:scoop.graphics" = "0.1.8"
+"scoop:scoop.text.layout.skia" = { path = "../scoop.text.layout.skia", version = "0.1.1" }
+"scoop:scoop.graphics.text" = "0.1.7"
+
+"scoop:scoop.ui" = "0.1.5"
+"scoop:scoop.text.layout.compat" = { path = "../scoop.text.layout.compat", version = "0.1.1" }
+
+[test-dependencies]
+"scoop:scoop.test" = "0.1.0"

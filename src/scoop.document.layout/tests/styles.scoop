@@ -1,0 +1,143 @@
+package scoop.document.layout
+
+import scoop.test.*
+import scoop.text.layout.*
+
+private val defaults = DocumentStyle(RunStyle(FontRequest(["Example"], 14.0)), after = 8.0)
+
+@Test
+private class DocumentStyles {
+    @Test
+    fun inheritanceAndDirectOverrides() {
+        val sheet = StyleSheet(
+            defaults,
+            [
+                NamedStyle("caption", Some("heading")) { s ->
+                    s.{run: s.run.{font: s.run.font.{size: 11.0}}, keepNext: false, heading: 0L}
+                },
+                NamedStyle("body"),
+                NamedStyle("heading", Some("body")) { s ->
+                    s.{
+                        run: s.run.{font: s.run.font.{weight: 700}, paintId: 3L},
+                        paragraph: s.paragraph.{alignment: Alignment.Center},
+                        keepNext: true,
+                        heading: 2L
+                    }
+                }
+            ]
+        )
+        val caption = sheet.resolve("caption") { s -> s.{after: 0.0, run: s.run.{paintId: 0L}} }
+        assertEquals(11.0, caption.run.font.size)
+        assertEquals(700, caption.run.font.weight)
+        assertEquals(0L, caption.run.paintId)
+        assertEquals(Alignment.Center, caption.paragraph.alignment)
+        assertEquals(0L, caption.heading)
+        assertEquals(0.0, caption.after)
+        assertFalse(caption.keepNext)
+        assertEquals(3L, sheet.resolve("caption").run.paintId)
+        assertEquals(8.0, sheet.resolve("caption").after)
+        assertTrue(sheet.resolve("heading").keepNext)
+        assertEquals(14.0, sheet.resolve("body").run.font.size)
+        assertEquals(400, sheet.resolve("body").run.font.weight)
+    }
+
+    @Test
+    fun rejectsBadDefinitionsAndReferences() {
+        assertFailsWith<IllegalArgumentException> { StyleSheet(defaults, [NamedStyle("")]) }
+        assertFailsWith<IllegalArgumentException> {
+            StyleSheet(defaults, [NamedStyle("a"), NamedStyle("a")])
+        }
+        assertFailsWith<IllegalArgumentException> {
+            StyleSheet(defaults, [NamedStyle("a", Some("missing"))])
+        }
+        assertFailsWith<IllegalArgumentException> {
+            StyleSheet(
+                defaults,
+                [NamedStyle("first"), NamedStyle("a", Some("b")), NamedStyle("b", Some("a"))]
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            StyleSheet(defaults, [NamedStyle("a", Some("a"))])
+        }
+        val sheet = StyleSheet(defaults, [NamedStyle("a")])
+        assertFailsWith<IllegalArgumentException> { sheet.resolve("missing") }
+        assertFailsWith<IllegalArgumentException> { sheet.resolve("a") { s -> s.{widows: 0L} } }
+    }
+
+    @Test
+    fun deepInheritanceResolvesEachBranch() {
+        val sheet = StyleSheet(
+            defaults,
+            Array<NamedStyle>(512L) { i ->
+                NamedStyle(i.toString(), if (i == 511L) None else Some((i + 1L).toString())) { s ->
+                    s.{before: s.before + 1.0}
+                }
+            }
+        )
+        assertEquals(512.0, sheet.resolve("0").before)
+        assertEquals(1.0, sheet.resolve("511").before)
+    }
+}
+
+@Test
+private class OutlineNumbering {
+    @Test
+    fun hierarchicalMarkersAndRestart() {
+        val levels = [
+            ListLevel(start = 3L, pattern = "第%1章"),
+            ListLevel(NumberFormat.UpperLetter),
+            ListLevel(NumberFormat.LowerRoman, pattern = "%1.%2（%3）")
+        ]
+        val list = ListNumbering(levels)
+        assertEquals("第3章", list.next())
+        assertEquals("3.A.", list.next(1L))
+        assertEquals("3.A（i）", list.next(2L))
+        assertEquals("3.A（ii）", list.next(2L))
+        assertEquals("3.B.", list.next(1L))
+        assertEquals("3.B（i）", list.next(2L))
+        assertEquals("第4章", list.next())
+        assertEquals("4.A（i）", list.next(2L))
+        assertEquals("4.A（iv）", list.next(2L, Some(4L)))
+        assertEquals("4.A（v）", list.next(2L))
+        assertEquals("4.B.", list.next(1L))
+        assertEquals("4.A.", list.next(1L, Some(1L)))
+        assertEquals("第3章", ListNumbering(levels).next())
+        list.reset()
+        assertEquals("第3章", list.next())
+    }
+
+    @Test
+    fun continuousChildrenAndOverrides() {
+        val list = ListNumbering(
+            [
+                ListLevel(NumberFormat.UpperRoman, 9L),
+                ListLevel(NumberFormat.LowerLetter, 26L, restartAfterParent = false)
+            ]
+        )
+        assertEquals("IX.z.", list.next(1L))
+        assertEquals("X.", list.next())
+        assertEquals("（aa）%", list.next(1L, pattern = "（%2）%%"))
+        assertEquals("X.ab.", list.next(1L))
+        assertEquals("MMMCMXCIX.", list.next(restartAt = Some(3999L)))
+        assertEquals("4000.", list.next())
+        assertEquals("•", list.next(pattern = "•"))
+    }
+
+    @Test
+    fun invalidMarkersAndOverflowDoNotAdvance() {
+        assertFailsWith<IllegalArgumentException> { ListNumbering([]) }
+        assertFailsWith<IllegalArgumentException> { ListNumbering([ListLevel(start = 0L)]) }
+        assertFailsWith<IllegalArgumentException> { ListNumbering([ListLevel(pattern = "%2")]) }
+        val list = ListNumbering([ListLevel(), ListLevel()])
+        assertEquals("1.", list.next())
+        assertEquals("1.1.", list.next(1L))
+        assertFailsWith<IllegalArgumentException> { list.next(2L) }
+        assertFailsWith<IllegalArgumentException> { list.next(restartAt = Some(0L)) }
+        assertFailsWith<IllegalArgumentException> { list.next(pattern = "%") }
+        assertFailsWith<IllegalArgumentException> { list.next(pattern = "%0") }
+        assertEquals("1.2.", list.next(1L))
+        assertEquals("9223372036854775807.", list.next(restartAt = Some(Long.MAX_VALUE)))
+        assertFailsWith<IllegalStateException> { list.next() }
+        assertEquals("5.", list.next(restartAt = Some(5L)))
+    }
+}

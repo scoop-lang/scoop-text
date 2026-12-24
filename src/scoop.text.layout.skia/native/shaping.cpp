@@ -60,7 +60,7 @@ struct Glyph {
   int64_t cluster;
   double x, y, advance;
   double left, top, width, height;
-  int32_t id, unsafeBefore;
+  int32_t id, boundaryFlags;
 };
 struct FaceInfo {
   int32_t weight, width, slant;
@@ -86,6 +86,138 @@ struct Context {
   bool bold = false;
   bool oblique = false;
 };
+
+// The extra flag is private to the bridge. HarfBuzz's unsafe flags remain intact.
+constexpr int32_t stableInterior = 4;
+
+// Font table fields are big-endian and can be unaligned. Callers check each
+// complete fixed header, then bound variable-length arrays by the enclosing table.
+uint16_t u16(const char* p) {
+  const auto* b = reinterpret_cast<const unsigned char*>(p);
+  return static_cast<uint16_t>((b[0] << 8) | b[1]);
+}
+uint32_t u32(const char* p) {
+  return (static_cast<uint32_t>(u16(p)) << 16) | u16(p + 2);
+}
+
+// Only accept a format-6 sparse class lookup where every glyph in the run
+// misses. Start-state entries for all four reserved classes (including end of
+// text and out-of-bounds) must be no-ops returning to state zero.
+bool inertLigatures(const char* data, unsigned size, const hb_set_t* used) {
+  if (size < 28) return false;
+  const auto classes = u32(data), lookup = u32(data + 4);
+  const auto states = u32(data + 8), entries = u32(data + 12);
+  if (lookup < 28 || states < lookup || states - lookup < 12 || entries < states ||
+      entries > size || size - entries < 6 || classes < 4 ||
+      classes > (entries - states) / 2) return false;
+  if (u32(data + states) || u32(data + states + 4) || u32(data + entries)) return false;
+  const auto* table = data + lookup;
+  if (u16(table) != 6 || u16(table + 2) != 4) return false;
+  const unsigned count = u16(table + 4);
+  if (count > (states - lookup - 12) / 4) return false;
+  for (unsigned i = 0; i < count; ++i)
+    if (hb_set_has(used, u16(table + 12 + 4 * i))) return false;
+  return true;
+}
+
+// AAT fonts can contain both kern and morx. A successful unkerned probe alone
+// cannot establish how a state machine behaves on shorter slices. Only accept
+// a single v2 chain of inert ligatures and an optional final per-glyph mapping.
+// Check even disabled subtables so the proof never depends on feature selection.
+bool independentSubstitution(hb_font_t* font, const char* text,
+                             const hb_glyph_info_t* info, unsigned count) {
+  Blob morx(hb_face_reference_table(hb_font_get_face(font), HB_TAG('m','o','r','x')),
+            hb_blob_destroy);
+  unsigned size = 0;
+  const auto* bytes = hb_blob_get_data(morx.get(), &size);
+  if (!size) return true;
+  if (size < 24 || u32(bytes) != 0x00020000 || u32(bytes + 4) != 1 ||
+      u32(bytes + 12) != size - 8) return false;
+  const auto features = u32(bytes + 16), tables = u32(bytes + 20);
+  if (features > (size - 24) / 12) return false;
+  std::unique_ptr<hb_set_t, decltype(&hb_set_destroy)> used(hb_set_create(), hb_set_destroy);
+  for (unsigned i = 0; i < count; ++i) {
+    hb_codepoint_t glyph;
+    if (!hb_font_get_nominal_glyph(font, text[i], &glyph) || glyph != info[i].codepoint)
+      return false;
+    hb_set_add(used.get(), glyph);
+  }
+  if (!hb_set_allocation_successful(used.get())) return false;
+  unsigned offset = 24 + features * 12;
+  for (unsigned i = 0; i < tables; ++i) {
+    if (size - offset < 12) return false;
+    const auto* sub = bytes + offset;
+    const auto length = u32(sub), coverage = u32(sub + 4);
+    if (length < 12 || length > size - offset) return false;
+    if (coverage == 0x20000004 && i + 1 == tables) return true;
+    if (coverage != 0x20000002 || !inertLigatures(sub + 12, length - 12, used.get()))
+      return false;
+    offset += length;
+  }
+  return true;
+}
+
+// A single horizontal format-0 kern table adjusts adjacent pairs only. Reject
+// other positioning mechanisms, contextual tables and fonts with mark classes.
+bool simplePairs(hb_face_t* face) {
+  for (const auto tag : {HB_TAG('G','P','O','S'), HB_TAG('G','D','E','F'),
+                         HB_TAG('k','e','r','x'), HB_TAG('t','r','a','k'),
+                         HB_TAG('G','S','U','B'), HB_TAG('m','o','r','t'),
+                         HB_TAG('S','i','l','f')}) {
+    Blob table(hb_face_reference_table(face, tag), hb_blob_destroy);
+    if (hb_blob_get_length(table.get())) return false;
+  }
+  Blob kern(hb_face_reference_table(face, HB_TAG('k','e','r','n')), hb_blob_destroy);
+  unsigned length = 0;
+  const auto* bytes = hb_blob_get_data(kern.get(), &length);
+  // Apple v1 uses 32-bit version, count and length. Microsoft v0 uses 16-bit
+  // fields and an extra subtable version. Read only the fixed-size headers.
+  return (length >= 24 && u32(bytes) == 0x00010000 && u32(bytes + 4) == 1 &&
+          u32(bytes + 8) == length - 8 && u32(bytes + 12) == 0) ||
+         (length >= 18 && u32(bytes) == 1 && u16(bytes + 4) == 0 &&
+          u16(bytes + 6) == length - 4 && u16(bytes + 8) == 1);
+}
+
+// In e.g. Helvetica every "11" is kerned. No pair is safe to cut, yet all
+// interior advances survive a line break. Certify that the entire simple run
+// is independently breakable before kerning, using the same face and script.
+// This extra linear pass is restricted to runs with consecutive unsafe edges.
+bool pairAdjustmentsOnly(hb_font_t* font, hb_buffer_t* shaped, const char* text, int length,
+                         const hb_glyph_info_t* info, unsigned count) {
+  if (length < 16 || count != static_cast<unsigned>(length)) return false;
+  const bool digits = text[0] >= '0' && text[0] <= '9';
+  unsigned unsafe = 0;
+  bool chain = false;
+  for (unsigned i = 0; i < count; ++i) {
+    const auto ch = text[i];
+    const bool letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+    if (digits ? (ch < '0' || ch > '9') : !letter) return false;
+    if (info[i].cluster != i || !info[i].codepoint) return false;
+    if (hb_glyph_info_get_glyph_flags(info + i) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) ++unsafe;
+    else unsafe = 0;
+    if (unsafe >= 3) chain = true;
+  }
+  if (!chain || !simplePairs(hb_font_get_face(font)) ||
+      !independentSubstitution(font, text, info, count)) return false;
+  Buffer b(hb_buffer_create(), hb_buffer_destroy);
+  auto probe = b.get();
+  hb_segment_properties_t props;
+  hb_buffer_get_segment_properties(shaped, &props);
+  hb_buffer_set_segment_properties(probe, &props);
+  hb_buffer_set_flags(probe, hb_buffer_get_flags(shaped));
+  hb_buffer_set_cluster_level(probe, hb_buffer_get_cluster_level(shaped));
+  hb_buffer_add_utf8(probe, text, length, 0, length);
+  const hb_feature_t off = {HB_TAG('k','e','r','n'), 0, 0, HB_FEATURE_GLOBAL_END};
+  hb_shape(font, probe, &off, 1);
+  unsigned n = 0;
+  const auto* plain = hb_buffer_get_glyph_infos(probe, &n);
+  if (!hb_buffer_allocation_successful(probe) || n != count) return false;
+  for (unsigned i = 0; i < count; ++i) {
+    if (plain[i].cluster != i || plain[i].codepoint != info[i].codepoint ||
+        (hb_glyph_info_get_glyph_flags(plain + i) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK)) return false;
+  }
+  return true;
+}
 
 sk_sp<SkTypeface> decode(sk_sp<SkData> data, int index, hb_face_t* face) {
 #if defined(__APPLE__)
@@ -134,6 +266,23 @@ Context* scoop_tl_new() {
   } catch (...) { return nullptr; }
 }
 void scoop_tl_drop(Context* c) { delete c; }
+
+// A template never shapes or draws. Only immutable snapshots have shared
+// ownership. A new font gets its own scale, variations and synthesis settings.
+Context* scoop_tl_fork(const Context* source) {
+  try {
+    auto result = std::make_unique<Context>();
+    result->entries.reserve(source->entries.size());
+    for (const auto& entry : source->entries) {
+      Face face(hb_face_reference(entry.face.get()), hb_face_destroy);
+      Font font(hb_font_create(face.get()), hb_font_destroy);
+      if (font.get() == hb_font_get_empty()) return nullptr;
+      hb_ot_font_set_funcs(font.get());
+      result->entries.push_back({entry.data, entry.base, std::move(face), std::move(font)});
+    }
+    return result.release();
+  } catch (...) { return nullptr; }
+}
 int32_t scoop_tl_add(Context* c, const char* bytes, int64_t length, int32_t index) {
   try {
     if (length <= 0 || length > INT_MAX || index < 0) return -1;
@@ -145,6 +294,7 @@ int32_t scoop_tl_add(Context* c, const char* bytes, int64_t length, int32_t inde
     if (static_cast<unsigned>(index) >= hb_face_count(blob.get())) return -1;
     Face face(hb_face_create(blob.get(), index), hb_face_destroy);
     if (!hb_face_get_glyph_count(face.get())) return -1;
+    hb_face_make_immutable(face.get());
     auto base = decode(data, index, face.get());
     if (!base) return -1;
     Font font(hb_font_create(face.get()), hb_font_destroy);
@@ -269,6 +419,9 @@ int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t sta
     unsigned n = 0;
     auto info = hb_buffer_get_glyph_infos(buffer,&n);
     auto pos = hb_buffer_get_glyph_positions(buffer,nullptr);
+    const bool pairs = mode == HorizontalLtr && start == 0 && end == length &&
+        c->features.empty() && pairAdjustmentsOnly(font, buffer, text, static_cast<int>(length),
+                                                   info, n);
     c->glyphs.clear();
     c->glyphs.reserve(n);
     double pen = 0;
@@ -288,8 +441,9 @@ int64_t scoop_tl_shape(Context* c, const char* text, int64_t length, int64_t sta
           vertical ? x : rotated ? -y : pen+x, vertical ? pen+y : rotated ? pen+x : y,
           advance,rotated ? -top-h : left,rotated ? left : top,rotated ? h : w,rotated ? w : h,
           static_cast<int32_t>(info[i].codepoint),
-          (hb_glyph_info_get_glyph_flags(info+i) &
-              (HB_GLYPH_FLAG_UNSAFE_TO_BREAK | HB_GLYPH_FLAG_UNSAFE_TO_CONCAT)) != 0});
+          static_cast<int32_t>(hb_glyph_info_get_glyph_flags(info+i) &
+              (HB_GLYPH_FLAG_UNSAFE_TO_BREAK | HB_GLYPH_FLAG_UNSAFE_TO_CONCAT)) |
+              (pairs && i > 0 && i + 1 < n ? stableInterior : 0)});
       pen += advance;
     }
     return n;

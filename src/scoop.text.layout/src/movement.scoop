@@ -42,6 +42,13 @@ private fun ParagraphFragment.withinCombined(
     return result
 }
 
+private fun ParagraphFragment.visualEdge(line: Long, low: Boolean): MoveResult {
+    val row = geometry.rows[line]
+    if (row.stopCount == 0L) return MoveResult.Moved(Position(lines[line].range.start), None)
+    val index = if (low) 0L else row.stopCount - 1L
+    return MoveResult.Moved(row.stopPosition(index), None)
+}
+
 public fun ParagraphFragment.move(
     position: Position,
     command: Move,
@@ -67,11 +74,8 @@ public fun ParagraphFragment.move(
             Affinity.Upstream
         return MoveResult.Moved(Position(box.content.end, side), None)
     }
-    if (command == Move.VisualLineStart || command == Move.VisualLineEnd) {
-        if (row.stopCount == 0L) return MoveResult.Moved(Position(box.range.start), None)
-        val index = if (command == Move.VisualLineStart) 0L else row.stopCount - 1L
-        return MoveResult.Moved(row.stopPosition(index), None)
-    }
+    if (command == Move.VisualLineStart || command == Move.VisualLineEnd)
+        return visualEdge(line, command == Move.VisualLineStart)
     if (command == Move.ParagraphStart || command == Move.ParagraphEnd) {
         val target = Position(if (command == Move.ParagraphStart) 0L else input.index.utf8Length)
         if (lineAt(target) == None) return boundary
@@ -103,8 +107,16 @@ public fun ParagraphFragment.move(
         }
     }
     if (!across) {
-        val result = row.nextStop(coord, increasing) ?: return boundary
-        return MoveResult.Moved(result, None)
+        when (row.nextStop(coord, increasing, position)) {
+            case Some(val result) -> return MoveResult.Moved(result, None)
+            case None -> Unit
+        }
+        // At a soft wrap, the two visual stops share an offset but differ in affinity.
+        // The next hard paragraph may have a different resolved base direction.
+        val forward = increasing != box.baseRtl
+        val target = if (forward) line + 1L else line - 1L
+        if (target < 0L || target >= lines.size) return boundary
+        return visualEdge(target, forward != lines[target].baseRtl)
     }
     val forward = increasing != (input.style.writingMode == WritingMode.VerticalRl)
     val target = if (forward) line + 1L else line - 1L

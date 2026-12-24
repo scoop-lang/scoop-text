@@ -1,0 +1,230 @@
+package scoop.office.docx
+
+import scoop.office.opc.*
+import scoop.test.*
+
+private fun fixture(
+    body: String,
+    styles: String = "",
+    numbering: String = "",
+    theme: String = "",
+    ns: String = wordNS,
+    relations: String = linkNS
+): Array<Byte> {
+    val builder = OpcBuilder()
+    val path = "custom/story.xml"
+    builder
+        .add(
+            path,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+            ("<p:document xmlns:p='" + ns + "'><p:body>" + body + "</p:body></p:document>")
+                .toByteArray()
+        )
+    builder.relate("", OpcRelationship("start", relations + "/officeDocument", path))
+    for (kind in ["styles", "numbering", "theme"]) {
+        val content = if (kind == "styles")
+            styles
+        else if (kind == "numbering") numbering else theme
+        if (content == "") continue
+        val target = "metadata/" + kind + ".xml"
+        builder
+            .add(
+                target,
+                "application/xml",
+                ("<p:" + kind + " xmlns:p='" + ns + "'>" + content + "</p:" + kind + ">")
+                    .toByteArray()
+            )
+        builder.relate(path, OpcRelationship(kind, relations + "/" + kind, target))
+    }
+    return builder.build()
+}
+
+private fun paragraph(d: DocxDocument, index: Long = 0L): DocxParagraph = when (d.blocks[index]) {
+    case Paragraph(val p) -> p
+    else -> throw IllegalArgumentException(Some("paragraph expected"))
+}
+
+@Test
+private class WordprocessingML {
+    @Test fun pairKerningUsesHalfPointsAndExplicitZeroOverridesStyle() {
+        val style =
+            "<p:docDefaults><p:rPrDefault><p:rPr><p:kern p:val='25'/></p:rPr></p:rPrDefault></p:docDefaults>"
+        val d = readDocx(
+            fixture(
+                "<p:p><p:r><p:t>AV</p:t></p:r><p:r><p:rPr><p:kern p:val='0'/></p:rPr><p:t>AV</p:t></p:r></p:p>",
+                styles = style
+            )
+        )
+        val runs = paragraph(readDocx(writeDocx(d))).runs
+        assertEquals(12.5, runs[0L].font.kerningFrom)
+        assertEquals(0.0, runs[1L].font.kerningFrom)
+    }
+
+    @Test fun markFormattingDoesNotLeakIntoVisibleRuns() {
+        val d = readDocx(
+            fixture(
+                "<p:p><p:pPr><p:rPr><p:sz p:val='16'/></p:rPr></p:pPr>" +
+                    "<p:r><p:t>first</p:t></p:r></p:p>"
+            )
+        )
+        val p = paragraph(d)
+        assertTrue(p.style.implicitSpacing)
+        assertEquals(8.0, p.style.font.size)
+        assertEquals(12.0, p.runs[0L].font.size)
+        val saved = readDocx(
+            writeDocx(d.{compatibilityMode: Some(14L), defaultTabStop: Some(32.5)})
+        )
+        assertEquals(Some(14L), saved.compatibilityMode)
+        assertEquals(Some(32.5), saved.defaultTabStop)
+        assertTrue(paragraph(saved).style.implicitSpacing)
+        assertEquals(8.0, paragraph(saved).style.font.size)
+    }
+
+    @Test
+    fun followsRelationshipsAndStrictNamespaces() {
+        val d = readDocx(
+            fixture(
+                "<p:p><p:r><p:t>标题 &amp; 字</p:t></p:r></p:p>" +
+                    "<p:sectPr><p:pgMar p:left='1800' p:right='900' p:top='1440' p:bottom='360'/></p:sectPr>",
+                ns = "http://purl.oclc.org/ooxml/wordprocessingml/main", relations = strictLinkNS
+            )
+        )
+        assertEquals("标题 & 字", paragraph(d).runs[0L].text)
+        val sheet = d.sections[0L]
+        assertEquals(90.0, sheet.left)
+        assertEquals(45.0, sheet.right)
+        assertEquals(72.0, sheet.top)
+        assertEquals(18.0, sheet.bottom)
+    }
+
+    @Test
+    fun defaultStyleThemeAndExplicitFalsePropagateByProperty() {
+        val props =
+            "<p:docDefaults><p:rPrDefault><p:rPr><p:sz p:val='20'/></p:rPr></p:rPrDefault></p:docDefaults>" +
+                "<p:style p:type='paragraph' p:styleId='body' p:default='1'><p:pPr><p:spacing p:after='180' p:line='276'/></p:pPr>" +
+                "<p:rPr><p:b/><p:rFonts p:asciiTheme='majorHAnsi'/></p:rPr></p:style>" +
+                "<p:style p:type='paragraph' p:styleId='child'><p:basedOn p:val='body'/><p:pPr><p:spacing p:before='80'/></p:pPr></p:style>" +
+                "<p:style p:type='character' p:styleId='em'><p:rPr><p:i/></p:rPr></p:style>"
+        val d = readDocx(
+            fixture(
+                "<p:p><p:pPr><p:pStyle p:val='child'/></p:pPr><p:r><p:rPr>" +
+                    "<p:rStyle p:val='em'/><p:b p:val='0'/></p:rPr><p:t>x</p:t></p:r></p:p><p:p/>",
+                styles = props, theme =
+                    "<fontScheme><majorFont><latin typeface='Test Sans'/></majorFont></fontScheme>"
+            )
+        )
+        val p = paragraph(d)
+        val f = p.runs[0L].font
+        assertEquals("Test Sans", f.latin)
+        assertEquals(10.0, f.size)
+        assertFalse(f.bold)
+        assertTrue(f.italic)
+        assertTrue(paragraph(d, 1L).style.font.bold)
+        assertEquals(4.0, p.style.before)
+        assertEquals(9.0, p.style.after)
+        assertEquals(1.15, p.style.line)
+    }
+
+    @Test
+    fun rejectsRecursiveStylesAndMissingBody() {
+        val cyclic = fixture(
+            "<p:p/>",
+            "<p:style p:type='paragraph' p:default='1' p:styleId='x'><p:basedOn p:val='x'/></p:style>"
+        )
+        assertFailsWith<IllegalArgumentException> { readDocx(cyclic) }
+        assertFailsWith<IllegalArgumentException> { readDocx(fixture("<p:p/>", ns = "urn:other")) }
+    }
+
+    @Test
+    fun listInstanceOverrideWinsAndSurvivesGeneration() {
+        val p =
+            "<p:p><p:pPr><p:numPr><p:ilvl p:val='1'/><p:numId p:val='3'/></p:numPr></p:pPr></p:p>"
+        val numbers =
+            "<p:abstractNum p:abstractNumId='5'><p:lvl p:ilvl='1'><p:numFmt p:val='lowerLetter'/>" +
+                "<p:lvlText p:val='%2.'/></p:lvl></p:abstractNum><p:num p:numId='3'><p:abstractNumId p:val='5'/>" +
+                "<p:lvlOverride p:ilvl='1'><p:startOverride p:val='10'/><p:lvl p:ilvl='1'><p:lvlText p:val='(%2)'/></p:lvl></p:lvlOverride></p:num>"
+        val d = readDocx(fixture(p, numbering = numbers))
+        val n = paragraph(readDocx(writeDocx(d))).style.numbering!!
+        assertEquals(1L, n.level)
+        assertEquals(10L, n.levels[1L].start)
+        assertEquals("lowerLetter", n.levels[1L].format)
+        assertEquals("(%2)", n.levels[1L].pattern)
+    }
+
+    @Test
+    fun preservesMultipleCellParagraphsHeaderRowsAndSpan() {
+        val t = "<p:tbl><p:tblPr><p:jc p:val='right'/><p:tblBorders>" +
+            "<p:top p:val='single' p:sz='9'/></p:tblBorders></p:tblPr><p:tblGrid><p:gridCol p:w='3000'/>" +
+            "<p:gridCol p:w='1750'/></p:tblGrid><p:tr><p:trPr><p:tblHeader/><p:cantSplit/></p:trPr>" +
+            "<p:tc><p:tcPr><p:gridSpan p:val='2'/><p:shd p:fill='DEBEEF'/></p:tcPr><p:p/><p:p><p:r>" +
+            "<p:t>A</p:t><p:footnoteReference p:id='2'/></p:r></p:p></p:tc></p:tr></p:tbl>"
+        val d = readDocx(writeDocx(readDocx(fixture(t))))
+        val table = when (d.blocks[0L]) {
+            case Table(val data) -> data
+            else -> throw IllegalArgumentException(Some("table expected"))
+        }
+        assertEquals("right", table.alignment)
+        assertEquals(87.5, table.grid[1L])
+        assertEquals(1.125, table.borderWidth)
+        val row = table.rows[0L]
+        assertTrue(row.header)
+        assertFalse(row.canSplit)
+        assertEquals(2L, row.cells[0L].span)
+        assertEquals("DEBEEF", row.cells[0L].background)
+        assertEquals(2L, row.cells[0L].paragraphs.size)
+    }
+
+    @Test
+    fun createsPackageWithImagesNotesLinksSectionsAndContentControls() {
+        val img = DocxPicture(
+            "logo.gif", [71.toByte(), 73.toByte(), 70.toByte()], 21.0, 12.0, "logo",
+            false, "wrapNone", false, "column", "paragraph", 0.0, 0.0, "", ""
+        )
+        val style = DocxParagraphStyle(heading = 2L)
+        val p = DocxParagraph(
+            style,
+            [
+                DocxRun("A & <B>", hyperlink = "https://example.com?a=1&b=2"),
+                DocxRun("x", tag = "custom"),
+                DocxRun("", picture = Some(img)),
+                DocxRun("", picture = Some(img.{floating: true, y: -2.0})),
+                DocxRun("1", note = "note", noteFont = Some(DocxFont(size = 9.5)))
+            ]
+        )
+        val title = DocxParagraph(style, [DocxRun("Title"), DocxRun("", field = "PAGE")])
+        val sheet = DocxSection(
+            titlePage = true,
+            header = DocxBand(first = [title], even = [title])
+        )
+        val encoded = writeDocx(
+            DocxDocument(
+                [DocxBlock.Paragraph(p), DocxBlock.Paragraph(title)],
+                [sheet, sheet.{firstBlock: 1L, columns: 2L}], true,
+                separators = [
+                    DocxNoteSeparator(DocxParagraphStyle(font = DocxFont(size = 11.5))),
+                    DocxNoteSeparator(DocxParagraphStyle(after = 3.0), continuation = true)
+                ]
+            )
+        )
+        val d = readDocx(encoded)
+        assertTrue(d.evenAndOdd)
+        assertEquals(2L, d.sections.size)
+        assertEquals(2L, d.sections[1L].columns)
+        assertEquals("PAGE", d.sections[0L].header.first[0L].runs[1L].field)
+        assertEquals("Title", d.sections[1L].header.even[0L].runs[0L].text)
+        val runs = paragraph(d).runs
+        assertEquals("A & <B>", runs[0L].text)
+        assertEquals("https://example.com?a=1&b=2", runs[0L].hyperlink)
+        assertEquals("custom", runs[1L].tag)
+        assertEquals(3L, runs[2L].picture!!.data.size)
+        assertFalse(runs[2L].picture!!.floating)
+        assertTrue(runs[3L].picture!!.floating)
+        assertEquals(-2.0, runs[3L].picture!!.y)
+        assertEquals("note", runs[4L].note)
+        assertEquals(9.5, runs[4L].noteFont!!.size)
+        assertEquals(2L, d.separators.size)
+        assertEquals(11.5, d.separators[0L].style.font.size)
+        assertTrue(d.separators[1L].continuation)
+        assertEquals(3.0, d.separators[1L].style.after)
+    }
+}

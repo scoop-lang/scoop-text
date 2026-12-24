@@ -1,0 +1,291 @@
+package scoop.document.layout
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Document units are the logical units of the paragraph engine. Pages and block indices start at zero. */
+public struct PageFormat(
+    val width: Double,
+    val height: Double,
+    val margin: Double,
+    val gap: Double = 24.0,
+    val columns: Long = 1L,
+    /** Unspecified edges inherit margin, which always represents the left edge. */
+    val marginRight: Double? = None,
+    val marginTop: Double? = None,
+    val marginBottom: Double? = None
+) {
+    public val right: Double get() = marginRight ?: margin
+    public val top: Double get() = marginTop ?: margin
+    public val bottom: Double get() = marginBottom ?: margin
+    public val bodyWidth: Double get() = width - margin - right
+    public val bodyHeight: Double get() = height - top - bottom
+    public fun columnWidth(count: Long): Double {
+        if (!width.isFinite() ||
+            !height.isFinite() ||
+            !margin.isFinite() ||
+            !right.isFinite() ||
+            !top.isFinite() ||
+            !bottom.isFinite() ||
+            right <
+            0.0 ||
+            top <
+            0.0 ||
+            bottom <
+            0.0 ||
+            !gap.isFinite() ||
+            margin <
+            0.0 ||
+            gap <
+            0.0 ||
+            bodyHeight <=
+            0.0 ||
+            count <
+            1L ||
+            count >
+            128L
+        )
+            throw IllegalArgumentException(Some("invalid page or column count"))
+        val result = (bodyWidth - (count - 1L).toDouble() * gap) / count.toDouble()
+        if (result <= 0.0) throw IllegalArgumentException(Some("no room for columns"))
+        return result
+    }
+}
+
+public enum BlockStart {
+    Flow, Column, Page
+}
+
+/** columns starts a new section on a fresh sheet. A marker occupies a separate leading gutter. */
+public struct BlockFormat(
+    val before: Double = 0.0,
+    val after: Double = 0.0,
+    val keepNext: Boolean = false,
+    val keepTogether: Boolean = false,
+    val widows: Long = 2L,
+    val start: BlockStart = BlockStart.Flow,
+    val columns: Long? = None,
+    val marker: String = "",
+    val markerWidth: Double = 0.0,
+    val heading: Long = 0L,
+    val keepInitialSpacing: Boolean = false,
+    /** Horizontal text may extend into either physical margin. Indents still apply inside this frame. */
+    val leftOutset: Double = 0.0,
+    val rightOutset: Double = 0.0
+)
+
+public enum BlockContent {
+    Text(ParagraphInput), Table(TableSpec)
+}
+
+/** Retain unchanged blocks or their ParagraphInput across edits to enable exact reuse. */
+public class DocumentBlock public constructor(
+    public val content: BlockContent,
+    public val format: BlockFormat = BlockFormat()
+)
+
+/** Anchor to a body page, or to the beginning of a particular block, following reflow. */
+public enum FloatAnchor {
+    Page(Long), Block(Long)
+}
+
+public enum WrapSide {
+    Both, Before, After, AboveBelow, Behind
+}
+
+/** Page coordinates for fixed objects. Block coordinates use the column's left edge and block top.
+ * contour is a union of object-local exclusion rectangles. An empty array selects the entire box. */
+public struct FloatingObject(
+    val anchor: FloatAnchor,
+    val bounds: LayoutRect,
+    val padding: Double = 0.0,
+    val side: WrapSide = WrapSide.Both,
+    val contour: Array<LayoutRect> = [],
+    val pageY: Boolean = false
+)
+
+public struct DocumentPosition(
+    val block: Long,
+    val offset: Long = 0L,
+    val row: Long = -1L,
+    val cell: Long = -1L
+)
+
+public enum NotePlacement {
+    Foot, End
+}
+
+public struct DocumentNote(
+    val anchor: DocumentPosition,
+    val input: ParagraphInput,
+    val placement: NotePlacement = NotePlacement.Foot,
+    /** Space reserved for a marker on each fragment of this note. */
+    val markerWidth: Double = 24.0
+)
+
+/** Generated front matter has an independent page-number gutter. */
+public struct Contents(
+    val title: String,
+    val titleStyle: RunStyle,
+    val entryStyle: RunStyle,
+    val depth: Long = 3L,
+    val indent: Double = 16.0,
+    val gutter: Double = 50.0
+)
+
+public struct DocumentInput(
+    val page: PageFormat,
+    val blocks: Array<DocumentBlock>,
+    val objects: Array<FloatingObject> = [],
+    val notes: Array<DocumentNote> = [],
+    val contents: Contents? = None,
+    val footnoteFraction: Double = 0.35,
+    val maxPages: Long = 100000L
+)
+
+public struct TextPlacement(
+    val page: Long,
+    val block: Long,
+    val fragment: ParagraphFragment,
+    val x: Double,
+    val y: Double,
+    val box: LayoutRect,
+    val row: Long = -1L,
+    val cell: Long = -1L,
+    val repeated: Boolean = false,
+    val marker: String = "",
+    val markerWidth: Double = 0.0
+) {
+    public fun hit(point: LayoutPoint): DocumentPosition? {
+        val hit = fragment.hitTest(LayoutPoint(point.x - x, point.y - y)) ?: return None
+        return Some(DocumentPosition(block, hit.position.offset, row, cell))
+    }
+}
+
+/** A split cell has a border on every page, including continuations with no text left. */
+public struct CellBox(
+    val page: Long,
+    val block: Long,
+    val row: Long,
+    val cell: Long,
+    val box: LayoutRect,
+    val repeated: Boolean
+)
+
+public struct FloatPlacement(val index: Long, val page: Long, val box: LayoutRect)
+
+public enum GeneratedKind {
+    ContentsTitle, ContentsEntry, PageReference, Footnote, Endnote
+}
+
+public struct GeneratedText(
+    val page: Long,
+    val kind: GeneratedKind,
+    val fragment: ParagraphFragment,
+    val x: Double,
+    val y: Double,
+    val note: Long = -1L,
+    val target: Long? = None
+)
+
+public struct NoteReference(val note: Long, val page: Long, val point: LayoutPoint)
+
+public struct PaginationStats(
+    val passes: Long,
+    val composedBlocks: Long,
+    val reusedBlocks: Long,
+    val firstChanged: Long?,
+    val lastChanged: Long?,
+    val reservedPages: Long
+)
+
+/** Result owns immutable geometry only. Successful commits never mutate older snapshots. */
+public class DocumentLayout internal constructor(
+    public val pageCount: Long,
+    public val contentsPages: Long,
+    public val pieces: Array<TextPlacement>,
+    public val borders: Array<CellBox>,
+    public val objects: Array<FloatPlacement>,
+    public val generated: Array<GeneratedText>,
+    public val references: Array<NoteReference>,
+    public val stats: PaginationStats,
+    private val pages: Array<Long>,
+    private val series: PageSeries? = None,
+    /** A navigation preview contains only [previewStart, pageCount). Its
+     * page numbers are provisional. It never extends a committed prefix. */
+    public val previewStart: Long? = None
+) {
+    /** False for a closed prefix or a navigation preview. pageCount is
+     * the exclusive upper bound of the current range. */
+    public val isComplete: Boolean
+        get() = when (series) {
+            case Some(_) -> false
+            case None -> true
+        }
+    public val knownBlocks: Long get() = pages.size
+    /** True only for two growing partial snapshots from the same solve.
+     * Final page counts and page fields require fresh drawings. */
+    public fun extendsPrefix(earlier: DocumentLayout): Boolean {
+        if (previewStart != None || earlier.previewStart != None) return false
+        val token = series ?: return false
+        val previous = earlier.series ?: return false
+        return token === previous && pageCount > earlier.pageCount
+    }
+    private val index = PageIndex(this)
+    /** O(1) page lookup. All indices refer only to this immutable snapshot. */
+    public fun page(number: Long): PageContent {
+        if (number < 0L || number >= pageCount) throw IllegalArgumentException(Some("unknown page"))
+        return index.get(number)
+    }
+    public fun pageOf(block: Long): Long = pages[block]
+    public fun locate(position: DocumentPosition): TextPlacement? = locateText(pieces, position)
+    public fun hit(page: Long, point: LayoutPoint): DocumentPosition? {
+        for (i in index.get(page).pieces) {
+            val item = pieces[i]
+            if (item.box.contains(point)) {
+                val p = item.hit(point)
+                if (p != None) return p
+            }
+        }
+        return None
+    }
+    /** Evaluate page-dependent fields after pagination. Unknown fields stay literal. */
+    public fun expand(template: String, page: Long): String {
+        if (page < 0L || page >= pageCount) throw IllegalArgumentException(Some("unknown page"))
+        var result = template
+            .replace("{PAGE}", (page + 1L).toString())
+            .replace("{NUMPAGES}", if (isComplete) pageCount.toString() else "…")
+        if (result.contains("{PAGEREF:"))
+            for (i in 0L..<pages.size)
+                result = result
+                    .replace("{PAGEREF:" + i.toString() + "}", (pages[i] + 1L).toString())
+        return result
+    }
+}
+
+internal fun locateText(pieces: Array<TextPlacement>, p: DocumentPosition): TextPlacement? {
+    var tail: TextPlacement? = None
+    // Composition emits all fragments of a block together, including table repeats.
+    var low = 0L
+    var high = pieces.size
+    while (low < high) {
+        val mid = low + (high - low) / 2L
+        if (pieces[mid].block < p.block) low = mid + 1L else high = mid
+    }
+    for (i in low..<pieces.size) {
+        val item = pieces[i]
+        if (item.block > p.block) break
+        if (item.repeated || item.block != p.block || item.row != p.row || item.cell != p.cell)
+            continue
+        val range = item.fragment.consumed
+        if (p.offset < range.start || p.offset > range.end) continue
+        if (p.offset < range.end || range.start == range.end) return Some(item)
+        tail = Some(item)
+    }
+    return tail
+}
+
+internal fun pollDocument(control: WorkControl?) {
+    val work = control ?: return
+    if (work.isCancelled()) throw LayoutException(LayoutError.Cancelled, "document cancelled")
+}

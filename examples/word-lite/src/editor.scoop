@@ -1,0 +1,406 @@
+package scoop.examples.wordlite
+
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+import scoop.window.TextInputState
+import scoop.window.TextInputBatch
+import scoop.window.Utf8Selection
+import scoop.window.Utf8Range
+
+internal fun collapsed(offset: Long): EditorSelection = EditorSelection(
+    Position(offset),
+    Position(offset)
+)
+
+internal struct Revision(
+    val doc: Story,
+    val selection: EditorSelection,
+    val typing: RunStyle? = None
+)
+
+/** Snapshots own text and styles. A selection change never creates a document undo step. */
+internal class Editor(initial: Story) {
+    private val history = EditHistory(Revision(initial, collapsed(0L)))
+    private val state: Revision get() = history.current
+    val review = ReviewSession()
+    private var serial = initial.input.stamp.revision
+    private var occurrence = 0L
+    private var composition: Revision? = None
+    private var markedBytes: Utf8Range? = None
+    val marked: Utf8Range? get() = markedBytes
+    val tracking: Boolean get() = review.tracking
+    val doc: Story get() = state.doc
+    val selection: EditorSelection get() = state.selection
+    val range: ByteRange get() = selection.range
+    val current: RunStyle get() = state.typing ?: typingAt(doc, range.start)
+    private fun version(): Long {
+        serial += 1L
+        return serial
+    }
+    private fun publish(next: Revision) {
+        history.commit(next)
+    }
+
+    private fun publishStyle(next: Revision, paragraph: Boolean) {
+        var span = range
+        if (paragraph) {
+            val rows = paragraphs(doc.input)
+            val last = blockAt(rows, maxSize(range.start, range.end - 1L))
+            val end = if (last + 1L < rows.size) rows[last + 1L].start else doc.length
+            span = ByteRange(rows[blockAt(rows, range.start)].start, end)
+        }
+        publish(next.{doc: review.changed(doc, next.doc, span, true, false)})
+    }
+    fun select(anchor: Position, cursor: Position) {
+        val i = doc.input.index
+        history
+            .amend(state.{selection: EditorSelection(i.snap(anchor), i.snap(cursor)), typing: None})
+    }
+    fun select(r: ByteRange) {
+        doc.input.index.check(r)
+        select(Position(r.start), Position(r.end))
+    }
+    fun move(to: Position, extend: Boolean = false) {
+        select(if (extend) selection.anchor else to, to)
+    }
+    fun undo() {
+        if (marked != None) {
+            cancelPreedit();
+            return
+        }
+        val _ = history.undo()
+    }
+    fun redo() {
+        cancelPreedit()
+        val _ = history.redo()
+    }
+    fun track() {
+        review.tracking = true
+    }
+    fun resolveReview(accept: Boolean, all: Boolean = false): String {
+        cancelPreedit()
+        if (doc.changes.size == 0L) return "没有待处理的修订"
+        val result = review.decide(doc, range, accept, all, version())
+        publish(Revision(result.doc, collapsed(result.offset)))
+        return (if (accept) "已接受" else "已拒绝") + "，剩余 " + doc.changes.size.toString() + " 处"
+    }
+    fun updateNotes(notes: Array<Note>) {
+        publish(state.{doc: doc.{notes: notes}})
+    }
+    fun annotate(kind: NoteKind, text: String) {
+        val all = ArrayList<Note>()
+        for (note in doc.notes)
+            all.add(note)
+        all.add(Note(range, kind, text))
+        publish(state.{doc: doc.{notes: all.toArray()}})
+    }
+    fun load(next: Story) {
+        cancelPreedit()
+        review.tracking = false
+        val source = next.input
+        val fresh = resolvedParagraph(
+            source.stamp.{revision: version()},
+            source.text,
+            source.base,
+            source.runs,
+            source.objects,
+            source.style,
+            source.ruby,
+            source.combined,
+            Some(source.index)
+        )
+        history.reset(Revision(next.{input: fresh}, collapsed(0L)))
+    }
+    fun setPaper(paper: Paper) {
+        publish(state.{doc: doc.{paper: paper}})
+    }
+    fun applyStyle(name: String) {
+        publishStyle(styledRevision(state, name, version(), current), true)
+    }
+    fun formatParagraph(change: (Format) -> Format) {
+        formatSelected { _, f -> change(f) }
+    }
+    fun formatSelected(
+        accepts: (Story) -> Boolean = { _ -> true },
+        change: (Long, Format) -> Format
+    ): Boolean {
+        val blocks = paragraphs(doc.input)
+        val a = blockAt(blocks, range.start)
+        val b = blockAt(blocks, maxSize(range.start, range.end - 1L))
+        val rules = Array<Format>(blocks.size) { i ->
+            val f = doc.formats[i]
+            if (i >= a && i <= b) change(i - a, f) else f
+        }
+        val next = doc.{formats: rules}
+        if (!accepts(next)) return false
+        publishStyle(state.{doc: next}, true)
+        return true
+    }
+    fun format(change: (RunStyle) -> RunStyle) {
+        if (range.start == range.end) {
+            history.amend(state.{typing: Some(change(current))})
+            return
+        }
+        val p = doc.input
+        val data = RichBuffer()
+        data.add(p, ByteRange(0L, range.start))
+        data.add(p, range, change)
+        data.add(p, ByteRange(range.end, doc.length))
+        val changed = data.build(p.stamp.{revision: version()}, p.base, p.style)
+        val result = resolvedParagraph(
+            changed.stamp,
+            p.text,
+            p.base,
+            changed.runs,
+            p.objects,
+            p.style,
+            p.ruby,
+            p.combined
+        )
+        publishStyle(state.{doc: doc.{input: result}}, false)
+    }
+    private fun replace(cut: ByteRange, p: ParagraphInput, clip: Story? = None) {
+        val attached = (clip?.paper?.objects?.size ?: 0L) > 0L || (clip?.notes?.size ?: 0L) > 0L
+        val next = doc
+            .replace(cut, p, version(), clip, removeAnchors = attached, recorder = Some(review))
+        val caret = next.input.index.snap(Position(cut.start + p.text.byteLength))
+        publish(Revision(next, EditorSelection(caret, caret), state.typing))
+    }
+    fun type(text: String) {
+        if (text == "" && range.start == range.end) return
+        replace(range, plainParagraph(doc.input.stamp, text, current))
+    }
+    fun nextKey(): ObjectKey {
+        while (true) {
+            occurrence += 1L
+            val key = ObjectKey.Text("word-" + occurrence.toString())
+            var taken = false
+            for (o in doc.input.objects)
+                if (o.key == key) taken = true
+            for (edit in doc.changes)
+                for (o in edit.before.input.objects)
+                    if (o.key == key) taken = true
+            if (!taken) return key
+        }
+    }
+    fun embed(label: String, width: Double, height: Double) {
+        val key = nextKey()
+        replace(
+            range,
+            paragraphInput(doc.input.stamp, current) {
+                objectItem(key, label, LogicalSize(width, height), ObjectAlignment.Center)
+            }
+        )
+    }
+    fun insertObject(
+        kind: String,
+        source: String,
+        width: Double,
+        height: Double,
+        baseline: Double
+    ) {
+        val key = nextKey()
+        val p = paragraphInput(doc.input.stamp, current) {
+            objectItem(key, source, LogicalSize(width, height), ObjectAlignment.Baseline(baseline))
+        }
+        replace(range, p, Some(story(p).{embeds: [Embed(key, kind)]}))
+    }
+    fun adjacent(forward: Boolean, word: Boolean = false): Position {
+        val p = Position(
+            selection.cursor.offset,
+            if (forward) Affinity.Downstream else Affinity.Upstream
+        )
+        val index = doc.input.index
+        val cell = if (word) index.wordAt(p) else index.graphemeAt(p)
+        val r = cell ?: return p
+        return index.snap(Position(if (forward) r.end else r.start))
+    }
+    fun erase(forward: Boolean, word: Boolean = false) {
+        if (range.start == range.end) {
+            val target = adjacent(forward, word).offset
+            val at = selection.cursor.offset
+            if (target == at) return
+            replace(
+                ByteRange(minSize(at, target), maxSize(at, target)),
+                plainParagraph(doc.input.stamp, "", current)
+            )
+        } else
+            type("")
+    }
+    /** Called only after the native clipboard has accepted the text. */
+    fun finishCut() {
+        if (range.start == range.end) return
+        val empty = plainParagraph(doc.input.stamp, "", current)
+        val next = doc
+            .replace(range, empty, version(), removeAnchors = true, recorder = Some(review))
+        val at = next.input.index.snap(Position(range.start))
+        publish(Revision(next, EditorSelection(at, at), state.typing))
+    }
+    fun copy(): Story = doc.sliceStory(range)
+    fun paste(clip: Story) {
+        val p = clip.input
+        val items = Array<InlineItem>(p.objects.size) { i -> p.objects[i].{key: nextKey()} }
+        val insert = resolvedParagraph(
+            p.stamp,
+            p.text,
+            p.base,
+            p.runs,
+            items,
+            p.style,
+            p.ruby,
+            p.combined
+        )
+        val embeds = ArrayList<Embed>()
+        for (i in 0L..<p.objects.size) {
+            val kind = clip.objectKind(p.objects[i].key)
+            if (kind != "badge") embeds.add(Embed(items[i].key, kind))
+        }
+        replace(range, insert, Some(clip.{embeds: embeds.toArray()}))
+    }
+    fun matches(query: String, exactCase: Boolean = true, whole: Boolean = false): Array<
+        ByteRange
+    > {
+        val out = ArrayList<ByteRange>()
+        if (query.byteLength == 0L) return []
+        val index = doc.input.index
+        val needle = if (exactCase) query else query.lowercaseAscii()
+        var next = 0L
+        for (at in index.graphemes) {
+            if (at < next) continue
+            val end = at + query.byteLength
+            if (end > doc.length) break
+            val r = ByteRange(at, end)
+            if (!index.isGrapheme(end)) continue
+            if (whole &&
+                (
+                    index.wordAt(Position(at))?.start !=
+                        Some(at) ||
+                        index.wordAt(Position(end, Affinity.Upstream))?.end !=
+                        Some(end)
+                )
+            )
+                continue
+            val part = index.slice(r)
+            if ((if (exactCase) part else part.lowercaseAscii()) == needle) {
+                out.add(r)
+                next = end
+            }
+        }
+        return out.toArray()
+    }
+    fun replaceAll(
+        query: String,
+        value: String,
+        exactCase: Boolean = true,
+        whole: Boolean = false
+    ): Long {
+        val ranges = matches(query, exactCase, whole)
+        if (ranges.size == 0L) return 0L
+        var result = doc
+        var i = ranges.size
+        while (i > 0L) {
+            i -= 1L
+            val r = ranges[i]
+            val inserted = plainParagraph(doc.input.stamp, value, doc.input.styleAt(r.start))
+            result = result.replace(r, inserted, version(), recorder = Some(review))
+        }
+        publish(Revision(result, collapsed(0L)))
+        return ranges.size
+    }
+
+    fun cancelPreedit() {
+        history.amend(composition ?: return)
+        composition = None
+        markedBytes = None
+    }
+    fun nativeState(revision: Long): TextInputState = TextInputState(
+        doc.input.text,
+        Utf8Selection(selection.anchor.offset, selection.cursor.offset), markedBytes, revision =
+            revision
+    )
+
+    /** The platform validates the complete batch and the surrounding-text version first.
+     * Preedit updates stay transient until a commit. Cancel restores the original selection. */
+    private fun inputEdit(
+        doc: Story,
+        snapshot: TextInputState,
+        text: String,
+        target: scoop.window.TextReplacement
+    ): Story {
+        val range = when (target) {
+            case CurrentSelection -> snapshot.markedRange ?: snapshot.selection.range
+            case Range(val r) -> r
+        }
+        val format = state.typing ?: typingAt(doc, range.start)
+        return doc
+            .replace(
+                ByteRange(range.start, range.end),
+                plainParagraph(doc.input.stamp, text, format),
+                version(), recorder = Some(review)
+            )
+    }
+    fun native(batch: TextInputBatch, revision: Long) {
+        val before = nativeState(revision)
+        val applied = before.apply(batch)
+        if (batch.operations.size == 1L) {
+            when (batch.operations[0L]) {
+                case ClearPreedit -> {
+                    cancelPreedit();
+                    return
+                }
+
+                case _ -> Unit
+            }
+        }
+        val aim = EditorSelection(
+            Position(applied.selection.anchor),
+            Position(applied.selection.cursor)
+        )
+        val original = composition ?: state
+        var next = doc
+        var snapshot = before
+        // Operations are relative to successive snapshots. Do not infer one edit by
+        // comparing strings: two replacements can surround a live object or a styled run.
+        for (operation in batch.operations) {
+            val stage = snapshot.apply(TextInputBatch(None, [operation]))
+            val selected = snapshot.selection.range
+            when (operation) {
+                case DeleteSurrounding(val left, val right) -> {
+                    val empty = plainParagraph(next.input.stamp, "", current)
+                    if (right != 0L)
+                        next = next
+                            .replace(
+                                ByteRange(selected.end, selected.end + right),
+                                empty,
+                                version(), recorder = Some(review)
+                            )
+                    if (left != 0L)
+                        next = next
+                            .replace(
+                                ByteRange(selected.start - left, selected.start),
+                                empty,
+                                version(), recorder = Some(review)
+                            )
+                }
+
+                case Preedit(val text, _, val target) ->
+                    next = inputEdit(next, snapshot, text, target)
+                case Commit(val text, val target) -> next = inputEdit(next, snapshot, text, target)
+                case _ -> Unit
+            }
+            snapshot = stage
+        }
+        val result = Revision(next, aim, state.typing)
+        markedBytes = applied.markedRange
+        if (markedBytes != None) {
+            composition = Some(original)
+            history.amend(result)
+        } else {
+            composition = None
+            history.amend(original)
+            if (next.input === original.doc.input) history.amend(result) else publish(result)
+        }
+    }
+}

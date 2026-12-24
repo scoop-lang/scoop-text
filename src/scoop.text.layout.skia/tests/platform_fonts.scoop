@@ -5,6 +5,7 @@ import scoop.platform.concurrent.Thread
 import scoop.platform.system.*
 import scoop.test.*
 import scoop.text.layout.*
+import scoop.text.repeat
 
 private val platformOptions = EngineOptions(
     required = [Capability.SystemFonts],
@@ -46,6 +47,65 @@ private fun verifyReadback(pack: FontPack, request: FontRequest, text: String) {
 
 @Test
 private class PlatformFontTest {
+    @Test
+    fun decodedFacesHaveIndependentConsumers() {
+        if (operatingSystem == OperatingSystem.Unknown || operatingSystem == OperatingSystem.Wasi)
+            return
+        val font = FontRequest(["sans-serif"], 18.0)
+        val input = plainParagraph(SourceStamp(7L, 1L), "Office", RunStyle(font))
+        val faces = openPlatformFonts([PlatformFontRequest(font, "Office")])
+        faces
+            .use { shared ->
+                shared
+                    .engine()
+                    .use { engine ->
+                        shared
+                            .renderer()
+                            .use { renderer ->
+                                val expected = engine.prepare(input).natural()
+                                val worker = Thread
+                                    .start {
+                                        shared
+                                            .engine(platformOptions)
+                                            .use { other ->
+                                                val page = other.prepare(input).natural()
+                                                assertEquals(expected.size, page.size)
+                                                assertTrue(
+                                                    expected.environment.domain ===
+                                                        page.environment.domain
+                                                )
+                                                assertFailsWith<IllegalStateException> {
+                                                    engine.prepare(input)
+                                                }
+                                            }
+                                    }
+                                try {
+                                    val large = plainParagraph(
+                                        SourceStamp(8L, 1L),
+                                        "Office",
+                                        RunStyle(font.{size: 36.0})
+                                    )
+                                    assertTrue(
+                                        engine.prepare(large).natural().size.width >
+                                            expected.size.width
+                                    )
+                                } finally {
+                                    worker.join()
+                                }
+                                shared.close()
+                                assertFailsWith<IllegalStateException> { shared.engine().close() }
+                                assertFailsWith<IllegalStateException> { shared.renderer().close() }
+                                val after = engine.prepare(input).natural()
+                                assertEquals(expected.size, after.size)
+                                RasterSurface(180, 80)
+                                    .use { surface ->
+                                        surface.draw { c -> renderer.draw(c, after) }
+                                    }
+                            }
+                    }
+            }
+    }
+
     @Test
     fun snapshotTravelsWithoutNativeHandles() {
         val font = FontRequest(["sans-serif"], 18.0)
@@ -111,5 +171,67 @@ private class PlatformFontTest {
         assertFailsWith<IllegalArgumentException> {
             platformFontPack(FontRequest(["sans-serif"], 12.0), "abc", "ja\u{0}zh")
         }
+    }
+}
+
+@Test
+private class NativeFirstLineCost {
+    @Test
+    fun narrowNumbers() {
+        if (operatingSystem != OperatingSystem.Darwin) return
+        val font = FontRequest(["Helvetica"], 18.0)
+        val pack = platformFontPack(font, "1١")
+        for (symbol in ["1", "١"])
+            for (n in [64L, 128L, 256L]) {
+                skiaEngine(pack, platformOptions)
+                    .use { e ->
+                        val p = e
+                            .prepare(
+                                plainParagraph(SourceStamp(9L, n), symbol.repeat(n), RunStyle(font))
+                            )
+                        p.nextLine(p.start, rectRegion(30.0), 0.0)
+                        val stats = e.cacheStats().last
+                        println(
+                            f"first line symbol=${symbol} n=${n} shaped=${stats.shapedGraphemes}"
+                        )
+                        assertTrue(stats.shapedGraphemes < 64L)
+                    }
+            }
+    }
+}
+
+@Test
+private class NativePairTest {
+    @Test
+    fun narrowRowsRetainIsolatedBoundaryKerning() {
+        if (operatingSystem != OperatingSystem.Darwin) return
+        val font = FontRequest(["Helvetica"], 18.0)
+        val pack = platformFontPack(font, "1")
+        skiaEngine(pack, platformOptions)
+            .use { engine ->
+                val style = RunStyle(font)
+                val p = engine.prepare(plainParagraph(SourceStamp(10L, 0L), "1".repeat(96L), style))
+                for (n in [2L, 3L, 5L, 8L]) {
+                    val text = "1".repeat(n)
+                    val reference = engine
+                        .prepare(plainParagraph(SourceStamp(11L, n), text, style))
+                        .natural()
+                    val width = reference.lines[0L].segments[0L].used
+                    val region = rectRegion(width)
+                    val one = FlowOptions(maxLines = Some(1L))
+                    val first = p.flow(p.start, region, one)
+                    val second = p.flow(first.next!!, region, one)
+                    for (actual in [first.fragment, second.fragment]) {
+                        assertEquals(text, actual.copyText(actual.consumed))
+                        assertEquals(width, actual.lines[0L].segments[0L].used)
+                        assertEquals(reference.glyphRuns().size, actual.glyphRuns().size)
+                        for (i in 0L..<actual.glyphRuns().size)
+                            assertEquals(
+                                reference.glyphRuns()[i].glyphs[0L],
+                                actual.glyphRuns()[i].glyphs[0L]
+                            )
+                    }
+                }
+            }
     }
 }

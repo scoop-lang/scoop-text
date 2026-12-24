@@ -37,9 +37,15 @@ public struct ShapedCluster(
     val glyphs: Array<ShapedGlyph>,
     val missing: Boolean = false,
     val fallback: Boolean = false,
+    /** Breaking here requires boundary shaping. */
     val unsafeBefore: Boolean = false,
     /** Internal GDEF caret stops in increasing physical order, before inline scaling. */
-    val carets: Array<Double> = []
+    val carets: Array<Double> = [],
+    /** An edit before this cluster may affect it even at a safe line break. */
+    val unsafeToConcatBefore: Boolean = false,
+    /** True only if this single grapheme keeps its advance in every line slice containing
+     * both neighbouring graphemes. Boundary glyphs are still reshaped as usual. */
+    val stableInterior: Boolean = false
 )
 
 /** The range [first,end) is in graphemes in the complete paragraph, excluding tabs, objects and hard breaks. */

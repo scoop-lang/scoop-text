@@ -5,6 +5,64 @@ import scoop.test.*
 
 @Test
 private class TypographyTest {
+    @Test fun runHeightFitsTheContinuationAndRefittedRows() {
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val large = probeStyle.{font: probeStyle.font.{size: 20.0}}
+                val format = ParagraphFormat(useRunMetrics = true)
+                val p = e
+                    .prepare(
+                        paragraphInput(SourceStamp(1L, 1L), large, format) {
+                            text("A")
+                            span(probeStyle) { text("B") }
+                        }
+                    )
+                assertEquals(30.0, p.layout(10.0).fragment.usedBlock)
+                val fit = p.flow(p.start, rectRegion(10.0, Some(30.0)))
+                assertEquals(2L, fit.fragment.lines.size)
+                assertEquals(28.0, fit.fragment.lines[1L].baseline)
+                val head = p.flow(p.start, rectRegion(10.0, Some(20.0)))
+                val rest = p.flow(head.next!!, rectRegion(10.0, Some(10.0)))
+                assertEquals(10.0, rest.fragment.usedBlock)
+                assertEquals(8.0, rest.fragment.lines[0L].baseline)
+            }
+    }
+
+    @Test fun tabGridOriginCanFallInsideTheParagraph() {
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val f = ParagraphFormat(defaultTab = Some(20.0), tabOrigin = 30.0)
+                val row = e.paragraph("\t\tA", f).layout(90.0).fragment.lines[0L]
+                assertEquals(40.0, row.segments[0L].used)
+                val end = ParagraphFormat(
+                    defaultTab = Some(20.0),
+                    tabs = [TabStop(15.0, TabAlignment.End)]
+                )
+                val skipped = e.paragraph("\tAB", end).layout(90.0).fragment.lines[0L]
+                assertEquals(55.0, skipped.segments[0L].used)
+            }
+    }
+
+    @Test fun leadingDistributionAndAutomaticAdvanceQuantum() {
+        LayoutEngine(Probe(true))
+            .use { e ->
+                val f = ParagraphFormat(lineHeight = LineHeight.Multiple(1.25), leadingBefore = 0.0)
+                val q = f.{advanceQuantum: Some(2.0)}
+                assertEquals(8.0, e.paragraph("X", f).layout(20.0).fragment.lines[0L].baseline)
+                assertEquals(12.0, e.paragraph("X", q).layout(20.0).fragment.usedBlock)
+                val fixed = q.{lineHeight: LineHeight.Exact(15.0), leadingBefore: 1.0}
+                val row = e.paragraph("X", fixed).layout(20.0).fragment
+                assertEquals(13.0, row.lines[0L].baseline)
+                assertEquals(15.0, row.usedBlock)
+                assertFailsWith<IllegalArgumentException> {
+                    e.paragraph("X", f.{advanceQuantum: Some(0.0)})
+                }
+                assertFailsWith<IllegalArgumentException> {
+                    e.paragraph("X", f.{leadingBefore: -1.0})
+                }
+            }
+    }
+
     @Test
     fun kinsokuLocalePairsAndPunctuation() {
         LayoutEngine(Probe(true))

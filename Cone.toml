@@ -6,6 +6,12 @@ members = [
     "src/scoop.text.layout",
     "src/scoop.text.layout.skia",
     "src/scoop.text.layout.compat",
+    "src/scoop.text.layout.ui",
+    "src/scoop.document.layout",
+    "src/scoop.office.opc",
+    "src/scoop.office.docx",
+    "src/scoop.document.editing",
+    "src/scoop.document.view",
 ]
 
 [registry]

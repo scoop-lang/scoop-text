@@ -37,10 +37,14 @@ private class Exclusions(private val width: Double, boxes: Array<Exclusion>) : B
 
     public override fun available(query: BandQuery): BandAnswer {
         if (width <= 0.0) return BandAnswer.End
-        var left = 0.0
+        val span = query.usable ?: Interval(0.0, width)
+        // A zero-width pending blank still needs a band query.
+        val usable = if (span.start == span.end) Interval(0.0, width) else span
+        var left = usable.start
         var release = Double.MAX_VALUE
         val intervals = ArrayList<Interval>()
         for (box in sorted) {
+            if (box.inlineEnd <= usable.start || box.inlineStart >= usable.end) continue
             if (box.blockStart >=
                 query.blockStart +
                 query.blockExtent ||
@@ -52,7 +56,7 @@ private class Exclusions(private val width: Double, boxes: Array<Exclusion>) : B
             if (left < box.inlineStart) intervals.add(Interval(left, box.inlineStart))
             if (left < box.inlineEnd) left = box.inlineEnd
         }
-        if (left < width) intervals.add(Interval(left, width))
+        if (left < usable.end) intervals.add(Interval(left, usable.end))
         return if (intervals.size == 0L)
             BandAnswer.SkipTo(release)
         else

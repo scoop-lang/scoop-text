@@ -1,6 +1,27 @@
 package scoop.text.layout
 
+import scoop.collections.HashMap
 import scoop.text.*
+
+/** Built once before publishing the input. Numeric keys and literal strings inhabit
+ * separate namespaces, even when their printed forms coincide. */
+private class InlineIndex(items: Array<InlineItem>) {
+    private val numbers = HashMap<Long, Long>()
+    private val names = HashMap<String, Long>()
+    init {
+        for (i in 0L..<items.size) {
+            val previous = when (items[i].key) {
+                case Number(val n) -> numbers.put(n, i)
+                case Text(val name) -> names.put(name, i)
+            }
+            verify(previous == None, "duplicate inline object key")
+        }
+    }
+    fun find(key: ObjectKey): Long? = when (key) {
+        case Number(val n) -> numbers[n]
+        case Text(val name) -> names[name]
+    }
+}
 
 /** Immutable source. Runs are resolved, ordered and non-overlapping. */
 public class ParagraphInput internal constructor(
@@ -15,6 +36,16 @@ public class ParagraphInput internal constructor(
     public val combined: Array<CombinedSpan>,
     internal val groups: Array<InlineGroup>
 ) {
+    private val keys = if (objects.size > 1L) Some(InlineIndex(objects)) else None
+
+    /** Source metadata is available even for an object outside the current laid-out region. */
+    public fun objectItem(key: ObjectKey): InlineItem? {
+        if (objects.size == 0L) return None
+        if (objects.size == 1L) return if (objects[0L].key == key) Some(objects[0L]) else None
+        val at = keys!!.find(key) ?: return None
+        return Some(objects[at])
+    }
+
     /** Effective style at the first byte of a character. At EOF use the base style. */
     public fun styleAt(offset: Long): RunStyle {
         verify(index.isBoundary(offset), "style position is not a scalar boundary")
@@ -186,6 +217,12 @@ internal fun validateRunStyle(style: RunStyle) {
 
 private fun validate(format: ParagraphFormat) {
     validateComposition(format)
+    verify(format.tabOrigin.isFinite(), "invalid tab origin")
+    verify(positive(format.advanceQuantum ?: 1.0), "invalid advance quantum")
+    verify(
+        format.leadingBefore >= 0.0 && format.leadingBefore <= 1.0,
+        "invalid leading distribution"
+    )
     verify(
         valid(format.startIndent) && valid(format.endIndent) && format.firstLineDelta.isFinite(),
         "invalid indent"
@@ -217,9 +254,14 @@ public fun resolvedParagraph(
     objects: Array<InlineItem> = [],
     style: ParagraphFormat = paragraphFormat(),
     ruby: Array<RubySpan> = [],
-    combined: Array<CombinedSpan> = []
+    combined: Array<CombinedSpan> = [],
+    previousIndex: TextIndex? = None
 ): ParagraphInput {
-    val index = TextIndex(text)
+    val index = TextIndex(
+        text,
+        objectOffsets = Array<Long>(objects.size) { i -> objects[i].range.start },
+        previous = previousIndex
+    )
     validateRunStyle(base)
     validate(style)
     var end = 0L
@@ -252,8 +294,6 @@ public fun resolvedParagraph(
                 verify(valid(b) && b <= item.size.block, "invalid object ideographic baseline")
             case _ -> Unit
         }
-        for (j in 0L..<i)
-            verify(item.key != objects[j].key, "duplicate inline object key")
         end = range.end
     }
     val groups = resolveGroups(index, style.writingMode, objects, ruby, combined)

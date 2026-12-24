@@ -1,0 +1,66 @@
+package scoop.examples.wordlite
+
+import scoop.document.layout.PageViewport
+import scoop.text.Position
+
+/** Keep one real source position at its relative screen height. Page numbers
+ * and repeated headers are not stable identities in a speculative layout. */
+internal struct ReadingAnchor(val offset: Long, val fraction: Double) {
+    fun resolve(book: Book, height: Double, extent: Double): Double? {
+        val piece = book.locate(Position(offset)) ?: return None
+        val local = offset - piece.start
+        for (line in piece.fragment.lines) {
+            if (local <
+                line.range.start ||
+                local >
+                line.range.end ||
+                local ==
+                line.range.end &&
+                local !=
+                line.range.start
+            )
+                continue
+            val center = piece.y + line.rect.y + line.rect.height * 0.5
+            return Some(
+                piece.page.toDouble() *
+                    (height + 24.0) +
+                    center *
+                    (height / book.story.paper.height) -
+                    extent *
+                    fraction
+            )
+        }
+        return None
+    }
+}
+
+internal fun readingAnchor(book: Book, v: PageViewport): ReadingAnchor? {
+    if (!book.preview || v.extent <= 0.0 || !book.contains(v.current)) return None
+    val scale = v.height / book.story.paper.height
+    var distance = Double.MAX_VALUE
+    var best: ReadingAnchor? = None
+    var empty: ReadingAnchor? = None
+    for (page in v.first..<v.limit) {
+        if (!book.contains(page)) continue
+        for (i in book.layout.page(page).pieces) {
+            val piece = book.pieces[i]
+            if (piece.repeated) continue
+            for (line in piece.fragment.lines) {
+                val center = piece.y + line.rect.y + line.rect.height * 0.5
+                val y = v.top(page) + center * scale
+                if (y < 0.0 || y >= v.extent) continue
+                if (line.visibleRanges.size == 0L) {
+                    if (empty == None)
+                        empty = Some(ReadingAnchor(piece.start + line.range.start, y / v.extent))
+                    continue
+                }
+                val delta = y - v.extent * 0.5
+                val gap = if (delta < 0.0) -delta else delta
+                if (gap >= distance) continue
+                distance = gap
+                best = Some(ReadingAnchor(piece.start + line.visibleRanges[0L].start, y / v.extent))
+            }
+        }
+    }
+    return if (best != None) best else empty
+}

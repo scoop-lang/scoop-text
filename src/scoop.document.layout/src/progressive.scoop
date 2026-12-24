@@ -1,0 +1,136 @@
+package scoop.document.layout
+
+import scoop.text.layout.*
+
+internal class PageSeries
+
+/** A forward-only body. The provider is called exactly once per visited block on
+ * the pagination thread. Reuse immutable blocks across revisions where possible. */
+public class DocumentSource public constructor(
+    public val page: PageFormat,
+    public val blockCount: Long,
+    public val objects: Array<FloatingObject> = [],
+    public val maxPages: Long = 100000L,
+    internal val load: (Long) -> DocumentBlock
+)
+
+/** Own on the same thread as the engine. A snapshot contains only closed pages.
+ * The in-progress page, partial lines and the engine are never exposed. Returning
+ * from paginate delivers the final layout, including its last page. */
+public class DocumentPager public constructor(private val engine: LayoutEngine) {
+    private var prior: BodyLayout? = None
+    private var running = false
+
+    public fun clear() {
+        if (running) throw IllegalStateException(Some("pagination in progress"))
+        prior = None
+    }
+
+    public fun paginate(
+        source: DocumentSource,
+        firstPages: Long = 1L,
+        step: Long = 4L,
+        control: WorkControl? = None,
+        publish: (DocumentLayout) -> Unit
+    ): DocumentLayout {
+        if (running || engine.isClosed) throw IllegalStateException(Some("engine not available"))
+        if (source.blockCount <
+            0L ||
+            source.maxPages <
+            1L ||
+            source.maxPages >
+            10000000L ||
+            firstPages <
+            1L ||
+            step <
+            1L
+        )
+            throw IllegalArgumentException(Some("invalid paging limits"))
+        running = true
+        try {
+            pollDocument(control)
+            val _ = source.page.columnWidth(source.page.columns)
+            val input = DocumentInput(source.page, [], source.objects, maxPages = source.maxPages)
+            val series = PageSeries()
+            val stream = PageStream(source, firstPages, step) { body ->
+                val partial = closedPages(body, series)
+                pollDocument(control)
+                publish(partial)
+                // Keep the frontier for edits that interrupt a longer solve. Never
+                // keep the source callback, UI, or a chain of previous snapshots.
+                prior = Some(body)
+                pollDocument(control)
+            }
+            val body = Composition(engine, input, [], prior, control, Some(stream)).run()
+            val result = publishLayout(
+                input,
+                body,
+                FrontMatter(0L, []),
+                NotePlan([], [], [], body.count),
+                1L
+            )
+            pollDocument(control)
+            prior = Some(body)
+            return result
+        } finally {
+            running = false
+        }
+    }
+}
+
+internal class PageStream(
+    val source: DocumentSource,
+    firstPages: Long,
+    private val step: Long,
+    private val publish: (BodyLayout) -> Unit
+) {
+    private var target = firstPages
+    val threshold: Long get() = target
+
+    fun send(body: BodyLayout) {
+        publish(body)
+        // Geometric growth bounds copying for cumulative immutable snapshots.
+        val delta = if (body.count / 2L > step) body.count / 2L else step
+        target = if (delta > source.maxPages) source.maxPages else body.count + delta
+    }
+}
+
+internal class Blocks(private val eager: Array<DocumentBlock>, private val stream: PageStream?) {
+    val size = stream?.source?.blockCount ?: eager.size
+    private val loaded = ArrayList<DocumentBlock>()
+    operator fun get(i: Long): DocumentBlock {
+        val feed = stream ?: return eager[i]
+        if (i == loaded.size) loaded.add(feed.source.load(i))
+        return loaded[i]
+    }
+}
+
+private fun closedPages(body: BodyLayout, series: PageSeries): DocumentLayout {
+    val count = body.count
+    val pieces = ArrayList<TextPlacement>()
+    val borders = ArrayList<CellBox>()
+    val objects = ArrayList<FloatPlacement>()
+    val starts = ArrayList<Long>()
+    for (p in body.pieces)
+        if (p.page < count) pieces.add(p)
+    for (box in body.borders)
+        if (box.page < count) borders.add(box)
+    for (item in body.objects)
+        if (item.page < count) objects.add(item)
+    for (step in body.checkpoints) {
+        if (step.result.first.page >= count) break
+        starts.add(step.result.first.page)
+    }
+    return DocumentLayout(
+        count, 0L, pieces.toArray(), borders.toArray(), objects.toArray(), [], [],
+        PaginationStats(
+            1L,
+            body.checkpoints.size - body.reused,
+            body.reused,
+            body.first,
+            body.last,
+            0L
+        ),
+        starts.toArray(), Some(series)
+    )
+}

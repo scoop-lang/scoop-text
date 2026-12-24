@@ -1,0 +1,258 @@
+package scoop.examples.wordlite
+
+import scoop.collections.HashSet
+import scoop.document.editing.*
+import scoop.platform.fs.Path as FilePath
+import scoop.platform.fs.readText
+import scoop.platform.fs.exists
+import scoop.text.*
+
+private fun latin(token: String): Boolean {
+    if (token == "" || token.byteLength > 45L) return false
+    for (letter in token)
+        if (!(letter in 'a'..'z') && !(letter in 'A'..'Z')) return false
+    return true
+}
+
+/** Read a local word list once on demand. Common errors remain available on
+ * systems without a word list. No document content leaves this process. */
+internal class Vocabulary {
+    private val words = HashSet<String>()
+    private val custom = HashSet<String>()
+    private var attempted = false
+    init {
+        for (
+            word in [
+                "shortcut",
+                "online",
+                "email",
+                "website",
+                "internet",
+                "smartphone",
+                "workflow",
+                "username",
+                "software",
+                "spreadsheet",
+                "scoop",
+                "lite"
+            ]
+        )
+            custom.add(word)
+    }
+    val size: Long get() = words.size
+    fun allow(word: String) {
+        custom.add(word.lowercaseAscii())
+    }
+    fun allowed(word: String): Boolean = word in custom
+    fun addList(lines: String) {
+        for (word in lines.split('\n'))
+            if (latin(word)) words.add(word.lowercaseAscii())
+    }
+    fun local() {
+        if (attempted) return
+        attempted = true
+        try {
+            val file = FilePath.fromString("/usr/share/dict/words")
+            if (file.exists()) addList(file.readText())
+        } catch (_: Exception) {
+            // The UI reports the reduced coverage from size.
+        }
+    }
+    fun known(word: String): Boolean {
+        if (word in words || word in custom) return true
+        if (word.charLength < 4L) return false
+        for (suffix in ["s", "es", "ing", "ed", "ly"]) {
+            if (word.charLength <= suffix.charLength + 2L || !word.endsWith(suffix)) continue
+            val base = word.slice(0L, word.charLength - suffix.charLength)
+            if (base in words || ((suffix == "ing" || suffix == "ed") && base + "e" in words))
+                return true
+        }
+        return false
+    }
+
+    /** Adjacent transposition, deletion, substitution and insertion in increasing cost order. */
+    fun nearby(word: String): Array<String> {
+        if (word.charLength > 24L) return []
+        val found = ArrayList<String>()
+        val used = HashSet<String>()
+        fun offer(candidate: String) {
+            if (found.size < 4L && candidate in words && used.add(candidate)) found.add(candidate)
+        }
+        val n = word.charLength
+        for (i in 0L..<n - 1L)
+            offer(
+                word.slice(0L, i) +
+                    word.slice(i + 1L, i + 2L) +
+                    word.slice(i, i + 1L) +
+                    word.slice(i + 2L, n)
+            )
+        for (i in 0L..<n)
+            offer(word.slice(0L, i) + word.slice(i + 1L, n))
+        for (i in 0L..n) {
+            if (found.size == 4L) break
+            val left = word.slice(0L, i)
+            val right = word.slice(i, n)
+            for (ch in "abcdefghijklmnopqrstuvwxyz") {
+                val middle = left + ch.toString()
+                if (i < n) offer(middle + word.slice(i + 1L, n))
+                offer(middle + right)
+            }
+        }
+        return found.toArray()
+    }
+}
+
+private fun casing(source: String, value: String): String {
+    if (source == source.uppercaseAscii()) return value.uppercaseAscii()
+    if (source.slice(0L, 1L) != source.slice(0L, 1L).lowercaseAscii())
+        return value.slice(0L, 1L).uppercaseAscii() + value.slice(1L, value.charLength)
+    return value
+}
+
+internal class Spelling(private val lexicon: Vocabulary) : TextInspector {
+    public override fun inspect(source: TextIndex): Array<Finding> {
+        val results = ArrayList<Finding>()
+        var probes = 0L
+        val edges = source.words
+        for (i in 1L..<edges.size) {
+            val range = ByteRange(edges[i - 1L], edges[i])
+            val text = source.slice(range)
+            if (!latin(text) || text.charLength < 2L) continue
+            val word = text.lowercaseAscii()
+            if (lexicon.allowed(word)) continue
+            val correction = when (word) {
+                case "teh" -> "the"
+                case "adn" -> "and"
+                case "recieve" -> "receive"
+                case "recieved" -> "received"
+                case "wierd" -> "weird"
+                case "wrold" -> "world"
+                case "helo" -> "hello"
+                case "helllo" -> "hello"
+                case "speling" -> "spelling"
+                case "seperate" -> "separate"
+                case "definately" -> "definitely"
+                case "mispell" -> "misspell"
+                case "occured" -> "occurred"
+                case "adress" -> "address"
+                case "thier" -> "their"
+                case "becuase" -> "because"
+                case _ -> ""
+            }
+            if (correction ==
+                "" &&
+                (lexicon.size == 0L || lexicon.known(word) || text.uppercaseAscii() == text)
+            )
+                continue
+            val choices = if (correction != "")
+                [correction]
+            else if (probes < 64L) lexicon.nearby(word) else []
+            probes += 1L
+            results
+                .add(
+                    Finding(
+                        range,
+                        "spelling",
+                        "检查拼写",
+                        Array<String>(choices.size) { n -> casing(text, choices[n]) }
+                    )
+                )
+        }
+        return results.toArray()
+    }
+}
+
+private struct Phrase(val source: String, val value: String, val hint: String)
+
+private val phrases = [
+    Phrase("因该", "应该", "常见错别字"),
+    Phrase("己经", "已经", "常见错别字"),
+    Phrase("需用要", "需要", "去掉多余的字"),
+    Phrase("帐户", "账户", "建议用字"),
+    Phrase("的的", "的", "重复助词"),
+    Phrase("了了。", "了。", "重复助词"),
+    Phrase("非常十分", "非常", "程度副词重复"),
+    Phrase("大约左右", "大约", "表意重复"),
+    Phrase("再接再励", "再接再厉", "成语用字"),
+    Phrase("迫不急待", "迫不及待", "成语用字"),
+    Phrase("。。", "。", "重复句号"),
+    Phrase("，，", "，", "重复逗号"),
+    Phrase("，。", "。", "标点连用")
+]
+
+internal class Grammar : TextInspector {
+    public override fun inspect(source: TextIndex): Array<Finding> {
+        val results = ArrayList<Finding>()
+        val edges = source.words
+        var previous = ""
+        var prior = ""
+        var end = 0L
+        for (i in 1L..<edges.size) {
+            val range = ByteRange(edges[i - 1L], edges[i])
+            val text = source.slice(range)
+            if (!latin(text)) {
+                if (text != " ") {
+                    previous = "";
+                    prior = ""
+                }
+                continue
+            }
+            val word = text.lowercaseAscii()
+            if (previous == word && word != "had" && word != "that") {
+                results.add(Finding(ByteRange(end, range.end), "grammar", "重复单词", [""]))
+            } else {
+                val third = previous == "he" || previous == "she" || previous == "it"
+                val quantified = prior ==
+                    "two" ||
+                    prior ==
+                    "three" ||
+                    prior ==
+                    "four" ||
+                    prior ==
+                    "many" ||
+                    prior ==
+                    "both" ||
+                    prior ==
+                    "several"
+                val plural = previous ==
+                    "they" ||
+                    previous ==
+                    "we" ||
+                    previous ==
+                    "you" ||
+                    (quantified && previous.endsWith("s"))
+                val fix = if (third && word == "are")
+                    "is"
+                else if (plural && word == "is")
+                    "are"
+                else if (previous == "i" && (word == "is" || word == "are"))
+                    "am"
+                else if (third && word == "have")
+                    "has"
+                else if (plural && word == "has")
+                    "have"
+                else if (third && word == "do")
+                    "does"
+                else if (plural && word == "does") "do" else ""
+                if (fix != "") results.add(Finding(range, "grammar", "检查主谓一致", [casing(text, fix)]))
+            }
+            prior = previous
+            previous = word
+            end = range.end
+        }
+        for (rule in phrases) {
+            if (!source.text.contains(rule.source)) continue
+            var limit = 0L
+            for (start in source.graphemes) {
+                if (start < limit) continue
+                val stop = start + rule.source.byteLength
+                if (stop > source.utf8Length) break
+                val range = ByteRange(start, stop)
+                if (!source.isGrapheme(stop) || source.slice(range) != rule.source) continue
+                results.add(Finding(range, "grammar", rule.hint, [rule.value]))
+                limit = stop
+            }
+        }
+        return results.toArray()
+    }
+}

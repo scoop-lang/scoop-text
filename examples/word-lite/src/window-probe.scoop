@@ -1,0 +1,53 @@
+package scoop.examples.wordlite
+
+import scoop.platform.time.MonotonicTimeSource
+import scoop.text.Position
+
+/** One outstanding operation at a time. This measures submission, not display scan-out.
+ * The driver is used only with generated data, never with a user file. */
+internal class WindowProbe(private val reading: Boolean) {
+    private var step = -1L
+    private var awaiting = true
+    private var start = MonotonicTimeSource.now()
+    private var lastPage = -1L
+    private var stride = 0.0
+    private var request: () -> Unit = {}
+    var wake: () -> Unit = {}
+    private val label: String get() = if (step >= 48L) "type" else if (reading) "read" else "wheel"
+    fun accepted(frame: Frame, refresh: () -> Unit) {
+        if (!awaiting || frame.book.waiting || (step < 0L && !frame.book.complete)) return
+        val elapsed = (MonotonicTimeSource.now() - start).inWholeNanoseconds
+        if (frame.book.unavailable) throw IllegalStateException(Some("probe layout failed"))
+        if (step >= 48L && frame.page == 0L)
+            throw IllegalStateException(Some("probe did not display the edited page"))
+        if (step >= 0L && step < 48L && frame.page == lastPage)
+            throw IllegalStateException(Some("probe did not move"))
+        if ((step >= 4L && step < 48L) || step >= 52L)
+            println(f"frame ${label} ${step} ${frame.page} ${elapsed}")
+        lastPage = frame.page
+        stride = frame.viewport.stride
+        awaiting = false
+        request = refresh
+        wake()
+    }
+    fun next(scroll: ScrollPosition, editor: Editor? = None, updated: () -> Unit = {}): Boolean {
+        if (awaiting) return false
+        step += 1L
+        if (step == (if (reading) 48L else 80L)) return true
+        awaiting = true
+        start = MonotonicTimeSource.now()
+        if (step < 48L) {
+            val direction = if (step < 24L) 1.0 else -1.0
+            for (_ in 0L..<6L) {
+                val _ = scroll.scroll(direction * stride * 0.25)
+            }
+            request()
+        } else {
+            val e = editor!!
+            if (step == 48L) e.move(Position(paragraphs(e.doc.input)[401L].start))
+            if (step % 2L == 0L) e.type("行") else e.erase(false)
+            updated()
+        }
+        return false
+    }
+}

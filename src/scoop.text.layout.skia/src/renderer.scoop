@@ -33,8 +33,10 @@ public fun uniformPalette(style: PaintStyle = PaintStyle()): Palette = Uniform(s
 public fun skiaRenderer(pack: FontPack): SkiaRenderer = SkiaRenderer(pack)
 
 /** Render positioned, source-carrying glyphs through a borrowed Canvas on the creating thread. */
-public class SkiaRenderer internal constructor(public val pack: FontPack) : Closeable {
-    private val context = pack.create()
+public class SkiaRenderer internal constructor(
+    public val pack: FontPack,
+    private val context: Context = pack.create()
+) : Closeable {
     private var drawing = false
     public val isClosed: Boolean get() = context.closed
     public fun draw(

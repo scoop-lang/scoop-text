@@ -1,0 +1,126 @@
+package scoop.document.view
+
+import scoop.document.layout.*
+import scoop.graphics.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+import scoop.test.*
+
+private fun withPages(run: (DocumentLayout, Canvas) -> Unit) {
+    val font = FontRequest(["sans-serif"], 14.0)
+    val pack = platformFontPack(font, "ABC")
+    skiaEngine(pack, EngineOptions(fontMode = FontMode.Platform))
+        .use { engine ->
+            val text = RunStyle(font)
+            val blocks = Array<DocumentBlock>(4L) { i ->
+                DocumentBlock(
+                    BlockContent.Text(plainParagraph(SourceStamp(i, 1L), "ABC", text)),
+                    BlockFormat(start = BlockStart.Page)
+                )
+            }
+            val layout = layoutDocument(
+                engine,
+                DocumentInput(PageFormat(120.0, 120.0, 10.0), blocks)
+            )
+            RasterSurface(150, 200).use { target -> target.draw { canvas -> run(layout, canvas) } }
+        }
+}
+
+@Test
+private class PageDrawings {
+    @Test fun extendOnlyWithinOnePartialSeries() {
+        val font = FontRequest(["sans-serif"], 14.0)
+        val pack = platformFontPack(font, "ABC")
+        skiaEngine(pack, EngineOptions(fontMode = FontMode.Platform))
+            .use { engine ->
+                val input = plainParagraph(SourceStamp(1L, 1L), "ABC", RunStyle(font))
+                val source = DocumentSource(PageFormat(120.0, 120.0, 10.0), 10L) { _ ->
+                    DocumentBlock(BlockContent.Text(input), BlockFormat(start = BlockStart.Page))
+                }
+                val slices = ArrayList<DocumentLayout>()
+                val pager = DocumentPager(engine)
+                val done = pager.paginate(source, step = 1L) { snap -> slices.add(snap) }
+                val other = ArrayList<DocumentLayout>()
+                val _ = pager.paginate(source, step = 1L) { snap -> other.add(snap) }
+                val calls = ArrayList<Long>()
+                val cache = ReadOnlyPages(slices[0L], Size(120.0, 120.0)) { _, _ -> calls.add(1L) }
+                cache
+                    .use { pages ->
+                        RasterSurface(120, 120)
+                            .use { surface ->
+                                surface.draw { c -> pages.draw(c, 0L) }
+                                assertFailsWith<IllegalArgumentException> {
+                                    pages.extend(other[1L]) { _, _ -> Unit }
+                                }
+                                pages.extend(slices[1L]) { _, _ -> calls.add(2L) }
+                                surface
+                                    .draw { c ->
+                                        pages.draw(c, 0L);
+                                        pages.draw(c, 1L)
+                                    }
+                                assertEquals(1L, pages.hits)
+                                assertEquals(2L, calls.size)
+                                assertEquals(2L, calls[1L])
+                                assertFailsWith<IllegalArgumentException> {
+                                    pages.extend(done) { _, _ -> Unit }
+                                }
+                            }
+                    }
+            }
+    }
+    @Test fun onlyVisiblePagesAndLru() {
+        withPages { layout, canvas ->
+            val calls = ArrayList<Long>()
+            val cache = ReadOnlyPages(layout, Size(120.0, 120.0), 2L) { c, p ->
+                c.drawRect(Rect(1.0, 1.0, 12.0, 12.0), Paint(Color.Black))
+                calls.add(p)
+            }
+            cache
+                .use { pages ->
+                    val visible = PageViewport(layout.pageCount, 120.0, 150.0, 12.0)
+                    val _ = readOnlyDocument(pages, visible)
+                    pages.drawVisible(canvas, visible)
+                    assertEquals(2L, pages.misses)
+                    assertEquals(0L, calls[0L])
+                    assertEquals(1L, calls[1L])
+                    pages.draw(canvas, 0L)
+                    pages.draw(canvas, 2L)
+                    pages.draw(canvas, 0L)
+                    assertEquals(2L, pages.hits)
+                    pages.draw(canvas, 1L)
+                    assertEquals(4L, pages.misses)
+                    assertEquals(2L, pages.retained)
+                    assertFailsWith<IllegalArgumentException> { pages.draw(canvas, -1L) }
+                    assertFailsWith<IllegalArgumentException> {
+                        pages.drawVisible(canvas, PageViewport(3L, 120.0, 40.0))
+                    }
+                    pages.clear()
+                    assertEquals(0L, pages.retained)
+                }
+            cache.close()
+            assertTrue(cache.isClosed)
+            assertFailsWith<IllegalStateException> { cache.draw(canvas, 0L) }
+        }
+    }
+    @Test fun failedRecordingAndZeroCapacity() {
+        withPages { layout, canvas ->
+            ReadOnlyPages(layout, Size(120.0, 120.0), 1L) { _, p ->
+                if (p == 1L) throw IllegalArgumentException(Some("bad content"))
+            }
+                .use { pages ->
+                    pages.draw(canvas, 0L)
+                    assertFailsWith<IllegalArgumentException> { pages.draw(canvas, 1L) }
+                    pages.draw(canvas, 0L)
+                    assertEquals(1L, pages.hits)
+                    assertEquals(1L, pages.retained)
+                }
+            ReadOnlyPages(layout, Size(120.0, 120.0), 0L) { _, _ -> Unit }
+                .use { pages ->
+                    pages.draw(canvas, 0L)
+                    pages.draw(canvas, 0L)
+                    assertEquals(0L, pages.retained)
+                    assertEquals(2L, pages.misses)
+                }
+        }
+    }
+}

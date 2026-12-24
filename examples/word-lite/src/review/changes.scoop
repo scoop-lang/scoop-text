@@ -1,0 +1,225 @@
+package scoop.examples.wordlite
+
+import scoop.collections.sortedBy
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.*
+
+/** The live document stores final text. Each disjoint span owns just the rich
+ * content needed to restore its original, never a linked list of old documents. */
+internal struct TrackedEdit(
+    val range: ByteRange,
+    val before: Story,
+    val author: String,
+    val formatting: Boolean,
+    val cut: Boolean
+) {
+    val title: String
+        get() = if (formatting)
+            "格式"
+        else if (before.length == 0L) "插入" else if (range.start == range.end) "删除" else "替换"
+}
+
+internal struct Decision(val doc: Story, val offset: Long)
+
+private fun restore(current: Story, item: TrackedEdit, version: Long): Story {
+    val part = item.before
+    val at = item.range.start
+    val old = current.replace(item.range, part.input, version, Some(part), removeAnchors = item.cut)
+    val first = blockAt(paragraphs(old.input), at)
+    val rows = Array<Format>(old.formats.size) { i ->
+        if (i >= first && i < first + part.formats.size) part.formats[i - first] else old.formats[i]
+    }
+    return if (item.formatting)
+        old.{formats: rows, paper: current.paper, notes: current.notes}
+    else
+        old.{formats: rows}
+}
+
+internal class ReviewSession {
+    var tracking = false
+    var author = "我"
+
+    fun changed(
+        previous: Story,
+        next: Story,
+        replaced: ByteRange,
+        formatting: Boolean,
+        cut: Boolean
+    ): Story {
+        if (!tracking && previous.changes.size == 0L) return next
+        val delta = next.length - previous.length
+        val op = TextSplice(replaced, replaced.end - replaced.start + delta)
+        // An adjoining combining mark can make the old boundary invalid. Keep
+        // the full affected grapheme reversible, including its retained base.
+        var start = replaced.start
+        var end = replaced.end
+        val newIndex = next.input.index
+        val oldIndex = previous.input.index
+        while (start > 0L && (!newIndex.isGrapheme(start) || !oldIndex.isGrapheme(start)))
+            start -= 1L
+        while (
+            end <
+                previous.length &&
+                (!newIndex.isGrapheme(end + delta) || !oldIndex.isGrapheme(end))
+        )
+            end += 1L
+        val retained = ArrayList<TrackedEdit>()
+        val folded = ArrayList<TrackedEdit>()
+        var onlyStyle = formatting
+        var moveAnchors = cut
+        for (prior in previous.changes) {
+            val span = prior.range
+            val mapped = op.untouched(span)
+            val coincident = span.start ==
+                span.end &&
+                (span.start == start || (span.start == end && delta == start - end))
+            if (coincident ||
+                (span.end > start && span.start < end) ||
+                mapped ==
+                None ||
+                !newIndex.isGrapheme(mapped!!.start) ||
+                !newIndex.isGrapheme(mapped!!.end)
+            ) {
+                folded.add(prior)
+                start = minSize(start, span.start)
+                end = maxSize(end, span.end)
+                if (!prior.formatting) onlyStyle = false
+                if (prior.cut) moveAnchors = true
+            } else
+                retained.add(prior.{range: mapped!!})
+        }
+        if (tracking || folded.size > 0L) {
+            // Reconstruct the union from right to left so earlier coordinates stay valid.
+            var source = previous
+            var originalEnd = end
+            var i = folded.size
+            while (i > 0L) {
+                i -= 1L
+                val prior = folded[i]
+                source = restore(source, prior, previous.input.stamp.revision)
+                originalEnd += prior.before.length - (prior.range.end - prior.range.start)
+            }
+            val target = ByteRange(start, end + delta)
+            val slice = source.sliceStory(ByteRange(start, originalEnd), true)
+            val before = if (moveAnchors || onlyStyle)
+                slice
+            else
+                slice.{paper: slice.paper.{objects: []}}
+            val same = before.length ==
+                target.end -
+                target.start &&
+                before.input.sameContent(next.sliceStory(target).input) &&
+                !onlyStyle &&
+                !moveAnchors &&
+                before.notes.size ==
+                0L &&
+                before.embeds.size ==
+                0L
+            if (!same && !(before.length == 0L && target.start == target.end && !onlyStyle))
+                retained
+                    .add(
+                        TrackedEdit(
+                            target,
+                            before,
+                            if (tracking) author else folded[0L].author,
+                            onlyStyle,
+                            moveAnchors
+                        )
+                    )
+        }
+        // A deletion marker at the beginning of a live insertion must be
+        // restored after the insertion is removed (replay goes right to left).
+        // Preserve the source order even when the last edit created that marker.
+        val ordered = retained
+            .sortedBy<TrackedEdit, Long> { v ->
+                2L * v.range.start + if (v.range.end == v.range.start) 0L else 1L
+            }
+        return next.{changes: ordered.toArray()}
+    }
+
+    fun current(doc: Story, selection: ByteRange): Long {
+        if (doc.changes.size == 0L) return -1L
+        for (i in 0L..<doc.changes.size)
+            if (doc.changes[i].range == selection) return i
+        for (i in 0L..<doc.changes.size) {
+            val r = doc.changes[i].range
+            if (r.end > selection.start || r.start >= selection.start) return i
+        }
+        return doc.changes.size - 1L
+    }
+
+    fun decide(
+        doc: Story,
+        selection: ByteRange,
+        accept: Boolean,
+        all: Boolean,
+        version: Long
+    ): Decision {
+        val index = if (all) 0L else current(doc, selection)
+        if (index < 0L) return Decision(doc, selection.start)
+        val point = doc.changes[index].range.start
+        var result = doc
+        if (all) {
+            if (!accept) {
+                var n = doc.changes.size
+                while (n > 0L) {
+                    n -= 1L
+                    result = restore(result, doc.changes[n], version)
+                }
+            }
+            result = result.{changes: []}
+        } else {
+            val item = doc.changes[index]
+            if (!accept) result = restore(doc, item, version)
+            val delta = result.length - doc.length
+            val left = Array<TrackedEdit>(doc.changes.size - 1L) { n ->
+                if (n < index)
+                    doc.changes[n]
+                else {
+                    val other = doc.changes[n + 1L]
+                    other.{range: other.range.plusBytes(delta)}
+                }
+            }
+            result = result.{changes: left}
+        }
+        return Decision(result, result.input.index.snap(Position(point)).offset)
+    }
+}
+
+internal fun shortLabel(value: String, limit: Long = 26L): String {
+    val shown = value.replace("\n", "↵").replace("\t", " ")
+    return if (shown.charLength <= limit) shown else shown.slice(0L, limit) + "…"
+}
+
+internal fun changeLabel(doc: Story, item: TrackedEdit): String {
+    val removed = shortLabel(item.before.text(), 15L)
+    val added = shortLabel(doc.text(item.range), 15L)
+    val preview = if (item.formatting || removed == "")
+        added
+    else if (added == "") removed else removed + " → " + added
+    return item.author + " · " + item.title + "  " + preview
+}
+
+internal fun reviewMarks(e: Editor): Array<SourceMark> = Array<SourceMark>(e.doc.changes.size) {
+    i
+    ->
+    val item = e.doc.changes[i]
+    SourceMark(item.range, if (item.formatting) "style" else "change", changeLabel(e.doc, item))
+}
+
+internal fun jumpChange(e: Editor, step: Long): String {
+    val entries = e.doc.changes
+    if (entries.size == 0L) return "没有待处理的修订"
+    var i = e.review.current(e.doc, e.range)
+    if (entries[i].range == e.range)
+        i = (i + step + entries.size) % entries.size
+    else if (step < 0L && entries[i].range.start > e.range.start)
+        i = (i + entries.size - 1L) % entries.size
+    e.select(entries[i].range)
+    return (i + 1L).toString() +
+        " / " +
+        entries.size.toString() +
+        "　" +
+        changeLabel(e.doc, entries[i])
+}

@@ -126,7 +126,7 @@ private fun options(paragraph: ParagraphStyle): FlowOptions {
     return FlowOptions(maxLines = paragraph.maxLines, onLimit = action)
 }
 
-private fun convertAlignment(alignment: InlineAlignment): ObjectAlignment = when (alignment) {
+public fun convertAlignment(alignment: InlineAlignment): ObjectAlignment = when (alignment) {
     case Top -> ObjectAlignment.Start
     case Middle -> ObjectAlignment.Center
     case Bottom -> ObjectAlignment.End

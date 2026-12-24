@@ -1,0 +1,380 @@
+package scoop.document.layout
+
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Only intrinsic measurements survive a solve. Rebuild neighbour-dependent keep chains. */
+internal class KeepMeasure(val width: Double, val full: Double?, val first: Double?)
+
+internal class Checkpoint(
+    input: DocumentBlock,
+    val prepared: PreparedParagraph?,
+    val start: Location,
+    val result: BlockOutput,
+    val clear: Boolean,
+    val measure: KeepMeasure?
+) {
+    val format = input.format
+    // A deferred row provider may capture a document or the host. Do not
+    // retain it in a checkpoint or reuse it as an identity for a later edit.
+    val block: DocumentBlock? = when (input.content) {
+        case Table(val table) -> if (table.source?.size == None) Some(input) else None
+        case Text(_) -> Some(input)
+    }
+}
+
+internal class BodyLayout(
+    val paper: PageFormat,
+    val reserve: Array<Double>,
+    val checkpoints: Array<Checkpoint>,
+    val pieces: Array<TextPlacement>,
+    val borders: Array<CellBox>,
+    val objects: Array<FloatPlacement>,
+    val count: Long,
+    val reused: Long,
+    val first: Long?,
+    val last: Long?
+)
+
+private fun sameBlock(previous: DocumentBlock?, b: DocumentBlock): Boolean {
+    val a = previous ?: return false
+    if (a === b) return true
+    if (a.format != b.format) return false
+    return when (a.content) {
+        case Text(val x) ->
+            when (b.content) {
+                case Text(val y) -> x === y
+                case _ -> false
+            }
+        case _ -> false
+    }
+}
+
+private fun sameReservation(a: Array<Double>, b: Array<Double>): Boolean {
+    if (a.size != b.size) return false
+    for (i in 0L..<a.size)
+        if (a[i] != b[i]) return false
+    return true
+}
+
+/** Locate an edited span without bisecting a grapheme. Style/object changes are rechecked by update. */
+private fun change(a: TextIndex, b: TextIndex): ChangeSet {
+    if (a.text == b.text)
+        return ChangeSet(
+            [Change(ByteRange(0L, a.utf8Length), ByteRange(0L, b.utf8Length), ChangeKind.Style)]
+        )
+    val x = a.graphemes
+    val y = b.graphemes
+    var first = 0L
+    var u = x.size - 1L
+    var v = y.size - 1L
+    while (first < u && first < v) {
+        if (a.slice(ByteRange(x[first], x[first + 1L])) !=
+            b.slice(ByteRange(y[first], y[first + 1L]))
+        )
+            break
+        first += 1L
+    }
+    while (u > first && v > first) {
+        if (a.slice(ByteRange(x[u - 1L], x[u])) != b.slice(ByteRange(y[v - 1L], y[v]))) break
+        u -= 1L
+        v -= 1L
+    }
+    return ChangeSet(
+        [Change(ByteRange(x[first], x[u]), ByteRange(y[first], y[v]), ChangeKind.Text)]
+    )
+}
+
+/** Same paragraph identity can move as a whole after insertions. Never replay across page geometry
+ * or note changes. Float-covered intervals are re-evaluated, even if their starting cursor matches.
+ */
+internal class Composition(
+    private val engine: LayoutEngine,
+    private val input: DocumentInput,
+    private val reserve: Array<Double>,
+    previous: BodyLayout?,
+    private val control: WorkControl?,
+    private val stream: PageStream? = None
+) {
+    private val blocks = Blocks(input.blocks, stream)
+    private val paper = input.page
+    private val space = Regions(input, reserve, blocks.size)
+    private val composer = BlockComposer(space, control, blocks, stream)
+    private val old = previous?.checkpoints ?: []
+    private val replay = previous?.paper ==
+        Some(paper) &&
+        sameReservation(previous?.reserve ?: [], reserve)
+    private val matched = MutableArray<Checkpoint?>(blocks.size) { _ -> None }
+    private val prepared = MutableArray<PreparedParagraph?>(blocks.size) { _ -> None }
+    private val measures = MutableArray<KeepMeasure?>(blocks.size) { _ -> None }
+    private val keeps = MutableArray<Double>(blocks.size) { _ -> 0.0 }
+
+    private fun match() {
+        var a = old.size
+        var b = blocks.size
+        while (a > 0L && b > 0L && sameBlock(old[a - 1L].block, blocks[b - 1L])) {
+            a -= 1L
+            b -= 1L
+            matched[b] = Some(old[a])
+        }
+        for (i in 0L..<b) {
+            if (i >= a) break
+            matched[i] = Some(old[i])
+        }
+    }
+
+    private fun prepare(i: Long): PreparedParagraph? {
+        val before = matched[i]?.prepared ?: None
+        val paragraph = when (blocks[i].content) {
+            case Text(val x) -> x
+            case Table(_) -> return None
+        }
+        val last = before ?: return Some(engine.prepare(paragraph, control))
+        if (last.input === paragraph) return Some(last)
+        return if (last.input.stamp.paragraphId == paragraph.stamp.paragraphId)
+            Some(engine.update(last, paragraph, change(last.input.index, paragraph.index), control))
+        else
+            Some(engine.prepare(paragraph, control))
+    }
+
+    private fun keepMeasure(i: Long, paragraph: PreparedParagraph, width: Double): KeepMeasure? {
+        val before = matched[i] ?: return None
+        val prior = before.prepared ?: return None
+        if (prior !==
+            paragraph ||
+            before.measure?.width !=
+            Some(width) ||
+            before.format.widows !=
+            blocks[i].format.widows
+        )
+            return None
+        return before.measure
+    }
+
+    private fun firstFragment(p: PreparedParagraph, width: Double, minimum: Long): Double {
+        if (minimum < 1L) throw IllegalArgumentException(Some("invalid widow limit"))
+        val budget = if (minimum > Long.MAX_VALUE / 2L) Long.MAX_VALUE else minimum * 2L
+        val fragment = p.layout(width, FlowOptions(maxLines = Some(budget)), control).fragment
+        if (fragment.lines.size < budget) return fragment.usedBlock
+        val last = fragment.lines[minimum - 1L].rect
+        return last.y + last.height
+    }
+
+    private var columns = paper.columns
+    private val widths = MutableArray<Double>(blocks.size) { _ -> 0.0 }
+    /** Compute keep-with-next chains only as far ahead as the current group. */
+    private fun prepareBlocks(start: Long, limit: Long, lazy: Boolean) {
+        for (i in start..<limit) {
+            pollDocument(control)
+            val f = blocks[i].format
+            if (lazy) {
+                val offset = i + old.size - blocks.size
+                if (i < old.size) matched[i] = Some(old[i])
+                if (offset >= 0L && offset < old.size && sameBlock(old[offset].block, blocks[i]))
+                    matched[i] = Some(old[offset])
+            }
+            columns = f.columns ?: columns
+            widths[i] = paper.columnWidth(columns) + f.leftOutset + f.rightOutset - f.markerWidth
+            prepared[i] = prepare(i)
+        }
+        var i = limit
+        var following = 0.0
+        while (i > start) {
+            i -= 1L
+            val f = blocks[i].format
+            val before = i >
+                0L &&
+                blocks[i - 1L].format.keepNext &&
+                f.columns ==
+                None &&
+                f.start ==
+                BlockStart.Flow
+            val p = prepared[i]
+            val width = widths[i]
+            if (width > 0.0 && p?.input?.style?.writingMode == Some(WritingMode.HorizontalTb)) {
+                if (!before && !f.keepNext && !f.keepTogether) {
+                    following = 0.0
+                    continue
+                }
+                val saved = keepMeasure(i, p!!, width)
+                var full = saved?.full ?: None
+                var first = saved?.first ?: None
+                if (f.keepNext || f.keepTogether) {
+                    val all = full ?: p!!.layout(width, control = control).fragment.usedBlock
+                    full = Some(all)
+                    val group = all +
+                        (if (f.keepNext && following > 0.0) f.after + following else 0.0)
+                    keeps[i] = if (group <= paper.bodyHeight) group else all
+                }
+                following = 0.0
+                if (before) {
+                    if (keeps[i] > 0.0 && keeps[i] <= paper.bodyHeight)
+                        following = f.before + keeps[i]
+                    else {
+                        // A keep chain must reserve a legal first fragment. A short paragraph
+                        // with fewer than twice the widow limit cannot split at all.
+                        val line = first ?: firstFragment(p!!, width, f.widows)
+                        first = Some(line)
+                        following = f.before + line
+                    }
+                }
+                measures[i] = Some(KeepMeasure(width, full, first))
+            } else
+                following = 0.0
+        }
+    }
+
+    /** An unbroken horizontal paragraph has local geometry independent of the origin
+     * in a plain rectangular column. Never translate tables, wrapped bands or
+     * grid-sensitive text. A possible split still goes through normal composition. */
+    private fun reuse(i: Long, c: Checkpoint, start: Location): BlockOutput? {
+        if (!replay || !c.clear || !sameBlock(c.block, blocks[i]) || space.hasAnchor(i)) return None
+        val old = c.result
+        if (c.start == start) {
+            if (old.end.page >= input.maxPages || space.obstructed(start.page, old.end.page))
+                return None
+            return Some(old)
+        }
+        val p = c.prepared ?: return None
+        if (old.pieces.size !=
+            1L ||
+            start.columns !=
+            old.first.columns ||
+            p.input.style.writingMode !=
+            WritingMode.HorizontalTb ||
+            p.input.style.baselineGrid !=
+            None ||
+            space.obstructed(start.page, start.page)
+        )
+            return None
+        val item = old.pieces[0L]
+        val height = item.fragment.usedBlock
+        val f = blocks[i].format
+        var at = start
+        if (height > space.remaining(at)) {
+            // Greedy flow has the same lines in equal, unobstructed columns. If a
+            // short paragraph cannot satisfy both minima, it must move as a unit.
+            if (at.top <= paper.top) return None
+            if (!f.keepTogether && item.fragment.lines.size / 2L >= f.widows) return None
+            at = space.next(at)
+            if (space.obstructed(at.page, at.page) || height > space.remaining(at)) return None
+        }
+        val x = space.left(at) - f.leftOutset + (if (p.baseRtl) 0.0 else f.markerWidth)
+        val placed = item.{
+            page: at.page,
+            block: i,
+            x: x,
+            y: at.top,
+            box: item.box.{x: x, y: at.top}
+        }
+        return Some(BlockOutput(at, at.{top: at.top + height + f.after}, [placed]))
+    }
+
+    fun run(): BodyLayout {
+        val progressive = when (stream) {
+            case Some(_) -> true
+            case None -> false
+        }
+        var ready = 0L
+        if (!progressive) {
+            match()
+            prepareBlocks(0L, blocks.size, false)
+            ready = blocks.size
+        }
+        val entries = ArrayList<Checkpoint>()
+        val texts = ArrayList<TextPlacement>()
+        val borders = ArrayList<CellBox>()
+        var pos = Location(0L, 0L, paper.columns, paper.top)
+        var first: Long? = None
+        var last: Long? = None
+        var reused = 0L
+        for (i in 0L..<blocks.size) {
+            pollDocument(control)
+            if (i == ready) {
+                // A keep-with-next chain is the smallest independent unit.
+                ready = i + 1L
+                while (ready < blocks.size && blocks[ready - 1L].format.keepNext) {
+                    pollDocument(control)
+                    val f = blocks[ready].format
+                    if (f.columns != None || f.start != BlockStart.Flow) break
+                    ready += 1L
+                }
+                prepareBlocks(i, ready, true)
+            }
+            val start = composer.begin(i, pos, keeps[i])
+            val prior = matched[i]
+            val saved = when (prior) {
+                case Some(val c) -> reuse(i, c, start)
+                case None -> None
+            }
+            val result = when (saved) {
+                case Some(val x) -> {
+                    reused += 1L
+                    x
+                }
+
+                case None -> {
+                    if (first == None) first = Some(i)
+                    last = Some(i)
+                    val changed = first
+                    val kept = reused
+                    composer
+                        .compose(i, start, prepared[i]) { prefix ->
+                            // This checkpoint exposes the first page for pageOf().
+                            // It must never be replayed as a completed table.
+                            val current = Checkpoint(blocks[i], None, start, prefix, false, None)
+                            val steps = Array<Checkpoint>(i + 1L) { n ->
+                                if (n == i) current else entries[n]
+                            }
+                            val items = Array<TextPlacement>(texts.size + prefix.pieces.size) { n ->
+                                if (n < texts.size) texts[n] else prefix.pieces[n - texts.size]
+                            }
+                            val boxes = Array<CellBox>(borders.size + prefix.borders.size) { n ->
+                                if (n < borders.size)
+                                    borders[n]
+                                else
+                                    prefix.borders[n - borders.size]
+                            }
+                            stream!!
+                                .send(
+                                    BodyLayout(
+                                        paper, reserve, steps, items, boxes, space
+                                            .objects
+                                            .toArray(),
+                                        prefix.end.page, kept, changed, Some(i)
+                                    )
+                                )
+                        }
+                }
+            }
+            pos = result.end
+            val clear = !space.obstructed(start.page, pos.page) && !space.hasAnchor(i)
+            entries.add(Checkpoint(blocks[i], prepared[i], start, result, clear, measures[i]))
+            for (item in result.pieces)
+                texts.add(item.{block: i})
+            for (box in result.borders)
+                borders.add(box.{block: i})
+            when (stream) {
+                case Some(val feed) ->
+                    if (pos.page >= feed.threshold) {
+                        feed
+                            .send(
+                                BodyLayout(
+                                    paper, reserve, entries.toArray(), texts.toArray(),
+                                    borders.toArray(), space.objects.toArray(), pos.page, reused,
+                                    first, last
+                                )
+                            )
+                    }
+                case None -> Unit
+            }
+        }
+        var count = pos.page + 1L
+        for (obj in space.objects)
+            if (obj.page >= count) count = obj.page + 1L
+        return BodyLayout(
+            paper, reserve, entries.toArray(), texts.toArray(), borders.toArray(),
+            space.objects.toArray(), count, reused, first, last
+        )
+    }
+}

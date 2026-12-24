@@ -1,0 +1,614 @@
+package scoop.office.docx
+
+import scoop.collections.HashMap
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private val contentPrefix = "application/vnd.openxmlformats-officedocument.wordprocessingml."
+
+private val mainPath = "word/document.xml"
+
+private val wp = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+
+private val drawing = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+private val pic = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+
+private fun units(v: Double, scale: Double = 20.0): String = (
+    v * scale + (if (v < 0.0) -0.5 else 0.5)
+)
+    .toLong()
+    .toString()
+
+private fun a(key: String, value: String): XmlAttribute = XmlAttribute(key, value)
+
+private fun w(key: String, value: String): XmlAttribute = a("w:" + key, value)
+
+private fun XmlWriter.prop(key: String, value: String) {
+    emptyElement("w:" + key, [w("val", value)])
+}
+
+private fun XmlWriter.begin(key: String) {
+    startElement("w:" + key)
+}
+
+private fun XmlWriter.width(key: String, size: Double) {
+    emptyElement("w:" + key, [w("w", units(size)), w("type", "dxa")])
+}
+
+private fun xmlPart(root: String, contents: (XmlWriter) -> Unit): Array<Byte> {
+    val buffer = StringBuilder()
+    val x = XmlWriter { s -> buffer.append(s) }
+    x.declaration()
+    x
+        .startElement(
+            "w:" + root,
+            [
+                a("xmlns:w", wordNS),
+                a("xmlns:r", linkNS),
+                a("xmlns:wp", wp),
+                a("xmlns:a", drawing),
+                a("xmlns:pic", pic)
+            ]
+        )
+    contents(x)
+    x.endElement()
+    x.finish()
+    return buffer.toString().toByteArray()
+}
+
+private fun XmlWriter.font(f: DocxFont, superscript: Boolean = false) {
+    begin("rPr")
+    val family = [w("ascii", f.latin), w("hAnsi", f.latin)]
+    if (f.eastAsia == "")
+        emptyElement("w:rFonts", family)
+    else
+        emptyElement("w:rFonts", [family[0L], family[1L], w("eastAsia", f.eastAsia)])
+    if (f.bold) emptyElement("w:b")
+    if (f.italic) emptyElement("w:i")
+    if (f.strike) emptyElement("w:strike")
+    if (f.color != "") prop("color", f.color)
+    if (f.tracking != 0.0) prop("spacing", units(f.tracking))
+    // Standalone parts must not inherit pair kerning from the host's Normal template.
+    prop("kern", units(f.kerningFrom, 2.0))
+    if (f.shift != 0.0) prop("position", units(f.shift, 2.0))
+    prop("sz", units(f.size, 2.0))
+    if (f.highlight != "") prop("highlight", f.highlight)
+    if (f.underline) prop("u", "single")
+    if (superscript) prop("vertAlign", "superscript")
+    if (f.language != "und") emptyElement("w:lang", [w("val", f.language)])
+    endElement()
+}
+
+private fun XmlWriter.literal(text: String) {
+    var first = true
+    for (row in text.split('\n')) {
+        if (!first) emptyElement("w:br")
+        first = false
+        var start = true
+        for (token in row.split('\t')) {
+            if (!start) emptyElement("w:tab")
+            start = false
+            if (token == "") continue
+            startElement("w:t", [a("xml:space", "preserve")])
+            this.text(token)
+            endElement()
+        }
+    }
+}
+
+private fun XmlWriter.axis(name: String, relative: String, align: String, distance: Double) {
+    startElement("wp:position" + name, [a("relativeFrom", relative)])
+    startElement(if (align == "") "wp:posOffset" else "wp:align")
+    text(if (align == "") units(distance, 12700.0) else align)
+    endElement()
+    endElement()
+}
+
+private fun XmlWriter.image(p: DocxPicture, id: String, number: String) {
+    val size = [a("cx", units(p.width, 12700.0)), a("cy", units(p.height, 12700.0))]
+    val origin = [a("x", "0"), a("y", "0")]
+    begin("drawing")
+    if (p.floating) {
+        startElement(
+            "wp:anchor",
+            [
+                a("simplePos", "0"),
+                a("relativeHeight", number),
+                a("behindDoc", if (p.behind) "1" else "0"),
+                a("locked", "0"),
+                a("layoutInCell", "1"),
+                a("allowOverlap", "1")
+            ]
+        )
+        emptyElement("wp:simplePos", origin)
+        axis("H", p.horizontal, p.alignX, p.x)
+        axis("V", p.vertical, p.alignY, p.y)
+    } else
+        startElement("wp:inline")
+    emptyElement("wp:extent", size)
+    if (p.floating) {
+        if (p.wrap == "wrapNone" || p.wrap == "wrapTopAndBottom")
+            emptyElement("wp:" + p.wrap)
+        else
+            emptyElement("wp:wrapSquare", [a("wrapText", "bothSides")])
+    }
+    emptyElement(
+        "wp:docPr",
+        [a("id", number), a("name", "Picture " + number), a("descr", p.description)]
+    )
+    startElement("a:graphic")
+    startElement("a:graphicData", [a("uri", pic)])
+    startElement("pic:pic")
+    startElement("pic:nvPicPr")
+    emptyElement("pic:cNvPr", [a("id", number), a("name", "Picture " + number)])
+    emptyElement("pic:cNvPicPr")
+    endElement()
+    startElement("pic:blipFill")
+    emptyElement("a:blip", [a("r:embed", id)])
+    startElement("a:stretch")
+    emptyElement("a:fillRect")
+    endElement()
+    endElement()
+    startElement("pic:spPr")
+    startElement("a:xfrm")
+    emptyElement("a:off", origin)
+    emptyElement("a:ext", size)
+    endElement()
+    startElement("a:prstGeom", [a("prst", "rect")])
+    emptyElement("a:avLst")
+    endElement()
+    for (_ in 0L..<6L)
+        endElement()
+}
+
+private class Writer(val doc: DocxDocument) {
+    private val pkg = OpcBuilder()
+    private val numbers = ArrayList<DocxNumbering>()
+    private val ids = HashMap<String, String>()
+    private val foot = ArrayList<DocxRun>()
+    private val end = ArrayList<DocxRun>()
+    private var serial = 0L
+
+    private fun link(
+        source: String,
+        kind: String,
+        path: String,
+        external: Boolean = false
+    ): String {
+        serial += 1L
+        val id = "rId" + serial.toString()
+        pkg.relate(source, OpcRelationship(id, linkNS + "/" + kind, path, external))
+        return id
+    }
+
+    private fun extra(kind: String, data: Array<Byte>, suffix: String = ""): String {
+        val path = "word/" + kind + suffix + ".xml"
+        pkg.add(path, contentPrefix + kind + "+xml", data)
+        return link(mainPath, kind, path)
+    }
+
+    private fun picture(x: XmlWriter, source: String, p: DocxPicture) {
+        val ext = p.part.substring(p.part.lastIndexOf('.') + 1L).lowercaseAscii()
+        val mime = when (ext) {
+            case "jpg" -> "jpeg"
+            case "svg" -> "svg+xml"
+            else -> ext
+        }
+        val name = "word/media/image" + serial.toString() + "." + ext
+        pkg.add(name, "image/" + mime, p.data)
+        val id = link(source, "image", name)
+        x.image(p, id, serial.toString())
+    }
+
+    private fun run(x: XmlWriter, source: String, r: DocxRun) {
+        if (r.tag != "") {
+            x.begin("sdt")
+            x.begin("sdtPr")
+            x.prop("tag", r.tag)
+            x.endElement()
+            x.begin("sdtContent")
+        }
+        if (r.hyperlink != "") {
+            val attr = if (r.hyperlink.startsWith('#'))
+                w("anchor", r.hyperlink.substring(1L))
+            else
+                a("r:id", link(source, "hyperlink", r.hyperlink, true))
+            x.startElement("w:hyperlink", [attr])
+        }
+        if (r.field == "PAGE" || r.field == "NUMPAGES") {
+            x.emptyElement("w:fldSimple", [w("instr", " " + r.field + " ")])
+        } else {
+            x.begin("r")
+            if (r.note != "") {
+                // Preserve the semantic superscript so Word does not expand the line for a shifted glyph.
+                val base = if (r.font.shift > 0.0)
+                    r.font.{size: r.font.size / 0.65, shift: 0.0}
+                else
+                    r.font
+                x.font(base, true)
+            } else
+                x.font(r.font)
+            if (r.note != "") {
+                val notes = if (r.endnote) end else foot
+                notes.add(r)
+                x
+                    .emptyElement(
+                        if (r.endnote) "w:endnoteReference" else "w:footnoteReference",
+                        [w("id", notes.size.toString())]
+                    )
+            } else if (r.picture?.part != None)
+                picture(x, source, r.picture!!)
+            else if (r.breakType != "")
+                x.emptyElement("w:br", [w("type", r.breakType)])
+            else if (r.field == "right" || r.field == "center")
+                x
+                    .emptyElement(
+                        "w:ptab",
+                        [w("relativeTo", "margin"), w("alignment", r.field), w("leader", "none")]
+                    )
+            else
+                x.literal(r.text)
+            x.endElement()
+        }
+        if (r.hyperlink != "") x.endElement()
+        if (r.tag != "") {
+            x.endElement();
+            x.endElement()
+        }
+    }
+
+    private fun number(n: DocxNumbering): String {
+        val known = ids[n.id]
+        if (known != None) return known!!
+        numbers.add(n)
+        val id = numbers.size.toString()
+        ids[n.id] = id
+        return id
+    }
+
+    private fun paragraph(
+        x: XmlWriter,
+        para: DocxParagraph,
+        source: String = mainPath,
+        sect: DocxSection? = None,
+        separator: String = ""
+    ) {
+        val p = para.style
+        x.begin("p")
+        x.begin("pPr")
+        if (p.keepNext) x.emptyElement("w:keepNext")
+        if (p.keepLines) x.emptyElement("w:keepLines")
+        if (p.pageBefore) x.emptyElement("w:pageBreakBefore")
+        x.prop("widowControl", if (p.widows) "1" else "0")
+        when (p.numbering) {
+            case Some(val n) -> {
+                x.begin("numPr")
+                x.prop("ilvl", n.level.toString())
+                x.prop("numId", number(n))
+                x.endElement()
+            }
+
+            case None -> Unit
+        }
+        if (p.tabs.size > 0L) {
+            x.begin("tabs")
+            for (tab in p.tabs)
+                x.emptyElement("w:tab", [w("val", tab.alignment), w("pos", units(tab.distance))])
+            x.endElement()
+        }
+        if (!p.overflowPunctuation) x.prop("overflowPunct", "0")
+        if (!p.implicitSpacing)
+            x
+                .emptyElement(
+                    "w:spacing",
+                    [
+                        w("before", units(p.before)),
+                        w("after", units(p.after)),
+                        w("line", units(p.line, if (p.lineRule == "auto") 240.0 else 20.0)),
+                        w("lineRule", p.lineRule)
+                    ]
+                )
+        x
+            .emptyElement(
+                "w:ind",
+                [
+                    w("left", units(p.left)),
+                    w("right", units(p.right)),
+                    if (p.firstLine < 0.0)
+                        w("hanging", units(-p.firstLine))
+                    else
+                        w("firstLine", units(p.firstLine))
+                ]
+            )
+        if (p.contextual) x.emptyElement("w:contextualSpacing")
+        x.prop("jc", p.alignment)
+        if (p.heading > 0L) x.prop("outlineLvl", (p.heading - 1L).toString())
+        x.font(p.font)
+        if (sect?.firstBlock != None) section(x, sect!!)
+        x.endElement()
+        if (separator != "") {
+            x.begin("r")
+            x.font(p.font)
+            x.emptyElement("w:" + separator)
+            x.endElement()
+        }
+        for (r in para.runs)
+            run(x, source, r)
+        x.endElement()
+    }
+
+    private fun table(x: XmlWriter, t: DocxTable) {
+        x.begin("tbl")
+        x.begin("tblPr")
+        if (t.percent > 0.0)
+            x.emptyElement("w:tblW", [w("w", units(t.percent, 5000.0)), w("type", "pct")])
+        else if (t.width > 0.0)
+            x.width("tblW", t.width)
+        else
+            x.emptyElement("w:tblW", [w("w", "0"), w("type", "auto")])
+        x.prop("jc", t.alignment)
+        x.width("tblInd", t.indent)
+        if (t.borders) {
+            x.begin("tblBorders")
+            for (side in ["top", "left", "bottom", "right", "insideH", "insideV"])
+                x
+                    .emptyElement(
+                        "w:" + side,
+                        [
+                            w("val", "single"),
+                            w("sz", units(t.borderWidth, 8.0)),
+                            w("color", if (t.borderColor == "") "auto" else t.borderColor)
+                        ]
+                    )
+            x.endElement()
+        }
+        // Word uses the table defaults (not tcMar) to position older indented tables.
+        // Keep cell overrides for any rows with different padding.
+        if (t.rows.size > 0L && t.rows[0L].cells.size > 0L) {
+            val first = t.rows[0L].cells[0L]
+            x.begin("tblCellMar")
+            x.width("top", first.top)
+            x.width("left", first.left)
+            x.width("bottom", first.bottom)
+            x.width("right", first.right)
+            x.endElement()
+        }
+        x.endElement()
+        x.begin("tblGrid")
+        for (size in t.grid)
+            x.emptyElement("w:gridCol", [w("w", units(size))])
+        x.endElement()
+        for (row in t.rows) {
+            x.begin("tr")
+            x.begin("trPr")
+            if (!row.canSplit) x.emptyElement("w:cantSplit")
+            if (row.height > 0.0)
+                x
+                    .emptyElement(
+                        "w:trHeight",
+                        [
+                            w("val", units(row.height)),
+                            w("hRule", if (row.exact) "exact" else "atLeast")
+                        ]
+                    )
+            if (row.header) x.emptyElement("w:tblHeader")
+            x.endElement()
+            for (cell in row.cells) {
+                x.begin("tc")
+                x.begin("tcPr")
+                if (cell.width > 0.0) x.width("tcW", cell.width)
+                if (cell.span > 1L) x.prop("gridSpan", cell.span.toString())
+                if (cell.merge != "") x.prop("vMerge", cell.merge)
+                if (cell.background != "")
+                    x.emptyElement("w:shd", [w("fill", cell.background), w("val", "clear")])
+                x.begin("tcMar")
+                x.width("top", cell.top)
+                x.width("left", cell.left)
+                x.width("bottom", cell.bottom)
+                x.width("right", cell.right)
+                x.endElement()
+                x.prop("vAlign", cell.vertical)
+                x.endElement()
+                for (p in cell.paragraphs)
+                    paragraph(x, p)
+                if (cell.paragraphs.size == 0L) x.emptyElement("w:p")
+                x.endElement()
+            }
+            x.endElement()
+        }
+        x.endElement()
+    }
+
+    private fun band(x: XmlWriter, kind: String, role: String, paragraphs: Array<DocxParagraph>) {
+        if (paragraphs.size == 0L) return
+        val suffix = serial.toString()
+        val path = "word/" + kind + suffix + ".xml"
+        val data = xmlPart(if (kind == "header") "hdr" else "ftr") { xml ->
+            for (p in paragraphs)
+                paragraph(xml, p, path)
+        }
+        val id = extra(kind, data, suffix)
+        x.emptyElement("w:" + kind + "Reference", [w("type", role), a("r:id", id)])
+    }
+
+    private fun section(x: XmlWriter, s: DocxSection) {
+        x.begin("sectPr")
+        band(x, "header", "default", s.header.normal)
+        band(x, "header", "first", s.header.first)
+        band(x, "header", "even", s.header.even)
+        band(x, "footer", "default", s.footer.normal)
+        band(x, "footer", "first", s.footer.first)
+        band(x, "footer", "even", s.footer.even)
+        x.prop("type", s.start)
+        x.emptyElement("w:pgSz", [w("w", units(s.width)), w("h", units(s.height))])
+        x
+            .emptyElement(
+                "w:pgMar",
+                [
+                    w("left", units(s.left)),
+                    w("right", units(s.right)),
+                    w("top", units(s.top)),
+                    w("bottom", units(s.bottom)),
+                    w("header", units(s.headerDistance)),
+                    w("footer", units(s.footerDistance)),
+                    w("gutter", "0")
+                ]
+            )
+        if (s.firstNumber != None)
+            x.emptyElement("w:pgNumType", [w("start", s.firstNumber!!.toString())])
+        x.emptyElement("w:cols", [w("num", s.columns.toString()), w("space", units(s.gap))])
+        if (s.titlePage) x.emptyElement("w:titlePg")
+        x.endElement()
+    }
+
+    private fun numbering() {
+        if (numbers.size == 0L) return
+        val data = xmlPart("numbering") { x ->
+            for (i in 0L..<numbers.size) {
+                x.startElement("w:abstractNum", [w("abstractNumId", i.toString())])
+                val levels = numbers[i].levels
+                for (j in 0L..<levels.size) {
+                    val level = levels[j]
+                    x.startElement("w:lvl", [w("ilvl", j.toString())])
+                    x.prop("start", level.start.toString())
+                    x.prop("numFmt", level.format)
+                    if (level.restart >= 0L) x.prop("lvlRestart", level.restart.toString())
+                    x.prop("suff", level.suffix)
+                    x.prop("lvlText", level.pattern)
+                    x.endElement()
+                }
+                x.endElement()
+            }
+            for (i in 0L..<numbers.size) {
+                x.startElement("w:num", [w("numId", (i + 1L).toString())])
+                x.prop("abstractNumId", i.toString())
+                x.endElement()
+            }
+        }
+        val _ = extra("numbering", data)
+    }
+
+    private fun noteRules(x: XmlWriter, kind: String, references: Boolean) {
+        var opened = false
+        for (continuation in [false, true]) {
+            for (rule in doc.separators) {
+                if (rule.endnote != (kind == "endnote") || rule.continuation != continuation)
+                    continue
+                val id = if (continuation) "0" else "-1"
+                if (references) {
+                    if (!opened) x.begin(kind + "Pr")
+                    opened = true
+                    x.emptyElement("w:" + kind, [w("id", id)])
+                } else {
+                    val name = if (continuation) "continuationSeparator" else "separator"
+                    x.startElement("w:" + kind, [w("type", name), w("id", id)])
+                    paragraph(x, DocxParagraph(rule.style, []), separator = name)
+                    x.endElement()
+                }
+                break
+            }
+        }
+        if (opened) x.endElement()
+    }
+
+    private fun notes(kind: String, items: ArrayList<DocxRun>) {
+        if (items.size == 0L) return
+        val data = xmlPart(kind + "s") { x ->
+            noteRules(x, kind, false)
+            for (i in 0L..<items.size) {
+                val item = items[i]
+                val face = item.noteFont ?: item.font.{size: 10.0, shift: 0.0}
+                x.startElement("w:" + kind, [w("id", (i + 1L).toString())])
+                x.begin("p")
+                x.begin("pPr")
+                x
+                    .emptyElement(
+                        "w:spacing",
+                        [w("before", "0"), w("after", "0"), w("line", "240"), w("lineRule", "auto")]
+                    )
+                x.font(face)
+                x.endElement()
+                x.begin("r")
+                x.font(face, true)
+                x.emptyElement("w:" + kind + "Ref")
+                x.endElement()
+                x.begin("r")
+                x.font(face)
+                x.literal(" " + item.note)
+                x.endElement()
+                x.endElement()
+                x.endElement()
+            }
+        }
+        val _ = extra(kind + "s", data)
+    }
+
+    fun build(): Array<Byte> {
+        val _ = link("", "officeDocument", mainPath)
+        val data = xmlPart("document") { x ->
+            x.begin("body")
+            var current = 0L
+            for (i in 0L..<doc.blocks.size) {
+                val split = current +
+                    1L <
+                    doc.sections.size &&
+                    doc.sections[current + 1L].firstBlock ==
+                    i +
+                    1L
+                val sect = if (split) Some(doc.sections[current]) else None
+                when (doc.blocks[i]) {
+                    case Paragraph(val p) -> paragraph(x, p, sect = sect)
+
+                    case Table(val t) -> {
+                        table(x, t)
+                        if (split)
+                            paragraph(x, DocxParagraph(DocxParagraphStyle(), []), sect = sect)
+                    }
+                }
+                if (split) current += 1L
+            }
+            if (doc.sections.size > 0L) section(x, doc.sections[current])
+            x.endElement()
+        }
+        pkg.add(mainPath, contentPrefix + "document.main+xml", data)
+        if (doc.evenAndOdd ||
+            doc.compatibilityMode !=
+            None ||
+            doc.defaultTabStop !=
+            None ||
+            doc.separators.size >
+            0L
+        ) {
+            val settings = xmlPart("settings") { x ->
+                if (doc.defaultTabStop != None)
+                    x.prop("defaultTabStop", units(doc.defaultTabStop!!))
+                if (doc.evenAndOdd) x.emptyElement("w:evenAndOddHeaders")
+                if (foot.size > 0L) noteRules(x, "footnote", true)
+                if (end.size > 0L) noteRules(x, "endnote", true)
+                if (doc.compatibilityMode != None) {
+                    x.begin("compat")
+                    x
+                        .emptyElement(
+                            "w:compatSetting",
+                            [
+                                w("name", "compatibilityMode"),
+                                w("uri", "http://schemas.microsoft.com/office/word"),
+                                w("val", doc.compatibilityMode!!.toString())
+                            ]
+                        )
+                    x.endElement()
+                }
+            }
+            val _ = extra("settings", settings)
+        }
+        numbering()
+        notes("footnote", foot)
+        notes("endnote", end)
+        return pkg.build()
+    }
+}
+
+/** Writes the resolved formatting as direct properties. The source package is not mutated. */
+public fun writeDocx(document: DocxDocument): Array<Byte> = Writer(document).build()

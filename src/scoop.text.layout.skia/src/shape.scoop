@@ -92,6 +92,7 @@ private fun appendRun(
         var advance = 0.0
         var missing = choice.missing
         var unsafeBefore = false
+        var unsafeToConcat = false
         val begin = if (rtl) glyphs.size - offset else start
         var pen = 0.0
         for (j in begin..<(begin + offset - start)) {
@@ -100,7 +101,9 @@ private fun appendRun(
             val x = g.x + (if (vertical) 0.0 else pen)
             val y = g.y + (if (vertical) pen else 0.0)
             if (g.id == 0) missing = true
-            if (g.unsafeBefore != 0) unsafeBefore = true
+            // HarfBuzz UNSAFE_TO_BREAK and UNSAFE_TO_CONCAT are independent.
+            if ((g.boundaryFlags and 1) != 0) unsafeBefore = true
+            if ((g.boundaryFlags and 2) != 0) unsafeToConcat = true
             val box = LayoutRect(g.left, g.top, g.width, g.height)
             ordered.add(ShapedGlyph(g.id, LayoutPoint(x, y), g.advance, angle, Some(box)))
             advance += g.advance
@@ -123,7 +126,11 @@ private fun appendRun(
             .add(
                 ShapedCluster(
                     ByteRange(source, next), font, metrics, advance, ordered.toArray(),
-                    missing, fallback, unsafeBefore, stops
+                    missing, fallback, unsafeBefore, stops, unsafeToConcat,
+                    stableInterior = style.transform ==
+                        TextTransform.Original &&
+                        (glyphs[begin].boundaryFlags and 4) !=
+                        0
                 )
             )
         source = next

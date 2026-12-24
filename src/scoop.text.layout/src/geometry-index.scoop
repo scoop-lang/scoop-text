@@ -104,8 +104,20 @@ internal class LineIndex(
         return if (start == cell.rtl) cell.rect.end(vertical) else cell.rect.start(vertical)
     }
 
+    // A horizontal island exposes only its two outer edges on the vertical axis.
+    // Inner stops remain available to horizontal movement, hit testing and IME.
+    private fun insideIsland(i: Long): Boolean {
+        val cell = stopCell(i)
+        if (!cell.horizontal) return false
+        val index = visual[i] / 2L
+        val neighbour = if (atStart(i) == cell.rtl) index + 1L else index - 1L
+        if (neighbour < first || neighbour >= end) return false
+        val other = cells[neighbour]
+        return other.horizontal && other.rect.y == cell.rect.y && cell.segment == other.segment
+    }
+
     /** A physical move skips coincident stops (controls and bidi boundaries). */
-    fun nextStop(x: Double, increasing: Boolean): Position? {
+    fun nextStop(x: Double, increasing: Boolean, current: Position): Position? {
         var a = 0L
         var b = visual.size
         while (a < b) {
@@ -113,9 +125,12 @@ internal class LineIndex(
             val at = coordinate(visual[m])
             if (at < x || (increasing && at == x)) a = m + 1L else b = m
         }
-        val i = if (increasing) a else a - 1L
-        if (i < 0L || i >= visual.size) return None
-        return Some(stopPosition(i))
+        var i = if (increasing) a else a - 1L
+        while (i >= 0L && i < visual.size) {
+            if (!insideIsland(i) && stopPosition(i) != current) return Some(stopPosition(i))
+            i += if (increasing) 1L else -1L
+        }
+        return None
     }
 }
 
@@ -153,7 +168,23 @@ internal class GeometryIndex(
                 coordinate >= r.end(!vertical)
             if (passed) a = m + 1L else b = m
         }
-        return Some(if (a < lines.size) a else lines.size - 1L)
+        if (a == lines.size) return Some(a - 1L)
+        if (a > 0L) {
+            // A fully excluded band can separate two rows. Compare the facing edges
+            // in physical coordinates and keep the earlier logical row on a tie.
+            val before = lines[a - 1L].rect
+            val after = lines[a].rect
+            val previous = if (reverse)
+                before.start(!vertical) - coordinate
+            else
+                coordinate - before.end(!vertical)
+            val next = if (reverse)
+                coordinate - after.end(!vertical)
+            else
+                after.start(!vertical) - coordinate
+            if (next > 0.0 && previous <= next) return Some(a - 1L)
+        }
+        return Some(a)
     }
 
     fun firstIntersecting(offset: Long): Long {

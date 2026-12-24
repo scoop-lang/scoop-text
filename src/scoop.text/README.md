@@ -37,3 +37,9 @@ scoop run examples/normalization --release -- /tmp/normalization.bin
 ```
 
 独立示例检查五列原文的字节和标量索引、UTF-16 位置往返，并单独核对 `scoop.charset.normalizeNfc` 的结果。构建库时无需下载语料。
+
+## 连续编辑
+
+`TextIndex(text, previous = Some(last))` 可以用上一个不可变索引加快默认 Unicode 分段。实现对照 UTF-8 字节，用两侧完整的 LF 作为重新分析的边界，重新合入当前索引登记的对象边缘。词典模式、缺少可复用的完整行时使用全量分析。索引数组和偏移表仍需线性复制。传给 `resolvedParagraph` 时使用 `previousIndex` 参数。
+
+`index.fields('\n')` 与 `index.fields('\t', range)` 按单个 ASCII 分隔符切分，返回原文中的绝对 UTF-8 字节区间，保留连续分隔符和末尾分隔符产生的空项。参见[等价性测试](tests/incremental.scoop)。

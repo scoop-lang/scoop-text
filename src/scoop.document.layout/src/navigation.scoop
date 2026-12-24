@@ -1,0 +1,203 @@
+package scoop.document.layout
+
+import scoop.collections.HashMap
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+/** Place an independently composed body section at its estimated document page.
+ * Block numbers stay local to the section. Object indices map to the host input.
+ * A preview has no committed page total, series or global field references. */
+public fun previewSection(
+    section: DocumentLayout,
+    firstPage: Long,
+    objects: Array<Long>
+): DocumentLayout {
+    if (firstPage <
+        0L ||
+        firstPage >
+        10000000L -
+        section.pageCount ||
+        !section.isComplete ||
+        section.contentsPages !=
+        0L ||
+        section.generated.size !=
+        0L ||
+        section.references.size !=
+        0L
+    )
+        throw IllegalArgumentException(Some("invalid preview section"))
+    return DocumentLayout(
+        firstPage + section.pageCount, 0L,
+        Array<TextPlacement>(section.pieces.size) { i ->
+            val p = section.pieces[i]
+            p.{page: firstPage + p.page}
+        },
+        Array<CellBox>(section.borders.size) { i ->
+            val b = section.borders[i]
+            b.{page: firstPage + b.page}
+        },
+        Array<FloatPlacement>(section.objects.size) { i ->
+            val obj = section.objects[i]
+            if (obj.index < 0L || obj.index >= objects.size || objects[obj.index] < 0L)
+                throw IllegalArgumentException(Some("missing preview object"))
+            obj.{index: objects[obj.index], page: firstPage + obj.page}
+        },
+        [], [], section.stats, [], Some(PageSeries()), Some(firstPage)
+    )
+}
+
+private struct Boundary(val row: Long, val page: Long, val top: Double)
+
+private struct Advance(val from: Double, val pages: Long, val top: Double)
+
+private class RowSample(val metric: RowMetric) {
+    val steps = ArrayList<Advance>()
+}
+
+/** Worker-owned index for navigating a single fixed-width table on uniform
+ * single-column sheets. Body rows are independent (no vertical spans).
+ * rowAt may be called out of order and must return the original immutable
+ * row. Equal shape keys predict identical height and break behaviour.
+ * A collision can affect estimated page numbers, never the text or objects
+ * placed on screen. Replace previews with authoritative pagination as it arrives.
+ * Use a fresh index when the source, metrics or page geometry changes. */
+public class TablePageIndex public constructor(
+    private val paper: PageFormat,
+    private val columns: Array<ColumnConstraint>,
+    private val count: Long,
+    private val headerRows: Long,
+    private val shape: (Long) -> Long,
+    private val rowAt: (Long) -> TableRow,
+    private val offset: Double
+) {
+    public constructor(
+        paper: PageFormat,
+        columns: Array<ColumnConstraint>,
+        count: Long,
+        headerRows: Long,
+        shape: (Long) -> Long,
+        rowAt: (Long) -> TableRow
+    ) : this(paper, columns, count, headerRows, shape, rowAt, 0.0) {}
+    private val pages = ArrayList<Boundary>()
+    private val samples = HashMap<Long, RowSample>()
+    private var headers: Array<TableRow> = []
+    private var row = headerRows
+    private var page = 0L
+    private var top = 0.0
+    public val indexedRows: Long get() = row
+    public val estimatedPages: Long? get() = if (row == count) Some(page + 1L) else None
+    init {
+        val _ = paper.columnWidth(paper.columns)
+        if (columns.size == 0L || paper.columns != 1L || headerRows < 0L || count <= headerRows)
+            throw IllegalArgumentException(Some("expected one non-empty table"))
+        for (c in columns)
+            if (c.maximum != Some(c.minimum))
+                throw IllegalArgumentException(Some("table preview requires fixed columns"))
+    }
+
+    private fun body(r: Long): TableRow {
+        val item = rowAt(r)
+        for (cell in item.cells)
+            if (cell.rowSpan != 1L)
+                throw IllegalArgumentException(Some("row span needs a complete row group"))
+        return item
+    }
+    private fun begin(control: WorkControl?) {
+        if (pages.size != 0L) return
+        headers = Array<TableRow>(headerRows) { r ->
+            pollDocument(control)
+            rowAt(r)
+        }
+        if (headerRows > 0L) {
+            val head = resumeRows(TableSpec(columns, headers, headerRows), paper, None, control)
+            if (head.lastRegion != 0L || head.usedHeight >= paper.bodyHeight)
+                throw LayoutException(LayoutError.Unsupported, "oversize preview header")
+            top = head.usedHeight
+        }
+        pages.add(Boundary(row, 0L, top))
+    }
+    private fun step(control: WorkControl?): Advance {
+        val key = shape(row)
+        val sample = when (samples[key]) {
+            case Some(val found) -> found
+
+            case None -> {
+                val fresh = RowSample(RowMetric(paper, columns, body(row)))
+                samples.put(key, fresh)
+                fresh
+            }
+        }
+        for (cached in sample.steps)
+            if (cached.from == top) return cached
+        val end = sample.metric.advance(top, pages[0L].top, control)
+        val advance = Advance(top, end.pages, end.top)
+        if (sample.steps.size < 64L) sample.steps.add(advance)
+        return advance
+    }
+
+    /** Record the incoming row and its original cursor, including when a
+     * single tall row covers many pages. A second seek reuses this index. */
+    private fun extend(through: Long, control: WorkControl?) {
+        begin(control)
+        while (row < count && page <= through) {
+            pollDocument(control)
+            val movement = step(control)
+            if (movement.pages >= 100000L - page)
+                throw LayoutException(LayoutError.LimitExceeded, "preview page limit")
+            for (_ in 0L..<movement.pages)
+                pages.add(Boundary(row, page, top))
+            top = movement.top
+            page += movement.pages
+            row += 1L
+        }
+    }
+
+    /** Zero-based page. Requests past the estimated end return the last
+     * available window. Only the requested band uses the actual row source. */
+    public fun preview(
+        firstPage: Long,
+        pageCount: Long = 3L,
+        control: WorkControl? = None
+    ): DocumentLayout {
+        if (firstPage < 0L || pageCount < 1L || pageCount > 100000L)
+            throw IllegalArgumentException(Some("invalid preview range"))
+        pollDocument(control)
+        val target = if (firstPage < 100000L) firstPage else 99999L
+        extend(target + pageCount, control)
+        val first = if (target < pages.size) target else pages.size - 1L
+        val limit = if (first + pageCount < pages.size) first + pageCount else pages.size
+        val mark = pages[first]
+        val end = if (limit < pages.size) pages[limit].row + 1L else count
+        val data = Array<TableRow>(headerRows + (end - mark.row)) { i ->
+            pollDocument(control)
+            if (i < headerRows) headers[i] else body(mark.row + (i - headerRows))
+        }
+        val actual = resumeRows(
+            TableSpec(columns, data, headerRows), paper,
+            if (first == 0L) None else Some(mark.top), control
+        )
+        val cells = ArrayList<TableCellFragment>()
+        for (cell in actual.cells) {
+            val n = mark.page + cell.regionIndex
+            if (n < first || n >= limit) continue
+            val r = if (cell.rowIndex < headerRows)
+                cell.rowIndex
+            else
+                mark.row + (cell.rowIndex - headerRows)
+            cells.add(cell.{rowIndex: r, regionIndex: n})
+        }
+        val until = mark.page + actual.lastRegion + 1L
+        if (cells.size == 0L || until <= first)
+            throw LayoutException(LayoutError.Unsupported, "unstable table estimate")
+        val space = Regions(DocumentInput(paper, []), [], 1L)
+        val origin = Location(0L, 0L, 1L, paper.top)
+        val placements = TablePlacements(space, 0L, origin, offset)
+        placements.add(cells.toArray())
+        val placed = placements.output(origin)
+        return DocumentLayout(
+            if (until < limit) until else limit, 0L, placed.pieces, placed.borders,
+            [], [], [], PaginationStats(1L, 1L, 0L, Some(0L), Some(0L), 0L),
+            [0L], Some(PageSeries()), Some(first)
+        )
+    }
+}

@@ -1,0 +1,278 @@
+package scoop.examples.wordlite
+
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.io.encoding.Base64
+
+private fun reopenOffice(story: Story): Story = importDocument(readDocx(exportDocument(story)))
+
+private fun numberedOffice(rules: Array<Format>): Story {
+    val text = StringBuilder()
+    for (i in 0L..<rules.size) {
+        if (i != 0L) text.append("\n")
+        text.append("entry")
+    }
+    return Story(plainParagraph(SourceStamp(1L, 1L), text.toString(), body), rules)
+}
+
+@Test
+private class NativeOffice {
+    @Test fun negativeIndentsAndKerningSurviveBothFileFormats() {
+        val style = DocxParagraphStyle(left = -9.0, firstLine = 15.0, right = -6.0)
+        val text = DocxRun("AV", DocxFont(size = 13.0, kerningFrom = 12.0))
+        val original = DocxDocument([DocxBlock.Paragraph(DocxParagraph(style, [text]))])
+        val doc = readStory(saveStory(importDocument(original)))
+        val f = doc.formats[0L]
+        assertEquals(12.0, f.leftOutset)
+        assertEquals(8.0, f.rightOutset)
+        assertEquals(20.0, f.paragraph.firstLineDelta)
+        assertEquals(0.0, f.paragraph.startIndent)
+        assertEquals(Feature("kern", 1), doc.input.styleAt(0L).features[0L])
+        val copy = reopenOffice(doc)
+        assertEquals(f.leftOutset, copy.formats[0L].leftOutset)
+        assertEquals(f.rightOutset, copy.formats[0L].rightOutset)
+        assertEquals(Feature("kern", 1), copy.input.styleAt(0L).features[0L])
+    }
+
+    @Test fun spacingCollapsesOnlyOnTheLayoutCopy() {
+        val a = Format(after = 12.0, sourceStyle = "caption", contextual = true)
+        val b = Format(before = 16.0, sourceStyle = "body")
+        val different = [a, b]
+        assertEquals(12.0, spaced(different, 0L).after)
+        assertEquals(4.0, spaced(different, 1L).before)
+        val same = [a, a.{before: 16.0}]
+        assertEquals(0.0, spaced(same, 0L).after)
+        assertEquals(0.0, spaced(same, 1L).before)
+        val copy = reopenOffice(numberedOffice(different))
+        assertEquals(12.0, copy.formats[0L].after)
+        assertEquals(16.0, copy.formats[1L].before)
+    }
+
+    @Test fun explicitZeroListIndentSurvivesRoundTrip() {
+        val n = DocxNumbering("1", 0L, [DocxLevel(pattern = "%1.")])
+        val props = DocxParagraphStyle(numbering = Some(n))
+        val doc = importDocument(
+            DocxDocument([DocxBlock.Paragraph(DocxParagraph(props, [DocxRun("entry")]))])
+        )
+        val copy = reopenOffice(readStory(saveStory(doc)))
+        assertEquals(Some(0.0), copy.formats[0L].markerWidth)
+        assertEquals(Some(0.0), copy.formats[0L].hanging)
+    }
+
+    @Test fun inactiveContentControlFlowsWithItsTextMetrics() {
+        val st = DocxParagraphStyle(line = 1.5)
+        val face = DocxFont(size = 16.0)
+        val prefix = DocxRun("small ", DocxFont(size = 9.0))
+        val label = DocxRun("review", face)
+        val p = DocxParagraph(st, [prefix, label])
+        val control = p.{runs: [prefix, label.{tag: "scoop.review"}]}
+        val plain = importDocument(DocxDocument([DocxBlock.Paragraph(p)]))
+        val embedded = importDocument(DocxDocument([DocxBlock.Paragraph(control)]))
+        engine(fonts())
+            .use { layout ->
+                val a = Typesetter(layout, plain).layout().pieces[0L].fragment
+                val b = Typesetter(layout, embedded).layout().pieces[0L].fragment
+                assertEquals(1L, b.objects.size)
+                assertEquals(a.usedBlock, b.usedBlock)
+                assertEquals(a.lines[0L].baseline, b.lines[0L].baseline)
+            }
+    }
+
+    @Test fun originalSampleKeepsContentTablesAndComponent() {
+        val source = sample()
+        val result = reopenOffice(source)
+        assertEquals(source.input.text, result.input.text)
+        assertEquals(source.input.objects[0L].range, result.input.objects[0L].range)
+        assertEquals("审阅", result.input.objects[0L].alternateText)
+        assertEquals("badge", result.objectKind(result.input.objects[0L].key))
+        assertEquals(source.paper.header, result.paper.header)
+        assertTrue(result.formats[6L].table)
+        assertEquals(Some(2L), result.formats[13L].sectionColumns)
+        assertEquals(700, result.input.styleAt(0L).font.weight)
+    }
+
+    @Test fun formulaIsAnApplicationContentControl() {
+        val source = "sqrt(x^2+1)/2"
+        val p = DocxParagraph(
+            DocxParagraphStyle(),
+            [DocxRun("α"), DocxRun(source, tag = "scoop.math"), DocxRun("X")]
+        )
+        val doc = reopenOffice(importDocument(DocxDocument([DocxBlock.Paragraph(p)])))
+        assertEquals("α\u{fffc}X", doc.input.text)
+        val o = doc.input.objects[0L]
+        assertEquals(ByteRange(2L, 5L), o.range)
+        assertEquals(source, o.alternateText)
+        assertEquals("math", doc.objectKind(o.key))
+    }
+
+    @Test fun restartAndResumeAcrossOrdinaryParagraphs() {
+        val item = Format(list = ListKind.Decimal)
+        val rules = [
+            item,
+            item.{listLevel: 1L, listPattern: "%1.%2"},
+            Format(),
+            item.{listContinue: true},
+            item.{listRestart: true},
+            Format(list = ListKind.Check)
+        ]
+        val labels = listMarkers(reopenOffice(numberedOffice(rules)))
+        assertEquals("1.", labels[0L])
+        assertEquals("1.1", labels[1L])
+        assertEquals("2.", labels[3L])
+        assertEquals("1.", labels[4L])
+        assertEquals("□", labels[5L])
+    }
+
+    @Test fun templateChangesKeepActiveParentCounters() {
+        val item = Format(list = ListKind.Decimal)
+        val child = item.{listLevel: 1L}
+        val source = numberedOffice(
+            [item, item, child, child.{listPattern: "%1-%2 %%"}, child.{listRestart: true}, child]
+        )
+        val labels = listMarkers(reopenOffice(source))
+        assertEquals("2.1.", labels[2L])
+        assertEquals("2-2 %", labels[3L])
+        assertEquals("2.1.", labels[4L])
+        assertEquals("2.2.", labels[5L])
+    }
+
+    @Test fun invalidTemplatesFailBeforeWriting() {
+        val rule = Format(list = ListKind.Decimal)
+        assertFailsWith<IllegalArgumentException> {
+            exportDocument(numberedOffice([rule.{listLevel: -1L}]))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            exportDocument(numberedOffice([rule.{listPattern: "%3"}]))
+        }
+    }
+
+    @Test fun nativeSaveRetainsImportedGeometryAndMarkerData() {
+        val p = DocxParagraph(
+            DocxParagraphStyle(
+                line = 15.5, lineRule = "exact",
+                numbering = Some(
+                    DocxNumbering("letters", 0L, [DocxLevel(10L, "lowerLetter", "%1)")])
+                ),
+                tabs = [DocxTab(18.0, "right")]
+            ),
+            [DocxRun("X", DocxFont("Calibri", bold = true, highlight = "yellow"))]
+        )
+        val page = DocxSection(
+            left = 90.0, right = 30.0, top = 45.0, bottom = 60.0, firstNumber = Some(8L),
+            titlePage = true, header = DocxBand(first = [p])
+        )
+        val first = importDocument(DocxDocument([DocxBlock.Paragraph(p)], [page]))
+        val second = readStory(saveStory(first))
+        assertEquals("j)", listMarkers(second)[0L])
+        assertEquals(60.0, second.paper.top)
+        assertEquals(40.0, second.paper.right)
+        assertEquals(80.0, second.paper.bottom)
+        assertEquals("X", second.paper.decor!!.header.first[0L].text)
+        assertEquals(Some(8L), second.paper.decor!!.firstNumber)
+        assertEquals(24.0, second.formats[0L].paragraph.tabs[0L].distance)
+        assertEquals("Calibri", second.input.styleAt(0L).font.families[0L])
+        assertTrue((second.input.styleAt(0L).paintId and 32L) != 0L)
+    }
+
+    @Test fun preservesHeaderPositionTabsAndFooterSpacingThroughBothSaves() {
+        val props = DocxParagraphStyle(
+            after = 10.0, line = 1.15,
+            tabs = [DocxTab(234.0, "center"), DocxTab(468.0, "right")]
+        )
+        val band = DocxBand(
+            [
+                DocxParagraph(
+                    props,
+                    [
+                        DocxRun("A{B}"),
+                        DocxRun("\t", field = "center"),
+                        DocxRun("C"),
+                        DocxRun("\t", field = "right"),
+                        DocxRun("", field = "PAGE")
+                    ]
+                )
+            ]
+        )
+        val p = DocxParagraph(DocxParagraphStyle(), [DocxRun("body")])
+        val original = DocxDocument(
+            [DocxBlock.Paragraph(p)],
+            [DocxSection(header = band, footer = band)]
+        )
+        val story = readStory(saveStory(importDocument(original)))
+        val section = readDocx(exportDocument(story)).sections[0L]
+        val h = section.header.normal[0L]
+        assertEquals(234.0, h.style.tabs[0L].distance)
+        assertEquals(468.0, h.style.tabs[1L].distance)
+        assertEquals("center", h.runs[2L].field)
+        assertEquals("right", h.runs[4L].field)
+        assertEquals("PAGE", h.runs[5L].field)
+        assertEquals(10.0, section.footer.normal[0L].style.after)
+        assertEquals(1.15, section.footer.normal[0L].style.line)
+        assertEquals("A{B}\tC\t{PAGE}", reopenOffice(story).paper.decor!!.header.normal[0L].text)
+    }
+
+    @Test fun gridSpansTableFootnotesAndMultipleParagraphs() {
+        val p = DocxParagraph(DocxParagraphStyle(), [DocxRun("A"), DocxRun("1", note = "note")])
+        val text = DocxParagraph(DocxParagraphStyle(), [DocxRun("B")])
+        val cell = DocxCell([p, text], 2L, 200.0, "A1B2C3", "top", "", 4.0, 4.0, 0.0, 0.0)
+        val row = DocxRow([cell], false, true, 24.0, false)
+        val grid = DocxTable([row], [120.0, 80.0], 200.0, 0.0, "right", 0.0, true)
+        val created = DocxDocument(
+            [DocxBlock.Table(grid)],
+            separators = [
+                DocxNoteSeparator(DocxParagraphStyle(font = DocxFont(size = 9.5), after = 2.0))
+            ]
+        )
+        val doc = reopenOffice(importDocument(created))
+        val legacy = reopenOffice(importDocument(created.{compatibilityMode: None}))
+        assertEquals("A1\u{2028}B", doc.input.text)
+        assertEquals(ByteRange(1L, 2L), doc.notes[0L].range)
+        val copy = readStory(saveStory(doc))
+        assertEquals(2L, copy.formats[0L].row!!.cells[0L].span)
+        val saved = readDocx(exportDocument(copy))
+        assertEquals(9.5, saved.separators[0L].style.font.size)
+        assertEquals(2.0, saved.separators[0L].style.after)
+        engine(fonts())
+            .use { layout ->
+                val book = WordLayout(layout).layout(copy)
+                assertEquals(1L, book.borders.size)
+                val box = book.borders[0L].box
+                assertTrue(box.width > 266.0 && box.width < 267.0)
+                assertTrue(box.x > 453.0 && box.x < 454.0)
+                val old = WordLayout(layout).layout(legacy).borders[0L].box
+                assertTrue(old.x > 458.0 && old.x < 459.0)
+                assertEquals("note", book.layout.generated[0L].fragment.input.text)
+            }
+    }
+
+    @Test fun inlineImageAndFloatingOverlayRemainDistinct() {
+        val bytes = Base64.Default.decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+        val image = DocxPicture(
+            "a.gif", bytes, 45.0, 30.0, "alt", false, "wrapNone", false,
+            "column", "paragraph", 5.0, -1.0, "", ""
+        )
+        val p = DocxParagraph(
+            DocxParagraphStyle(),
+            [
+                DocxRun("x"),
+                DocxRun("", picture = Some(image)),
+                DocxRun("", picture = Some(image.{floating: true}))
+            ]
+        )
+        val first = importDocument(DocxDocument([DocxBlock.Paragraph(p)]))
+        val next = reopenOffice(first)
+        assertEquals(1L, next.input.objects.size)
+        assertEquals(1L, next.paper.objects.size)
+        assertEquals(60.0, next.input.objects[0L].size.inline)
+        assertEquals(40.0, next.paper.objects[0L].bounds.height)
+        assertEquals("wrapNone", next.paper.objects[0L].wrap)
+    }
+
+    @Test fun emptyStoryHasOneEditableParagraph() {
+        val doc = importDocument(readDocx(writeDocx(DocxDocument([]))))
+        assertEquals(1L, doc.formats.size)
+        assertEquals("", doc.input.text)
+    }
+}

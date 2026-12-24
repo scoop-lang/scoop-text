@@ -1,0 +1,144 @@
+package scoop.document.layout
+
+import scoop.text.*
+import scoop.text.layout.*
+
+internal struct NotePlan(
+    val text: Array<GeneratedText>,
+    val references: Array<NoteReference>,
+    val reserve: Array<Double>,
+    val pages: Long
+)
+
+private class NoteBand {
+    var used = 0.0
+}
+
+private class NoteFlow(
+    private val spec: DocumentInput,
+    private val prepared: Array<PreparedParagraph>,
+    private val body: BodyLayout,
+    private val control: WorkControl?
+) {
+    private val paper = spec.page
+    private val bands = ArrayList<NoteBand>()
+    private val output = ArrayList<GeneratedText>()
+    private val marks = ArrayList<NoteReference>()
+    private val limit = paper.bodyHeight * spec.footnoteFraction
+    private val gap = 10.0
+    private var count = body.count
+
+    private fun band(page: Long): NoteBand {
+        checkPage(spec, page)
+        while (bands.size <= page)
+            bands.add(NoteBand())
+        return bands[page]
+    }
+
+    private fun lay(index: Long, firstPage: Long, foot: Boolean): Long {
+        val p = prepared[index]
+        val gutter = spec.notes[index].markerWidth
+        if (!gutter.isFinite() || gutter < 0.0)
+            throw IllegalArgumentException(Some("invalid note marker width"))
+        if (paper.bodyWidth <=
+            gutter ||
+            (foot && limit <= gap) ||
+            p.input.style.writingMode !=
+            WritingMode.HorizontalTb
+        )
+            throw LayoutException(LayoutError.Unsupported, "invalid note area or writing direction")
+        val cap = if (foot) limit - gap else paper.bodyHeight
+        var page = firstPage
+        var cursor = p.start
+        while (true) {
+            pollDocument(control)
+            val b = band(page)
+            if (b.used >= cap) {
+                page += 1L
+                continue
+            }
+            val result = p
+                .flow(
+                    cursor,
+                    rectRegion(paper.bodyWidth - gutter, Some(cap - b.used)),
+                    control = control
+                )
+            if (result.fragment.lines.size == 0L) {
+                if (b.used == 0.0)
+                    throw LayoutException(
+                        LayoutError.Unsupported,
+                        "note line taller than the note area"
+                    )
+                page += 1L
+                continue
+            }
+            val kind = if (foot) GeneratedKind.Footnote else GeneratedKind.Endnote
+            output
+                .add(
+                    GeneratedText(page, kind, result.fragment, paper.margin + gutter, b.used, index)
+                )
+            b.used += result.fragment.usedBlock
+            if (page + 1L > count) count = page + 1L
+            cursor = result.next ?: break
+            page += 1L
+        }
+        return page
+    }
+
+    fun layout(): NotePlan {
+        var footPage = 0L
+        for (i in 0L..<spec.notes.size) {
+            val note = spec.notes[i]
+            val p = note.anchor
+            val item = locateText(body.pieces, p) ?:
+                throw IllegalArgumentException(Some("note outside document"))
+            if (!item.fragment.input.index.isGrapheme(p.offset))
+                throw IllegalArgumentException(Some("note splits a grapheme"))
+            val at = item.fragment.snap(Position(p.offset)) ?:
+                throw IllegalArgumentException(Some("missing note anchor"))
+            val rect = item.fragment.caret(at)!!.primary
+            marks.add(NoteReference(i, item.page, LayoutPoint(item.x + rect.x, item.y + rect.y)))
+            if (note.placement == NotePlacement.Foot) {
+                if (footPage < item.page) footPage = item.page
+                footPage = lay(i, footPage, true)
+            }
+        }
+        val reserve = Array<Double>(bands.size) { i ->
+            if (bands[i].used > 0.0) bands[i].used + gap else 0.0
+        }
+        var endPage = count
+        for (i in 0L..<spec.notes.size)
+            if (spec.notes[i].placement == NotePlacement.End) endPage = lay(i, endPage, false)
+        val text = Array<GeneratedText>(output.size) { i ->
+            val item = output[i]
+            val top = if (item.kind == GeneratedKind.Footnote)
+                paper.height - paper.bottom - bands[item.page].used
+            else
+                paper.top
+            item.{y: top + item.y}
+        }
+        return NotePlan(text, marks.toArray(), reserve, count)
+    }
+}
+
+/** Reservations only grow during a single solve. In particular, moving a reference away from
+ * a page cannot immediately reopen that page and bounce the reference back forever. */
+internal fun reserveNotes(previous: Array<Double>, requested: Array<Double>): Array<Double>? {
+    var grew = false
+    for (i in 0L..<requested.size)
+        if (requested[i] > (if (i >= previous.size) 0.0 else previous[i])) grew = true
+    if (!grew) return None
+    return Some(
+        Array<Double>(if (previous.size > requested.size) previous.size else requested.size) { i ->
+            val old = if (i < previous.size) previous[i] else 0.0
+            if (i < requested.size && requested[i] > old) requested[i] else old
+        }
+    )
+}
+
+internal fun layoutNotes(
+    spec: DocumentInput,
+    prepared: Array<PreparedParagraph>,
+    body: BodyLayout,
+    control: WorkControl?
+): NotePlan = NoteFlow(spec, prepared, body, control).layout()

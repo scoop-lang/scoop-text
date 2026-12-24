@@ -1,0 +1,285 @@
+package scoop.examples.wordlite
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun styleEditor(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(8L, 1L), text, body))
+)
+
+// A version-one document with the exact paragraph/paper tuple widths from the legacy importer.
+private fun legacyDocument(fields: String = "", anchor: String = ""): String =
+    "{\"wordLite\":1,\"text\":\"中\",\"base\":[16.0,400,false,0,0.0,\"zh-Hans\",0.0,0.0]," +
+        "\"runs\":[],\"objects\":[],\"notes\":[],\"paragraphs\":[{" +
+        "\"spacing\":[0,8,0,0,0,1.28],\"flow\":[false,false,2,0,0,0]," +
+        "\"style\":[0,0,2,false,false,0]" +
+        fields +
+        "}]," +
+        "\"paper\":[660,820,54,24,1,\"header\",\"footer\"]," +
+        "\"floats\":[[0,300,80,90,40,\"note\"" +
+        anchor +
+        "]]}"
+
+@Test
+private class WordStyles {
+    @Test
+    fun rangeAppliesWholeParagraphsInOneUndo() {
+        val e = styleEditor("ab\ncd\nef")
+        val actions = Actions(e)
+        e.select(ByteRange(1L, 2L))
+        actions.run("斜体", 0L)
+        actions.run("下划线", 0L)
+        e.select(ByteRange(1L, 6L))
+        actions.run("标题 2", 0L)
+        assertEquals(ByteRange(1L, 6L), e.range)
+        assertEquals("标题 2", e.doc.formats[0L].styleName)
+        assertEquals(2L, e.doc.formats[1L].heading)
+        assertTrue(e.doc.formats[1L].keepNext)
+        assertEquals("", e.doc.formats[2L].styleName)
+        assertEquals(700, e.doc.input.styleAt(0L).font.weight)
+        assertEquals(Slant.Italic, e.doc.input.styleAt(1L).font.slant)
+        assertEquals(10L, e.doc.input.styleAt(1L).paintId)
+        assertEquals(19.0, e.doc.input.styleAt(4L).font.size)
+        assertEquals(16.0, e.doc.input.styleAt(6L).font.size)
+        e.undo()
+        assertEquals("", e.doc.formats[0L].styleName)
+        assertEquals(8L, e.doc.input.styleAt(1L).paintId)
+        assertEquals(400, e.doc.input.styleAt(0L).font.weight)
+        e.redo()
+        actions.run("正文样式", 0L)
+        assertEquals(0L, e.doc.formats[0L].heading)
+        assertEquals(8L, e.doc.input.styleAt(1L).paintId)
+        assertEquals(Slant.Italic, e.doc.input.styleAt(1L).font.slant)
+        assertEquals(400, e.doc.input.styleAt(0L).font.weight)
+    }
+
+    @Test
+    fun emptyParagraphsAndDirectFormatting() {
+        val e = styleEditor("中\n")
+        e.move(Position(e.doc.length))
+        Actions(e).run("标题 1", 0L)
+        assertEquals(34.0, e.current.font.size)
+        assertEquals(16.0, e.doc.input.styleAt(0L).font.size)
+        val reloaded = Editor(readStory(saveStory(e.doc)))
+        reloaded.move(Position(reloaded.doc.length))
+        assertEquals(34.0, reloaded.current.font.size)
+        reloaded.type("文")
+        assertEquals(34.0, reloaded.doc.input.styleAt(4L).font.size)
+        reloaded.embed("button", 72.0, 24.0)
+        val objectKey = reloaded.doc.input.objects[0L].key
+        Actions(reloaded).run("引用", 0L)
+        assertEquals(0L, reloaded.doc.formats[1L].heading)
+        assertEquals(18.0, reloaded.doc.formats[1L].paragraph.startIndent)
+        assertEquals(Slant.Italic, reloaded.doc.input.styleAt(4L).font.slant)
+        assertEquals(objectKey, reloaded.doc.input.objects[0L].key)
+        assertEquals("中\n文button", reloaded.doc.text())
+        val empty = styleEditor("")
+        Actions(empty).run("加粗", 0L)
+        Actions(empty).run("引用", 0L)
+        empty.type("A")
+        assertEquals(700, empty.doc.input.styleAt(0L).font.weight)
+        assertEquals(Slant.Italic, empty.doc.input.styleAt(0L).font.slant)
+    }
+
+    @Test
+    fun nestedContinuationAndTemplates() {
+        val e = styleEditor("a\nb\nc\nd\ne\nf")
+        val actions = Actions(e)
+        actions.run("全选", 0L)
+        actions.run("多级编号", 0L)
+        e.select(ByteRange(2L, 5L))
+        actions.run("降级", 0L)
+        assertEquals("1.", listMarkers(e.doc)[0L])
+        assertEquals("1.1.", listMarkers(e.doc)[1L])
+        assertEquals("1.2.", listMarkers(e.doc)[2L])
+        assertEquals("2.", listMarkers(e.doc)[3L])
+        actions.run("自定编号", 0L, "%1（%2）")
+        assertEquals("1（2）", listMarkers(e.doc)[2L])
+        actions.run("自定编号", 0L, "%3")
+        assertTrue(actions.message != "")
+        assertEquals("1（2）", listMarkers(e.doc)[2L])
+        e.move(Position(8L))
+        actions.run("项目符号", 0L)
+        assertEquals("•", listMarkers(e.doc)[4L])
+        assertEquals("1.", listMarkers(e.doc)[5L])
+        e.move(Position(10L))
+        actions.run("继续编号", 0L)
+        assertEquals("3.", listMarkers(e.doc)[5L])
+        e.move(Position(6L))
+        actions.run("重新编号", 0L)
+        assertEquals("1.", listMarkers(e.doc)[3L])
+        assertEquals("2.", listMarkers(e.doc)[5L])
+        val saved = saveStory(e.doc)
+        assertEquals(saved, saveStory(readStory(saved)))
+        assertEquals("1（2）", listMarkers(readStory(saved))[2L])
+        e.move(Position(5L))
+        e.type("\n")
+        assertEquals("1（3）", listMarkers(e.doc)[3L])
+        assertEquals("1.", listMarkers(e.doc)[4L])
+        e.undo()
+        e.move(Position(4L))
+        actions.run("升级", 0L)
+        assertEquals("2.", listMarkers(e.doc)[2L])
+        assertTrue(markerIndent("1.1.", 1L) > markerIndent("1.", 0L))
+    }
+
+    @Test
+    fun restartingSelectionOnlyRestartsFirstItem() {
+        val e = styleEditor("a\nb\nc")
+        val actions = Actions(e)
+        actions.run("全选", 0L)
+        actions.run("编号", 0L)
+        e.select(ByteRange(2L, 5L))
+        actions.run("重新编号", 0L)
+        assertEquals("1.", listMarkers(e.doc)[1L])
+        assertEquals("2.", listMarkers(e.doc)[2L])
+        e.move(Position(3L))
+        e.type("\n")
+        assertEquals("2.", listMarkers(e.doc)[2L])
+        assertEquals("3.", listMarkers(e.doc)[3L])
+        actions.run("编号", 0L)
+        assertEquals("", listMarkers(e.doc)[2L])
+        assertEquals("1.", listMarkers(e.doc)[3L])
+    }
+
+    @Test
+    fun overwideTemplateDoesNotCommit() {
+        val e = styleEditor("一")
+        val actions = Actions(e)
+        e.setPaper(Paper(240.0, 360.0, 50.0, 20.0, 2L))
+        actions.run("编号", 0L)
+        actions.run("自定编号", 0L, "第一部分第%1章")
+        assertTrue(actions.message != "")
+        assertEquals("1.", listMarkers(e.doc)[0L])
+        e.undo()
+        assertEquals("", listMarkers(e.doc)[0L])
+    }
+
+    @Test
+    fun generatedMarkersDoNotDuplicateAcrossPages() {
+        val text = StringBuilder()
+        text.append("Intro\n")
+        for (_ in 0L..<60L)
+            text.append("A paragraph that spans pages. ")
+        text.append("\nEnd")
+        val e = styleEditor(text.toString())
+        e.setPaper(Paper(360.0, 300.0, 40.0))
+        val actions = Actions(e)
+        actions.run("全选", 0L)
+        actions.run("多级编号", 0L)
+        e.move(Position(6L))
+        actions.run("降级", 0L)
+        actions.run("自定编号", 0L, "%1.%2")
+        val doc = readStory(saveStory(e.doc))
+        val blocks = paragraphs(doc.input)
+        val expected = ["1.", "1.1", "2."]
+        engine(fonts())
+            .use { layout ->
+                val book = Typesetter(layout, doc).layout()
+                assertTrue(book.count > 2L)
+                var labels = 0L
+                for (piece in book.pieces) {
+                    val i = blockAt(blocks, piece.range.start)
+                    assertEquals(
+                        doc.input.index.slice(piece.range),
+                        piece.fragment.copyText(piece.fragment.consumed)
+                    )
+                    if (piece.range.start == blocks[i].start) {
+                        assertEquals(expected[i], piece.marker)
+                        assertEquals(
+                            doc.paper.margin + markerIndent(expected[i], doc.formats[i].listLevel),
+                            piece.box.x
+                        )
+                        labels += 1L
+                    } else
+                        assertEquals("", piece.marker)
+                }
+                assertEquals(3L, labels)
+            }
+        assertEquals(text.toString(), doc.text())
+    }
+
+    @Test
+    fun oldAndNewNativeFormats() {
+        val legacy = readStory(legacyDocument())
+        assertEquals("", legacy.formats[0L].styleName)
+        assertFalse(legacy.paper.contents)
+        assertEquals(None, legacy.paper.objects[0L].anchor)
+        assertEquals("1.", listMarkers(legacy)[0L])
+        val e = Editor(legacy)
+        Actions(e).run("标题 1", 0L)
+        val fixed = legacy.paper.objects[0L]
+        val anchored = fixed.{anchor: Some(3L)}
+        e.setPaper(legacy.paper.{contents: true, objects: [fixed, anchored]})
+        val saved = saveStory(e.doc)
+        val decoded = readStory(saved)
+        assertTrue(decoded.paper.contents)
+        assertEquals(Some(3L), decoded.paper.objects[1L].anchor)
+        assertEquals("标题 1", decoded.formats[0L].styleName)
+        assertEquals(saved, saveStory(decoded))
+        Actions(e).run("文本框", 0L)
+        assertEquals(1L, e.doc.paper.objects.size)
+        assertEquals(Some(3L), e.doc.paper.objects[0L].anchor)
+        assertFailsWith<IllegalArgumentException> { readStory(legacyDocument(anchor = ",1")) }
+        assertFailsWith<IllegalArgumentException> { readStory(legacyDocument(anchor = ",4")) }
+        assertFailsWith<IllegalArgumentException> {
+            readStory(legacyDocument(",\"styleName\":\"absent\""))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            readStory(legacyDocument(",\"numbering\":[0,false,\"%2\",false]"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            readStory(legacyDocument(",\"numbering\":[9,false,\"\",false]"))
+        }
+    }
+
+    @Test
+    fun clipboardCarriesRelativeAnchors() {
+        val e = styleEditor("甲乙丙")
+        val fixed = FloatBox(0L, LayoutRect(10.0, 10.0, 100.0, 80.0), "box")
+        e
+            .setPaper(
+                Paper(
+                    objects = [
+                        fixed,
+                        fixed.{anchor: Some(0L)},
+                        fixed.{anchor: Some(3L)},
+                        fixed.{anchor: Some(9L)}
+                    ]
+                )
+            )
+        e.select(ByteRange(3L, 9L))
+        val clip = readStory(saveStory(e.copy()))
+        assertEquals("乙丙", clip.text())
+        assertEquals(2L, clip.paper.objects.size)
+        assertEquals(Some(0L), clip.paper.objects[0L].anchor)
+        assertEquals(Some(6L), clip.paper.objects[1L].anchor)
+
+        val destination = styleEditor("A")
+        destination.move(Position(1L))
+        destination.paste(clip)
+        assertEquals("A乙丙", destination.doc.text())
+        assertEquals(Some(1L), destination.doc.paper.objects[0L].anchor)
+        assertEquals(Some(7L), destination.doc.paper.objects[1L].anchor)
+        destination.undo()
+        assertEquals(0L, destination.doc.paper.objects.size)
+    }
+
+    @Test
+    fun documentActionsRoundTrip() {
+        val editor = styleEditor("甲乙")
+        val actions = Actions(editor)
+        editor.select(ByteRange(3L, 6L))
+        actions.run("脚注", 0L, "参考")
+        actions.run("尾注", 0L, "说明")
+        actions.run("目录", 0L)
+        actions.run("锚定框", 0L, "图")
+        val reloaded = readStory(saveStory(editor.doc))
+        assertPlainNote(Note(ByteRange(3L, 6L), NoteKind.Footnote, "参考"), reloaded.notes[0L])
+        assertPlainNote(Note(ByteRange(3L, 6L), NoteKind.Endnote, "说明"), reloaded.notes[1L])
+        assertTrue(reloaded.paper.contents)
+        assertEquals(Some(3L), reloaded.paper.objects[0L].anchor)
+        assertEquals("图", reloaded.paper.objects[0L].caption)
+    }
+}

@@ -1,0 +1,56 @@
+package scoop.examples.wordlite
+
+import scoop.document.editing.*
+
+private fun search(a: Actions, how: String, value: String): String {
+    val e = a.editor
+    if (how == "case") a.exactCase = !a.exactCase
+    if (how == "whole") a.whole = !a.whole
+    if (how == "selection") a.query = e.doc.text(e.range)
+    if (how == "case") return if (a.exactCase) "区分英文大小写" else "忽略英文大小写"
+    if (how == "whole") return if (a.whole) "仅匹配完整词" else "允许部分匹配"
+    if (a.query == "") return "请先选择要查找的文字"
+    if (how == "all") {
+        if (value == "") return "先复制替换文字"
+        return "已替换 " + e.replaceAll(a.query, value, a.exactCase, a.whole).toString() + " 处"
+    }
+    val ranges = e.matches(a.query, a.exactCase, a.whole)
+    if (ranges.size == 0L || how == "selection") return ranges.size.toString() + " 处匹配"
+    if (how == "one") {
+        if (value == "") return "先复制替换文字"
+        for (r in ranges)
+            if (e.range == r) {
+                e.type(value);
+                return "已替换当前匹配"
+            }
+        return "请先定位一个匹配项"
+    }
+    var chosen = 0L
+    if (how == "back") {
+        chosen = ranges.size - 1L
+        for (i in 0L..<ranges.size)
+            if (ranges[i].end <= e.range.start) chosen = i
+    } else {
+        for (i in 0L..<ranges.size)
+            if (ranges[i].start >= e.range.end) {
+                chosen = i;
+                break
+            }
+    }
+    e.select(ranges[chosen])
+    return (chosen + 1L).toString() + " / " + ranges.size.toString() + "  " + shortLabel(a.query)
+}
+
+internal fun searchExtension(): EditExtension<Actions> = EditExtension<Actions>(
+    "find",
+    "查找",
+    [
+        EditCommand<Actions>("find.use", "查找所选") { a, p -> search(a, "selection", p) },
+        EditCommand<Actions>("find.prev", "上一处") { a, p -> search(a, "back", p) },
+        EditCommand<Actions>("find.next", "下一处") { a, p -> search(a, "next", p) },
+        EditCommand<Actions>("find.case", "区分大小写") { a, p -> search(a, "case", p) },
+        EditCommand<Actions>("find.whole", "全词匹配") { a, p -> search(a, "whole", p) },
+        EditCommand<Actions>("find.replace", "替换当前") { a, p -> search(a, "one", p) },
+        EditCommand<Actions>("find.all", "全部替换") { a, p -> search(a, "all", p) }
+    ]
+)

@@ -1,0 +1,496 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.window.TextDeletion
+import scoop.platform.fs.createTempFile
+import scoop.platform.fs.delete
+import scoop.platform.fs.readAllBytes
+import scoop.platform.fs.writeText
+import scoop.test.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.platform.time.sleep
+import scoop.time.Duration
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun checkPages(expected: Book, actual: Book) {
+    assertEquals(expected.count, actual.count)
+    assertEquals(expected.pieces.size, actual.pieces.size)
+    for (i in 0L..<actual.pieces.size) {
+        val p = expected.pieces[i]
+        val q = actual.pieces[i]
+        assertEquals(p.range, q.range)
+        assertEquals(p.page, q.page)
+        assertEquals(p.box, q.box)
+        assertEquals(p.fragment.input.text, q.fragment.input.text)
+        assertTrue(p.fragment.input.sameContent(q.fragment.input))
+    }
+}
+
+private fun waitForPages(background: BackgroundPages, start: Book, first: Boolean = false): Book {
+    val deadline = MonotonicTimeSource.now() + Duration.seconds(15L)
+    var result = start
+    while (result.waiting || (!first && !result.complete)) {
+        if (MonotonicTimeSource.now() > deadline)
+            throw IllegalStateException(Some("no final page delivery"))
+        when (background.advance()) {
+            case Some(val next) -> {
+                assertTrue(!next.waiting && (result.waiting || next.count > result.count))
+                assertTrue(sameStory(start.story, next.story))
+                result = next
+            }
+
+            case None -> sleep(Duration.milliseconds(1L))
+        }
+    }
+    assertTrue(!result.unavailable)
+    return result
+}
+
+private fun compareMixed(expected: Book, actual: Book) {
+    checkPages(expected, actual)
+    assertEquals(expected.layout.objects.size, actual.layout.objects.size)
+    for (i in 0L..<expected.layout.objects.size)
+        assertEquals(expected.layout.objects[i], actual.layout.objects[i])
+    assertEquals(expected.borders.size, actual.borders.size)
+    for (i in 0L..<expected.borders.size)
+        assertEquals(expected.borders[i], actual.borders[i])
+    for (i in 0L..<expected.pieces.size) {
+        assertEquals(expected.pieces[i].repeated, actual.pieces[i].repeated)
+        assertEquals(
+            expected.pieces[i].fragment.objects.size,
+            actual.pieces[i].fragment.objects.size
+        )
+    }
+}
+
+@Test
+private class Reading {
+    @Test fun openAndExportOnIndependentWorker() {
+        val doc = mixedStory(2L)
+        val file = createTempFile(prefix = "scoop-word-lite-")
+        try {
+            Studio()
+                .use { studio ->
+                    file.writeText(saveStory(doc))
+                    for (step in 0L..<3L) {
+                        val reading = step != 1L
+                        FilePages(studio.faces, doc, file, 1L, reading, {})
+                            .use { request ->
+                                val limit = MonotonicTimeSource.now() + Duration.seconds(12L)
+                                while (!request.ready) {
+                                    if (MonotonicTimeSource.now() > limit)
+                                        throw IllegalStateException(Some("timeout on file worker"))
+                                    sleep(Duration.milliseconds(1L))
+                                }
+                                if (step == 2L) {
+                                    assertFailsWith<IllegalStateException> {
+                                        val _ = request.result()
+                                    }
+                                } else if (reading) {
+                                    assertEquals(saveStory(doc), saveStory(request.result()!!))
+                                } else {
+                                    assertEquals(None, request.result()?.length)
+                                    val expected = studio
+                                        .png(Typesetter(studio.layout, doc).layout(), 1L)
+                                    val actual = file.readAllBytes()
+                                    assertEquals(expected.size, actual.size)
+                                    for (i in 0L..<expected.size)
+                                        if (expected[i] != actual[i])
+                                            assertEquals(expected[i], actual[i])
+                                }
+                            }
+                    }
+                }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun uiNeverWaitsForSlowLayout() {
+        Studio()
+            .use { studio ->
+                for (doc in [sample(), advancedStory(), mixedStory(2L)]) {
+                    val release = AtomicBoolean(false)
+                    val entered = AtomicBoolean(false)
+                    BackgroundPages(
+                        studio.faces,
+                        beforeLayout = { control ->
+                            entered.store(true)
+                            val deadline = MonotonicTimeSource.now() + Duration.seconds(4L)
+                            while (!release.load() && !control.isCancelled()) {
+                                if (MonotonicTimeSource.now() > deadline)
+                                    throw IllegalStateException(Some("layout blocked UI"))
+                                sleep(Duration.milliseconds(1L))
+                            }
+                        }
+                    )
+                        .use { background ->
+                            val first = background.display(doc)
+                            try {
+                                val limit = MonotonicTimeSource.now() + Duration.seconds(4L)
+                                while (!entered.load()) {
+                                    if (MonotonicTimeSource.now() > limit)
+                                        throw IllegalStateException(Some("worker did not start"))
+                                    sleep(Duration.milliseconds(1L))
+                                }
+                                val scroll = ScrollPosition()
+                                val reader = Reader(studio, first)
+                                reader
+                                    .use { r ->
+                                        RasterSurface(900, 850)
+                                            .use { surface ->
+                                                for (i in 0L..<3L) {
+                                                    val frame = pageFrame(
+                                                        first,
+                                                        scroll,
+                                                        Size(900.0 - i.toDouble(), 850.0),
+                                                        64.0
+                                                    )
+                                                    surface.draw { c -> r.draw(c, frame) }
+                                                    assertTrue(first === background.display(doc))
+                                                    assertTrue(first.waiting && !first.complete)
+                                                    assertTrue(background.advance()?.count == None)
+                                                }
+                                            }
+                                    }
+                                val e = Editor(doc)
+                                e.type("在等待中输入")
+                                val next = background.display(e.doc)
+                                assertTrue(next.waiting && next.backdrop?.count == None)
+                                val old = e.doc.input.text
+                                Actions(e).delete(next, TextDeletion.LineEnd)
+                                assertEquals(old, e.doc.input.text)
+                                release.store(true)
+                                val finalBook = waitForPages(background, next)
+                                assertTrue(finalBook.story.input === e.doc.input)
+                                compareMixed(Typesetter(studio.layout, e.doc).layout(), finalBook)
+                            } finally {
+                                release.store(true)
+                            }
+                        }
+                }
+            }
+    }
+    @Test fun editWhileOpeningCancelsOlderRevisions() {
+        val editor = Editor(mixedStory(3L))
+        Studio()
+            .use { studio ->
+                BackgroundPages(studio.faces)
+                    .use { background ->
+                        val waiting = background.display(editor.doc)
+                        assertTrue(waiting.waiting && !waiting.complete)
+                        val before = waitForPages(background, waiting, true)
+                        assertTrue(!before.complete)
+                        assertTrue(before.layout.page(0L).objects.size > 0L)
+                        editor.type("新增说明")
+                        val inserted = background.display(editor.doc)
+                        assertTrue(inserted.story.input === editor.doc.input)
+                        assertTrue(
+                            inserted.waiting && inserted.backdrop?.count == Some(before.count)
+                        )
+                        assertTrue(inserted.locate(editor.selection.cursor)?.page == None)
+                        assertEquals(None, inserted.bodyPage(0L))
+                        val frame = pageFrame(inserted, ScrollPosition(), Size(900.0, 880.0), 90.0)
+                        assertEquals(None, frame.pageAt(Point(200.0, 200.0)))
+                        editor.type("\n")
+                        val current = background.display(editor.doc)
+                        val finalBook = waitForPages(background, current)
+                        compareMixed(Typesetter(studio.layout, editor.doc).layout(), finalBook)
+                        assertTrue(finalBook === background.display(editor.doc))
+                        val rows = paragraphs(editor.doc.input)
+                        editor.move(Position(rows[77L].start))
+                        editor.type("补充")
+                        val edited = waitForPages(
+                            background,
+                            background.display(editor.doc, 9L),
+                            true
+                        )
+                        assertTrue(edited.count >= 9L)
+                        compareMixed(
+                            Typesetter(studio.layout, editor.doc).layout(),
+                            waitForPages(background, edited)
+                        )
+                        background.cancel()
+                        val _ = background.display(longStory(180L))
+                        // Closing joins a running job and must cancel its callbacks.
+                    }
+            }
+    }
+
+    @Test fun readerKeepsSelectionAndViewportAcrossDeliveries() {
+        val doc = readStory(saveStory(mixedStory()))
+        Studio()
+            .use { studio ->
+                BackgroundPages(studio.faces)
+                    .use { background ->
+                        Reader(studio, background.display(doc))
+                            .use { reader ->
+                                val shell = reader.book
+                                assertTrue(shell.waiting)
+                                val first = waitForPages(background, shell, true)
+                                reader.advance(first)
+                                assertTrue(!first.complete)
+                                reader.select(Position(0L), 3, false)
+                                val selected = reader.selectedText()
+                                val size = Size(980.0, 920.0)
+                                val view = pageFrame(first, reader.scroll, size, 64.0)
+                                // A first delivery within the table may contain only one page.
+                                // Clamp to the published viewport, but retain the requested offset.
+                                val targetOffset = view.viewport.stride * 0.5
+                                assertTrue(reader.scroll.scroll(targetOffset))
+                                val old = pageFrame(first, reader.scroll, size, 64.0)
+                                assertEquals(
+                                    view.viewport.scrollBy(targetOffset).offset,
+                                    old.viewport.offset
+                                )
+                                val surface = RasterSurface(980, 920)
+                                surface
+                                    .use { target ->
+                                        target.draw { c -> reader.draw(c, old) }
+                                        val finished = waitForPages(background, first)
+                                        reader.advance(finished)
+                                        val current = pageFrame(
+                                            reader.book,
+                                            reader.scroll,
+                                            size,
+                                            64.0
+                                        )
+                                        assertEquals(targetOffset, current.viewport.offset)
+                                        assertEquals(selected, reader.selectedText())
+                                        target.draw { c -> reader.draw(c, current) }
+                                        val full = Typesetter(studio.layout, doc).layout()
+                                        compareMixed(full, finished)
+                                        for (i in 0L..<full.count) {
+                                            val reference = studio.png(full, i)
+                                            val actual = studio.png(finished, i)
+                                            assertEquals(reference.size, actual.size)
+                                            for (b in 0L..<reference.size)
+                                                if (reference[b] != actual[b])
+                                                    assertEquals(reference[b], actual[b])
+                                        }
+                                    }
+                            }
+                    }
+            }
+    }
+
+    @Test fun singleTablePublishesStablePagesBeforeItsLastRow() {
+        Studio()
+            .use { studio ->
+                val doc = largeTableStory()
+                val session = WordLayout(studio.layout)
+                val parts = ArrayList<Book>()
+                val published = Delivery(1L, WorkControl()) { book -> parts.add(book) }
+                val done = session.layout(doc, Some(published))
+                assertTrue(done.complete && done.count > 200L)
+                assertEquals(2050L, done.preparedRows)
+                assertEquals(1L, done.layout.knownBlocks)
+                val first = parts[0L]
+                assertEquals(1L, first.count)
+                assertTrue(first.preparedRows < 20L && first.borders.size > 0L)
+                Reader(studio, first)
+                    .use { reader ->
+                        reader.select(Position(0L), 3, false)
+                        val selected = reader.selectedText()
+                        assertTrue(selected != "")
+                        for (n in 0L..<parts.size) {
+                            val p = parts[n]
+                            val previous = if (n > 0L) parts[n - 1L].count else 0L
+                            assertTrue(!p.complete && !p.waiting)
+                            assertTrue(p.count > previous && p.count < done.count)
+                            assertEquals(1L, p.layout.knownBlocks)
+                            for (i in 0L..<p.pieces.size) {
+                                assertTrue(p.pieces[i].fragment === done.pieces[i].fragment)
+                                assertEquals(done.pieces[i].box, p.pieces[i].box)
+                                assertEquals(done.pieces[i].range, p.pieces[i].range)
+                            }
+                            for (i in 0L..<p.layout.borders.size)
+                                assertEquals(done.layout.borders[i], p.layout.borders[i])
+                            if (p !== first) reader.advance(p)
+                            assertEquals(selected, reader.selectedText())
+                        }
+                        reader.advance(done)
+                        assertEquals(selected, reader.selectedText())
+                    }
+                val full = Typesetter(studio.layout, doc).layout()
+                compareMixed(full, done)
+                for (i in 0L..<full.pieces.size) {
+                    assertEquals(full.layout.pieces[i].row, done.layout.pieces[i].row)
+                    assertEquals(full.layout.pieces[i].cell, done.layout.pieces[i].cell)
+                }
+                for (i in 0L..<full.layout.borders.size)
+                    assertEquals(full.layout.borders[i], done.layout.borders[i])
+            }
+    }
+
+    @Test fun editInSingleTableAfterCancelledDelivery() {
+        Studio()
+            .use { studio ->
+                val editor = Editor(largeTableStory())
+                val session = WordLayout(studio.layout)
+                val stop = AtomicBoolean(false)
+                val cancelled = Delivery(1L, WorkControl({ stop.load() })) { first ->
+                    assertEquals(1L, first.count)
+                    assertTrue(first.preparedRows < 20L)
+                    stop.store(true)
+                }
+                val fault = assertFailsWith<LayoutException> {
+                    session.layout(editor.doc, Some(cancelled))
+                }
+                assertEquals(LayoutError.Cancelled, fault.kind)
+                for (row in [1L, 1025L, 2049L]) {
+                    val offset = paragraphs(editor.doc.input)[row].start
+                    editor.move(Position(offset))
+                    editor.type("补")
+                    val parts = ArrayList<Book>()
+                    val request = Delivery(3L, WorkControl()) { p -> parts.add(p) }
+                    val done = session.layout(editor.doc, Some(request))
+                    assertTrue(parts.size > 1L)
+                    assertEquals(3L, parts[0L].count)
+                    assertTrue(parts[0L].preparedRows < 50L)
+                    assertTrue(done.complete)
+                    assertEquals(2050L, done.preparedRows)
+                    compareMixed(Typesetter(studio.layout, editor.doc).layout(), done)
+                }
+            }
+    }
+
+    @Test fun scrollingPastFrontierSurvivesMorePages() {
+        val s = ScrollPosition()
+        val _ = s.arrange(2L, 320.0, 320.0, complete = false)
+        assertTrue(s.scroll(344.0 * 7.0))
+        assertEquals(4L, s.arrange(5L, 320.0, 320.0, complete = false).current)
+        assertEquals(7L, s.arrange(12L, 320.0, 320.0, complete = false).current)
+        s.end()
+        assertEquals(13L, s.arrange(14L, 320.0, 320.0, complete = false).current)
+        assertEquals(19L, s.arrange(20L, 320.0, 320.0).current)
+        s.go(2L)
+        assertEquals(2L, s.arrange(20L, 320.0, 320.0).current)
+    }
+
+    @Test fun dependentFieldsKeepGlobalLayout() {
+        assertTrue(!usePager(advancedStory()))
+        val doc = longStory(100L)
+        assertTrue(!usePager(doc.{paper: doc.paper.{contents: true}}))
+        assertTrue(!usePager(doc.{notes: [Note(ByteRange(0L, 0L), NoteKind.Footnote, "note")]}))
+        assertTrue(usePager(doc.{notes: [Note(ByteRange(0L, 0L), NoteKind.Comment, "note")]}))
+    }
+
+    @Test fun scrollOnlyReusesLayoutEvenAfterEdits() {
+        val e = Editor(longStory(90L))
+        Studio()
+            .use { studio ->
+                val session = WordLayout(studio.layout)
+                val before = session.layout(e.doc)
+                assertTrue(before === session.forDisplay(e.doc))
+                val r = paragraphs(e.doc.input)[30L]
+                e.move(Position(r.start))
+                for (value in ["字", "文\n\n字", "Z", "\n"]) {
+                    e.type(value)
+                    val updated = session.layout(e.doc)
+                    assertTrue(updated !== before)
+                    assertTrue(updated === session.forDisplay(e.doc))
+                    checkPages(Typesetter(studio.layout, e.doc).layout(), updated)
+                }
+                e.undo()
+                checkPages(Typesetter(studio.layout, e.doc).layout(), session.layout(e.doc))
+                e.redo()
+                checkPages(Typesetter(studio.layout, e.doc).layout(), session.layout(e.doc))
+                val snapshot = session.layout(e.doc)
+                e.formatParagraph { f -> f.{after: 14.0} }
+                val formatted = session.layout(e.doc)
+                assertTrue(snapshot !== formatted)
+                checkPages(Typesetter(studio.layout, e.doc).layout(), formatted)
+                e.setPaper(e.doc.paper.{margin: 70.0, header: "Changed"})
+                checkPages(Typesetter(studio.layout, e.doc).layout(), session.layout(e.doc))
+            }
+    }
+    @Test fun staleRevisionAndDifferentRichSource() {
+        val initial = sample()
+        Studio()
+            .use { studio ->
+                val session = WordLayout(studio.layout)
+                val a = session.layout(initial)
+                val item = initial.input.objects[0L]
+                val x = initial.input
+                val bigger = resolvedParagraph(
+                    x.stamp, x.text, x.base, x.runs,
+                    [item.{size: LogicalSize(94.0, 26.0)}], x.style, x.ruby, x.combined, Some(
+                        x.index
+                    )
+                )
+                val changed = initial.{input: bigger}
+                val b = session.layout(changed)
+                assertTrue(a !== b)
+                checkPages(Typesetter(studio.layout, changed).layout(), b)
+                val withNotes = changed.{notes: [Note(ByteRange(0L, 3L), NoteKind.Footnote, "one")]}
+                val last = session.layout(withNotes)
+                assertEquals(1L, last.layout.references.size)
+                assertTrue(last !== b)
+                assertEquals(0L, b.layout.references.size)
+            }
+    }
+    @Test fun visiblePagesBurstAndGaps() {
+        val scroll = ScrollPosition()
+        val v = scroll.arrange(1200L, 320.0, 320.0)
+        for (_ in 0L..<48L)
+            assertTrue(scroll.scroll(21.5))
+        val next = scroll.arrange(1200L, 320.0, 320.0)
+        assertEquals(3L, next.first)
+        assertEquals(4L, next.limit)
+        assertEquals(0.0, next.top(3L))
+        assertEquals(0.0, v.offset)
+        assertTrue(scroll.scroll(168.0))
+        val partial = scroll.arrange(1200L, 320.0, 320.0)
+        assertEquals(5L, partial.limit)
+        assertEquals(None, partial.pageAt(160.0))
+        assertEquals(Some(4L), partial.pageAt(181.0))
+        assertEquals(3L, scroll.arrange(1200L, 500.0, 500.0).first)
+        scroll.go(2000L)
+        assertEquals(1199L, scroll.arrange(1200L, 320.0, 320.0).current)
+        assertTrue(!scroll.scroll(1.0))
+        assertEquals(1L, scroll.arrange(2L, 320.0, 320.0).current)
+    }
+    @Test fun staticObjectsCopyAndPixels() {
+        Studio()
+            .use { studio ->
+                for (doc in [sample(), editingStory(), advancedStory()]) {
+                    val before = saveStory(doc)
+                    Reader(studio, Typesetter(studio.layout, doc).layout())
+                        .use { reader ->
+                            val paper = doc.paper
+                            val book = reader.book
+                            RasterSurface(paper.width.toInt(), paper.height.toInt())
+                                .use { surface ->
+                                    for (n in 0L..<book.count) {
+                                        surface.draw { c -> reader.pages.draw(c, n) }
+                                        val recorded = surface
+                                            .snapshot()
+                                            .use { img -> img.encodePng() }
+                                        surface
+                                            .draw { c ->
+                                                studio.sheet(c, book, n, None, None, true)
+                                            }
+                                        val direct = surface
+                                            .snapshot()
+                                            .use { img -> img.encodePng() }
+                                        assertEquals(direct.size, recorded.size)
+                                        for (i in 0L..<direct.size)
+                                            if (direct[i] != recorded[i])
+                                                assertEquals(direct[i], recorded[i])
+                                        surface.draw { c -> reader.pages.draw(c, n) }
+                                    }
+                                }
+                            assertEquals(book.count, reader.pages.hits)
+                            assertEquals(book.count, reader.pages.misses)
+                            reader.selectAll()
+                            assertEquals(doc.text(), reader.selectedText())
+                            reader.select(Position(0L), 3, false)
+                            assertEquals(doc.text(paragraphs(doc.input)[0L]), reader.selectedText())
+                            assertEquals(before, saveStory(reader.book.story))
+                        }
+                }
+            }
+    }
+}

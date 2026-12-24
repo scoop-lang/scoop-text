@@ -161,7 +161,15 @@ public struct ParagraphFormat(
     val optimal: OptimalOptions = OptimalOptions(),
     val emphasisReserve: Double = 0.0,
     val gridPhase: Double = 0.0,
-    val characterGrid: Double? = None
+    val characterGrid: Double? = None,
+    /** Fraction of paragraph line spacing placed above the baseline. 0.5 centers the extra leading. */
+    val leadingBefore: Double = 0.5,
+    /** Size each nonempty line from its runs. Empty lines still use the paragraph face. */
+    val useRunMetrics: Boolean = false,
+    /** Optional rounding unit for automatically measured line advances, in layout units. */
+    val advanceQuantum: Double? = None,
+    /** Tab coordinate zero relative to the start of the usable region. */
+    val tabOrigin: Double = 0.0
 )
 
 public class ParagraphFormatBuilder internal constructor() {
@@ -190,12 +198,16 @@ public class ParagraphFormatBuilder internal constructor() {
     public var emphasisReserve = 0.0
     public var gridPhase = 0.0
     public var characterGrid: Double? = None
+    public var leadingBefore = 0.5
+    public var useRunMetrics = false
+    public var advanceQuantum: Double? = None
+    public var tabOrigin = 0.0
     internal fun snapshot(): ParagraphFormat = ParagraphFormat(
         writingMode, baseDirection, alignment, lastAlignment,
         startIndent, endIndent, firstLineDelta, lineHeight, tabs, defaultTab, wrap,
         breakPolicy, baselineGrid, hanLatinSpacing, hanDigitSpacing, whitespace,
         hyphenation, hyphens, eastAsian, justification, algorithm, optimal, emphasisReserve,
-        gridPhase, characterGrid
+        gridPhase, characterGrid, leadingBefore, useRunMetrics, advanceQuantum, tabOrigin
     )
 }
 

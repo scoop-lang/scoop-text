@@ -1,17 +1,41 @@
 # scoop-text
 
-**Scoop 段落排版与 Unicode 文本索引**
+**Scoop 文档分页、段落排版与 Unicode 文本索引**
 
 给定一段带样式的文字、固定字体或系统字面快照和可用空间，排出可以绘制、选择和继续排版的行。段落可以跨越宽度不同的栏，在图片两侧使用不相交的区间。引擎关闭后，片段仍保留字形位置、对象、文字映射和查询几何。
 
-先看[双页 PDF 示例](examples/pdf/README.md)或[本版实现与测试范围](docs/08-implementation.md)。设计文档 01 至 07 说明分层、约束和验收目标。正式调用请按下表中的包说明和源码签名。
+从[可编辑的 Word Lite](examples/word-lite/README.md)试用多栏分页、浮图、跨页表格、目录、脚注与嵌入控件，或查看[双页 PDF 示例](examples/pdf/README.md)和[本版实现与测试范围](docs/08-implementation.md)。设计文档 01 至 07 说明分层、约束和验收目标。正式调用请按下表中的包说明和源码签名。
 
 | Cone | 用途 |
 | --- | --- |
 | [scoop.text](src/scoop.text/README.md) | 原文索引、字素、词句边界、双向分析、脚本与断行。无需图形后端。 |
 | [scoop.text.layout](src/scoop.text.layout/README.md) | 增量排版、断词与最优分行、绕排分页、竖排、注音、编辑和办公宿主。 |
+| [scoop.office.opc](src/scoop.office.opc/README.md) | 基于 Scoop ZIP 和 XML 读写 OPC 包、部件、内容类型和关系。 |
+| [scoop.office.docx](src/scoop.office.docx/README.md) | 独立解析和生成 DOCX，提供不依赖排版引擎或应用的文档模型。 |
+| [scoop.document.layout](src/scoop.document.layout/README.md) | 文档流、样式和编号、分节多栏、表格分片、浮动锚点、脚注尾注、目录和增量分页。 |
+| [scoop.document.view](src/scoop.document.view/README.md) | 可见页绘制、矢量页面缓存和只读 UI 组件。 |
+| [scoop.document.editing](src/scoop.document.editing/README.md) | 可复用的编辑历史、区域映射、命令与检查器扩展，和具体应用解耦。 |
 | [scoop.text.layout.skia](src/scoop.text.layout.skia/README.md) | 字体包与系统快照、HarfBuzz 塑形、Skia 绘制、字形和源映射。 |
 | [scoop.text.layout.compat](src/scoop.text.layout.compat/README.md) | 同源字体、新旧富文本同步构建、旧样式、位置和几何转换。 |
+| [scoop.text.layout.ui](src/scoop.text.layout.ui/README.md) | 将 `scoop.ui` 的 `inlineView` 作为真实子控件测量、排版、绘制和交互。 |
+
+## 试用 Word Lite
+
+运行 `python3.13 examples/word-lite/run.py --open demo.docx` 直接打开文档。用[自动化排版回归](examples/word-lite/regression/README.md)复测 10 份原件，并在安装了 Word 的 Mac 上核对重新生成的 DOCX。
+
+[远页跳转和高速滚动](examples/word-lite/NAVIGATION.md)适用于编辑和只读窗口。点击左下角页码或按 Cmd/Ctrl + J，输入页码并按回车。顺排尚未到达时，窗口先显示目标附近的快速预览。正式页码可能变化，窗口会按原文行校正阅读位置。[不规则行高与跨缓存滚动验收](examples/word-lite/CONTINUITY.md)
+
+运行 `python3.13 examples/word-lite/run.py --large-table` 打开一张 2,050 行的表格。首页就绪即可查看和编辑，剩余行在后台续排。加 `--read-only` 切换为只读。[单表验收与复测](examples/word-lite/TABLES.md)
+
+运行 `python3.13 examples/word-lite/run.py --mixed` 体验带跨页表格、浮图和嵌入控件的长文档，加 `--read-only` 查看只读模式。两种窗口都在后台分页。可见页就绪后即可操作，已提交的编辑或选区会保留到完整文档加载完毕。[首次打开与慢排版验收](examples/word-lite/OPENING.md)
+
+运行 `python3.13 examples/word-lite/run.py --read-only --long` 浏览 800 段文档。省略 `--read-only` 可编辑同一份样本。[只读接入](src/scoop.document.view/README.md)和[性能验收](examples/word-lite/PERFORMANCE.md)包含窗口测试和离屏测试入口。
+
+用 `python3.13 examples/word-lite/run.py --editing` 打开[编辑校订样本](examples/word-lite/EDITING.md)，试用公式编辑、逐条修订、本地校对、批注讨论和查找替换。这些功能由应用模块实现。
+
+在仓库根目录用 `python3.13 examples/word-lite/run.py --advanced` 打开带目录的可编辑样本。启动时跟随正文光标，点「上一页」回到目录，点条目可跳到目标页。桌面环境、导出和验收步骤见 [Word Lite](examples/word-lite/README.md)。
+
+应用开发可在同一编辑会话中保留 [DocumentSession](src/scoop.document.layout/README.md)，用同一份分页结果绘制正文、放置子控件、处理命中和输出页码。已有段落或旧版图形控件仍可独立使用。
 
 ## 快速接入
 
@@ -22,8 +46,8 @@
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
 "scoop:scoop.graphics" = "0.1.8"
-"scoop:scoop.text.layout" = "0.1.1"
-"scoop:scoop.text.layout.skia" = "0.1.0"
+"scoop:scoop.text.layout" = "0.1.2"
+"scoop:scoop.text.layout.skia" = "0.1.1"
 ```
 
 ```scoop

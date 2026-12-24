@@ -96,33 +96,48 @@ internal fun platformSnapshot(entries: Array<FontEntry>): FontPack = snapshot(
 )
 
 private fun snapshot(entries: Array<FontEntry>, mode: FontMode): FontPack {
-    if (entries.size == 0L) throw IllegalArgumentException(Some("empty font pack"))
-    return Context()
-        .use { context ->
-            val info = Array<FaceInfo>(entries.size) { i ->
-                val entry = entries[i]
-                if (entry.family.byteLength ==
-                    0L ||
-                    entry.data.size ==
-                    0L ||
-                    entry.collectionIndex <
-                    0
-                )
-                    throw IllegalArgumentException(Some("invalid font entry"))
-                if (entry.resolvedFamily?.byteLength == Some(0L))
-                    throw IllegalArgumentException(Some("empty resolved font family"))
-                for (a in 0L..<entry.axes.size) {
-                    for (b in 0L..<a)
-                        if (entry.axes[a].tag == entry.axes[b].tag)
-                            throw IllegalArgumentException(Some("duplicate variation axis"))
-                }
-                val face = context.add(entry, i)
-                context.choose(i, 12.0, entry.axes, [])
-                face
-            }
-            FontPack(entries, info, mode)
-        }
+    return Context().use { context -> validateEntries(entries, mode, context) }
 }
+
+private fun validateEntries(entries: Array<FontEntry>, mode: FontMode, context: Context): FontPack {
+    if (entries.size == 0L) throw IllegalArgumentException(Some("empty font pack"))
+    val info = Array<FaceInfo>(entries.size) { i ->
+        val entry = entries[i]
+        if (entry.family.byteLength == 0L || entry.data.size == 0L || entry.collectionIndex < 0)
+            throw IllegalArgumentException(Some("invalid font entry"))
+        if (entry.resolvedFamily?.byteLength == Some(0L))
+            throw IllegalArgumentException(Some("empty resolved font family"))
+        for (a in 0L..<entry.axes.size) {
+            for (b in 0L..<a)
+                if (entry.axes[a].tag == entry.axes[b].tag)
+                    throw IllegalArgumentException(Some("duplicate variation axis"))
+        }
+        val face = context.add(entry, i)
+        context.choose(i, 12.0, entry.axes, [])
+        face
+    }
+    return FontPack(entries, info, mode)
+}
+
+/** A shareable set of decoded faces. Open each consumer on its own thread.
+ * Close after the last creation has finished. Created consumers survive close. */
+public class SkiaFonts internal constructor(
+    public val pack: FontPack,
+    private val faces: FontTemplate
+) : Closeable {
+    public fun engine(options: EngineOptions = EngineOptions(fontMode = pack.mode)): LayoutEngine =
+        LayoutEngine(SkiaBackend(pack, faces.create()), options)
+    public fun renderer(): SkiaRenderer = SkiaRenderer(pack, faces.create())
+    public override fun close() {
+        faces.close()
+    }
+}
+
+internal fun openSystemEntries(entries: Array<FontEntry>): SkiaFonts = Context()
+    .use { context ->
+        val pack = validateEntries(entries, FontMode.Platform, context)
+        SkiaFonts(pack, FontTemplate(context))
+    }
 
 /** Creates a thread-confined engine, using only explicit entries in the pack. */
 public fun skiaEngine(pack: FontPack, options: EngineOptions = EngineOptions()): LayoutEngine =
@@ -139,8 +154,10 @@ private fun capabilities(mode: FontMode): Array<Capability> {
     return result.toArray()
 }
 
-private class SkiaBackend(private val pack: FontPack) : LayoutBackend {
-    private val context = pack.create()
+private class SkiaBackend(
+    private val pack: FontPack,
+    private val context: Context = pack.create()
+) : LayoutBackend {
     public override val environment = EnvironmentInfo(
         pack.domain, "Skia + HarfBuzz", "scoop.text / scoop.charset",
         capabilities(pack.mode), fontMode = pack.mode, unicodeDataVersion = textUnicodeVersion()

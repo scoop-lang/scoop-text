@@ -1,0 +1,141 @@
+package scoop.document.layout
+
+import scoop.text.layout.*
+
+/** Single-owner session bound to an open paragraph engine. The caller owns and closes the engine.
+ * Store only the first and last pass from a successful solve, never partial pages from a failure.
+ */
+public class DocumentSession public constructor(private val engine: LayoutEngine) {
+    private var initial: BodyLayout? = None
+    private var finalBody: BodyLayout? = None
+    private var running = false
+
+    public fun clear() {
+        if (running) throw IllegalStateException(Some("layout in progress"))
+        initial = None
+        finalBody = None
+    }
+
+    public fun layout(input: DocumentInput, control: WorkControl? = None): DocumentLayout {
+        if (running || engine.isClosed)
+            throw IllegalStateException(Some("layout engine not available"))
+        running = true
+        try {
+            pollDocument(control)
+            val _ = input.page.columnWidth(input.page.columns)
+            if (input.maxPages <
+                1L ||
+                input.maxPages >
+                10000000L ||
+                !input.footnoteFraction.isFinite() ||
+                input.footnoteFraction <=
+                0.0 ||
+                input.footnoteFraction >=
+                1.0
+            )
+                throw IllegalArgumentException(Some("invalid document limits"))
+            val notes = Array<PreparedParagraph>(input.notes.size) { i ->
+                engine.prepare(input.notes[i].input, control)
+            }
+            val first = Composition(engine, input, [], initial, control).run()
+            var body = first
+            var passes = 1L
+            while (true) {
+                pollDocument(control)
+                val plan = layoutNotes(input, notes, body, control)
+                val more = when (reserveNotes(body.reserve, plan.reserve)) {
+                    case Some(val requested) -> requested
+
+                    case None -> {
+                        val front = layoutContents(engine, input, body, control)
+                        val result = publishLayout(input, body, front, plan, passes)
+                        pollDocument(control)
+                        initial = Some(first)
+                        finalBody = Some(body)
+                        return result
+                    }
+                }
+                if (passes >= 64L)
+                    throw LayoutException(
+                        LayoutError.LimitExceeded,
+                        "footnote pagination did not converge"
+                    )
+                passes += 1L
+                body = Composition(engine, input, more, Some(finalBody ?: body), control).run()
+            }
+        } finally {
+            running = false
+        }
+    }
+}
+
+internal fun publishLayout(
+    input: DocumentInput,
+    body: BodyLayout,
+    front: FrontMatter,
+    notes: NotePlan,
+    passes: Long
+): DocumentLayout {
+    val offset = front.count
+    val pageCount = offset + notes.pages
+    checkPage(input, pageCount - 1L)
+    val extra = ArrayList<GeneratedText>()
+    for (item in front.items)
+        extra.add(item)
+    for (item in notes.text)
+        extra.add(item.{page: item.page + offset})
+    var held = 0L
+    for (height in body.reserve)
+        if (height > 0.0) held += 1L
+    return DocumentLayout(
+        pageCount, offset,
+        if (offset == 0L)
+            body.pieces
+        else
+            Array<TextPlacement>(body.pieces.size) { i ->
+                val x = body.pieces[i]
+                x.{page: x.page + offset}
+            },
+        if (offset == 0L)
+            body.borders
+        else
+            Array<CellBox>(body.borders.size) { i ->
+                val x = body.borders[i]
+                x.{page: x.page + offset}
+            },
+        if (offset == 0L)
+            body.objects
+        else
+            Array<FloatPlacement>(body.objects.size) { i ->
+                val x = body.objects[i]
+                x.{page: x.page + offset}
+            },
+        extra.toArray(),
+        Array<NoteReference>(notes.references.size) { i ->
+            val x = notes.references[i]
+            x.{page: x.page + offset}
+        },
+        PaginationStats(
+            passes,
+            body.checkpoints.size - body.reused,
+            body.reused,
+            body.first,
+            body.last,
+            held
+        ),
+        Array<Long>(body.checkpoints.size) { i -> body.checkpoints[i].result.first.page + offset }
+    )
+}
+
+/** Convenience API for independent renders. Retain a DocumentSession for repeated edits. */
+public fun layoutDocument(
+    engine: LayoutEngine,
+    input: DocumentInput,
+    control: WorkControl? = None
+): DocumentLayout = DocumentSession(engine).layout(input, control)
+
+/** A single blank sheet with no source blocks, engine or composition work.
+ * Hosts can use it for a temporary surface before any real pages are available. */
+public fun emptyDocumentLayout(): DocumentLayout = DocumentLayout(
+    1L, 0L, [], [], [], [], [], PaginationStats(0L, 0L, 0L, None, None, 0L), []
+)

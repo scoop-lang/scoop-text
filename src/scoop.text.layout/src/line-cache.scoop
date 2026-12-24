@@ -26,7 +26,7 @@ internal struct SavedLine(
     val row: RowPlan
 )
 
-private fun sameFormat(a: ParagraphFormat, b: ParagraphFormat): Boolean {
+internal fun sameFormat(a: ParagraphFormat, b: ParagraphFormat): Boolean {
     if (a.tabs.size != b.tabs.size) return false
     for (i in 0L..<a.tabs.size)
         if (a.tabs[i] != b.tabs[i]) return false
@@ -44,8 +44,16 @@ private fun sameFormat(a: ParagraphFormat, b: ParagraphFormat): Boolean {
         b.endIndent &&
         a.firstLineDelta ==
         b.firstLineDelta &&
+        a.useRunMetrics ==
+        b.useRunMetrics &&
+        a.advanceQuantum ==
+        b.advanceQuantum &&
+        a.leadingBefore ==
+        b.leadingBefore &&
         a.lineHeight ==
         b.lineHeight &&
+        a.tabOrigin ==
+        b.tabOrigin &&
         a.defaultTab ==
         b.defaultTab &&
         a.wrap ==
@@ -163,6 +171,8 @@ internal fun lineMigration(
         current.base ||
         old.input.base.font.size !=
         current.input.base.font.size ||
+        old.input.base.heightFactor !=
+        current.input.base.heightFactor ||
         !sameFormat(old.input.style, current.input.style)
     ) {
         budget.work.fallback = Some(ReflowFallback.ChangedFormat)
@@ -205,9 +215,8 @@ private fun savedLine(
     serial: Long,
     first: Long,
     from: LineCursor,
-    region: Region,
-    fit: FitPolicy
-): RowPlan? {
+    region: Region
+): SavedLine? {
     val id = key(serial, first)
     val entry = budget.work.peek(id) ?: return None
     return when (entry.data) {
@@ -222,20 +231,46 @@ private fun savedLine(
                 (row.ordinal == 0L) !=
                 (from.lineOrdinal == 0L) ||
                 saved.width !=
-                region.inlineExtent ||
-                saved.limit !=
-                region.blockLimit ||
-                saved.gridOrigin !=
-                region.gridOrigin ||
-                saved.fit !=
-                fit
+                region.inlineExtent
             )
                 return None
-            Some(row)
+            Some(saved)
         }
 
         case _ -> None
     }
+}
+
+/** A rectangular row's breaks depend on width and indentation only. Refit its line
+ * envelope when the same content moves to another column, page or grid phase. */
+private fun refit(
+    saved: SavedLine,
+    row: RowPlan,
+    from: LineCursor,
+    region: Region,
+    top: Double,
+    fit: FitPolicy
+): RowPlan? {
+    if (row.top ==
+        top &&
+        saved.limit ==
+        region.blockLimit &&
+        saved.gridOrigin ==
+        region.gridOrigin &&
+        saved.fit ==
+        fit
+    )
+        return Some(row.{ordinal: from.lineOrdinal})
+    val p = from.owner
+    val h = height(p, row.segments, top, region.gridOrigin)
+    val extent = if (p.input.style.useRunMetrics)
+        h.advance
+    else
+        larger(h.advance, height(p, [], top, region.gridOrigin).advance)
+    val limit = region.blockLimit ?: Double.MAX_VALUE
+    if (top + extent > limit && !(fit == FitPolicy.AllowFirstOverflow && top == 0.0)) return None
+    val result = finishRow(from, row.segments, top, extent, limit, h)
+    return Some(result.{readThrough: row.readThrough})
 }
 
 private fun translated(item: Item, input: ParagraphInput, offset: Long, bytes: Long): Item {
@@ -282,7 +317,8 @@ private fun migrate(
         return None
     val shift = if (tail) change.delta else 0L
     val bytes = if (tail) change.byteDelta else 0L
-    val row = savedLine(budget, change.serial, from.item - shift, from, region, fit) ?: return None
+    val saved = savedLine(budget, change.serial, from.item - shift, from, region) ?: return None
+    val row = saved.row
     if (!tail && !change.identical) {
         val forced = row.end <= change.forcedPrefix
         if (row.reason ==
@@ -295,22 +331,6 @@ private fun migrate(
         )
             return None
     }
-    // Different block phases/limits can change overflow or rounding.
-    if (row.top !=
-        top &&
-        (
-            p.input.style.baselineGrid !=
-                None ||
-                region.blockLimit !=
-                None ||
-                row.overflow ||
-                !integral(row.top) ||
-                !integral(row.bottom) ||
-                !integral(row.baseline) ||
-                !integral(top)
-        )
-    )
-        return None
     for (part in row.segments) {
         if (part.leaders.size != 0L || part.reshaped) return None
         when (part.trailer) {
@@ -330,27 +350,14 @@ private fun migrate(
             readThrough: if (part.readThrough == 0L) 0L else part.readThrough + shift
         }
     }
-    val dy = top - row.top
-    return Some(
-        row.{
-            ordinal: from.lineOrdinal,
-            first: row.first + shift,
-            end: row.end + shift,
-            top: top,
-            baseline: row.baseline + dy,
-            bottom: row.bottom + dy,
-            segments: parts,
-            readThrough: if (row.readThrough == 0L) 0L else row.readThrough + shift
-        }
-    )
+    val translated = row.{
+        first: row.first + shift,
+        end: row.end + shift,
+        segments: parts,
+        readThrough: if (row.readThrough == 0L) 0L else row.readThrough + shift
+    }
+    return refit(saved, translated, from, region, top, fit)
 }
-
-private fun integral(x: Double): Boolean = x >=
-    0.0 &&
-    x <
-    2251799813685248.0 &&
-    x.toLong().toDouble() ==
-    x
 
 private fun itemCharge(item: Item): Long {
     var total = 176L + styleCharge(item.style)
@@ -419,14 +426,19 @@ internal fun planLine(
         0L
     if (custom) work.fallback = Some(ReflowFallback.UnstableRegion)
     if (enabled) {
-        when (savedLine(budget, p.serial, from.item, from, region, fit)) {
-            case Some(val row) ->
-                if (row.top == top && row.ordinal == from.lineOrdinal) {
-                    val id = key(p.serial, from.item)
-                    work.hit(id, work.peek(id)!!)
-                    work.reusedLines += 1L
-                    return Step.Row(row)
-                }
+        val saved = savedLine(budget, p.serial, from.item, from, region)
+        val available = when (saved) {
+            case Some(val record) -> refit(record, record.row, from, region, top, fit)
+            case None -> None
+        }
+        when (available) {
+            case Some(val row) -> {
+                val id = key(p.serial, from.item)
+                work.hit(id, work.peek(id)!!)
+                work.reusedLines += 1L
+                return Step.Row(row)
+            }
+
             case None -> Unit
         }
     }

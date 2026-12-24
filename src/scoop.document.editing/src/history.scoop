@@ -1,0 +1,82 @@
+package scoop.document.editing
+
+import scoop.text.*
+
+/** Bounded history of caller-owned immutable states. A transient preview can be
+ * replaced in place, then restored before committing a single compound edit. */
+public class EditHistory<T> public constructor(initial: T, private val limit: Long = 150L) {
+    private val back = ArrayList<T>()
+    private val forward = ArrayList<T>()
+    private var value = initial
+    init {
+        if (limit < 1L) throw IllegalArgumentException(Some("history limit must be positive"))
+    }
+    public val current: T get() = value
+    public val canUndo: Boolean get() = back.size > 0L
+    public val canRedo: Boolean get() = forward.size > 0L
+    public fun amend(next: T) {
+        value = next
+    }
+    public fun commit(next: T) {
+        back.add(value)
+        if (back.size > limit) back.removeAt(0L)
+        forward.clear()
+        value = next
+    }
+    public fun undo(): Boolean {
+        if (!canUndo) return false
+        forward.add(value)
+        value = back.removeAt(back.size - 1L)
+        return true
+    }
+    public fun redo(): Boolean {
+        if (!canRedo) return false
+        back.add(value)
+        value = forward.removeAt(forward.size - 1L)
+        return true
+    }
+    public fun reset(next: T) {
+        value = next
+        forward.clear()
+        back.clear()
+    }
+}
+
+/** A splice in UTF-8 byte coordinates. Interior positions collapse to the
+ * requested edge. A position just after replaced text stays after the result. */
+public class TextSplice public constructor(
+    public val removed: ByteRange,
+    public val inserted: Long
+) {
+    init {
+        if (removed.start <
+            0L ||
+            removed.end <
+            removed.start ||
+            inserted <
+            0L ||
+            inserted >
+            Long.MAX_VALUE -
+            removed.start
+        )
+            throw IllegalArgumentException(Some("invalid edit span"))
+    }
+    public val result: ByteRange get() = ByteRange(removed.start, removed.start + inserted)
+    public val delta: Long get() = inserted - (removed.end - removed.start)
+    public fun map(at: Long, edge: Affinity = Affinity.Downstream): Long {
+        if (at < 0L || (delta > 0L && at > Long.MAX_VALUE - delta))
+            throw IllegalArgumentException(Some("invalid edit position"))
+        if (at < removed.start) return at
+        if (at > removed.end || (at == removed.end && at != removed.start)) return at + delta
+        return if (edge == Affinity.Upstream) removed.start else result.end
+    }
+    /** Preserve a disjoint span. Return None when the owner must resolve an intersection.
+     * An insertion at the leading edge moves the span. At its trailing edge it stays outside. */
+    public fun untouched(span: ByteRange): ByteRange? {
+        if (span.start < 0L || span.end < span.start)
+            throw IllegalArgumentException(Some("invalid source range"))
+        if (span.end <= removed.start) return Some(span)
+        if (span.start >= removed.end) return Some(ByteRange(map(span.start), map(span.end)))
+        return None
+    }
+}

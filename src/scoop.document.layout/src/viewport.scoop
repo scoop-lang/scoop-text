@@ -1,0 +1,119 @@
+package scoop.document.layout
+
+import scoop.collections.HashMap
+
+/** Immutable source-order indices into the five corresponding arrays of one DocumentLayout.
+ * Floats and repeated table rows need not be contiguous in the original arrays. */
+public struct PageContent(
+    val pieces: Array<Long> = [],
+    val borders: Array<Long> = [],
+    val objects: Array<Long> = [],
+    val generated: Array<Long> = [],
+    val references: Array<Long> = []
+)
+
+private class PageBucket {
+    val pieces = ArrayList<Long>()
+    val borders = ArrayList<Long>()
+    val objects = ArrayList<Long>()
+    val generated = ArrayList<Long>()
+    val references = ArrayList<Long>()
+    fun freeze(): PageContent = PageContent(
+        pieces.toArray(), borders.toArray(),
+        objects.toArray(), generated.toArray(), references.toArray()
+    )
+}
+
+/** Sparse, since a fixed object can be anchored far beyond the final paragraph. */
+internal class PageIndex(doc: DocumentLayout) {
+    private val pages = HashMap<Long, PageContent>()
+    private val blank = PageContent()
+    init {
+        val work = HashMap<Long, PageBucket>()
+        for (i in 0L..<doc.pieces.size)
+            bucket(work, doc.pieces[i].page).pieces.add(i)
+        for (i in 0L..<doc.borders.size)
+            bucket(work, doc.borders[i].page).borders.add(i)
+        for (i in 0L..<doc.objects.size)
+            bucket(work, doc.objects[i].page).objects.add(i)
+        for (i in 0L..<doc.generated.size)
+            bucket(work, doc.generated[i].page).generated.add(i)
+        for (i in 0L..<doc.references.size)
+            bucket(work, doc.references[i].page).references.add(i)
+        for (entry in work)
+            pages.put(entry.key, entry.value.freeze())
+    }
+    private fun bucket(work: HashMap<Long, PageBucket>, p: Long): PageBucket {
+        when (work[p]) {
+            case Some(val group) -> return group
+            case None -> Unit
+        }
+        val result = PageBucket()
+        work.put(p, result)
+        return result
+    }
+    fun get(page: Long): PageContent = pages[page] ?: blank
+}
+
+/** Uniform-height continuous pages, in viewport coordinates. offset includes inter-page gaps.
+ * A viewport may legitimately be entirely inside a gap. Visible pages are [first, limit). */
+public class PageViewport public constructor(
+    public val count: Long,
+    public val height: Double,
+    public val extent: Double,
+    public val gap: Double = 16.0,
+    offset: Double = 0.0
+) {
+    public val stride = height + gap
+    init {
+        if (count <
+            1L ||
+            count >
+            10000000L ||
+            !height.isFinite() ||
+            height <=
+            0.0 ||
+            !extent.isFinite() ||
+            extent <
+            0.0 ||
+            !gap.isFinite() ||
+            gap <
+            0.0 ||
+            !offset.isFinite() ||
+            !(stride * count.toDouble()).isFinite()
+        )
+            throw IllegalArgumentException(Some("invalid viewport"))
+    }
+    private val end = (count - 1L).toDouble() * stride + height
+    public val maximum = if (end > extent) end - extent else 0.0
+    public val offset = if (offset < 0.0) 0.0 else if (offset > maximum) maximum else offset
+    private fun row(y: Double): Long = if (y >= end) count - 1L else (y / stride).toLong()
+    private val base = row(this.offset)
+    public val first = if (this.offset >= base.toDouble() * stride + height) base + 1L else base
+    private val bottom = this.offset + extent
+    private val last = row(bottom)
+    public val limit = if (extent == 0.0)
+        first
+    else if (bottom > last.toDouble() * stride) last + 1L else last
+    public val current: Long get() = row(offset + extent * 0.5)
+    public fun top(page: Long): Double {
+        if (page < 0L || page >= count) throw IllegalArgumentException(Some("unknown page"))
+        return page.toDouble() * stride - offset
+    }
+    public fun pageAt(y: Double): Long? {
+        if (!y.isFinite() || y < 0.0 || y >= extent || offset + y >= end) return None
+        val page = row(offset + y)
+        return if (y < top(page) + height) Some(page) else None
+    }
+    public fun scrollBy(pixels: Double): PageViewport = PageViewport(
+        count,
+        height,
+        extent,
+        gap,
+        offset + pixels
+    )
+    public fun show(page: Long): PageViewport {
+        val _ = top(page)
+        return PageViewport(count, height, extent, gap, page.toDouble() * stride)
+    }
+}

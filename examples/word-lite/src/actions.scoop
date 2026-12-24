@@ -1,0 +1,349 @@
+package scoop.examples.wordlite
+
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.window.TextMovement
+import scoop.window.TextDeletion
+
+private val defaultTabs = ["开始", "样式", "段落", "插入", "布局", "审阅", "文件"]
+
+private val defaultTools = [
+    ["撤销", "重做", "标题", "正文", "加粗", "斜体", "下划线", "高亮", "字号+", "字号−", "字色", "删除线"],
+    ["正文样式", "标题 1", "标题 2", "引用", "多级编号", "升级", "降级", "重新编号", "继续编号", "自定编号"],
+    ["居左", "居中", "居右", "两端", "分散", "项目符号", "编号", "缩进+", "缩进−", "行距", "段距"],
+    ["组件", "图片", "表格", "表头", "文本框", "锚定框", "目录", "分页符", "分栏符", "制表符", "软回车", "上标", "下标", "特殊符号"],
+    ["单栏", "双栏", "横向", "纵向", "竖排", "横排", "窄边距", "常规", "段中不分", "与下段同页"],
+    ["批注", "下一批注", "回复批注", "解决批注", "删除批注", "书签", "链接", "脚注", "尾注", "全选"],
+    ["新建", "打开", "另存为", "导出 RTF", "导出本页", "页眉", "页脚", "移除图片"]
+]
+
+internal val wordKit = EditorKit<Actions>(
+    [reviewExtension(), proofExtension(), formulaExtension(), searchExtension()]
+)
+
+internal val tabs = Array<String>(defaultTabs.size + wordKit.extensions.size) { i ->
+    if (i < defaultTabs.size) defaultTabs[i] else wordKit.extensions[i - defaultTabs.size].title
+}
+
+internal val tools = Array<Array<String>>(tabs.size) { i ->
+    if (i < defaultTools.size)
+        defaultTools[i]
+    else {
+        val group = wordKit.extensions[i - defaultTools.size].commands
+        Array<String>(group.size) { n -> group[n].title }
+    }
+}
+
+internal fun buttonCommand(tab: Long, index: Long): String? = if (tab < defaultTools.size)
+    None
+else
+    Some(wordKit.extensions[tab - defaultTools.size].commands[index].id)
+
+internal class Actions(val editor: Editor, val engine: LayoutEngine? = None) {
+    val proof = ProofSession()
+    var pad: FormulaPad? = None
+    var exactCase = true
+    var whole = false
+    fun marks(): Array<SourceMark> = if (editor.marked != None)
+        []
+    else
+        wordKit.marks(this, editor.doc.input.index)
+
+    var query = ""
+    var message = ""
+    private fun paragraph(change: (ParagraphFormat) -> ParagraphFormat) {
+        editor.formatParagraph { f -> f.{paragraph: change(f.paragraph)} }
+    }
+    private fun align(value: Alignment) {
+        paragraph { p ->
+            p.{
+                alignment: value,
+                lastAlignment: if (value == Alignment.Center || value == Alignment.End)
+                    value
+                else
+                    Alignment.Start
+            }
+        }
+    }
+    private fun flag(bit: Long) {
+        editor.format { s -> s.{paintId: s.paintId xor bit} }
+    }
+    private fun list(mode: ListKind) {
+        editor.formatParagraph { f -> f.withList(if (f.list == mode) ListKind.None else mode) }
+    }
+    private fun note(kind: NoteKind, text: String) {
+        if (editor.range.start == editor.range.end || text == "") {
+            message = "选中文字，复制要附加的内容后再试";
+            return
+        }
+        editor.annotate(kind, text)
+        message = text
+    }
+
+    fun run(name: String, page: Long, clipboard: String = "") {
+        val e = editor
+        val paper = e.doc.paper
+        message = ""
+        when (name) {
+            case "新建" -> {
+                proof.clear()
+                pad = None
+                e.load(story(plainParagraph(e.doc.input.stamp, "", body)))
+            }
+
+            case "页眉" -> e.setPaper(paper.{header: clipboard})
+            case "页脚" -> e.setPaper(paper.{footer: clipboard})
+            case "撤销" -> e.undo()
+            case "重做" -> e.redo()
+            case "全选" -> e.select(ByteRange(0L, e.doc.length))
+            case "标题" -> e.format { _ -> subhead }
+            case "正文" -> e.format { _ -> body }
+            case "正文样式" -> e.applyStyle("正文")
+            case "标题 1" -> e.applyStyle(name)
+            case "标题 2" -> e.applyStyle(name)
+            case "引用" -> e.applyStyle(name)
+            case "多级编号" -> message = numberingCommand(e, name, clipboard)
+            case "升级" -> message = numberingCommand(e, name, clipboard)
+            case "降级" -> message = numberingCommand(e, name, clipboard)
+            case "重新编号" -> message = numberingCommand(e, name, clipboard)
+            case "继续编号" -> message = numberingCommand(e, name, clipboard)
+            case "自定编号" -> message = numberingCommand(e, name, clipboard)
+            case "加粗" ->
+                e.format { s -> s.{font: s.font.{weight: if (s.font.weight >= 600) 400 else 700}} }
+            case "斜体" ->
+                e
+                    .format { s ->
+                        s.{
+                            font: s
+                                .font.{
+                                    slant: if (s.font.slant == Slant.Italic)
+                                        Slant.Upright
+                                    else
+                                        Slant.Italic
+                                }
+                        }
+                    }
+            case "下划线" -> flag(8L)
+            case "删除线" -> flag(16L)
+            case "高亮" -> flag(32L)
+            case "字色" ->
+                e
+                    .format { s ->
+                        s.{paintId: (s.paintId and 56L) + ((s.paintId and 7L) + 1L) % 6L}
+                    }
+            case "字号+" ->
+                e
+                    .format { s ->
+                        if (s.font.size < 96.0) s.{font: s.font.{size: s.font.size + 1.0}} else s
+                    }
+            case "字号−" ->
+                e
+                    .format { s ->
+                        if (s.font.size > 6.0) s.{font: s.font.{size: s.font.size - 1.0}} else s
+                    }
+            case "上标" -> e.format { s -> s.{baselineShift: 5.0, font: s.font.{size: 12.0}} }
+            case "下标" -> e.format { s -> s.{baselineShift: -3.0, font: s.font.{size: 12.0}} }
+            case "居左" -> align(Alignment.Start)
+            case "居中" -> align(Alignment.Center)
+            case "居右" -> align(Alignment.End)
+            case "两端" -> align(Alignment.Justify)
+            case "分散" -> align(Alignment.Distribute)
+            case "项目符号" -> list(ListKind.Bullet)
+            case "编号" -> list(ListKind.Decimal)
+            case "缩进+" ->
+                paragraph { p ->
+                    if (p.startIndent < 72.0) p.{startIndent: p.startIndent + 18.0} else p
+                }
+            case "缩进−" ->
+                paragraph { p ->
+                    if (p.startIndent >= 18.0) p.{startIndent: p.startIndent - 18.0} else p
+                }
+            case "行距" ->
+                paragraph { p ->
+                    p.{
+                        lineHeight: if (p.lineHeight == LineHeight.Multiple(1.5))
+                            LineHeight.Natural
+                        else
+                            LineHeight.Multiple(1.5)
+                    }
+                }
+            case "段距" -> e.formatParagraph { f -> f.{after: if (f.after == 12.0) 0.0 else 12.0} }
+            case "图片" -> message = "请从窗口选择图片"
+            case "移除图片" -> removePicture(e)
+            case "表头" ->
+                e
+                    .formatParagraph { f ->
+                        f.withList(ListKind.None).{table: true, shaded: !f.shaded, after: 0.0}
+                    }
+            case "组件" -> e.embed("审阅", 80.0, 26.0)
+            case "脚注" -> message = documentCommand(e, name, page, clipboard)
+            case "尾注" -> message = documentCommand(e, name, page, clipboard)
+            case "目录" -> message = documentCommand(e, name, page, clipboard)
+            case "锚定框" -> message = documentCommand(e, name, page, clipboard)
+            case "表格" ->
+                e
+                    .formatParagraph { f ->
+                        f.withList(ListKind.None).{table: !f.table, shaded: false, after: 0.0}
+                    }
+
+            case "文本框" -> {
+                val all = ArrayList<FloatBox>()
+                for (box in paper.objects)
+                    if (box.page != page || box.anchor != None) all.add(box)
+                if (all.size == paper.objects.size) {
+                    val caption = if (clipboard == "") "浮动文本框" else clipboard
+                    all
+                        .add(
+                            FloatBox(
+                                page,
+                                LayoutRect(
+                                    paper.width - paper.margin - 160.0,
+                                    paper.margin + 14.0,
+                                    160.0,
+                                    88.0
+                                ),
+                                caption
+                            )
+                        )
+                }
+                e.setPaper(paper.{objects: all.toArray()})
+            }
+
+            case "分页符" ->
+                e
+                    .formatParagraph { f ->
+                        f.{start: if (f.start == Start.Page) Start.Flow else Start.Page}
+                    }
+            case "分栏符" ->
+                e
+                    .formatParagraph { f ->
+                        f.{start: if (f.start == Start.Column) Start.Flow else Start.Column}
+                    }
+            case "制表符" -> e.type("\t")
+            case "软回车" -> e.type("\u{2028}")
+            case "特殊符号" -> e.type("§")
+            case "单栏" -> e.formatParagraph { f -> f.{sectionColumns: Some(1L)} }
+            case "双栏" -> e.formatParagraph { f -> f.{sectionColumns: Some(2L)} }
+            case "横向" -> e.setPaper(paper.{width: 820.0, height: 660.0})
+            case "纵向" -> e.setPaper(paper.{width: 660.0, height: 820.0})
+            case "竖排" ->
+                e
+                    .formatParagraph { f ->
+                        f.{
+                            table: false,
+                            paragraph: f.paragraph.{writingMode: WritingMode.VerticalRl}
+                        }
+                    }
+            case "横排" -> paragraph { p -> p.{writingMode: WritingMode.HorizontalTb} }
+            case "窄边距" ->
+                e
+                    .setPaper(
+                        paper.{margin: 44.0, marginTop: None, marginBottom: None, marginRight: None}
+                    )
+            case "常规" ->
+                e
+                    .setPaper(
+                        paper.{margin: 54.0, marginTop: None, marginBottom: None, marginRight: None}
+                    )
+            case "段中不分" -> e.formatParagraph { f -> f.{keepTogether: !f.keepTogether} }
+            case "与下段同页" -> e.formatParagraph { f -> f.{keepNext: !f.keepNext} }
+
+            case "批注" -> note(NoteKind.Comment, clipboard)
+            case "书签" -> note(NoteKind.Bookmark, e.doc.text(e.range))
+            case "链接" -> note(NoteKind.Link, clipboard)
+            case "下一批注" -> message = commentAction(e, name, clipboard)
+            case "回复批注" -> message = commentAction(e, name, clipboard)
+            case "解决批注" -> message = commentAction(e, name, clipboard)
+            case "删除批注" -> message = commentAction(e, name, clipboard)
+
+            case _ -> {
+                for (extension in wordKit.extensions)
+                    for (item in extension.commands)
+                        if (item.title == name) {
+                            message = wordKit.execute(this, item.id, clipboard)
+                            return
+                        }
+                throw IllegalArgumentException(Some("unknown toolbar command"))
+            }
+        }
+    }
+
+    fun move(book: Book, how: TextMovement, extend: Boolean) {
+        val e = editor
+        val pos = e.selection.cursor
+        if (book.waiting || e.doc.input.stamp != book.story.input.stamp) {
+            // Geometry-dependent commands must not move to the start/end of
+            // the document, or turn a line deletion into paragraph deletion.
+            when (how) {
+                case Up -> return
+                case Down -> return
+                case LineStart -> return
+                case LineEnd -> return
+                case LineLeft -> return
+                case LineRight -> return
+                case PageUp -> return
+                case PageDown -> return
+
+                case Left -> {
+                    e.move(e.adjacent(false), extend)
+                    return
+                }
+
+                case Right -> {
+                    e.move(e.adjacent(true), extend)
+                    return
+                }
+
+                case _ -> Unit
+            }
+        }
+        val blocks = paragraphs(e.doc.input)
+        val b = blocks[blockAt(blocks, pos.offset)]
+        val target = when (how) {
+            case DocumentStart -> Position(0L)
+            case DocumentEnd -> Position(e.doc.length)
+            case ParagraphStart -> Position(b.start)
+            case ParagraphEnd -> Position(b.end)
+            case WordBackward -> e.adjacent(false, true)
+            case WordForward -> e.adjacent(true, true)
+            case WordLeft -> e.adjacent(false, true)
+            case WordRight -> e.adjacent(true, true)
+            case LineStart -> book.move(pos, Move.LineStart) ?: Position(b.start)
+            case LineEnd -> book.move(pos, Move.LineEnd) ?: Position(b.end)
+            case LineLeft -> book.move(pos, Move.VisualLineStart) ?: Position(b.start)
+            case LineRight -> book.move(pos, Move.VisualLineEnd) ?: Position(b.end)
+            case Left -> book.move(pos, Move.Left) ?: e.adjacent(false)
+            case Right -> book.move(pos, Move.Right) ?: e.adjacent(true)
+            case Backward -> e.adjacent(false)
+            case Forward -> e.adjacent(true)
+            case Up -> book.move(pos, Move.Up) ?: Position(0L)
+            case Down -> book.move(pos, Move.Down) ?: Position(e.doc.length)
+            case PageUp ->
+                book.hit((book.locate(pos)?.page ?: 0L) - 1L, LayoutPoint(0.0, 0.0)) ?: Position(0L)
+            case PageDown ->
+                book.hit((book.locate(pos)?.page ?: 0L) + 1L, LayoutPoint(0.0, 0.0)) ?:
+                    Position(e.doc.length)
+        }
+        e.move(target, extend)
+    }
+    fun delete(book: Book, how: TextDeletion) {
+        when (how) {
+            case Backward -> editor.erase(false)
+            case Forward -> editor.erase(true)
+            case WordBackward -> editor.erase(false, true)
+            case WordForward -> editor.erase(true, true)
+
+            case _ -> {
+                val step = when (how) {
+                    case LineStart -> TextMovement.LineStart
+                    case LineEnd -> TextMovement.LineEnd
+                    case ParagraphStart -> TextMovement.ParagraphStart
+                    case _ -> TextMovement.ParagraphEnd
+                }
+                if (editor.range.start == editor.range.end) move(book, step, true)
+                editor.type("")
+            }
+        }
+    }
+}

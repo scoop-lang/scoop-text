@@ -1,0 +1,271 @@
+package scoop.examples.wordlite
+
+import scoop.document.layout.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.platform.time.sleep
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.time.Duration
+
+@Test
+private class NavigationTests {
+    @Test fun provisionalNumberAloneCannotReplaceSource() {
+        Studio()
+            .use { studio ->
+                val doc = irregularStory(6L)
+                val parts = ArrayList<Book>()
+                val done = WordLayout(studio.layout)
+                    .layout(
+                        doc, Some(Delivery(31L, WorkControl()) { b -> parts.add(b) })
+                    )
+                val prefix = parts[0L]
+                val preview = VisiblePages(studio.layout, doc, WorkControl())
+                    .locate(
+                        29L, prefix, WorkControl()
+                    )
+                val scroll = ScrollPosition()
+                scroll.go(29L)
+                val first = scroll.arrangeBook(preview, 820.0, 760.0, None)
+                assertTrue(scroll.scroll(0.25 * first.stride))
+                val shown = scroll.arrangeBook(preview, 820.0, 760.0, None)
+                val saved = readingAnchor(preview, shown)!!
+                assertTrue(preview.locate(Position(saved.offset))!!.cell)
+                assertTrue(prefix.contains(shown.current))
+                assertTrue(done.locate(Position(saved.offset))!!.page >= prefix.count)
+                assertEquals(Some(false), scroll.canAdopt(prefix))
+                assertEquals(Some(true), scroll.canAdopt(done))
+                Reader(studio, preview)
+                    .use { reader ->
+                        reader.select(Position(saved.offset), 3, false)
+                        val selected = reader.selectedText()
+                        reader.advance(done)
+                        assertTrue(selected != "")
+                        assertEquals(selected, reader.selectedText())
+                    }
+                val corrected = scroll.arrangeBook(done, 820.0, 760.0, None)
+                assertTrue(corrected.current > shown.current)
+                val pageDelta = (corrected.current - shown.current).toDouble()
+                val error = corrected.offset - shown.offset - pageDelta * shown.stride
+                assertTrue(error < 0.00001 && error > -0.00001)
+                assertEquals(corrected.offset, scroll.arrangeBook(done, 820.0, 760.0, None).offset)
+            }
+    }
+
+    @Test fun earlySourceCanReplaceAnOverestimatedPage() {
+        Studio()
+            .use { studio ->
+                val original = irregularStory(7L)
+                val formats = Array<Format>(original.formats.size) { i ->
+                    val f = original.formats[i]
+                    if (i >= 60L)
+                        f
+                    else
+                        f.{paragraph: f.paragraph.{lineHeight: LineHeight.Multiple(2.6)}}
+                }
+                val doc = original.{formats: formats}
+                val empty = Book(doc, [], emptyDocumentLayout(), [], waiting = true)
+                val views = VisiblePages(studio.layout, doc, WorkControl())
+                val span = views.locate(0L, empty, WorkControl()).boundary
+                val number = 2L * span + 2L
+                val old = views.locate(number, empty, WorkControl())
+                val scroll = ScrollPosition()
+                scroll.go(number)
+                val visible = scroll.arrangeBook(old, 820.0, 820.0, None)
+                val pin = readingAnchor(old, visible)!!
+                val parts = ArrayList<Book>()
+                val done = WordLayout(studio.layout)
+                    .layout(
+                        doc,
+                        Some(Delivery(number - 1L, WorkControl()) { b -> parts.add(b) })
+                    )
+                val first = parts[0L]
+                assertTrue(!first.contains(number))
+                assertEquals(Some(true), scroll.canAdopt(first))
+                val early = scroll.arrangeBook(first, 820.0, 820.0, None)
+                assertTrue(early.current < number)
+                assertEquals(done.locate(Position(pin.offset))!!.page, early.current)
+                assertEquals(early.offset, scroll.arrangeBook(done, 820.0, 820.0, None).offset)
+            }
+    }
+
+    @Test fun preserveLineWithinPageAndOnResize() {
+        Studio()
+            .use { studio ->
+                val doc = mixedStory(3L)
+                val done = WordLayout(studio.layout).layout(doc)
+                val raw = VisiblePages(studio.layout, doc, WorkControl())
+                    .locate(11L, done, WorkControl())
+                // Simulate a changed wrap origin without a page number change.
+                val shifted = Array<Piece>(raw.pieces.size) { i ->
+                    val p = raw.pieces[i]
+                    p.{y: p.y + 17.0}
+                }
+                val preview = Book(
+                    doc,
+                    shifted,
+                    raw.layout,
+                    raw.borders,
+                    blockRanges = raw.blockRanges
+                )
+                val scroll = ScrollPosition()
+                scroll.go(11L)
+                val old = scroll.arrangeBook(preview, 820.0, 780.0, None)
+                assertEquals(11L, old.current)
+                val exact = scroll.arrangeBook(done, 410.0, 390.0, None)
+                val error = exact.offset - (11.0 * exact.stride - 8.5)
+                assertTrue(error < 0.00001 && error > -0.00001)
+            }
+    }
+
+    @Test fun explicitDestinationAndNewRevisionSupersedePreview() {
+        Studio()
+            .use { studio ->
+                val doc = irregularStory(5L)
+                val done = WordLayout(studio.layout).layout(doc)
+                val preview = VisiblePages(studio.layout, doc, WorkControl())
+                    .locate(29L, done, WorkControl())
+                val scroll = ScrollPosition()
+                scroll.go(29L)
+                val _ = scroll.arrangeBook(preview, 640.0, 640.0, None)
+                scroll.go(3L)
+                assertEquals(None, scroll.canAdopt(done))
+                assertEquals(3L, scroll.arrangeBook(done, 640.0, 640.0, None).current)
+                scroll.go(29L)
+                val _ = scroll.arrangeBook(preview, 640.0, 640.0, None)
+                val editor = Editor(doc)
+                editor.type("补")
+                val fresh = WordLayout(studio.layout).layout(editor.doc)
+                assertEquals(None, scroll.canAdopt(fresh))
+                assertEquals(29L, scroll.arrangeBook(fresh, 640.0, 640.0, None).current)
+                val _ = scroll.arrangeBook(preview, 640.0, 640.0, None)
+                assertEquals(1L, scroll.arrangeBook(done, 640.0, 640.0, Some(1L)).current)
+            }
+    }
+
+    @Test fun neighbouringSectionsShareTheMeasuredBoundary() {
+        Studio()
+            .use { studio ->
+                val doc = irregularStory(7L)
+                val seed = Book(doc, [], emptyDocumentLayout(), [], waiting = true)
+                val views = VisiblePages(studio.layout, doc, WorkControl())
+                val first = views.locate(27L, seed, WorkControl())
+                val edge = first.boundary
+                assertTrue(edge > 36L && first.covers(edge - 1L, edge))
+                assertTrue(!first.covers(edge, edge))
+                val second = views.locate(edge, seed, WorkControl(), Some(first))
+                assertEquals(Some(edge), second.layout.previewStart)
+                compareVisiblePage(first, second, edge)
+                val previous = views.locate(edge - 1L, seed, WorkControl(), Some(second))
+                assertEquals(first.layout.previewStart, previous.layout.previewStart)
+                assertEquals(edge, previous.boundary)
+                compareVisiblePage(first, previous, edge - 1L)
+            }
+    }
+
+    @Test fun destinationMatchesIndependentPagination() {
+        Studio()
+            .use { studio ->
+                for (doc in [largeTableStory(), mixedStory()]) {
+                    val ref = Typesetter(studio.layout, doc).layout()
+                    val seed = Book(doc, [], emptyDocumentLayout(), [], waiting = true)
+                    val view = VisiblePages(studio.layout, doc, WorkControl())
+                    val end = ref.count - 1L
+                    val far = end * 4L / 5L
+                    for (n in [far, far + 1L, end - 7L, end / 2L, end - 1L, 100000L, 3L]) {
+                        val page = minSize(n, end)
+                        val goal = view.locate(n, seed, WorkControl())
+                        assertTrue(goal.preview && !goal.complete)
+                        assertTrue(goal.pieces.size < ref.pieces.size / 2L)
+                        assertTrue(!goal.layout.extendsPrefix(ref.layout))
+                        compareVisiblePage(goal, ref, page)
+                        if (n == 100000L) assertEquals(ref.count, goal.count)
+                    }
+                }
+            }
+    }
+
+    @Test fun coalesceWheelAndReverseBeyondFrontier() {
+        val scroll = ScrollPosition()
+        val requests = ArrayList<Long>()
+        scroll.request = { page, _ -> requests.add(page) }
+        val initial = scroll.arrange(1L, 320.0, 320.0, complete = false)
+        for (_ in 0L..<60L)
+            assertTrue(scroll.scroll(initial.stride * 4.0))
+        for (_ in 0L..<8L)
+            assertTrue(scroll.scroll(-initial.stride * 0.5))
+        val pending = scroll.arrange(1L, 320.0, 320.0, complete = false)
+        assertEquals(0L, pending.current)
+        assertEquals(1L, requests.size)
+        assertEquals(236L, requests[0L])
+        assertEquals(236L, scroll.arrange(241L, 320.0, 320.0, complete = false).current)
+        assertEquals(236L, scroll.arrange(348L, 320.0, 320.0).current)
+        assertEquals(1L, requests.size)
+    }
+
+    @Test fun supersededSeekCannotReplaceCurrentRevision() {
+        val doc = largeTableStory()
+        Studio()
+            .use { studio ->
+                val gate = AtomicBoolean(true)
+                BackgroundPages(
+                    studio.faces,
+                    afterDelivery = { _, control ->
+                        val deadline = MonotonicTimeSource.now() + Duration.seconds(8L)
+                        while (gate.load() && !control.isCancelled()) {
+                            if (MonotonicTimeSource.now() > deadline)
+                                throw IllegalStateException(
+                                    Some("timeout waiting for independent navigation")
+                                )
+                            sleep(Duration.milliseconds(1L))
+                        }
+                    }
+                )
+                    .use { bg ->
+                        val deadline = MonotonicTimeSource.now() + Duration.seconds(8L)
+                        var book = bg.display(doc)
+                        while (book.waiting) {
+                            if (MonotonicTimeSource.now() > deadline)
+                                throw IllegalStateException(Some("no prefix"))
+                            book = bg.advance() ?: book
+                            sleep(Duration.milliseconds(1L))
+                        }
+                        assertEquals(1L, book.count)
+                        bg.seek(288L)
+                        bg.seek(192L)
+                        bg.seek(250L)
+                        while (!book.preview) {
+                            if (MonotonicTimeSource.now() > deadline)
+                                throw IllegalStateException(Some("no preview"))
+                            book = bg.advance() ?: book
+                            sleep(Duration.milliseconds(1L))
+                        }
+                        assertTrue(book.contains(250L) && !book.contains(192L))
+                        val piece = book.pieces[book.layout.page(250L).pieces[4L]]
+                        val cursor = Position(piece.range.start)
+                        assertEquals(Some(250L), book.locate(cursor)?.page)
+                        val editor = Editor(doc)
+                        editor.move(cursor)
+                        editor.type("补")
+                        bg.seek(298L)
+                        val next = bg.display(editor.doc, 252L, Some(editor.selection.cursor))
+                        assertTrue(next.waiting)
+                        gate.store(false)
+                        var result = next
+                        while (!result.complete) {
+                            if (MonotonicTimeSource.now() > deadline)
+                                throw IllegalStateException(Some("stale navigation"))
+                            result = bg.advance() ?: result
+                            assertTrue(result.story.input === editor.doc.input)
+                            sleep(Duration.milliseconds(1L))
+                        }
+                        assertTrue(!result.preview && !result.unavailable)
+                        compareVisiblePage(
+                            result,
+                            Typesetter(studio.layout, editor.doc).layout(),
+                            250L
+                        )
+                    }
+            }
+    }
+}

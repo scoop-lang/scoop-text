@@ -1,0 +1,230 @@
+package scoop.text.layout.ui
+
+import scoop.collections.HashMap
+import scoop.graphics.*
+import scoop.graphics.text.InlineKey
+import scoop.graphics.text.TextBaseline
+import scoop.graphics.text.styledText
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.compat.*
+import scoop.text.layout.skia.*
+import scoop.ui.*
+import scoop.ui.text.*
+
+/** A UI-only binding. Neither the child nor its resources enter a paragraph snapshot. */
+public class InlineComponents public constructor(
+    public val source: ParagraphInput,
+    views: Array<InlineView>
+) {
+    private val order = HashMap<InlineKey, Long>()
+    private val ordered = arrange(views)
+    private var measured = source
+    public val children = makeChildren()
+
+    private fun arrange(views: Array<InlineView>): Array<InlineView> {
+        val bindings = HashMap<InlineKey, InlineView>()
+        for (view in views)
+            when (bindings.put(view.key, view)) {
+                case Some(_) -> throw IllegalArgumentException(Some("duplicate component key"))
+                case None -> Unit
+            }
+        if (views.size != source.objects.size)
+            throw IllegalArgumentException(Some("one view required per object"))
+        return Array<InlineView>(views.size) { i ->
+            val key = toGraphicsKey(source.objects[i].key)
+            order.put(key, i)
+            bindings[key] ?: throw IllegalArgumentException(Some("missing component"))
+        }
+    }
+    private fun makeChildren(): Array<View> {
+        if (ordered.size == 0L) return []
+        // Preserve the existing UI's occurrence keys and accessible alternate-text ranges.
+        val input = source
+        val semanticText = styledText {
+            var at = 0L
+            for (item in input.objects) {
+                if (item.range.start > at) text(input.index.slice(ByteRange(at, item.range.start)))
+                inlineObject(toGraphicsKey(item.key), item.alternateText)
+                at = item.range.end
+            }
+            if (at < input.text.byteLength)
+                text(input.index.slice(ByteRange(at, input.text.byteLength)))
+        }
+        return inlineChildren(semanticText, ordered)
+    }
+
+    /** Supply a probe for offscreen layout, or call measure from the parent Element. */
+    public fun resolve(
+        maxInline: Double?,
+        probe: (Long, Constraints) -> LayoutMetrics
+    ): ParagraphInput {
+        val vertical = source.style.writingMode != WritingMode.HorizontalTb
+        val items = Array<InlineItem>(ordered.size) { i ->
+            val view = ordered[i]
+            val limits = when (view.size) {
+                case Some(val fixed) -> Constraints.tight(fixed)
+                case None ->
+                    if (vertical)
+                        Constraints(maxHeight = maxInline)
+                    else
+                        Constraints(maxWidth = maxInline)
+            }
+            val child = probe(i, limits)
+            if (limits.constrain(child.size) != child.size)
+                throw IllegalArgumentException(Some("child outside measurement constraints"))
+            val size = if (vertical)
+                LogicalSize(child.size.height, child.size.width)
+            else
+                LogicalSize(child.size.width, child.size.height)
+            val alignment = when (view.alignment) {
+                case Explicit(val value) -> convertAlignment(value)
+                case Baseline(val type) ->
+                    if (vertical)
+                        ObjectAlignment.Center
+                    else if (type == TextBaseline.Alphabetic)
+                        ObjectAlignment.Baseline(child.alphabeticBaseline ?: size.block)
+                    else
+                        ObjectAlignment.Ideographic(child.ideographicBaseline ?: size.block)
+            }
+            source.objects[i].{size: size, alignment: alignment}
+        }
+        if (items.size == 0L) return source
+        var same = true
+        for (i in 0L..<items.size) {
+            if (measured.objects[i] != items[i]) {
+                same = false
+                break
+            }
+        }
+        if (same) return measured
+        measured = resolvedParagraph(
+            source.stamp,
+            source.text,
+            source.base,
+            source.runs,
+            items,
+            source.style,
+            source.ruby,
+            source.combined,
+            Some(source.index)
+        )
+        return measured
+    }
+
+    public fun measure(
+        context: MeasureContext,
+        maxInline: Double?,
+        firstChild: Long = 0L
+    ): ParagraphInput = resolve(maxInline) { i, limits ->
+        context.measureChild(firstChild + i, limits)
+    }
+
+    /** Resolve an occurrence in document coordinates without searching other children. */
+    public fun childIndex(key: ObjectKey, range: ByteRange): Long {
+        val index = order[toGraphicsKey(key)] ?:
+            throw IllegalArgumentException(Some("unknown component key"))
+        if (source.objects[index].range != range)
+            throw IllegalArgumentException(Some("moved object in stale layout"))
+        return index
+    }
+
+    /** Iterate visible placements only. A page may start in the middle of a paragraph. */
+    public fun placements(
+        fragment: ParagraphFragment,
+        origin: Point,
+        place: (Long, Point) -> Unit
+    ) {
+        if (fragment.stamp != source.stamp || fragment.input.text != source.text)
+            throw IllegalArgumentException(Some("stale component layout"))
+        for (item in fragment.objects) {
+            val index = childIndex(item.key, item.source)
+            place(index, Point(origin.x + item.rect.x, origin.y + item.rect.y))
+        }
+    }
+    public fun place(
+        context: MeasureContext,
+        fragment: ParagraphFragment,
+        origin: Point = Point(0.0, 0.0),
+        firstChild: Long = 0L
+    ) {
+        placements(fragment, origin) { index, point ->
+            context.placeChild(firstChild + index, point)
+        }
+    }
+}
+
+/** The UI scene paints these objects once through its real child nodes. */
+private class ChildLayer : ObjectPainter {
+    public override fun draw(canvas: Canvas, placement: ObjectPlacement) {}
+}
+
+private val childLayer = ChildLayer()
+
+/** Draw text in the parent scene, then call context.children() after all fragments. */
+public fun drawComponentText(
+    canvas: Canvas,
+    renderer: SkiaRenderer,
+    fragment: ParagraphFragment,
+    origin: Point = Point(0.0, 0.0),
+    palette: Palette = uniformPalette()
+) {
+    renderer.draw(canvas, fragment, origin, palette, Some(childLayer))
+}
+
+private struct TextProps(
+    val bindings: InlineComponents,
+    val engine: LayoutEngine,
+    val renderer: SkiaRenderer,
+    val palette: Palette,
+    val options: FlowOptions
+)
+
+private class ComponentText(private val props: Props<TextProps>, scope: ComponentScope) :
+    Element<ParagraphFragment>(scope) {
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        ParagraphFragment
+    > {
+        val value = props.value
+        val vertical = value.bindings.source.style.writingMode != WritingMode.HorizontalTb
+        val inline = if (vertical) constraints.maxHeight else constraints.maxWidth
+        val block = if (vertical) constraints.maxWidth else constraints.maxHeight
+        val p = value.engine.prepare(value.bindings.measure(context, inline))
+        val extent = inline ?: p.intrinsics().preferred
+        val f = p.flow(p.start, rectRegion(extent, block), value.options).fragment
+        value.bindings.place(context, f)
+        val size = constraints.constrain(Size(f.size.width, f.size.height))
+        val metrics = if (vertical || f.lines.size == 0L)
+            LayoutMetrics(size)
+        else
+            LayoutMetrics(size, Some(f.lines[0L].baseline), Some(f.lines[0L].ideographicBaseline))
+        return LayoutResult(metrics, f)
+    }
+    public override fun scene(context: SceneContext, layout: ParagraphFragment) {
+        val value = props.value
+        context
+            .draw { paint ->
+                drawComponentText(paint.canvas, value.renderer, layout, palette = value.palette)
+            }
+        context.children()
+    }
+}
+
+/** Engine and renderer are borrowed from the same owner and must outlive the mounted view. */
+public fun componentText(
+    source: ParagraphInput,
+    views: Array<InlineView>,
+    engine: LayoutEngine,
+    renderer: SkiaRenderer,
+    palette: Palette = uniformPalette(),
+    options: FlowOptions = FlowOptions(),
+    key: ViewKey = ViewKey.Position
+): View {
+    val bindings = InlineComponents(source, views)
+    return element(
+        TextProps(bindings, engine, renderer, palette, options),
+        { props, mount -> ComponentText(props, scope = mount) },
+        bindings.children,
+        key
+    )
+}

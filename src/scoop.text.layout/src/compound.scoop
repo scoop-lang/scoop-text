@@ -41,37 +41,31 @@ internal fun ParagraphInput.groupAt(offset: Long): InlineGroup? {
 }
 
 internal fun sameGroups(a: ParagraphInput, b: ParagraphInput): Boolean {
-    if (a.groups.size != b.groups.size) return false
-    for (i in 0L..<a.groups.size) {
-        val x = a.groups[i]
-        val y = b.groups[i]
-        if (x.range != y.range || x.extent != y.extent) return false
-        when (x.ruby) {
-            case None ->
-                when (y.ruby) {
-                    case Some(_) -> return false
-                    case None -> Unit
-                }
-
-            case Some(val l) -> {
-                val r = y.ruby ?: return false
-                if (l.text !=
-                    r.text ||
-                    l.gap !=
-                    r.gap ||
-                    l.position !=
-                    r.position ||
-                    l.alignment !=
-                    r.alignment ||
-                    l.overhang !=
-                    r.overhang ||
-                    l.style.paintId !=
-                    r.style.paintId ||
-                    !sameShape(l.style, r.style)
-                )
-                    return false
-            }
-        }
+    if (a.combined.size != b.combined.size || a.ruby.size != b.ruby.size) return false
+    for (i in 0L..<a.combined.size)
+        if (a.combined[i] != b.combined[i]) return false
+    for (i in 0L..<a.ruby.size) {
+        val l = a.ruby[i]
+        val r = b.ruby[i]
+        if (l.range !=
+            r.range ||
+            l.text !=
+            r.text ||
+            l.gap !=
+            r.gap ||
+            l.position !=
+            r.position ||
+            l.alignment !=
+            r.alignment ||
+            l.overhang !=
+            r.overhang ||
+            !sameRun(l.style, r.style) ||
+            l.breaks.size !=
+            r.breaks.size
+        )
+            return false
+        for (k in 0L..<l.breaks.size)
+            if (l.breaks[k] != r.breaks[k]) return false
     }
     return true
 }

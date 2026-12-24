@@ -1,0 +1,236 @@
+package scoop.office.opc
+
+import scoop.archive.*
+import scoop.archive.zip.*
+import scoop.collections.HashMap
+import scoop.platform.io.*
+import scoop.text.*
+import scoop.xml.*
+
+private val relNS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+private val typeNS = "http://schemas.openxmlformats.org/package/2006/content-types"
+
+private val manifest = "[Content_Types].xml"
+
+public struct OpcLimits(
+    val archiveBytes: Long = 134217728L,
+    val entries: Long = 8192L,
+    val partBytes: Long = 33554432L,
+    val totalBytes: Long = 268435456L
+)
+
+/** Paths are package-relative. External targets are metadata only and are never fetched. */
+public struct OpcRelationship(
+    val id: String,
+    val type: String,
+    val target: String,
+    val external: Boolean = false
+)
+
+private fun requirePart(valid: Boolean, name: String) {
+    if (!valid) throw IllegalArgumentException(Some("invalid OPC part or relationship " + name))
+}
+
+private fun directory(source: String): String {
+    val at = source.lastIndexOf('/')
+    return if (at < 0L) "" else source.substring(0L, at + 1L)
+}
+
+private fun relPath(source: String): String {
+    val dir = directory(source)
+    return dir + "_rels/" + source.substring(dir.charLength) + ".rels"
+}
+
+private fun resolve(source: String, target: String): String {
+    requirePart(target != "" && !target.contains('\\') && !target.contains(':'), target)
+    val path = if (target.startsWith('/')) target.substring(1L) else directory(source) + target
+    val parts = ArrayList<String>()
+    for (segment in path.split('/')) {
+        if (segment == ".") continue
+        if (segment == "..") {
+            requirePart(parts.size > 0L, path)
+            parts.removeAt(parts.size - 1L)
+        } else {
+            requirePart(segment != "", path)
+            parts.add(segment)
+        }
+    }
+    requirePart(parts.size > 0L, path)
+    val result = StringBuilder()
+    for (i in 0L..<parts.size) {
+        if (i > 0L) result.append("/")
+        result.append(parts[i])
+    }
+    return result.toString()
+}
+
+private fun XmlElement.required(key: String): String = attribute(key) ?:
+    throw IllegalArgumentException(Some("missing OPC attribute " + key))
+
+public class OpcPackage internal constructor(private val files: HashMap<String, Array<Byte>>) {
+    private val defaults = HashMap<String, String>()
+    private val overrides = HashMap<String, String>()
+
+    init {
+        val root = Xml.parse(requireBytes(manifest)).root
+        requirePart(root.localName == "Types" && root.namespaceUri == Some(typeNS), manifest)
+        for (e in root.elements()) {
+            if (e.namespaceUri != Some(typeNS)) continue
+            if (e.localName == "Default")
+                defaults[e.required("Extension").lowercaseAscii()] = e.required("ContentType")
+            if (e.localName == "Override")
+                overrides[resolve("", e.required("PartName"))] = e.required("ContentType")
+        }
+    }
+
+    public fun bytes(part: String): Array<Byte>? = files[part]
+    public fun requireBytes(part: String): Array<Byte> = bytes(part) ?:
+        throw IllegalArgumentException(Some("missing OPC part " + part))
+    public fun contentType(part: String): String {
+        val dot = part.lastIndexOf('.')
+        return overrides[part] ?: defaults[part.substring(dot + 1L).lowercaseAscii()] ?: ""
+    }
+
+    public fun relationships(source: String = ""): Array<OpcRelationship> {
+        val data = bytes(relPath(source)) ?: return []
+        val root = Xml.parse(data).root
+        requirePart(root.localName == "Relationships" && root.namespaceUri == Some(relNS), source)
+        val result = ArrayList<OpcRelationship>()
+        val ids = HashMap<String, Boolean>()
+        for (e in root.elements()) {
+            if (e.namespaceUri != Some(relNS) || e.localName != "Relationship") continue
+            val id = e.required("Id")
+            requirePart(id != "" && ids[id] == None, id)
+            ids[id] = true
+            val target = e.required("Target")
+            val external = e.attribute("TargetMode") == Some("External")
+            val path = if (external) target else resolve(source, target)
+            result.add(OpcRelationship(id, e.required("Type"), path, external))
+        }
+        return result.toArray()
+    }
+}
+
+public fun readOpc(data: Array<Byte>, limits: OpcLimits = OpcLimits()): OpcPackage {
+    val files = HashMap<String, Array<Byte>>()
+    val options = ZipReadOptions(
+        limits.archiveBytes,
+        ArchiveLimits(limits.entries, limits.partBytes, limits.totalBytes)
+    )
+    ZipArchive
+        .open(data, options)
+        .use { reader ->
+            while (true) {
+                val entry = reader.next() ?: break
+                if (entry.kind != ArchiveEntryKind.File) continue
+                val path = entry.name
+                requirePart(resolve("", path) == path && files[path]?.size == None, path)
+                files[path] = reader.readAllBytes()
+            }
+        }
+    return OpcPackage(files)
+}
+
+/** Targets passed to relate() are package-relative paths or explicit external URLs. */
+public class OpcBuilder public constructor() {
+    private val names = ArrayList<String>()
+    private val parts = HashMap<String, Array<Byte>>()
+    private val types = HashMap<String, String>()
+    private val sources = ArrayList<String>()
+    private val rels = HashMap<String, ArrayList<OpcRelationship>>()
+
+    public fun add(path: String, contentType: String, data: Array<Byte>) {
+        requirePart(
+            path !=
+                manifest &&
+                !path.endsWith(".rels") &&
+                resolve("", path) ==
+                path &&
+                parts[path]?.size ==
+                None &&
+                contentType !=
+                "",
+            path
+        )
+        names.add(path)
+        parts[path] = data
+        types[path] = contentType
+    }
+
+    public fun relate(source: String, link: OpcRelationship) {
+        val list = rels[source] ?: ArrayList<OpcRelationship>()
+        if (list.size == 0L) {
+            sources.add(source)
+            rels[source] = list
+        }
+        for (prev in list)
+            requirePart(prev.id != link.id, link.id)
+        requirePart(link.id != "" && link.target != "" && link.type != "", link.id)
+        list.add(link)
+    }
+
+    private fun relationships(source: String): Array<Byte> {
+        requirePart(source == "" || parts[source]?.size != None, source)
+        val buffer = StringBuilder()
+        val xml = XmlWriter { fragment -> buffer.append(fragment) }
+        xml.startElement("Relationships", [XmlAttribute("xmlns", relNS)])
+        for (r in rels[source]!!) {
+            requirePart(r.external || parts[r.target]?.size != None, r.target)
+            val target = if (r.external) r.target else "/" + r.target
+            xml
+                .emptyElement(
+                    "Relationship",
+                    [
+                        XmlAttribute("Id", r.id),
+                        XmlAttribute("Type", r.type),
+                        XmlAttribute("Target", target),
+                        XmlAttribute("TargetMode", if (r.external) "External" else "Internal")
+                    ]
+                )
+        }
+        xml.endElement()
+        xml.finish()
+        return buffer.toString().toByteArray()
+    }
+
+    public fun build(): Array<Byte> {
+        val buffer = StringBuilder()
+        val xml = XmlWriter { fragment -> buffer.append(fragment) }
+        xml.startElement("Types", [XmlAttribute("xmlns", typeNS)])
+        xml
+            .emptyElement(
+                "Default",
+                [
+                    XmlAttribute("Extension", "rels"),
+                    XmlAttribute(
+                        "ContentType",
+                        "application/vnd.openxmlformats-package.relationships+xml"
+                    )
+                ]
+            )
+        for (path in names)
+            xml
+                .emptyElement(
+                    "Override",
+                    [
+                        XmlAttribute("PartName", "/" + path),
+                        XmlAttribute("ContentType", types[path]!!)
+                    ]
+                )
+        xml.endElement()
+        xml.finish()
+        val sink = ArchiveByteSink()
+        ZipArchive
+            .create(sink)
+            .use { writer ->
+                writer.addFile(manifest, buffer.toString().toByteArray())
+                for (path in names)
+                    writer.addFile(path, parts[path]!!)
+                for (source in sources)
+                    writer.addFile(relPath(source), relationships(source))
+                writer.finish()
+            }
+        return sink.toByteArray()
+    }
+}

@@ -1,0 +1,1119 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.platform.fs.Path as FilePath
+import scoop.platform.fs.readAllBytes
+import scoop.platform.fs.writeAllBytes
+import scoop.platform.fs.writeText
+import scoop.platform.system.OsString
+import scoop.graphics.text.InlineKey
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.EditorSelection
+import scoop.text.layout.ui.*
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.ui.text.inlineView
+import scoop.window.*
+import scoop.window.LogicalSize as WindowSize
+
+/** The child owns its focus area and local state. Changes to its measured width reflow text. */
+private class ReviewBadge(
+    private val session: Session,
+    private val key: ObjectKey,
+    scope: ComponentScope
+) :
+    Element<Unit>(scope) {
+    private var active = false
+    private var text: ParagraphFragment? = None
+    private var area: InputArea? = None
+    public override fun onMount() {
+        val hit = scope.createArea(focusable = true)
+        area = Some(hit)
+        hit.scope.defaultAction = { ctx, event ->
+            val activate = when (event) {
+                case Pointer(
+                    InputPointerEvent.Button(_, MouseButton.Left, ElementState.Pressed, _)
+                ) -> true
+                case Keyboard(val key) ->
+                    key.state ==
+                        ElementState.Pressed &&
+                        key.logicalKey ==
+                        LogicalKey.Named(NamedKey.Enter)
+                case _ -> false
+            }
+            if (activate) {
+                hit.requestFocus()
+                toggle()
+                ctx.consume()
+            }
+        }
+        if (session.smoke) session.child = Some(this)
+    }
+    fun toggle() {
+        active = !active
+        scope.requestLayout()
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Unit
+    > {
+        text = if (active) None else session.controlText(key)
+        val label = text
+        if (label?.usedBlock != None)
+            return LayoutResult(
+                LayoutMetrics(
+                    constraints.constrain(Size(label!!.size.width, label!!.usedBlock)),
+                    Some(label!!.lines[0L].baseline)
+                ),
+                Unit
+            )
+        return LayoutResult(
+            LayoutMetrics(
+                constraints.constrain(Size(if (active) 94.0 else 80.0, 26.0)),
+                Some(19.0)
+            ),
+            Unit
+        )
+    }
+    public override fun scene(context: SceneContext, value: Unit) {
+        val r = Rect(0.0, 0.0, context.size.width, context.size.height)
+        context.place(area!!, r)
+        context
+            .draw { paint ->
+                when (text) {
+                    case Some(val label) ->
+                        session.studio.drawControlText(paint.canvas, label, 0.0, 0.0)
+                    case None -> session.studio.chip(paint.canvas, r, active)
+                }
+            }
+    }
+}
+
+private class Session(
+    val studio: Studio,
+    doc: Story,
+    val smoke: Boolean,
+    val probe: WindowProbe?,
+    val opening: OpenProbe?,
+    val background: BackgroundPages
+) {
+    val editor = Editor(doc)
+    private var controlSource: ParagraphInput? = None
+    private var controlRanges: Array<ByteRange> = []
+    fun controlText(key: ObjectKey): ParagraphFragment? {
+        val story = editor.doc
+        if (story.paper.decor?.title == None) return None
+        val obj = story.input.objectItem(key) ?: return None
+        if (controlSource?.stamp == None || !(controlSource!! === story.input)) {
+            controlRanges = paragraphs(story.input)
+            controlSource = Some(story.input)
+        }
+        val format = story.formats[blockAt(controlRanges, obj.range.start)].paragraph
+        return story.controlText(studio.layout, key, format)
+    }
+    val actions = Actions(editor, Some(studio.layout))
+    var file: FileDialogSession<FilePath>? = None
+    var fileAction = ""
+    var operation: FilePages? = None
+    fun finishOperation() {
+        val job = operation ?: return
+        if (!job.ready) return
+        operation = None
+        try {
+            when (job.result()) {
+                case Some(val proposed) -> {
+                    val editingFormula = when (actions.pad) {
+                        case Some(_) -> true
+                        case None -> false
+                    }
+                    if (!sameStory(editor.doc, job.source) || editingFormula) {
+                        actions.message = "当前文档已修改，已取消打开"
+                        rerender()
+                        return
+                    }
+                    background.cancel()
+                    page = 0L
+                    scroll.go(0L)
+                    actions.proof.clear()
+                    actions.pad = None
+                    editor.load(proposed)
+                    actions.message = "打开完成"
+                    update()
+                }
+
+                case None -> {
+                    actions.message = "导出本页完成"
+                    rerender()
+                }
+            }
+        } catch (_: Exception) {
+            actions.message = "文件操作失败，请检查文件格式和路径"
+            rerender()
+        } finally {
+            job.close()
+        }
+    }
+    fun completeFile() {
+        val dialog = file ?: return
+        val result = dialog.result ?: return
+        file = None
+        try {
+            when (result) {
+                case Accepted(val path) -> {
+                    when (fileAction) {
+                        case "图片" -> insertPicture(editor, path.readAllBytes())
+
+                        case "打开" -> {
+                            operation = Some(
+                                FilePages(studio.faces, editor.doc, path, page, true, wake)
+                            )
+                            actions.message = "正在打开…"
+                            rerender()
+                            return
+                        }
+
+                        case "另存为" ->
+                            if (path.decodeUtf8Lossy().lowercaseAscii().endsWith(".docx"))
+                                path.writeAllBytes(exportDocument(editor.doc))
+                            else
+                                path.writeText(saveStory(editor.doc))
+                        case "导出 RTF" -> path.writeText(rtf(editor.doc))
+
+                        case "导出本页" -> {
+                            operation = Some(
+                                FilePages(studio.faces, editor.doc, path, page, false, wake)
+                            )
+                            actions.message = "正在导出…"
+                            rerender()
+                            return
+                        }
+
+                        case _ -> return
+                    }
+                    actions.message = fileAction + "完成"
+                    update()
+                }
+
+                case Cancelled(_) -> Unit
+
+                case Failed(_) -> {
+                    actions.message = "文件对话框打开失败";
+                    rerender()
+                }
+            }
+        } catch (_: Exception) {
+            actions.message = fileAction + "失败，请检查文件格式和路径"
+            rerender()
+        }
+    }
+    var tab = 0L
+    val scroll = ScrollPosition()
+    var page = 0L
+    var follow = true
+    var child: ReviewBadge? = None
+    var edited = false
+    var refresh: () -> Unit = {}
+    var redraw: () -> Unit = {}
+    var wake: () -> Unit = {}
+    var presentedWidth = 0.0
+    var paints = 0L
+    var childWidth = 0.0
+    var revision = 1L
+    var clip: Story? = None
+    var rerender: () -> Unit = {}
+    fun schedule(doc: Story): Book = background
+        .display(
+            doc, if (page == 0L) 1L else page + 2L,
+            if (follow) Some(editor.selection.cursor) else None
+        )
+    fun update() {
+        revision += 1L
+        follow = true
+        // With no child metrics to collect we can start before the next frame.
+        if (editor.doc.input.objects.size == 0L) {
+            val _ = schedule(editor.doc)
+        }
+        rerender()
+    }
+}
+
+private class WordRoot(private val session: Session, scope: ComponentScope) : Component(scope) {
+    private var version: Long by state(0L)
+    public override fun onMount() {
+        session.rerender = { version += 1L }
+    }
+    public override fun onUnmount() {
+        session.rerender = {}
+    }
+    public override fun render(): View {
+        val doc = session.editor.doc
+        val views = Array<scoop.ui.text.InlineView>(doc.input.objects.size) { i ->
+            val key = when (doc.input.objects[i].key) {
+                case Number(val n) -> InlineKey.Number(n)
+                case Text(val s) -> InlineKey.Text(s)
+            }
+            val item = doc.input.objects[i]
+            val kind = doc.objectKind(item.key)
+            if (kind == "badge")
+                inlineView(key, element({ mount -> ReviewBadge(session, item.key, scope = mount) }))
+            else {
+                val art = session.studio.art.resolve(kind, item.alternateText)
+                val view = element(
+                    ArtProps(session.studio, art),
+                    { props, mount -> ArtView(props, scope = mount) }
+                )
+                inlineView(key, view)
+            }
+        }
+        val binding = InlineComponents(doc.input, views)
+        return element(
+            DeskProps(version, session, binding),
+            { props, mount -> Desk(props, scope = mount) },
+            binding.children
+        )
+    }
+}
+
+private struct DeskProps(val version: Long, val session: Session, val binding: InlineComponents)
+
+private struct Button(
+    val name: String,
+    val bounds: Rect,
+    val tab: Long = -1L,
+    val command: String? = None
+)
+
+private fun buttons(width: Double, selected: Long): Array<Button> {
+    val list = ArrayList<Button>()
+    for (i in 0L..<tabs.size)
+        list.add(Button(tabs[i], Rect(119.0 + i.toDouble() * 56.0, 5.0, 52.0, 29.0), i))
+    list.add(Button("上一页", Rect(width - 143.0, 5.0, 62.0, 29.0)))
+    list.add(Button("下一页", Rect(width - 77.0, 5.0, 62.0, 29.0)))
+    val names = tools[selected]
+    val size = (width - 22.0) / names.size.toDouble()
+    val w = if (size > 90.0) 90.0 else size
+    for (i in 0L..<names.size)
+        list
+            .add(
+                Button(
+                    names[i],
+                    Rect(11.0 + w * i.toDouble(), 47.0, w - 2.0, 28.0),
+                    command = buttonCommand(selected, i)
+                )
+            )
+    return list.toArray()
+}
+
+private class Desk(private val props: Props<DeskProps>, scope: ComponentScope) :
+    Element<Frame>(scope) {
+    private val session: Session get() = props.value.session
+    private val editor: Editor get() = session.editor
+    private val input: Editor get() = session.actions.pad?.input ?: editor
+    private var panel: FormulaPanel? = None
+    private var area: InputArea? = None
+    private var field: PageField? = None
+    private var frame: Frame? = None
+    private var width = 0.0
+    private var drag = false
+    private var connection: TextInputConnection? = None
+
+    public override fun onMount() {
+        session.refresh = { if (scope.isMounted) scope.requestLayout() }
+        val target = scope
+            .createArea(focusable = true, textInput = true) { context, event ->
+                if (context.phase == RoutedPhase.Notification) {
+                    when (event) {
+                        case TextInput(val value) -> native(value)
+
+                        case FocusChanged(val focus) -> {
+                            if (!focus && input.marked != None) {
+                                input.cancelPreedit()
+                                session.update()
+                            }
+                            if (scope.isMounted) scope.requestFrame()
+                        }
+
+                        case Pointer(InputPointerEvent.Cancelled(_, _)) -> drag = false
+                        case _ -> Unit
+                    }
+                }
+            }
+        area = Some(target)
+        field = Some(
+            PageField(scope, target) { page ->
+                session.follow = false
+                session.scroll.go(page)
+            }
+        )
+        target.scope.defaultAction = { ctx, event -> if (handle(ctx, event)) ctx.consume() }
+    }
+
+    private fun publish(after: TextInputOrigin? = None) {
+        val link = connection ?: return
+        val _ = scope
+            .nativeWindow
+            .publishTextInputState(link, input.nativeState(session.revision), after)
+    }
+
+    private fun native(event: TextInputEvent) {
+        when (event) {
+            case Enabled(val link) -> {
+                connection = link;
+                publish()
+            }
+
+            case Disabled(val link) ->
+                if (connection == link) {
+                    connection = None
+                    if (input.marked != None) {
+                        input.cancelPreedit();
+                        session.update()
+                    }
+                }
+
+            case Edit(val batch) -> {
+                when (batch.origin) {
+                    case Some(val origin) -> if (Some(origin.connection) != connection) return
+                    case None -> Unit
+                }
+                if ((batch.baseRevision ?: session.revision) == session.revision) {
+                    val target = input
+                    target.native(batch, session.revision)
+                    if (target !==
+                        editor &&
+                        (
+                            target.doc.length >
+                                512L ||
+                                target.doc.input.text.contains("\n") ||
+                                target.doc.input.text.contains("\r")
+                        )
+                    ) {
+                        if (target.marked != None) target.cancelPreedit() else target.undo()
+                        session.actions.message = "公式限单行，最多 512 字节"
+                    }
+                    session.update()
+                }
+                publish(batch.origin)
+            }
+        }
+    }
+
+    private fun action(name: String) {
+        if (name == "图片" || name == "打开" || name == "另存为" || name == "导出 RTF" || name == "导出本页") {
+            when (session.file) {
+                case Some(_) -> return
+                case None -> Unit
+            }
+            if (session.operation?.ready != None) {
+                session.actions.message = "请等待当前文件操作完成"
+                return
+            }
+            val target = DialogTarget.Owner(scope.nativeWindow)
+            val suffix = when (name) {
+                case "导出 RTF" -> ".rtf";
+                case "导出本页" -> ".png";
+                case _ -> ".wordlite.json"
+            }
+            session.fileAction = name
+            session.file = Some(
+                if (name == "打开" || name == "图片")
+                    scope.application.openFile(target)
+                else
+                    scope
+                        .application
+                        .saveFile(
+                            target,
+                            SaveFileOptions(
+                                suggestedName = Some(OsString.fromString("Document" + suffix))
+                            )
+                        )
+            )
+            return
+        }
+        val text = if (name ==
+            "脚注" ||
+            name ==
+            "尾注" ||
+            name ==
+            "锚定框" ||
+            name ==
+            "自定编号" ||
+            name ==
+            "页眉" ||
+            name ==
+            "页脚" ||
+            name ==
+            "批注" ||
+            name ==
+            "文本框" ||
+            name ==
+            "链接" ||
+            name ==
+            "回复批注"
+        )
+            scope.nativeWindow.clipboard.readText() ?: ""
+        else
+            ""
+        val page = if (name == "文本框") {
+            val current = frame?.book?.bodyPage(session.page) ?: None
+            if (current == None) {
+                session.actions.message = "请在正文页插入文本框"
+                return
+            }
+            current!!
+        } else
+            session.page
+        if (name == "新建") session.background.cancel()
+        session.actions.run(name, page, text)
+    }
+
+    private fun draftCommand(pad: FormulaPad, command: TextEditCommand): Boolean {
+        val e = pad.input
+        when (command) {
+            case Move(val how, val extend) -> pad.move(how, extend)
+            case Delete(val how) -> pad.delete(how)
+            case DeleteSelection -> e.type("")
+            case SelectAll -> e.select(ByteRange(0L, e.doc.length))
+            case Copy ->
+                if (e.range.start < e.range.end)
+                    scope.nativeWindow.clipboard.writeText(e.doc.text(e.range))
+            case Cut ->
+                if (e.range.start < e.range.end) {
+                    scope.nativeWindow.clipboard.writeText(e.doc.text(e.range))
+                    e.finishCut()
+                }
+
+            case Paste -> {
+                val text = scope.nativeWindow.clipboard.readText() ?: return false
+                if (text.contains("\n") ||
+                    text.contains("\r") ||
+                    text.byteLength +
+                    e.doc.length -
+                    e.range.end +
+                    e.range.start >
+                    512L
+                )
+                    session.actions.message = "公式限单行，最多 512 字节"
+                else
+                    e.type(text)
+            }
+
+            case Undo -> e.undo()
+            case Redo -> e.redo()
+            case InsertNewline -> action("确认公式")
+            case InsertTab -> e.type(" ")
+            case InsertBacktab -> Unit
+            case Cancel -> if (e.marked != None) e.cancelPreedit() else action("取消公式")
+        }
+        return true
+    }
+    private fun command(book: Book, command: TextEditCommand): Boolean {
+        when (session.actions.pad) {
+            case Some(val pad) -> return draftCommand(pad, command)
+            case None -> Unit
+        }
+        val e = editor
+        when (command) {
+            case Move(val how, val extend) -> session.actions.move(book, how, extend)
+            case Delete(val how) -> session.actions.delete(book, how)
+            case DeleteSelection -> e.type("")
+            case Copy -> copy(false)
+            case Cut -> copy(true)
+
+            case Paste -> {
+                val text = scope.nativeWindow.clipboard.readText() ?: return false
+                when (session.clip) {
+                    case Some(val rich) -> if (text == rich.text()) e.paste(rich) else e.type(text)
+                    case None -> e.type(text)
+                }
+            }
+
+            case SelectAll -> action("全选")
+            case Undo -> e.undo()
+            case Redo -> e.redo()
+            case InsertNewline -> e.type("\n")
+            case InsertTab -> e.type("\t")
+            case InsertBacktab -> action("缩进−")
+
+            case Cancel -> {
+                e.cancelPreedit();
+                e.move(e.selection.cursor)
+            }
+        }
+        return true
+    }
+    private fun copy(cut: Boolean) {
+        if (editor.range.start == editor.range.end) return
+        val clip = editor.copy()
+        scope.nativeWindow.clipboard.writeText(clip.text())
+        session.clip = Some(clip)
+        if (cut) editor.finishCut()
+    }
+
+    private fun switchPage(delta: Long) {
+        session.scroll.step(delta)
+        session.follow = false
+        scope.requestLayout()
+    }
+
+    private fun pointer(view: Frame, at: Point, count: Int, extend: Boolean): Boolean {
+        if (!drag)
+            for (b in buttons(width, session.tab)) {
+                if (!b.bounds.contains(at)) continue
+                if (input !== editor && (b.tab >= 0L || b.name == "上一页" || b.name == "下一页")) {
+                    session.actions.message = "请先确认或取消当前公式"
+                    return true
+                }
+                if (b.tab >= 0L) {
+                    session.tab = b.tab;
+                    scope.requestFrame();
+                    return false
+                }
+                if (b.name == "上一页" || b.name == "下一页") {
+                    switchPage(if (b.name == "上一页") -1L else 1L)
+                    return false
+                }
+                when (b.command) {
+                    case Some(val id) -> {
+                        val payload = if (id ==
+                            "review.author" ||
+                            id ==
+                            "find.replace" ||
+                            id ==
+                            "find.all"
+                        )
+                            scope.nativeWindow.clipboard.readText() ?: ""
+                        else
+                            ""
+                        session.actions.message = wordKit.execute(session.actions, id, payload)
+                    }
+
+                    case None -> action(b.name)
+                }
+                return true
+            }
+        when (panel) {
+            case Some(val field) -> {
+                if (field.place(at, extend || drag)) drag = true
+                return true
+            }
+
+            case None -> Unit
+        }
+        if (editor.doc.input.stamp != view.book.story.input.stamp) return false
+        val number = view.pageAt(at) ?: return false
+        val pt = view.point(at, number)
+        if (!drag && count >= 2) {
+            for (index in view.book.layout.page(number).pieces) {
+                val piece = view.book.pieces[index]
+                if (piece.repeated) continue
+                for (obj in piece.fragment.objects) {
+                    if (editor.doc.objectKind(obj.key) !=
+                        "math" ||
+                        !piece.rect(obj.rect).contains(pt)
+                    )
+                        continue
+                    editor.select(obj.source.plusBytes(piece.start))
+                    for (i in 0L..<tabs.size)
+                        if (tabs[i] == "公式") session.tab = i
+                    action("编辑公式")
+                    return true
+                }
+            }
+        }
+        if (!drag) {
+            when (targetAt(view, number, pt)) {
+                case Some(val dest) -> {
+                    session.scroll.go(dest)
+                    session.follow = false
+                    scope.requestLayout()
+                    return false
+                }
+
+                case None -> Unit
+            }
+        }
+        val p = view.book.hit(number, pt) ?: return false
+        if (count == 2)
+            editor.select(editor.doc.input.index.wordAt(p) ?: ByteRange(p.offset, p.offset))
+        else if (count >= 3) {
+            val blocks = paragraphs(editor.doc.input)
+            editor.select(blocks[blockAt(blocks, p.offset)])
+        } else
+            editor.move(p, extend)
+        drag = true
+        session.actions.message = ""
+        for (note in editor.doc.notes)
+            if (note.range.start <= p.offset && note.range.end >= p.offset)
+                session.actions.message = noteSummary(note)
+        for (m in session.actions.marks())
+            if (m.range.start <= p.offset && m.range.end >= p.offset)
+                session.actions.message = m.hint
+        return true
+    }
+
+    private fun handle(ctx: RoutedEventContext, event: InputEvent): Boolean {
+        val view = frame ?: return false
+        when (event) {
+            case Pointer(
+                InputPointerEvent.Button(val ptr, MouseButton.Left, val state, val count)
+            ) -> {
+                drag = false
+                if (state == ElementState.Released) return true
+                area!!.requestFocus()
+                if (!pointer(
+                    view,
+                    ctx.localPosition ?: return false,
+                    count,
+                    ptr.state.modifiers.shift
+                )
+                )
+                    return true
+            }
+
+            case Pointer(InputPointerEvent.Moved(_)) -> {
+                if (!drag || !pointer(view, ctx.localPosition ?: return false, 1, true))
+                    return false
+            }
+
+            case Pointer(InputPointerEvent.Wheel(_, val delta, _, _)) -> {
+                val dy = when (delta) {
+                    case Lines(_, val v) -> v * 44.0;
+                    case Pixels(_, val v) -> v
+                }
+                if (session.scroll.scroll(-dy)) {
+                    session.follow = false
+                    scope.requestLayout()
+                }
+                return true
+            }
+
+            case TextCommand(val value) -> if (!command(view.book, value)) return false
+
+            case Keyboard(val key) -> {
+                if (key.state != ElementState.Pressed || key.synthetic) return false
+                if (input ===
+                    editor &&
+                    editor.marked ==
+                    None &&
+                    (key.modifiers.control || key.modifiers.superKey) &&
+                    key.logicalKey ==
+                    LogicalKey.Character("j")
+                ) {
+                    field!!.focus()
+                    return true
+                }
+                if (input ===
+                    editor &&
+                    editor.marked ==
+                    None &&
+                    (key.modifiers.control || key.modifiers.superKey)
+                ) {
+                    when (key.logicalKey) {
+                        case Named(NamedKey.Home) -> {
+                            session.scroll.go(0L)
+                            session.follow = false
+                            scope.requestLayout()
+                            return true
+                        }
+
+                        case Named(NamedKey.End) -> {
+                            session.scroll.end()
+                            session.follow = false
+                            scope.requestLayout()
+                            return true
+                        }
+
+                        case _ -> Unit
+                    }
+                }
+                if (input !==
+                    editor &&
+                    input.marked ==
+                    None &&
+                    key.logicalKey ==
+                    LogicalKey.Named(NamedKey.Enter)
+                ) {
+                    action("确认公式")
+                } else if (input !== editor && key.logicalKey == LogicalKey.Named(NamedKey.Escape)
+                ) {
+                    if (input.marked != None) input.cancelPreedit() else action("取消公式")
+                } else if (key.textCommands.size > 0L) {
+                    for (task in key.textCommands)
+                        command(view.book, task)
+                } else {
+                    if (input !== editor || (!key.modifiers.control && !key.modifiers.superKey))
+                        return false
+                    when (key.logicalKey) {
+                        case Character("o") -> action("打开")
+                        case Character("s") -> action("另存为")
+                        case Character("b") -> action("加粗")
+                        case Character("i") -> action("斜体")
+                        case Character("u") -> action("下划线")
+                        case Character("f") -> action("查找所选")
+                        case Character("g") -> action("下一处")
+                        case _ -> return false
+                    }
+                }
+            }
+
+            case _ -> return false
+        }
+        session.update()
+        if (drag) session.follow = false
+        publish()
+        return true
+    }
+
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Frame
+    > {
+        val size = constraints.constrain(Size(970.0, 930.0))
+        val doc = editor.doc
+        val p = doc.paper
+        val input = props.value.binding.measure(context, Some(p.bodyWidth))
+        val measured = doc.{input: input}
+        session.opening?.mark("measure")
+        if (!session.follow) session.scroll.flush()
+        val book = session.schedule(measured)
+        session.opening?.mark("ready")
+        val follow = if (session.follow && !book.waiting)
+            Some(book.locate(editor.selection.cursor)?.page ?: session.page)
+        else
+            None
+        val top = if (this.input === editor) 100.0 else 190.0
+        val view = pageFrame(book, session.scroll, size, top, follow)
+        if (book.waiting) return LayoutResult(LayoutMetrics(size), view)
+        for (page in view.viewport.first..<view.viewport.limit) {
+            for (n in book.layout.page(page).pieces) {
+                val piece = book.pieces[n]
+                if (piece.repeated) continue
+                for (box in piece.fragment.objects) {
+                    val at = props
+                        .value
+                        .binding
+                        .childIndex(box.key, box.source.plusBytes(piece.start))
+                    context
+                        .placeChild(
+                            at,
+                            Point(
+                                piece.x + box.rect.x,
+                                piece.y + box.rect.y + view.viewport.top(page) / view.scale
+                            )
+                        )
+                    session.childWidth = box.rect.width
+                }
+            }
+        }
+        return LayoutResult(LayoutMetrics(size), view)
+    }
+
+    public override fun scene(context: SceneContext, layout: Frame) {
+        frame = Some(layout)
+        width = context.size.width
+        session.page = layout.page
+        val studio = session.studio
+        panel = when (session.actions.pad) {
+            case Some(val pad) -> Some(FormulaPanel(pad, studio, width))
+            case None -> None
+        }
+        val selection = if (area!!.isFocusActive && input === editor)
+            Some(editor.selection)
+        else
+            None
+        val marks = session.actions.marks()
+        val mark = when (editor.marked) {
+            case Some(val v) -> Some(ByteRange(v.start, v.end))
+            case None -> None
+        }
+        context.place(area!!, Rect(0.0, 0.0, context.size.width, context.size.height))
+        context.draw { paint -> chrome(paint.canvas, paint.size, layout) }
+        context
+            .withState { scene ->
+                scene.clipRect(Rect(0.0, layout.y, width, layout.viewport.extent))
+                scene.translate(layout.x, layout.y)
+                scene.scale(layout.scale, layout.scale)
+                scene
+                    .draw { paint ->
+                        for (page in layout.viewport.first..<layout.viewport.limit) {
+                            paint
+                                .canvas
+                                .withState { c ->
+                                    c.translate(0.0, layout.viewport.top(page) / layout.scale)
+                                    val paper = layout.book.story.paper
+                                    c.clipRect(Rect(0.0, 0.0, paper.width, paper.height))
+                                    when (layout.book.backdrop) {
+                                        case Some(val old) ->
+                                            studio.sheet(c, old, page, None, None, true)
+                                        case None ->
+                                            studio
+                                                .sheet(
+                                                    c,
+                                                    layout.book,
+                                                    page,
+                                                    selection,
+                                                    mark,
+                                                    false,
+                                                    marks
+                                                )
+                                    }
+                                }
+                        }
+                    }
+                scene.children()
+            }
+        val revision = session.revision
+        val frameWidth = session.childWidth
+        val p = editor.selection.cursor
+        val caret: LayoutRect? = when (layout.book.locate(p)) {
+            case Some(val piece) ->
+                if (piece.page >= layout.viewport.first && piece.page < layout.viewport.limit) {
+                    when (piece.caret(p)) {
+                        case Some(val box) ->
+                            Some(box.{y: box.y + layout.viewport.top(piece.page) / layout.scale})
+                        case None -> None
+                    }
+                } else
+                    None
+            case None -> None
+        }
+        field!!.place(context, studio)
+        context
+            .onFrameComplete { done ->
+                if (done.submission == FrameSubmission.Accepted && scope.isMounted) {
+                    if (revision == session.revision)
+                        session.opening?.accepted(layout, { session.refresh() })
+                    when (session.probe) {
+                        case Some(val driver) -> {
+                            val visible = layout.book.locate(editor.selection.cursor)?.page
+                            if (!session.follow || visible == Some(layout.page))
+                                driver
+                                    .accepted(
+                                        layout,
+                                        { if (scope.isMounted) scope.requestLayout() }
+                                    )
+                        }
+
+                        case None -> Unit
+                    }
+                    if (!layout.book.waiting && session.smoke && revision == session.revision) {
+                        session.paints += 1L
+                        session.presentedWidth = frameWidth
+                        session.wake()
+                    }
+                    when (connection) {
+                        case Some(val link) ->
+                            if (revision == session.revision) {
+                                val rect = when (panel?.caret) {
+                                    case Some(val r) ->
+                                        Some(
+                                            LogicalRect(
+                                                LogicalPosition(r.x, r.y),
+                                                WindowSize(r.width, r.height)
+                                            )
+                                        )
+                                    case None ->
+                                        when (caret) {
+                                            case Some(val r) ->
+                                                Some(
+                                                    LogicalRect(
+                                                        LogicalPosition(
+                                                            layout.x + layout.scale * r.x,
+                                                            layout.y + layout.scale * r.y
+                                                        ),
+                                                        WindowSize(
+                                                            layout.scale * r.width,
+                                                            layout.scale * r.height
+                                                        )
+                                                    )
+                                                )
+                                            case None -> None
+                                        }
+                                }
+                                val _ = scope
+                                    .nativeWindow
+                                    .publishTextInputCaret(link, revision, rect)
+                            }
+                        case None -> Unit
+                    }
+                }
+            }
+    }
+
+    private fun chrome(c: Canvas, size: Size, layout: Frame) {
+        val studio = session.studio
+        val w = size.width
+        val h = size.height
+        c.clear(wash)
+        c.drawRect(Rect(0.0, 0.0, w, 83.0), Paint(Color.White))
+        c.drawRect(Rect(0.0, 82.0, w, 1.0), Paint(rule))
+        studio.label(c, "Word Lite", 17.0, 10.0, 16.0, teal, true)
+        for (item in buttons(w, session.tab)) {
+            val b = item.bounds
+            val selected = item.tab ==
+                session.tab ||
+                (item.name == "修订" && editor.tracking) ||
+                (item.name == "区分大小写" && session.actions.exactCase) ||
+                (item.name == "全词匹配" && session.actions.whole)
+            if (selected || item.tab == -1L)
+                c.drawRoundRect(b, 5.0, 5.0, Paint(if (selected) tint else Color(0.96, 0.97, 0.98)))
+            val size = if (b.width < 57.0 && item.name.charLength > 3L) 10.0 else 12.5
+            val x = b.x + (b.width - item.name.charLength.toDouble() * size) / 2.0
+            studio.label(c, item.name, x, b.y + 6.0, size, if (selected) teal else ink, selected)
+        }
+        panel?.paint(c, w)
+        val paper = layout.book.story.paper
+        c
+            .withState { layer ->
+                layer.clipRect(Rect(0.0, layout.y, w, layout.viewport.extent))
+                for (page in layout.viewport.first..<layout.viewport.limit)
+                    layer
+                        .drawRect(
+                            Rect(
+                                layout.x + 2.0,
+                                layout.screenTop(page) + 3.0,
+                                paper.width * layout.scale,
+                                paper.height * layout.scale
+                            ),
+                            Paint(rule)
+                        )
+            }
+        c.drawRect(Rect(0.0, h - 29.0, w, 29.0), Paint(Color.White))
+        val status = "第 " +
+            (layout.page + 1L).toString() +
+            " / " +
+            layout.book.pageTotal +
+            " 页     " +
+            (editor.doc.input.index.graphemes.size - 1L).toString() +
+            " 个字符"
+        studio.label(c, status, 16.0, h - 23.0, 12.0, faint)
+        val pending = editor.doc.changes.size
+        val statusText = if (!layout.book.complete)
+            layout.book.progress
+        else if (session.actions.message != "")
+            session.actions.message
+        else if (pending > 0L) pending.toString() + " 处待处理修订" else ""
+        studio.label(c, shortLabel(statusText, 50L), 223.0, h - 23.0, 12.0, teal)
+        studio
+            .label(
+                c,
+                (layout.scale * 100.0).toInt().toString() + "%",
+                w - 58.0,
+                h - 23.0,
+                12.0,
+                faint
+            )
+    }
+}
+
+internal fun openEditor(
+    doc: Story,
+    smoke: Boolean,
+    profile: Boolean = false,
+    opening: OpenProbe? = None
+) {
+    val timeout = MonotonicTimeSource.now() + Duration.seconds(18L)
+    runDesktop("Word Lite", opening, doc) { desktop, initial ->
+        val probe: WindowProbe? = if (profile) Some(WindowProbe(false)) else None
+        val background = desktop.background
+        val s = Session(desktop.studio, doc, smoke, probe, opening, background)
+        background.canAdopt = { book -> s.scroll.canAdopt(book) }
+        s.scroll.request = { page, through ->
+            if (opening?.sequential != Some(true)) background.seek(page, through)
+        }
+        val window = desktop.window
+        s.wake = desktop.wake
+        desktop.release = {
+            s.operation?.close();
+            Unit
+        }
+        val _ = desktop.host.attach(window, { mount -> WordRoot(s, scope = mount) })
+        if (profile || opening?.finished != None)
+            initial.setControlFlow(ControlFlow.WaitUntil(timeout))
+        if (profile) {
+            s.follow = false
+            probe!!.wake = desktop.wake
+        }
+        if (smoke) {
+            s.redraw = { window.requestRedraw() }
+            initial
+                .setControlFlow(
+                    ControlFlow.WaitUntil(MonotonicTimeSource.now() + Duration.milliseconds(350L))
+                )
+            s.redraw()
+        }
+        desktop.event = { active, event ->
+            when (event) {
+                case FileDialogCompleted(_) -> s.completeFile()
+
+                case AboutToWait -> {
+                    s.finishOperation()
+                    when (background.advance()) {
+                        case Some(_) -> s.refresh()
+                        case None -> Unit
+                    }
+                    opening
+                        ?.drive(
+                            s.scroll,
+                            {
+                                s.editor.type("测")
+                                s.update()
+                                s.editor.doc.input.text
+                            },
+                            {
+                                s.follow = false;
+                                s.refresh()
+                            }
+                        )
+                    if (opening?.finished ==
+                        Some(true) ||
+                        profile &&
+                        probe!!.next(s.scroll, Some(s.editor), { s.update() })
+                    )
+                        active.requestExit()
+                    else if (smoke && s.paints > 0L) {
+                        if (s.presentedWidth == 80.0 && !s.edited) {
+                            s.edited = true
+                            s.child!!.toggle()
+                            s.editor.type("New line\n")
+                            s.update()
+                        } else if (s.edited && s.presentedWidth == 94.0 && s.paints >= 2L) {
+                            println(
+                                "Word Lite: two frames accepted, component remeasured after edit"
+                            )
+                            active.requestExit()
+                        }
+                    }
+                }
+
+                case NewEvents(StartCause.Deadline) ->
+                    if ((profile || opening?.finished != None) &&
+                        MonotonicTimeSource.now() >=
+                        timeout
+                    )
+                        throw IllegalStateException(Some("probe timeout"))
+                    else if (smoke) {
+                        if (MonotonicTimeSource.now() >= timeout) {
+                            println(
+                                f"Word Lite: timeout, frames=${s.paints}, measured=${
+                                    s.childWidth
+                                }, presented=${s.presentedWidth}"
+                            )
+                            throw IllegalStateException(Some("smoke timeout"))
+                        }
+                        s.redraw()
+                        active
+                            .setControlFlow(
+                                ControlFlow
+                                    .WaitUntil(
+                                        MonotonicTimeSource.now() + Duration.milliseconds(350L)
+                                    )
+                            )
+                    }
+                case _ -> Unit
+            }
+        }
+    }
+}

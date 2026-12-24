@@ -1,0 +1,666 @@
+package scoop.document.layout
+
+import scoop.collections.sortedBy
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+/** One horizontal paragraph at a zero-based grid column. A merged cell occurs once,
+ * in its top row. Padding start/end follow the paragraph's resolved direction. */
+public struct TableCell(
+    val paragraph: PreparedParagraph,
+    val column: Long,
+    val columnSpan: Long = 1L,
+    val rowSpan: Long = 1L,
+    val padding: CellInsets = CellInsets(),
+    val alignment: CellAlignment = CellAlignment.Start
+)
+
+/** minHeight includes padding and applies to the whole row across all regions. */
+public struct TableRow(
+    val cells: Array<TableCell>,
+    val minHeight: Double = 0.0,
+    val allowSplit: Boolean = true
+)
+
+/** Supply immutable rows on the engine thread, in order. Keep the provider valid
+ * for the solve. A repeated solve may request the rows again. */
+public class TableRowSource public constructor(
+    public val size: Long,
+    internal val load: (Long) -> TableRow
+)
+
+/** Leading header rows form a closed grid: a merge cannot cross into the body. */
+public struct TableSpec(
+    val columns: Array<ColumnConstraint>,
+    val rows: Array<TableRow> = [],
+    val headerRows: Long = 0L,
+    val fill: Boolean = true,
+    val source: TableRowSource? = None,
+    /** Physical translation from the column start, applied to both text and borders. */
+    val offset: Double = 0.0
+) {
+    public val rowCount: Long get() = source?.size ?: rows.size
+}
+
+/** box and text origin are physical positions relative to this region's table area.
+ * The optional fragment retains its original stamp and consumed UTF-8 byte range.
+ * A continuation can consist only of background and borders. */
+public struct TableCellFragment(
+    val rowIndex: Long,
+    val cellIndex: Long,
+    val regionIndex: Long,
+    val repeatedHeader: Boolean,
+    val box: LayoutRect,
+    val textX: Double,
+    val textY: Double,
+    val fragment: ParagraphFragment?,
+    val first: Boolean,
+    val last: Boolean
+)
+
+/** usedHeight measures only the last occupied region, including any repeated header. */
+public struct TableLayout(
+    val columns: ColumnSolution,
+    val cells: Array<TableCellFragment>,
+    val lastRegion: Long,
+    val usedHeight: Double
+)
+
+private fun pollTable(control: WorkControl?) {
+    val work = control ?: return
+    if (work.isCancelled()) throw LayoutException(LayoutError.Cancelled, "table layout cancelled")
+}
+
+private fun tableDistance(value: Double): Double {
+    if (!value.isFinite())
+        throw LayoutException(LayoutError.LimitExceeded, "table distance overflow")
+    return value
+}
+
+/** Validation follows the loaded prefix. Only the heights in a connected
+ * group of vertical spans can influence one another. Reuse rows if an anchor
+ * moves the start of the table and composition retries. */
+internal class TableRows(val table: TableSpec, val control: WorkControl?) {
+    private val free = MutableArray<Long>(table.columns.size) { _ -> 0L }
+    private val loaded = ArrayList<TableRow>()
+    val count = table.rowCount
+    init {
+        if (!table.offset.isFinite()) throw IllegalArgumentException(Some("invalid table offset"))
+        if (table.source?.size != None && table.rows.size != 0L)
+            throw IllegalArgumentException(Some("expected either rows or a row source"))
+        if (table.headerRows < 0L || table.headerRows > count)
+            throw IllegalArgumentException(Some("header rows outside table"))
+    }
+    private fun validate(row: TableRow, r: Long) {
+        if (!row.minHeight.isFinite() || row.minHeight < 0.0)
+            throw IllegalArgumentException(Some("invalid minimum row height"))
+        val end = if (r < table.headerRows) table.headerRows else count
+        for (cell in row.cells) {
+            if (cell.rowSpan < 1L || cell.rowSpan > end - r)
+                throw IllegalArgumentException(Some("cell crosses header or table boundary"))
+            if (cell.column < 0L || cell.columnSpan < 1L)
+                throw IllegalArgumentException(Some("invalid table column or span"))
+            if (cell.columnSpan > table.columns.size - cell.column)
+                throw IllegalArgumentException(Some("cell outside table columns"))
+            if (cell.paragraph.input.style.writingMode != WritingMode.HorizontalTb)
+                throw LayoutException(LayoutError.Unsupported, "vertical table cell text")
+            val pad = cell.padding
+            if (!pad.start.isFinite() ||
+                !pad.end.isFinite() ||
+                !pad.before.isFinite() ||
+                !pad.after.isFinite() ||
+                pad.start <
+                0.0 ||
+                pad.end <
+                0.0 ||
+                pad.before <
+                0.0 ||
+                pad.after <
+                0.0
+            )
+                throw IllegalArgumentException(Some("invalid cell padding"))
+            for (col in cell.column..<(cell.column + cell.columnSpan)) {
+                if (free[col] > r) throw IllegalArgumentException(Some("overlapping table cells"))
+                free[col] = r + cell.rowSpan
+            }
+        }
+    }
+    operator fun get(r: Long): TableRow {
+        if (r == loaded.size) {
+            pollTable(control)
+            val row = when (table.source) {
+                case Some(val provider) -> provider.load(r)
+                case None -> table.rows[r]
+            }
+            validate(row, r)
+            loaded.add(row)
+        }
+        return loaded[r]
+    }
+    fun columns(width: Double, progressive: Boolean): ColumnSolution {
+        // Document placement needs only widths. The standalone layoutTable
+        // also reports unmet intrinsic requests and must inspect every cell.
+        var fixed = progressive
+        for (c in table.columns)
+            if (c.maximum != Some(c.minimum)) fixed = false
+        val inputs = ArrayList<CellInput>()
+        if (!fixed) {
+            for (r in 0L..<count) {
+                pollTable(control)
+                for (cell in this[r].cells)
+                    inputs
+                        .add(CellInput(cell.paragraph, cell.column, cell.columnSpan, cell.padding))
+            }
+        }
+        return solveColumns(table.columns, inputs.toArray(), Some(width), table.fill)
+    }
+}
+
+private fun tableMax(a: Double, b: Double): Double = if (a > b) a else b
+
+/** A proposal does not consume source until its row or region is committed. */
+private struct CellPiece(
+    val fragment: ParagraphFragment?,
+    val next: LineCursor?,
+    val height: Double
+)
+
+private class GridCell(
+    val spec: TableCell,
+    val row: Long,
+    val index: Long,
+    val x: Double,
+    val width: Double,
+    val whole: ParagraphFragment
+) {
+    val end = row + spec.rowSpan
+    val height = tableDistance(whole.usedBlock + spec.padding.before + spec.padding.after)
+    var cursor: LineCursor? = Some(spec.paragraph.start)
+    var first = true
+    var top = 0.0
+    var outputIndex = -1L
+    var trial = CellPiece(None, None, 0.0)
+
+    fun fit(space: Double, force: Boolean, control: WorkControl?): CellPiece {
+        val from = cursor ?: return CellPiece(None, None, 0.0)
+        if (from.lineOrdinal == 0L && height <= space) return CellPiece(Some(whole), None, height)
+        val pad = spec.padding
+        val limit = tableMax(0.0, space - pad.before - pad.after)
+        val options = FlowOptions(if (force) FitPolicy.AllowFirstOverflow else FitPolicy.Defer)
+        val result = spec
+            .paragraph
+            .flow(
+                from, rectRegion(whole.size.width, Some(limit)), options, control
+            )
+        val part = result.fragment
+        if (part.lines.size == 0L) {
+            if (force) throw LayoutException(LayoutError.LimitExceeded, "table cell cannot advance")
+            return CellPiece(None, Some(from), 0.0)
+        }
+        val extent = tableDistance(part.usedBlock + pad.before + pad.after)
+        return CellPiece(Some(part), result.next, extent)
+    }
+
+    fun placement(
+        region: Long,
+        y: Double,
+        extent: Double,
+        part: ParagraphFragment?,
+        begin: Boolean,
+        last: Boolean,
+        repeated: Boolean
+    ): TableCellFragment {
+        val pad = spec.padding
+        val left = if (spec.paragraph.baseRtl) pad.end else pad.start
+        val spare = tableMax(0.0, extent - pad.before - pad.after - (part?.usedBlock ?: 0.0))
+        val shift = if (begin && last)
+            when (spec.alignment) {
+                case Start -> 0.0
+                case Center -> spare / 2.0
+                case End -> spare
+            }
+        else
+            0.0
+        return TableCellFragment(
+            row, index, region, repeated, LayoutRect(x, y, width, extent),
+            tableDistance(x + left), tableDistance(y + pad.before + shift),
+            part, begin, last
+        )
+    }
+}
+
+private fun measureGridCell(
+    cell: TableCell,
+    row: Long,
+    index: Long,
+    x: Double,
+    width: Double,
+    control: WorkControl?
+): GridCell {
+    val p = cell.paragraph
+    val inner = tableMax(0.0, width - cell.padding.start - cell.padding.end)
+    var result = p.layout(inner, control = control)
+    if (result.stop != FlowStop.Complete) {
+        // Hard maxima can leave no inline space at all after padding or indents.
+        // Preserve the requested box and expose the overflowing text to the renderer.
+        val style = p.input.style
+        val indent = style.startIndent + tableMax(0.0, style.firstLineDelta) + style.endIndent
+        val expanded = tableMax(p.intrinsics().preferred, tableMax(1.0, indent + 1.0))
+        result = p.layout(tableDistance(expanded), control = control)
+        if (result.stop != FlowStop.Complete)
+            throw LayoutException(LayoutError.LimitExceeded, "table cell has no usable text width")
+    }
+    return GridCell(cell, row, index, x, width, result.fragment)
+}
+
+/** Single-row cells establish minima. Spread only the deficit of each longer
+ * span, narrowest first. No later request can shrink a satisfied span. */
+private class TableGrid(
+    val source: TableRows,
+    val columns: ColumnSolution
+) {
+    val table = source.table
+    val control = source.control
+    val heights = ArrayList<Double>()
+    val rows = ArrayList<Array<GridCell>>()
+    private val starts = MutableArray<Double>(columns.widths.size + 1L) { _ -> 0.0 }
+    init {
+        for (i in 0L..<columns.widths.size)
+            starts[i + 1L] = tableDistance(starts[i] + columns.widths[i])
+        while (rows.size < table.headerRows)
+            measureGroup()
+    }
+
+    // Never measure an unrelated row just to resolve a spanning cell. Stable
+    // sorting preserves the eager row order for equal spans.
+    private fun measureGroup() {
+        var end = rows.size + 1L
+        val spans = ArrayList<GridCell>()
+        while (rows.size < end) {
+            val r = rows.size
+            val row = source[r]
+            heights.add(row.minHeight)
+            val cells = ArrayList<GridCell>()
+            for (i in 0L..<row.cells.size) {
+                pollTable(control)
+                val c = row.cells[i]
+                val x = starts[c.column]
+                val width = starts[c.column + c.columnSpan] - x
+                val cell = measureGridCell(c, r, i, x, width, control)
+                if (c.rowSpan == 1L)
+                    heights[r] = tableMax(heights[r], cell.height)
+                else {
+                    spans.add(cell)
+                    if (cell.end > end) end = cell.end
+                }
+                cells.add(cell)
+            }
+            rows.add(cells.toArray())
+        }
+        if (spans.size == 0L) return
+        for (cell in spans.sortedBy<GridCell, Long> { it -> it.spec.rowSpan }) {
+            pollTable(control)
+            var deficit = cell.height
+            for (r in cell.row..<cell.end)
+                deficit -= heights[r]
+            if (deficit <= 0.0) continue
+            val delta = deficit / cell.spec.rowSpan.toDouble()
+            for (r in cell.row..<cell.end)
+                heights[r] = tableDistance(heights[r] + delta)
+        }
+    }
+
+    fun ensure(r: Long) {
+        if (r == rows.size) measureGroup()
+    }
+
+    fun extent(from: Long, end: Long): Double {
+        var total = 0.0
+        for (r in from..<end)
+            total = tableDistance(total + heights[r])
+        return total
+    }
+
+    fun firstBodyHeight(): Double {
+        val r = table.headerRows
+        if (r == source.count) return 0.0
+        ensure(r)
+        if (!source[r].allowSplit) return heights[r]
+        var need = 0.0
+        for (cell in rows[r]) {
+            val pad = cell.spec.padding
+            val line = cell.whole.lines[0L].rect.height
+            need = tableMax(need, pad.before + line + pad.after)
+        }
+        return if (need < heights[r]) need else heights[r]
+    }
+}
+
+private struct RowFit(val height: Double, val complete: Boolean)
+
+/** An open vertical merge is closed only at the end of its span or a region
+ * boundary. Reserve its output position when the row starts, preserving source
+ * order without reflowing a long merge for each intervening row. */
+private class TablePager(
+    private val grid: TableGrid,
+    private val regionHeight: (Long) -> Double,
+    private val onRegion: ((Long, Array<TableCellFragment>) -> Unit)?,
+    private val headerHeight: Double = grid.extent(0L, grid.table.headerRows)
+) {
+    private var output = ArrayList<TableCellFragment?>()
+    private var active = ArrayList<GridCell>()
+    private val headerRows = grid.table.headerRows
+    private var pendingHeader = false
+    private var blank = 0
+    private var region = -1L
+    private var limit = 0.0
+    private var y = 0.0
+
+    // A short region can follow any page break, e.g. after a float. Preserve
+    // lookahead so callbacks are visited in order and never queried twice.
+    private var following = -1L
+    private var followingHeight = 0.0
+
+    private fun nextHeight(): Double {
+        if (following > region) return followingHeight
+        for (_ in 0..<256) {
+            pollTable(grid.control)
+            if (following == Long.MAX_VALUE)
+                throw LayoutException(LayoutError.LimitExceeded, "table region index overflow")
+            following += 1L
+            followingHeight = regionHeight(following)
+            if (!followingHeight.isFinite() || followingHeight < 0.0)
+                throw IllegalArgumentException(Some("invalid table region height"))
+            if (followingHeight > 0.0) return followingHeight
+        }
+        throw LayoutException(LayoutError.LimitExceeded, "too many empty table regions")
+    }
+
+    private fun taken(): Array<TableCellFragment> = Array<TableCellFragment>(output.size) { i ->
+        output[i] ?: throw IllegalStateException(Some("unclosed table cell"))
+    }
+
+    private fun open(repeat: Boolean) {
+        limit = nextHeight()
+        // No active cell still points to output here. Defer and split both
+        // close open vertical merges before advancing to another region.
+        when (onRegion) {
+            case Some(val send) ->
+                if (following > 0L) {
+                    send(following, taken())
+                    output = ArrayList<TableCellFragment?>()
+                    pollTable(grid.control)
+                }
+            case None -> Unit
+        }
+        region = following
+        pendingHeader = repeat && headerHeight > 0.0 && headerHeight < limit
+        y = if (pendingHeader) headerHeight else 0.0
+    }
+
+    // Only defer again on a fresh region when the next one is strictly taller.
+    // Bound even an adversarial sequence approaching a line height from below.
+    private fun canDefer(trials: Int): Boolean {
+        if (!pendingHeader && y > 0.0) return true
+        return trials < 8 && nextHeight() > limit
+    }
+
+    private fun emitHeader() {
+        var top = 0.0
+        for (r in 0L..<headerRows) {
+            for (cell in grid.rows[r]) {
+                val extent = grid.extent(r, cell.end)
+                val clone = cell.placement(region, top, extent, Some(cell.whole), true, true, true)
+                output.add(Some(clone))
+            }
+            top += grid.heights[r]
+        }
+        pendingHeader = false
+    }
+
+    private fun measureRow(r: Long, force: Boolean): RowFit {
+        var height = 0.0
+        var complete = true
+        for (cell in active) {
+            if (cell.outputIndex < 0L) cell.top = y
+            if (cell.end != r + 1L) continue
+            val piece = cell.fit(tableMax(limit, y) - cell.top, force, grid.control)
+            cell.trial = piece
+            when (piece.next) {
+                case Some(_) -> complete = false;
+                case None -> Unit
+            }
+            height = tableMax(height, piece.height - (y - cell.top))
+        }
+        return RowFit(height, complete)
+    }
+
+    private fun publish(cell: GridCell, piece: CellPiece, bottom: Double, last: Boolean) {
+        val placed = cell
+            .placement(
+                region, cell.top, bottom - cell.top, piece.fragment, cell.first, last, false
+            )
+        output[cell.outputIndex] = Some(placed)
+        cell.cursor = piece.next
+        cell.first = false
+        cell.outputIndex = -1L
+    }
+
+    private fun accept(r: Long, height: Double, endRow: Boolean) {
+        if (pendingHeader) emitHeader()
+        val bottom = tableDistance(y + height)
+        if (height > 0.0 && bottom <= y)
+            throw LayoutException(LayoutError.LimitExceeded, "row position cannot advance")
+        val next = ArrayList<GridCell>()
+        var hasText = false
+        for (cell in active) {
+            val ending = cell.end == r + 1L
+            val last = ending && endRow
+            if (cell.outputIndex < 0L && (bottom > cell.top || last)) {
+                cell.outputIndex = output.size
+                output.add(None)
+            }
+            if (ending) {
+                if (cell.trial.height > 0.0) hasText = true
+                publish(cell, cell.trial, bottom, last)
+            } else if (!endRow && cell.outputIndex >= 0L) {
+                val piece = cell.fit(bottom - cell.top, false, grid.control)
+                if (piece.height > 0.0) hasText = true
+                publish(cell, piece, bottom, false)
+            }
+            if (!last) next.add(cell)
+        }
+        blank = if (endRow || hasText) 0 else blank + 1
+        if (blank > 4096)
+            throw LayoutException(LayoutError.LimitExceeded, "excessive empty row height")
+        active = next
+        y = bottom
+    }
+
+    private fun deferRow(r: Long) {
+        // The current row has not been accepted. Only older vertical merges
+        // have boxes in the region that is about to end.
+        for (cell in active) {
+            if (cell.outputIndex < 0L) continue
+            val piece = cell.fit(y - cell.top, false, grid.control)
+            publish(cell, piece, y, false)
+        }
+        open(r >= headerRows)
+    }
+
+    // A row fully covered by vertical spans has no closing cells to measure.
+    // Avoid an empty opening box when none of those spans can start here.
+    private fun waitingForMerge(r: Long): Boolean {
+        var waiting = false
+        for (cell in active) {
+            if (cell.outputIndex >= 0L) return false
+            if (cell.end == r + 1L) continue
+            when (cell.cursor) {
+                case None -> continue
+                case Some(_) -> waiting = true
+            }
+            if (cell.fit(limit - y, false, grid.control).height > 0.0) return false
+        }
+        return waiting
+    }
+
+    private fun placeRow(r: Long) {
+        grid.ensure(r)
+        for (cell in grid.rows[r])
+            active.add(cell)
+        // Header templates are needed for repeats. Other rows are owned by
+        // the active spans until they close, then by the emitted fragments.
+        if (r >= headerRows) grid.rows[r] = []
+        var minimum = grid.heights[r]
+        var keep = !grid.source[r].allowSplit
+        var trials = 0
+        while (true) {
+            pollTable(grid.control)
+            val room = tableMax(0.0, limit - y)
+            if (room <= 0.0 && minimum > 0.0) {
+                deferRow(r)
+                continue
+            }
+            var fit = measureRow(r, false)
+            val required = tableMax(minimum, fit.height)
+            val waiting = fit.complete && fit.height == 0.0 && waitingForMerge(r)
+            if (fit.complete && required <= room && !waiting) {
+                accept(r, required, true)
+                return
+            }
+
+            // A repeated header is tentative. Drop it if it blocks all text,
+            // or if an otherwise intact row can use the entire region.
+            val stalled = !fit.complete && fit.height == 0.0
+            val defer = stalled || waiting || keep
+            if (pendingHeader && (stalled || waiting || (keep && minimum <= limit))) {
+                pendingHeader = false
+                y = 0.0
+                continue
+            }
+            if (room <= 0.0 || (defer && canDefer(trials))) {
+                deferRow(r)
+                trials += 1
+                continue
+            }
+
+            // A fresh region may still be smaller than one line or an indivisible
+            // row. Relax keep first, then allow exactly the first line to overrun.
+            if (stalled) fit = measureRow(r, true)
+            val available = tableMax(room, fit.height)
+            if (fit.complete && minimum <= available) {
+                accept(r, tableMax(minimum, fit.height), true)
+                return
+            }
+            val rest = tableMax(0.0, minimum - available)
+            if (available <= 0.0 || (minimum > 0.0 && rest >= minimum))
+                throw LayoutException(LayoutError.LimitExceeded, "table row cannot advance")
+            accept(r, available, false)
+            minimum = rest
+            keep = false
+            trials = 0
+            open(r >= headerRows)
+        }
+    }
+
+    // Resume at a row boundary on a partially filled page. Only used for
+    // uniform, fixed-width tables with independent body rows. Later pages
+    // go through the normal split, defer and header paths.
+    fun resume(top: Double): TableLayout {
+        open(false)
+        y = top
+        for (r in headerRows..<grid.source.count)
+            placeRow(r)
+        return TableLayout(grid.columns, taken(), region, y)
+    }
+
+    fun layout(): TableLayout {
+        if (grid.source.count == 0L) return TableLayout(grid.columns, [], 0L, 0.0)
+        open(false)
+        // Avoid an orphan header in the first, partially occupied region.
+        if (headerRows > 0L) {
+            val required = tableDistance(headerHeight + grid.firstBodyHeight())
+            var trials = 0
+            while (required > limit && canDefer(trials)) {
+                open(false)
+                trials += 1
+            }
+        }
+        for (r in 0L..<grid.source.count)
+            placeRow(r)
+        return TableLayout(grid.columns, taken(), region, y)
+    }
+}
+
+/** Resolve columns once, then place whole text lines across variable-height regions.
+ * regionHeight receives zero-based indices in order. Zero heights skip regions.
+ * Keep the engines of all prepared paragraphs open until this function returns. */
+public fun layoutTable(
+    table: TableSpec,
+    width: Double,
+    regionHeight: (Long) -> Double,
+    control: WorkControl? = None
+): TableLayout {
+    pollTable(control)
+    return composeTable(TableRows(table, control), width, regionHeight, None)
+}
+
+/** A non-null sink consumes each completed region once. In that case the
+ * returned cells cover just the last region, which may share a page with text. */
+internal fun composeTable(
+    rows: TableRows,
+    width: Double,
+    height: (Long) -> Double,
+    onRegion: ((Long, Array<TableCellFragment>) -> Unit)?
+): TableLayout {
+    val streaming = when (onRegion) {
+        case Some(_) -> true
+        case None -> false
+    }
+    val grid = TableGrid(rows, rows.columns(width, streaming))
+    return TablePager(grid, height, onRegion).layout()
+}
+
+/** Uniform pages for a navigation sample. No column intrinsics or preceding
+ * body rows are needed. The caller supplies header templates and a local band. */
+internal fun resumeRows(
+    spec: TableSpec,
+    paper: PageFormat,
+    top: Double?,
+    control: WorkControl?
+): TableLayout {
+    val rows = TableRows(spec, control)
+    val grid = TableGrid(rows, rows.columns(paper.bodyWidth, true))
+    val pager = TablePager(grid, { _ -> paper.bodyHeight }, None)
+    return when (top) {
+        case Some(val y) -> pager.resume(y)
+        case None -> pager.layout()
+    }
+}
+
+internal struct RowAdvance(val pages: Long, val top: Double)
+
+/** A sampled row that fits needs only its natural height. For a split,
+ * ask the normal row algorithm for the transition without drawing headers. */
+internal class RowMetric(
+    val paper: PageFormat,
+    val columns: Array<ColumnConstraint>,
+    val row: TableRow
+) {
+    private val spec = TableSpec(columns, [row])
+    private var measured: Double? = None
+    fun advance(top: Double, repeatHeight: Double, control: WorkControl?): RowAdvance {
+        when (measured) {
+            case Some(val h) -> if (top + h <= paper.bodyHeight) return RowAdvance(0L, top + h)
+            case None -> Unit
+        }
+        val rows = TableRows(spec, control)
+        val grid = TableGrid(rows, rows.columns(paper.bodyWidth, true))
+        grid.ensure(0L)
+        val height = grid.heights[0L]
+        measured = Some(height)
+        if (top + height <= paper.bodyHeight) return RowAdvance(0L, top + height)
+        val end = TablePager(grid, { _ -> paper.bodyHeight }, None, repeatHeight).resume(top)
+        return RowAdvance(end.lastRegion, end.usedHeight)
+    }
+}

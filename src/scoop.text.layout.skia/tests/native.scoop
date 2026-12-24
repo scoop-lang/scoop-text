@@ -136,3 +136,25 @@ private class NativeTest {
         assertFailsWith<IllegalArgumentException> { fontPack([FontEntry("Body", [0, 1, 2])]) }
     }
 }
+
+@Test
+private class NarrowLineTest {
+    @Test
+    fun concatOnlyEdgesDoNotReshapeEveryPrefix() {
+        skiaEngine(pack())
+            .use { engine ->
+                for (pattern in ["12345678", "abcdefgh"]) {
+                    val text = StringBuilder()
+                    for (_ in 0L..<32L)
+                        text.append(pattern)
+                    val p = engine.prepare(plainParagraph(stamp, text.toString(), base()))
+                    when (p.nextLine(p.start, rectRegion(100.0), 0.0)) {
+                        case Placed(val row, _, _) ->
+                            assertTrue(row.consumed.end > 0L && row.consumed.end < 20L)
+                        case _ -> assertTrue(false)
+                    }
+                    assertTrue(engine.cacheStats().last.shapedGraphemes < 64L)
+                }
+            }
+    }
+}

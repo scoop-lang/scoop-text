@@ -1,0 +1,390 @@
+package scoop.examples.wordlite
+
+import scoop.document.view.*
+import scoop.graphics.*
+import scoop.platform.time.MonotonicTimeSource
+import scoop.surface.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.EditorSelection
+import scoop.time.Duration
+import scoop.ui.*
+import scoop.window.*
+import scoop.window.LogicalSize as WindowSize
+
+/** A reader owns no Editor, editing extensions, history, text input connection or live controls. */
+internal class Reader(
+    val studio: Studio,
+    initial: Book,
+    val probe: WindowProbe? = None
+) : Closeable {
+    private var current = initial
+    val book: Book get() = current
+    private var records = makePages(current)
+    val pages: ReadOnlyPages get() = records
+    var refresh: () -> Unit = {}
+    fun advance(next: Book, repaint: Boolean = true) {
+        if (!sameStory(current.story, next.story))
+            throw IllegalStateException(Some("wrong document"))
+        val paper = next.story.paper
+        if (next.layout.extendsPrefix(current.layout) &&
+            !paper.header.contains("{PAGEREF:") &&
+            !paper.footer.contains("{PAGEREF:")
+        ) {
+            records
+                .extend(next.layout) { canvas, number ->
+                    studio.sheet(canvas, next, number, None, None, true)
+                }
+        } else {
+            // The final page count affects even the first page's footer.
+            val replacement = makePages(next)
+            records.close()
+            records = replacement
+        }
+        current = next
+        if (repaint) refresh()
+    }
+    private fun makePages(book: Book): ReadOnlyPages = ReadOnlyPages(
+        book.layout,
+        Size(book.story.paper.width, book.story.paper.height)
+    ) { canvas, number -> studio.sheet(canvas, book, number, None, None, true) }
+    val scroll = ScrollPosition()
+    private var anchor = Position(0L)
+    private var cursor = anchor
+    val selection: ByteRange get() = EditorSelection(anchor, cursor).range
+    fun selectAll() {
+        anchor = Position(0L)
+        cursor = Position(book.story.length)
+    }
+    fun selectedText(): String = book.story.text(selection)
+    fun select(position: Position, count: Int, extend: Boolean) {
+        val input = book.story.input
+        val range = if (count == 2)
+            input.index.wordAt(position)
+        else if (count >= 3) {
+            val parts = paragraphs(input)
+            Some(parts[blockAt(parts, position.offset)])
+        } else
+            None
+        cursor = when (range) {
+            case Some(val r) -> Position(r.end)
+            case None -> input.index.snap(position)
+        }
+        if (!extend)
+            anchor = when (range) {
+                case Some(val r) -> Position(r.start)
+                case None -> cursor
+            }
+    }
+    fun draw(canvas: Canvas, view: Frame) {
+        canvas
+            .withState { c ->
+                c.translate(view.x, view.y)
+                pages.drawVisible(c, view.viewport)
+                val r = selection
+                if (r.start != r.end) {
+                    c
+                        .clipRect(
+                            Rect(
+                                0.0,
+                                0.0,
+                                book.story.paper.width * view.scale,
+                                view.viewport.extent
+                            )
+                        )
+                    val fill = Paint(Color(0.12, 0.47, 0.93, 0.23))
+                    for (page in view.viewport.first..<view.viewport.limit) {
+                        c
+                            .withState { layer ->
+                                layer.translate(0.0, view.viewport.top(page))
+                                layer.scale(view.scale, view.scale)
+                                for (n in book.layout.page(page).pieces) {
+                                    val item = book.pieces[n]
+                                    for (box in item.boxes(r))
+                                        layer.drawRect(item.rect(box.rect).rect(), fill)
+                                }
+                            }
+                    }
+                }
+                Unit
+            }
+    }
+    public override fun close() {
+        pages.close()
+    }
+}
+
+private class ReaderRoot(
+    private val reader: Reader,
+    private val presented: (Frame) -> Unit,
+    scope: ComponentScope
+) : Component(scope) {
+    public override fun render(): View = element(
+        Unit,
+        { _, mount -> ReaderDesk(reader, presented, scope = mount) }
+    )
+}
+
+private class ReaderDesk(
+    private val reader: Reader,
+    private val presented: (Frame) -> Unit,
+    scope: ComponentScope
+) : Element<Frame>(scope) {
+    private var area: InputArea? = None
+    private var field: PageField? = None
+    private var frame: Frame? = None
+    private var drag = false
+    private var width = 0.0
+
+    public override fun onMount() {
+        reader.refresh = { if (scope.isMounted) scope.requestLayout() }
+        val target = scope.createArea(focusable = true)
+        area = Some(target)
+        field = Some(PageField(scope, target) { page -> reader.scroll.go(page) })
+        target.scope.defaultAction = { ctx, event -> if (handle(ctx, event)) ctx.consume() }
+    }
+    private fun copy() {
+        if (reader.selection.start < reader.selection.end)
+            scope.nativeWindow.clipboard.writeText(reader.selectedText())
+    }
+
+    private fun pointer(view: Frame, p: Point, count: Int, extend: Boolean) {
+        if (!drag && p.y >= 8.0 && p.y < 40.0) {
+            if (p.x >= width - 86.0 && p.x < width - 16.0)
+                reader.scroll.step(1L)
+            else if (p.x >= width - 162.0 && p.x < width - 92.0)
+                reader.scroll.step(-1L)
+            else if (p.x >= width - 238.0 && p.x < width - 168.0)
+                reader.scroll.go(0L)
+            else if (p.x >= width - 314.0 && p.x < width - 244.0) copy()
+            return
+        }
+        val page = view.pageAt(p) ?: return
+        val point = view.point(p, page)
+        if (!drag) {
+            when (targetAt(view, page, point)) {
+                case Some(val dest) -> {
+                    reader.scroll.go(dest);
+                    return
+                }
+
+                case None -> Unit
+            }
+        }
+        val pos = view.book.hit(page, point) ?: return
+        reader.select(pos, count, extend || drag)
+        drag = true
+    }
+    private fun handle(ctx: RoutedEventContext, event: InputEvent): Boolean {
+        val v = frame ?: return false
+        when (event) {
+            case Pointer(InputPointerEvent.Wheel(_, val delta, _, _)) -> {
+                val dy = when (delta) {
+                    case Lines(_, val n) -> n * 44.0
+                    case Pixels(_, val n) -> n
+                }
+                if (!reader.scroll.scroll(-dy)) return true
+            }
+
+            case Pointer(
+                InputPointerEvent.Button(val button, MouseButton.Left, val state, val count)
+            ) -> {
+                drag = false
+                if (state == ElementState.Released) return true
+                area!!.requestFocus()
+                pointer(v, ctx.localPosition ?: return false, count, button.state.modifiers.shift)
+            }
+
+            case Pointer(InputPointerEvent.Moved(_)) -> {
+                if (!drag) return false
+                pointer(v, ctx.localPosition ?: return false, 1, true)
+            }
+
+            case Pointer(InputPointerEvent.Cancelled(_, _)) -> drag = false
+            case TextCommand(val command) ->
+                when (command) {
+                    case Copy -> copy()
+                    case SelectAll -> reader.selectAll()
+                    case _ -> return false
+                }
+
+            case Keyboard(val key) -> {
+                if (key.state != ElementState.Pressed || key.synthetic) return false
+                if ((key.modifiers.control || key.modifiers.superKey) &&
+                    key.logicalKey ==
+                    LogicalKey.Character("j")
+                ) {
+                    field!!.focus()
+                    return true
+                }
+                when (key.logicalKey) {
+                    case Named(NamedKey.PageDown) -> reader.scroll.step(1L)
+                    case Named(NamedKey.PageUp) -> reader.scroll.step(-1L)
+                    case Named(NamedKey.Home) -> reader.scroll.go(0L)
+                    case Named(NamedKey.End) -> reader.scroll.end()
+
+                    case Named(NamedKey.ArrowDown) -> {
+                        val _ = reader.scroll.scroll(54.0)
+                    }
+
+                    case Named(NamedKey.ArrowUp) -> {
+                        val _ = reader.scroll.scroll(-54.0)
+                    }
+
+                    case Character(val ch) -> {
+                        if (!key.modifiers.superKey && !key.modifiers.control) return false
+                        if (ch == "a")
+                            reader.selectAll()
+                        else if (ch == "c") copy() else return false
+                    }
+
+                    case _ -> return false
+                }
+            }
+
+            case _ -> return false
+        }
+        scope.requestLayout()
+        return true
+    }
+    public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
+        Frame
+    > {
+        val size = constraints.constrain(Size(970.0, 930.0))
+        reader.scroll.flush()
+        return LayoutResult(LayoutMetrics(size), pageFrame(reader.book, reader.scroll, size, 64.0))
+    }
+    public override fun scene(context: SceneContext, layout: Frame) {
+        frame = Some(layout)
+        width = context.size.width
+        context.place(area!!, Rect(0.0, 0.0, width, context.size.height))
+        context
+            .draw { paint ->
+                val studio = reader.studio
+                val c = paint.canvas
+                val w = paint.size.width
+                val h = paint.size.height
+                c.clear(wash)
+                reader.draw(c, layout)
+                c.drawRect(Rect(0.0, 0.0, w, 48.0), Paint(Color.White))
+                studio.label(c, "Word Lite", 18.0, 13.0, 16.0, teal, true)
+                c.drawRoundRect(Rect(116.0, 10.0, 54.0, 27.0), 5.0, 5.0, Paint(tint))
+                studio.label(c, "只读", 130.0, 15.0, 12.5, teal, true)
+                val tools = ["复制", "首页", "上一页", "下一页"]
+                for (i in 0L..<tools.size) {
+                    val x = w - 314.0 + i.toDouble() * 76.0
+                    c.drawRoundRect(Rect(x, 8.0, 70.0, 32.0), 5.0, 5.0, Paint(wash))
+                    studio.label(c, tools[i], x + (if (i < 2L) 22.0 else 15.5), 16.0, 13.0, ink)
+                }
+                c.drawRect(Rect(0.0, h - 29.0, w, 29.0), Paint(Color.White))
+                val status = f"第 ${layout.page + 1L} / ${layout.book.pageTotal} 页    ${
+                    layout.book.progress
+                }"
+                studio.label(c, status, 18.0, h - 23.0, 12.0, faint)
+                studio.label(c, "可选择和复制文字", w - 131.0, h - 23.0, 12.0, faint)
+            }
+        field!!.place(context, reader.studio)
+        context
+            .onFrameComplete { done ->
+                if (done.submission == FrameSubmission.Accepted && scope.isMounted) {
+                    reader.probe?.accepted(layout, { if (scope.isMounted) scope.requestLayout() })
+                    presented(layout)
+                }
+            }
+    }
+}
+
+internal fun openReader(
+    doc: Story,
+    smoke: Boolean,
+    probe: WindowProbe? = None,
+    opening: OpenProbe? = None
+) {
+    val profiling = when (probe) {
+        case Some(_) -> true
+        case None -> false
+    }
+    val timeout = MonotonicTimeSource.now() + Duration.seconds(18L)
+    runDesktop("Word Lite · 只读", opening, doc) { desktop, initial ->
+        val background = desktop.background
+        val reader = Reader(
+            desktop.studio,
+            background.display(doc.staticControls(desktop.studio.layout)),
+            probe
+        )
+        background.canAdopt = { book -> reader.scroll.canAdopt(book) }
+        reader.scroll.request = { page, through ->
+            if (opening?.sequential != Some(true)) {
+                background.seek(page, through)
+                when (background.advance()) {
+                    case Some(val next) -> reader.advance(next, false)
+                    case None -> Unit
+                }
+            }
+        }
+        desktop.release = { reader.close() }
+        opening?.mark("ready")
+        val events = ArrayList<Long>()
+        when (probe) {
+            case Some(val driver) -> driver.wake = desktop.wake
+            case None -> Unit
+        }
+        val _ = desktop
+            .host
+            .attach(
+                desktop.window,
+                { mount ->
+                    ReaderRoot(
+                        reader,
+                        { frame ->
+                            opening
+                                ?.accepted(frame, { reader.refresh() }, { reader.selectedText() })
+                            if (smoke && !frame.book.waiting) {
+                                events.add(frame.page)
+                                desktop.wake()
+                            }
+                        },
+                        scope = mount
+                    )
+                }
+            )
+        if (smoke || profiling || opening?.finished != None)
+            initial.setControlFlow(ControlFlow.WaitUntil(timeout))
+        desktop.event = { active, event ->
+            when (event) {
+                case AboutToWait -> {
+                    when (background.advance()) {
+                        case Some(val update) -> reader.advance(update)
+                        case None -> Unit
+                    }
+                    opening
+                        ?.drive(
+                            reader.scroll,
+                            {
+                                reader.select(Position(0L), 3, false)
+                                reader.refresh()
+                                reader.selectedText()
+                            },
+                            { reader.refresh() }
+                        )
+                    if (opening?.finished == Some(true) || probe?.next(reader.scroll) == Some(true))
+                        active.requestExit()
+                    else if (smoke && events.size > 0L) {
+                        println(
+                            f"Word Lite: read-only frame accepted, ${reader.book.count} pages"
+                        )
+                        active.requestExit()
+                    }
+                }
+
+                case NewEvents(StartCause.Deadline) ->
+                    if ((smoke || profiling || opening?.finished != None) &&
+                        MonotonicTimeSource.now() >=
+                        timeout
+                    )
+                        throw IllegalStateException(Some("reader frame timeout"))
+                case _ -> Unit
+            }
+        }
+    }
+}

@@ -1,0 +1,235 @@
+package scoop.examples.wordlite
+
+import scoop.platform.time.MonotonicTimeSource
+import scoop.platform.time.sleep
+import scoop.text.layout.WorkControl
+import scoop.time.Duration
+
+/** The interaction check runs separately from the unmodified file timings. */
+internal class OpenProbe(
+    val eager: Boolean,
+    val reading: Boolean,
+    private val interact: Boolean = false,
+    private val stalled: Boolean = false,
+    private val largeTable: Boolean = false,
+    private val navigation: NavigationProbe? = None,
+    private val continuity: ContinuityProbe? = None
+) {
+    val sequential: Boolean get() = navigation?.sequential == Some(true)
+    // For the stall test the worker cannot start composing until three
+    // independent UI frames have been accepted. A deadline catches deadlocks.
+    private val hold = AtomicBoolean(stalled)
+    private val entered = AtomicBoolean(false)
+    private var pulses = 0L
+    private var cycles = 0L
+    fun gate(control: WorkControl) {
+        if (!hold.load()) return
+        val limit = MonotonicTimeSource.now() + Duration.seconds(4L)
+        entered.store(true)
+        while (hold.load() && !control.isCancelled()) {
+            if (MonotonicTimeSource.now() >= limit)
+                throw IllegalStateException(Some("UI blocked on layout"))
+            sleep(Duration.milliseconds(1L))
+        }
+    }
+    private val firstPaint = AtomicBoolean(false)
+    // Freeze after the FIRST prefix, before any further rows can be loaded.
+    // The desktop must be able to paint actual cells while the tail is blocked.
+    fun waitForContent(part: Book, control: WorkControl) {
+        continuity?.pause(part, control)
+        navigation?.pause(part, control)
+        if (!largeTable || !stalled || part.count != 1L) return
+        val limit = MonotonicTimeSource.now() + Duration.seconds(4L)
+        while (!firstPaint.load() && !control.isCancelled()) {
+            if (MonotonicTimeSource.now() >= limit)
+                throw IllegalStateException(Some("first table page waited on later rows"))
+            sleep(Duration.milliseconds(1L))
+        }
+    }
+
+    private val begin = MonotonicTimeSource.now()
+    private var decoded = 0L
+    private var count = 0L
+    private var frames = 0L
+    private var placeholder = false
+    private var state = 0
+    private var expected = ""
+    private var changed = begin
+    var finished = false
+    var wake: () -> Unit = {}
+    fun mark(step: String) {
+        if (frames == 0L && navigation?.finished == None && continuity?.finished == None)
+            println(f"startup ${step} ${(MonotonicTimeSource.now() - begin).inWholeNanoseconds}")
+    }
+    fun loaded() {
+        decoded = (MonotonicTimeSource.now() - begin).inWholeNanoseconds
+    }
+    fun drive(scroll: ScrollPosition, mutate: () -> String, repaint: () -> Unit) {
+        continuity?.drive(scroll, repaint)
+        navigation?.drive(scroll, repaint)
+        if ((!interact && !stalled) || finished) return
+        if (state == 1) {
+            changed = MonotonicTimeSource.now()
+            if (stalled && !reading) {
+                pulses = 0L
+                entered.store(false)
+                hold.store(true)
+            }
+            expected = mutate()
+            state = 2
+            if (!reading) count = 0L
+        } else if (state == 3) {
+            changed = MonotonicTimeSource.now()
+            scroll.go(2L)
+            state = 4
+            repaint()
+        }
+    }
+
+    private fun verifyInput(view: Frame, selected: () -> String) {
+        val book = view.book
+        if (state == 0) {
+            state = 1
+            wake()
+        } else if (state >= 2) {
+            val value = if (reading) selected() else book.story.input.text
+            if (expected == "" || expected != value)
+                throw IllegalStateException(Some("lost edit or selection during pagination"))
+            if (state == 2 || state == 4 && view.page == 2L) {
+                if (book.layout.isComplete)
+                    throw IllegalStateException(Some("input waited for whole document"))
+                val action = if (state == 4) "scroll" else if (reading) "select" else "edit"
+                val nanos = (MonotonicTimeSource.now() - changed).inWholeNanoseconds
+                println(f"interaction ${action} ${view.page} ${book.count} ${nanos}")
+                state += 1
+                wake()
+            }
+        }
+        if (book.layout.isComplete && (state != 5 || view.page != 2L))
+            throw IllegalStateException(Some("interactive opening incomplete"))
+    }
+
+    fun accepted(view: Frame, redraw: () -> Unit, selected: () -> String = { "" }) {
+        when (continuity) {
+            case Some(val test) -> {
+                test.accepted(view, wake)
+                if (test.finished) finished = true
+                return
+            }
+
+            case None -> Unit
+        }
+        when (navigation) {
+            case Some(val test) -> {
+                test.accepted(view, wake)
+                if (test.finished && !finished) {
+                    finished = true
+                    println(
+                        f"coverage ${view.book.pieces.size} ${view.book.borders.size} ${
+                            view.book.count
+                        }"
+                    )
+                    wake()
+                }
+                return
+            }
+
+            case None -> Unit
+        }
+        val elapsed = (MonotonicTimeSource.now() - begin).inWholeNanoseconds
+        val book = view.book
+        if (finished) return
+        if (book.waiting) {
+            if (!placeholder) {
+                println(f"placeholder ${elapsed}")
+                placeholder = true
+            }
+            if (stalled && hold.load()) {
+                if (entered.load()) {
+                    pulses += 1L
+                    println(f"responsive ${state} ${pulses} ${elapsed}")
+                }
+                if (pulses >= 3L) {
+                    cycles += 1L
+                    hold.store(false)
+                } else
+                    redraw()
+            }
+            return
+        }
+        if (largeTable && frames == 0L && !eager) {
+            if (book.preparedRows >=
+                book.story.formats.size ||
+                book.layout.page(0L).borders.size ==
+                0L ||
+                (stalled && book.count != 1L)
+            )
+                throw IllegalStateException(Some("missing early table content"))
+            firstPaint.store(true)
+        }
+        if (interact || stalled) verifyInput(view, selected)
+        if (book.count == count && !book.layout.isComplete) return
+        if (book.unavailable || book.count < count || book.layout.page(0L).pieces.size == 0L)
+            throw IllegalStateException(Some("opening probe lost the first page"))
+        if (frames == 0L && (!book.layout.isComplete && eager || book.layout.isComplete && !eager))
+            throw IllegalStateException(Some("unexpected initial page delivery"))
+        count = book.count
+        frames += 1L
+        val mode = if (reading) "reader" else "editor"
+        val policy = if (stalled)
+            "stalled"
+        else if (interact) "interactive" else if (eager) "eager" else "progressive"
+        val stage = if (book.layout.isComplete) "complete" else "partial"
+        println(f"opening ${mode} ${policy} ${stage} ${frames} ${count} ${decoded} ${elapsed}")
+        if (largeTable) {
+            if (book.layout.knownBlocks != 1L || book.layout.pageOf(0L) != 0L)
+                throw IllegalStateException(Some("expected one table block"))
+            println(f"rows ${count} ${book.preparedRows} ${book.story.formats.size}")
+        }
+        if (book.layout.isComplete) {
+            if (stalled && cycles != (if (reading) 1L else 2L))
+                throw IllegalStateException(Some("missing placeholder frames"))
+            var repeats = 0L
+            var controls = 0L
+            for (p in book.pieces) {
+                if (p.repeated) repeats += 1L else controls += p.fragment.objects.size
+            }
+            if (largeTable) {
+                if (book.preparedRows !=
+                    2050L ||
+                    book.story.formats.size !=
+                    2050L ||
+                    count <
+                    200L ||
+                    controls !=
+                    64L ||
+                    repeats <
+                    count -
+                    1L ||
+                    book.layout.objects.size !=
+                    0L
+                )
+                    throw IllegalStateException(Some("incomplete long table"))
+                for (item in book.layout.pieces)
+                    if (item.block != 0L || item.row < 0L)
+                        throw IllegalStateException(Some("text outside the single table"))
+            } else if (book.layout.objects.size !=
+                16L ||
+                controls !=
+                32L ||
+                repeats ==
+                0L ||
+                count <
+                64L
+            )
+                throw IllegalStateException(Some("incomplete mixed fixture"))
+            println(
+                f"coverage ${book.pieces.size} ${book.borders.size} ${repeats} ${controls} ${
+                    book.layout.objects.size
+                }"
+            )
+            finished = true
+            wake()
+        }
+    }
+}

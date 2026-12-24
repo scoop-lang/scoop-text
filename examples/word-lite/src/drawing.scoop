@@ -1,0 +1,503 @@
+package scoop.examples.wordlite
+
+import scoop.graphics.*
+import scoop.collections.LinkedHashMap
+import scoop.document.layout.*
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+import scoop.text.layout.skia.*
+import scoop.text.layout.ui.*
+
+internal val ink = Color(0.105, 0.16, 0.24)
+
+internal val faint = Color(0.37, 0.43, 0.51)
+
+internal val rule = Color(0.83, 0.86, 0.89)
+
+internal val teal = Color(0.0, 0.40, 0.36)
+
+internal val tint = Color(0.88, 0.95, 0.93)
+
+internal val wash = Color(0.93, 0.94, 0.95)
+
+internal val action = Color(0.10, 0.30, 0.67)
+
+internal val golden = Color(0.99, 0.91, 0.64)
+
+internal fun LayoutRect.rect(): Rect = Rect(x, y, width, height)
+
+private fun rgb(n: Long): Color = Color(
+    ((n / 65536L) and 255L).toDouble() / 255.0,
+    ((n / 256L) and 255L).toDouble() / 255.0, (n and 255L).toDouble() / 255.0
+)
+
+private class Inks : Palette {
+    public override fun resolve(paintId: Long): PaintStyle {
+        val tone = if (paintId >= 1073741824L)
+            rgb(paintId / 64L)
+        else
+            when (paintId and 7L) {
+                case 1L -> teal
+                case 2L -> ink
+                case 3L -> faint
+                case 4L -> action
+                case 5L -> Color(0.78, 0.17, 0.17)
+                case _ -> Color(0.18, 0.21, 0.26)
+            }
+        return PaintStyle(
+            tone, if ((paintId and 32L) != 0L) Some(golden) else None,
+            (paintId and 8L) != 0L, (paintId and 16L) != 0L
+        )
+    }
+}
+
+internal class Studio(val faces: SkiaFonts = openFonts(), private val ownsFaces: Boolean = true) :
+    Closeable {
+    val layout = engine(faces)
+    val renderer = faces.renderer()
+    val art = ArtCache(layout)
+    private val inks = Inks()
+    private val labels = LinkedHashMap<String, ParagraphFragment>()
+    private val pictures = PictureCache()
+    fun picture(data: String): Image = pictures.get(data)
+    public override fun close() {
+        try {
+            try {
+                pictures.close()
+            } finally {
+                renderer.close()
+            }
+        } finally {
+            try {
+                layout.close()
+            } finally {
+                if (ownsFaces) faces.close()
+            }
+        }
+    }
+
+    fun label(
+        c: Canvas,
+        text: String,
+        x: Double,
+        y: Double,
+        size: Double,
+        color: Color,
+        bold: Boolean = false
+    ) {
+        if (text == "") return
+        val key = size.toString() + (if (bold) "B" else "R") + text
+        val f = when (labels.remove(key)) {
+            case Some(val retained) -> retained
+
+            case None -> {
+                val style = body.{font: face.{size: size, weight: if (bold) 700 else 400}}
+                layout.prepare(plainParagraph(SourceStamp(0L, 0L), text, style)).natural()
+            }
+        }
+        if (text.byteLength <= 512L) {
+            if (labels.size >= 160L) labels.remove(labels.keys.iterator().next()!!)
+            labels.put(key, f)
+        }
+        renderer.draw(c, f, Point(x, y), uniformPalette(PaintStyle(color)))
+    }
+
+    fun drawControlText(c: Canvas, fragment: ParagraphFragment, x: Double, y: Double) {
+        renderer.draw(c, fragment, Point(x, y), inks)
+    }
+
+    fun chip(c: Canvas, r: Rect, active: Boolean) {
+        c.drawRoundRect(r, 6.0, 6.0, Paint(if (active) teal else tint))
+        val color = if (active) Color.White else teal
+        c.drawCircle(Point(r.x + 13.0, r.y + r.height / 2.0), 3.5, Paint(color))
+        label(c, if (active) "已确认" else "待审阅", r.x + 23.0, r.y + 5.0, 12.5, color, true)
+    }
+
+    private fun drawBand(
+        c: Canvas,
+        p: Paper,
+        lines: Array<BandLine>,
+        distance: Double,
+        footer: Boolean,
+        number: Long,
+        count: String
+    ) {
+        var y = if (footer) p.height - distance else distance
+        if (footer)
+            for (line in lines)
+                y -= line.measureHeight(layout) + fromPoints(line.before + line.after)
+        for (line in lines) {
+            y += fromPoints(line.before)
+            val text = line.text.replace("{PAGE}", number.toString()).replace("{NUMPAGES}", count)
+            val segments = text.split('\t')
+            for (i in 0L..<segments.size) {
+                if (segments[i].trim() == "") continue
+                val f = layout
+                    .prepare(plainParagraph(SourceStamp(0L, 0L), segments[i], line.style))
+                    .natural()
+                val custom = i > 0L && !line.positional && i <= line.tabs.size
+                val align = if (custom)
+                    line.tabs[i - 1L].alignment
+                else if (i == 1L) "center" else if (i > 1L) "right" else line.align
+                val stop = if (custom)
+                    fromPoints(line.tabs[i - 1L].distance)
+                else if (align == "center")
+                    p.bodyWidth / 2.0
+                else if (align == "right" || align == "end") p.bodyWidth else 0.0
+                val dx = if (align == "center")
+                    stop - f.size.width / 2.0
+                else if (align == "right" || align == "end") stop - f.size.width else stop
+                renderer.draw(c, f, Point(p.margin + dx, y), inks)
+            }
+            y += line.measureHeight(layout) + fromPoints(line.after)
+        }
+    }
+
+    private fun importedBands(c: Canvas, book: Book, page: Long, first: PageDecor) {
+        val p = book.story.paper
+        var current = first
+        var start = 0L
+        var number = page + (first.firstNumber ?: 1L)
+        for (section in book.decorations) {
+            if (section.block >= book.layout.knownBlocks) break
+            val at = book.layout.pageOf(section.block)
+            if (at > page) break
+            val next = section.style
+            current = next
+            start = at
+            if (current.firstNumber != None) number = page - start + current.firstNumber!!
+        }
+        val title = current.title && page == start
+        val even = current.evenOdd && number % 2L == 0L
+        val h = current.header
+        val f = current.footer
+        drawBand(
+            c,
+            p,
+            if (title) h.first else if (even) h.even else h.normal,
+            current.above,
+            false,
+            number,
+            book.pageTotal
+        )
+        drawBand(
+            c,
+            p,
+            if (title) f.first else if (even) f.even else f.normal,
+            current.below,
+            true,
+            number,
+            book.pageTotal
+        )
+    }
+
+    fun sheet(
+        c: Canvas,
+        book: Book,
+        page: Long,
+        selection: EditorSelection?,
+        marked: ByteRange?,
+        proof: Boolean,
+        marks: Array<SourceMark> = []
+    ) {
+        val p = book.story.paper
+        val edge = p.width - p.right
+        c.drawRect(Rect(0.0, 0.0, p.width, p.height), Paint(Color.White))
+        if (!book.contains(page)) {
+            label(c, "正在排版…", p.margin, p.margin, 15.0, faint)
+            return
+        }
+        if (book.unavailable) {
+            label(c, "当前内容无法排入页面", p.margin, p.margin, 18.0, ink, true)
+            label(c, "请撤销上次操作，或调整分栏、缩进和浮动对象。", p.margin, p.margin + 34.0, 14.0, faint)
+            return
+        }
+        if (p.decor?.title != None)
+            importedBands(c, book, page, p.decor!!)
+        else {
+            label(c, book.layout.expand(p.header, page), p.margin, 21.0, 10.5, faint, true)
+            label(c, "WORD LITE", edge - 58.0, 21.0, 10.5, teal, true)
+            c.drawRect(Rect(p.margin, 40.0, edge - p.margin, 1.0), Paint(rule))
+            c.drawRect(Rect(p.margin, p.height - 40.0, edge - p.margin, 1.0), Paint(rule))
+            label(c, book.layout.expand(p.footer, page), p.margin, p.height - 31.0, 10.5, faint)
+            label(
+                c,
+                (page + 1L).toString() + "    /    " + book.pageTotal,
+                edge - 40.0,
+                p.height - 31.0,
+                11.0,
+                ink,
+                true
+            )
+        }
+        val content = book.layout.page(page)
+        for (index in content.objects) {
+            val placement = book.layout.objects[index]
+            val item = p.objects[placement.index]
+            val r = placement.box
+            if (item.foreground) continue
+            if (item.image != "") {
+                c.drawImage(pictures.get(item.image), r.rect())
+                continue
+            }
+            c.drawRoundRect(r.rect(), 7.0, 7.0, Paint(tint))
+            if (r.width <= 16.0 || r.height <= 16.0) continue
+            val box = fitTextBox(
+                layout, plainParagraph(SourceStamp(0L, 1L), item.caption, accent),
+                LogicalSize(r.width - 16.0, r.height - 16.0), [
+                    TextSizeChoice(14.0),
+                    TextSizeChoice(11.0)
+                ], BoxFailure.Ellipsis("…")
+            )
+            renderer.draw(c, box.fragment, Point(r.x + 8.0, r.y + 8.0), inks)
+        }
+        var firstFoot = true
+        for (index in content.generated) {
+            val g = book.layout.generated[index]
+            if (g.kind == GeneratedKind.Footnote && firstFoot) {
+                var offset = if (p.decor?.title == None)
+                    6.0
+                else
+                    g.fragment.input.base.font.size / 2.0
+                for (divider in p.separators)
+                    if (!divider.endnote &&
+                        divider.continuation ==
+                        (g.fragment.consumed.start != 0L)
+                    )
+                        offset = divider.style.style.font.size /
+                            2.0 +
+                            fromPoints(divider.style.after)
+                c
+                    .drawRect(
+                        Rect(
+                            p.margin,
+                            g.y - offset,
+                            if (p.decor?.title == None)
+                                p.width * 0.22
+                            else if (p.bodyWidth < fromPoints(144.0))
+                                p.bodyWidth
+                            else
+                                fromPoints(144.0),
+                            0.7
+                        ),
+                        Paint(if (p.decor?.title == None) rule else rgb(0L))
+                    )
+                firstFoot = false
+            }
+            if (g.note >= 0L && g.fragment.consumed.start == 0L)
+                if (p.decor?.title == None)
+                    label(c, (g.note + 1L).toString() + ".", p.margin, g.y, 11.0, teal, true)
+                else {
+                    val base = g.fragment.input.base
+                    val mark = base.{font: base.font.{size: base.font.size * 0.65}}
+                    val label = layout
+                        .prepare(
+                            plainParagraph(SourceStamp(0L, 0L), (g.note + 1L).toString(), mark)
+                        )
+                        .natural()
+                    val baseline = g.fragment.lines[0L].baseline - base.font.size * 0.35
+                    renderer
+                        .draw(
+                            c,
+                            label,
+                            Point(p.margin, g.y + baseline - label.lines[0L].baseline),
+                            inks
+                        )
+                }
+            if (g.kind == GeneratedKind.ContentsEntry && g.fragment.lines.size == 1L) {
+                val line = g.fragment.lines[0L]
+                var x = g.x + line.segments[0L].used + 12.0
+                while (x < edge - 50.0) {
+                    c.drawRect(Rect(x, g.y + line.baseline - 1.0, 1.5, 1.5), Paint(rule))
+                    x += 5.0
+                }
+            }
+            renderer.draw(c, g.fragment, Point(g.x, g.y), inks)
+        }
+        if (p.decor?.title == None)
+            for (index in content.references) {
+                val ref = book.layout.references[index]
+                label(c, (ref.note + 1L).toString(), p.margin - 20.0, ref.point.y, 10.0, teal, true)
+            }
+        for (index in content.borders) {
+            val border = book.borders[index]
+            if (border.shaded) c.drawRect(border.box.rect(), Paint(tint))
+            val fill = border.fill.toLongOrNone(16)
+            if (fill != None) c.drawRect(border.box.rect(), Paint(rgb(fill!!)))
+            if (border.stroke)
+                c
+                    .drawRect(
+                        border.box.rect(),
+                        Paint(
+                            if (border.imported)
+                                rgb(border.borderColor.toLongOrNone(16) ?: 0L)
+                            else
+                                rule,
+                            PaintingStyle.Stroke,
+                            border.thickness
+                        )
+                    )
+        }
+        for (index in content.pieces) {
+            val item = book.pieces[index]
+            val box = item.box
+            if (item.shaded) c.drawRect(box.rect(), Paint(tint))
+            if (item.marker != "") {
+                val rtl = item.fragment.lines.size > 0L && item.fragment.lines[0L].baseRtl
+                val markerX = if (rtl)
+                    box.x + box.width + 4.0
+                else
+                    box.x - markerIndent(item.marker, 0L) + 2.0
+                if (p.decor?.title != None) {
+                    val style = item.fragment.input.styleAt(0L)
+                    val fragment = layout
+                        .prepare(plainParagraph(SourceStamp(0L, 0L), item.marker, style))
+                        .natural()
+                    val rule = book.story.formats[blockAt(book.blockRanges, item.start)]
+                    val hanging = if (rule.markerWidth == Some(0.0))
+                        markerIndent(item.marker, rule.listLevel) + (rule.hanging ?: 0.0)
+                    else
+                        rule.hanging ?: 24.0
+                    val align = if (item.fragment.lines.size > 0L)
+                        item.fragment.lines[0L].baseline - fragment.lines[0L].baseline
+                    else
+                        0.0
+                    renderer
+                        .draw(
+                            c,
+                            fragment,
+                            Point(if (rtl) markerX else box.x - hanging, box.y + align),
+                            inks
+                        )
+                } else
+                    label(c, item.marker, markerX, box.y + 1.5, 15.0, teal, true)
+            }
+            for (note in book.story.notes) {
+                if (note.resolved || note.kind == NoteKind.Footnote || note.kind == NoteKind.Endnote
+                )
+                    continue
+                for (b in item.boxes(note.range)) {
+                    val rect = item.rect(b.rect)
+                    if (note.kind == NoteKind.Link)
+                        c
+                            .drawRect(
+                                Rect(rect.x, rect.y + rect.height - 1.0, rect.width, 1.0),
+                                Paint(action)
+                            )
+                    else
+                        c.drawRect(rect.rect(), Paint(golden))
+                }
+            }
+            when (selection) {
+                case Some(val sel) ->
+                    for (box in item.boxes(sel.range))
+                        c.drawRect(item.rect(box.rect).rect(), Paint(Color(0.72, 0.85, 1.0)))
+                case None -> Unit
+            }
+            val origin = Point(item.x, item.y)
+            drawComponentText(c, renderer, item.fragment, origin, inks)
+            if (proof || item.repeated)
+                for (o in item.fragment.objects) {
+                    val kind = book.story.objectKind(o.key)
+                    val r = item.rect(o.rect)
+                    if (kind == "badge") {
+                        val control = book
+                            .story
+                            .controlText(layout, o.key, item.fragment.input.style)
+                        if (control?.usedBlock != None)
+                            drawControlText(c, control!!, r.x, r.y)
+                        else
+                            chip(c, r.rect(), false)
+                    } else {
+                        val source = book.story.input.objectItem(o.key)!!.alternateText
+                        val visual = art.resolve(kind, source)
+                        visual.paint(this, c, r.x, r.y)
+                    }
+                }
+            if (!item.repeated)
+                for (m in marks)
+                    drawMark(c, item, m)
+            when (marked) {
+                case Some(val r) ->
+                    for (box in item.boxes(r)) {
+                        val rect = item.rect(box.rect)
+                        c
+                            .drawRect(
+                                Rect(rect.x, rect.y + rect.height - 1.0, rect.width, 1.0),
+                                Paint(teal)
+                            )
+                    }
+                case None -> Unit
+            }
+        }
+        for (index in content.objects) {
+            val placement = book.layout.objects[index]
+            val item = p.objects[placement.index]
+            if (item.foreground && item.image != "")
+                c.drawImage(pictures.get(item.image), placement.box.rect())
+        }
+        when (selection) {
+            case Some(val sel) ->
+                if (sel.anchor.offset == sel.cursor.offset) {
+                    val piece = book.locate(sel.cursor) ?: return
+                    if (piece.page == page)
+                        c.drawRect(piece.caret(sel.cursor)!!.rect(), Paint(action))
+                }
+            case None -> Unit
+        }
+    }
+
+    private fun drawMark(c: Canvas, piece: Piece, mark: SourceMark) {
+        val range = mark.range
+        if (range.start == range.end) {
+            val r = piece.caret(Position(range.start)) ?: return
+            c.drawRect(Rect(r.x - 1.5, r.y, 3.0, r.height), Paint(Color(0.8, 0.16, 0.13)))
+            c.drawRect(Rect(r.x - 4.0, r.y, 8.0, 2.0), Paint(Color(0.8, 0.16, 0.13)))
+            return
+        }
+        val color = when (mark.role) {
+            case "spelling" -> Color(0.86, 0.18, 0.18)
+            case "grammar" -> action
+            case "style" -> Color(0.55, 0.28, 0.77)
+            case _ -> teal
+        }
+        val pen = Paint(color, PaintingStyle.Stroke, 1.2)
+        for (box in piece.boxes(range)) {
+            val r = piece.rect(box.rect)
+            val vertical = piece.fragment.input.style.writingMode != WritingMode.HorizontalTb
+            val length = if (vertical) r.height else r.width
+            if (mark.role == "grammar" || mark.role == "spelling") {
+                var pos = 0.0
+                var rise = 0.0
+                while (pos < length) {
+                    val end = if (pos + 2.5 < length) pos + 2.5 else length
+                    val next = 2.0 - rise
+                    val x = r.x + r.width - 1.0
+                    val y = r.y + r.height - 1.0
+                    if (vertical)
+                        c.drawLine(Point(x - rise, r.y + pos), Point(x - next, r.y + end), pen)
+                    else
+                        c.drawLine(Point(r.x + pos, y - rise), Point(r.x + end, y - next), pen)
+                    pos = end
+                    rise = next
+                }
+            } else {
+                if (vertical)
+                    c.drawRect(Rect(r.x + r.width - 1.5, r.y, 1.5, r.height), Paint(color))
+                else
+                    c.drawRect(Rect(r.x, r.y + r.height - 1.5, r.width, 1.5), Paint(color))
+            }
+        }
+    }
+
+    fun png(book: Book, page: Long): Array<Byte> {
+        val paper = book.story.paper
+        return RasterSurface(paper.width.toInt() * 2, paper.height.toInt() * 2, 2.0)
+            .use { surface ->
+                surface.draw { c -> sheet(c, book, page, None, None, true) }
+                surface.snapshot().use { image -> image.encodePng() }
+            }
+    }
+}

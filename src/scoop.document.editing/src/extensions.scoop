@@ -1,0 +1,94 @@
+package scoop.document.editing
+
+import scoop.text.*
+import scoop.collections.HashMap
+import scoop.collections.sortedBy
+
+/** Stable identifiers are independent of presentation. The application supplies
+ * its context and interprets the payload and result. No global registrations. */
+public class EditCommand<C> public constructor(
+    public val id: String,
+    public val title: String,
+    public val execute: (C, String) -> String
+)
+
+public struct SourceMark(val range: ByteRange, val role: String, val hint: String = "")
+
+public class EditExtension<C> public constructor(
+    public val id: String,
+    public val title: String,
+    public val commands: Array<EditCommand<C>>,
+    public val marks: (C) -> Array<SourceMark> = { _ -> [] }
+)
+
+public class EditorKit<C> public constructor(public val extensions: Array<EditExtension<C>>) {
+    private val handlers = HashMap<String, EditCommand<C>>()
+    init {
+        val names = HashMap<String, Boolean>()
+        for (module in extensions) {
+            if (module.id == "" || names.containsKey(module.id))
+                throw IllegalArgumentException(Some("empty or duplicate extension id"))
+            names.put(module.id, true)
+            for (cmd in module.commands) {
+                if (cmd.id == "" || handlers.containsKey(cmd.id))
+                    throw IllegalArgumentException(Some("empty or duplicate command id"))
+                handlers.put(cmd.id, cmd)
+            }
+        }
+    }
+
+    public fun execute(context: C, id: String, payload: String = ""): String {
+        val command = handlers[id] ?: throw IllegalArgumentException(Some("unknown command " + id))
+        return command.execute(context, payload)
+    }
+
+    public fun marks(context: C, source: TextIndex): Array<SourceMark> {
+        val result = ArrayList<SourceMark>()
+        for (module in extensions)
+            for (mark in module.marks(context)) {
+                validateMark(source, mark.range)
+                result.add(mark)
+            }
+        return result.toArray()
+    }
+}
+
+private fun validateMark(index: TextIndex, range: ByteRange) {
+    index.check(range)
+    if (!index.isGrapheme(range.start) || !index.isGrapheme(range.end))
+        throw IllegalArgumentException(Some("range splits a grapheme"))
+}
+
+/** Read-only source inspection with optional edits. A result is valid only for
+ * the exact input index it was produced from. */
+public struct Finding(
+    val range: ByteRange,
+    val category: String,
+    val message: String,
+    val replacements: Array<String> = []
+)
+
+public interface TextInspector {
+    public fun inspect(source: TextIndex): Array<Finding>
+}
+
+public class Inspection public constructor(
+    public val source: TextIndex,
+    providers: Array<TextInspector>
+) {
+    public val findings: Array<Finding> = collect(providers)
+    private fun collect(providers: Array<TextInspector>): Array<Finding> {
+        val result = ArrayList<Finding>()
+        for (provider in providers)
+            for (item in provider.inspect(source)) {
+                validateMark(source, item.range)
+                result.add(item)
+            }
+        return result.sortedBy<Finding, Long> { item -> item.range.start }.toArray()
+    }
+    public fun get(current: TextIndex, i: Long): Finding {
+        if (current !== source) throw IllegalStateException(Some("stale inspection"))
+        if (i < 0L || i >= findings.size) throw IllegalArgumentException(Some("unknown finding"))
+        return findings[i]
+    }
+}

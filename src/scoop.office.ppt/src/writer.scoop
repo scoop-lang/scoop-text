@@ -48,39 +48,101 @@ private fun littleRGB(value: String): Long {
 
 private fun masterUnit(pt: Double): Long = (pt * 8.0 + if (pt >= 0.0) 0.5 else -0.5).toLong()
 
+// [MS-PPT] 2.9. TextMasterStyleLevel uses explicit level numbers for
+// subtitle, centered title and the two half/quarter body styles only.
+private fun ByteArrayBuilder.masterStyle(kind: Long) {
+    record(4003L, 0L, kind) { style ->
+        val levels = if (kind == 0L || kind == 6L) 1L else 5L
+        style.short(levels)
+        for (level in 0L..<levels) {
+            if (kind >= 5L) style.short(level)
+            if (kind >= 5L) {
+                style.word(0L)
+                style.word(0L)
+            } else if (level > 0L) {
+                style.word(0x500L)
+                style.short(288L * level)
+                style.short(288L * level)
+                style.word(0L)
+            } else {
+                // PF specifies every base-level property, in wire order.
+                style.word(0x003ffdffL)
+                style.short(0L) // no bullets
+                style.short(0x2022L)
+                style.short(0L) // Arial
+                style.short(100L)
+                style.word(0xff000000L)
+                style.short(0L) // left
+                style.short(100L)
+                style.short(0L)
+                style.short(0L)
+                style.short(0L)
+                style.short(0L)
+                style.short(576L) // default tab stop
+                style.short(0L) // no custom tab stops
+                style.short(0L)
+                style.short(7L) // wrap
+                style.short(0L)
+                style.word(0x00efffffL)
+                style.short(0L)
+                style.short(0L)
+                style.short(0L)
+                style.short(0L)
+                style.short(0xffffL)
+                style
+                    .short(
+                        when (kind) {
+                            case 0L -> 44L
+                            case 1L -> 28L
+                            case 2L -> 12L
+                            else -> 18L
+                        }
+                    )
+                style.word(0x01000000L)
+                style.short(0L)
+            }
+        }
+    }
+}
+
 private fun ByteArrayBuilder.environment() {
     record(1010L, 15L) { env ->
+        env
+            .record(4040L, 15L, 2L) { lineBreak ->
+                lineBreak.record(4050L, 0L, 3L) { settings -> settings.word(0L) }
+            }
         env
             .record(2005L, 15L) { fonts ->
                 fonts
                     .record(4023L) { font ->
                         val name = Charset.Utf16LE.encode("Arial")
                         font.put(name)
-                        font.put(Array<Byte>(68L - name.size) { _ -> 0.toByte() })
+                        font.put(Array<Byte>(64L - name.size) { _ -> 0.toByte() })
+                        font.word(0x22040000L)
                     }
             }
         env
             .record(4004L) { cf ->
-                cf.word(128L);
-                cf.word(0L)
+                cf.word(0x00400080L)
+                cf.short(0L)
+                cf.short(0L)
             }
         env
             .record(4005L) { pf ->
-                pf.word(134217728L);
-                pf.word(0L)
+                pf.short(0L) // reserved
+                pf.word(0x002e0800L)
+                pf.short(0L)
+                pf.short(2L)
+                pf.short(0L)
             }
         env
             .record(4009L) { si ->
-                si.word(2L);
+                si.word(7L)
+                si.short(0L)
                 si.short(1033L)
+                si.short(0L)
             }
-        env
-            .record(4003L, 0L, 4L) { s ->
-                s.short(1L);
-                s.word(0L);
-                s.word(131072L);
-                s.short(18L)
-            }
+        env.masterStyle(4L)
     }
 }
 
@@ -114,12 +176,12 @@ private fun ByteArrayBuilder.colors(background: String, instance: Long = 1L) {
 
 /** Inline Unicode text in OfficeArtClientTextbox avoids a dependency on the
  * outline list for user-drawn objects. Style counts include the final mark. */
-private fun ByteArrayBuilder.textBox(shape: PptxShape, note: Boolean) {
+private fun ByteArrayBuilder.textBox(shape: PptxShape, type: Long) {
     val text = Charset.Utf16LE.encode(shape.text.replace("\n", "\r"))
     val count = text.size / 2L + 1L
     record(61453L, 15L) { box ->
-        box.record(3999L) { kind -> kind.word(if (note) 2L else 4L) }
-        box.record(4000L) { chars -> chars.put(text) }
+        box.record(3999L) { kind -> kind.word(type) }
+        if (text.size > 0L) box.record(4000L) { chars -> chars.put(text) }
         box
             .record(4001L) { runs ->
                 runs.word(count)
@@ -172,7 +234,13 @@ private fun ByteArrayBuilder.anchor(box: PptxShape) {
         if (small) short(v) else word(v)
 }
 
-private fun ByteArrayBuilder.shape(t: PptxShape, id: Long, blip: Long, note: Boolean) {
+private fun ByteArrayBuilder.shape(
+    t: PptxShape,
+    id: Long,
+    blip: Long,
+    placement: Long,
+    position: Long
+) {
     val kind = if (blip > 0L)
         75L
     else
@@ -194,7 +262,7 @@ private fun ByteArrayBuilder.shape(t: PptxShape, id: Long, blip: Long, note: Boo
         if (blip > 0L) {
             options.property(0x4104L, blip)
         } else {
-            options.property(128L, id)
+            if (placement != 5L && placement != 11L) options.property(128L, id)
             options.property(135L, 3L)
             if (t.fill != "") options.property(385L, littleRGB(t.fill))
             options.property(447L, if (t.fill != "") 0x100010L else 0x100000L)
@@ -204,7 +272,33 @@ private fun ByteArrayBuilder.shape(t: PptxShape, id: Long, blip: Long, note: Boo
         sp.header(61451L, options.size, 3L, options.size / 6L)
         sp.put(options.toByteArray())
         sp.anchor(t)
-        if (blip == 0L && (t.text != "" || kind == 202L)) sp.textBox(t, note)
+        if (placement != 0L) {
+            sp
+                .record(61457L, 15L) { data ->
+                    data
+                        .record(3011L) { atom ->
+                            atom.word(position)
+                            atom.word(placement)
+                        }
+                }
+        }
+        if (blip ==
+            0L &&
+            placement !=
+            5L &&
+            placement !=
+            11L &&
+            (t.text != "" || kind == 202L || placement != 0L)
+        ) {
+            val textType = when (placement) {
+                case 1L -> 0L
+                case 2L -> 1L
+                case 6L -> 2L
+                case 12L -> 2L
+                else -> 4L
+            }
+            sp.textBox(t, textType)
+        }
     }
 }
 
@@ -253,14 +347,52 @@ private class Drawings {
         return imageCount
     }
 
-    fun draw(dst: ByteArrayBuilder, slide: PptxSlide, note: Boolean = false) {
+    // [MS-PPT] 2.5.10. The master layout declares five placeholders, in
+    // the same order as the placement types in the SlideAtom.
+    fun mainMaster(dst: ByteArrayBuilder, width: Double, height: Double) {
+        val shapes = [
+            PptxShape(
+                "",
+                width * 0.05,
+                height * 0.04,
+                width * 0.90,
+                height * 0.16,
+                kind = "rect",
+                font = PptxFont(44.0)
+            ),
+            PptxShape(
+                "",
+                width * 0.05,
+                height * 0.24,
+                width * 0.90,
+                height * 0.64,
+                kind = "rect",
+                font = PptxFont(28.0)
+            ),
+            PptxShape("", width * 0.05, height * 0.91, width * 0.20, height * 0.06, kind = "rect"),
+            PptxShape("", width * 0.30, height * 0.91, width * 0.40, height * 0.06, kind = "rect"),
+            PptxShape("", width * 0.75, height * 0.91, width * 0.20, height * 0.06, kind = "rect")
+        ]
+        draw(dst, PptxSlide(shapes), [1L, 2L, 7L, 9L, 8L])
+    }
+
+    fun notePage(dst: ByteArrayBuilder, text: String, master: Boolean) {
+        // The page preview and notes text are separate placeholders. A loose
+        // text box is not visible in the presenter or the notes pane.
+        val shapes = [
+            PptxShape("", 36.0, 36.0, 468.0, 312.0, kind = "rect"),
+            PptxShape(text, 36.0, 360.0, 468.0, 320.0, kind = "rect")
+        ]
+        draw(dst, PptxSlide(shapes), if (master) [5L, 6L] else [11L, 12L])
+    }
+    fun draw(dst: ByteArrayBuilder, slide: PptxSlide, placements: Array<Long> = []) {
         val drawing = sizes.size + 1L
         val n = slide.shapes.size
         if (drawing > 4095L || n > 1022L)
             throw IllegalArgumentException(Some("too many PPT drawings or shapes"))
         val base = drawing * 1024L
         sizes.add(n + 2L)
-        shapeCount += n + 2L
+        shapeCount += n + 1L
         maxId = base + n + 2L
         dst
             .record(1036L, 15L) { data ->
@@ -288,7 +420,14 @@ private class Drawings {
                                     }
                                 for (i in 0L..<n) {
                                     val t = slide.shapes[i]
-                                    tree.shape(t, base + 2L + i, image(t), note)
+                                    tree
+                                        .shape(
+                                            t,
+                                            base + 2L + i,
+                                            image(t),
+                                            if (i < placements.size) placements[i] else 0L,
+                                            i
+                                        )
                                 }
                             }
                         dg
@@ -347,11 +486,11 @@ private class Drawings {
 private fun ByteArrayBuilder.slideAtom(master: Boolean, note: Long = 0L) {
     record(1007L, 2L) { atom ->
         atom.word(if (master) 1L else 16L)
-        atom.word(0L)
-        atom.word(0L)
+        atom.word(if (master) 0x09070201L else 0L)
+        atom.word(if (master) 8L else 0L)
         atom.word(if (master) 0L else 0x80000000L)
         atom.word(note)
-        atom.word(0L)
+        atom.word(if (master) 0L else 3L)
     }
 }
 
@@ -373,6 +512,42 @@ private fun currentUser(edit: Long): Array<Byte> {
     return user.toByteArray()
 }
 
+// [MS-PPT] 2.1.4–5: PowerPoint for Mac checks both summary streams when
+// opening a legacy presentation. Emit a single Unicode property set for
+// each, without adding author, title, time or other invented metadata.
+private fun summaryStream(document: Boolean): CfbStream {
+    val out = ByteArrayBuilder()
+    out.short(0xfffeL)
+    out.short(0L)
+    out.word(0x00020006L)
+    for (_ in 0L..<4L)
+        out.word(0L) // CLSID_NULL
+    out.word(1L)
+    if (document) {
+        // FMTID_DocSummaryInformation
+        out.word(0xd5cdd502L)
+        out.word(0x101b2e9cL)
+        out.word(0x00089793L)
+        out.word(0xaef92c2bL)
+    } else {
+        // FMTID_SummaryInformation
+        out.word(0xf29f85e0L)
+        out.word(0x10684ff9L)
+        out.word(0x000891abL)
+        out.word(0xd9b3272bL)
+    }
+    out.word(48L) // first property set, relative to stream
+    out.word(24L)
+    out.word(1L)
+    out.word(1L) // PID_CODEPAGE
+    out.word(16L) // typed property, relative to property set
+    out.word(2L) // VT_I2 with padding
+    out.short(1200L)
+    out.short(0L)
+    val name = if (document) "\u{0005}DocumentSummaryInformation" else "\u{0005}SummaryInformation"
+    return CfbStream(name, out.toByteArray())
+}
+
 /** Creates a PowerPoint 97–2003 CFB with a single complete edit. */
 public fun writePpt(presentation: PptxPresentation): Array<Byte> {
     val deck = presentation
@@ -386,16 +561,9 @@ public fun writePpt(presentation: PptxPresentation): Array<Byte> {
         .record(1016L, 15L) { master ->
             master.slideAtom(true)
             master.colors("FFFFFF", 6L)
-            for (kind in [0L, 1L, 2L, 5L, 6L]) {
-                master
-                    .record(4003L, 0L, kind) { style ->
-                        style.short(1L)
-                        if (kind >= 5L) style.short(0L)
-                        style.word(0L)
-                        style.word(0L)
-                    }
-            }
-            drawings.draw(master, PptxSlide([]))
+            for (kind in [0L, 1L, 2L, 4L, 5L, 6L, 7L, 8L])
+                master.masterStyle(kind)
+            drawings.mainMaster(master, deck.width, deck.height)
             master.colors("FFFFFF")
         }
     var notesMaster = 0L
@@ -407,10 +575,10 @@ public fun writePpt(presentation: PptxPresentation): Array<Byte> {
                 .record(1008L, 15L) { notes ->
                     notes
                         .record(1009L, 1L) { atom ->
-                            atom.word(0x80000000L);
+                            atom.word(0L);
                             atom.word(0L)
                         }
-                    drawings.draw(notes, PptxSlide([]))
+                    drawings.notePage(notes, "", true)
                     notes.colors("FFFFFF")
                 }
             break
@@ -440,12 +608,7 @@ public fun writePpt(presentation: PptxPresentation): Array<Byte> {
                             atom.word(id);
                             atom.word(7L)
                         }
-                    drawings
-                        .draw(
-                            notes,
-                            PptxSlide([PptxShape(slide.notes, 36.0, 360.0, 468.0, 320.0)]),
-                            true
-                        )
+                    drawings.notePage(notes, slide.notes, false)
                     notes.colors("FFFFFF")
                 }
         }
@@ -502,5 +665,14 @@ public fun writePpt(presentation: PptxPresentation): Array<Byte> {
     files.add(CfbStream("PowerPoint Document", stream.toByteArray()))
     if (drawings.pictures.size > 0L)
         files.add(CfbStream("Pictures", drawings.pictures.toByteArray()))
-    return writeCfb(files.toArray())
+    files.add(summaryStream(false))
+    files.add(summaryStream(true))
+    // CLSID_PowerPointShow8, stored in the CFB root directory entry.
+    val clsid = ByteArrayBuilder()
+    clsid.word(0x64818d10L)
+    clsid.short(0x4f9bL)
+    clsid.short(0x11cfL)
+    clsid.word(0xaa00ea86L)
+    clsid.word(0xe829b900L)
+    return writeCfb(files.toArray(), rootClassId = clsid.toByteArray())
 }

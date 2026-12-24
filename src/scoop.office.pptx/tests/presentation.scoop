@@ -65,6 +65,53 @@ private class PresentationML {
         assertEquals("修改", pptxParagraphs(shapes[0L].{text: "修改"})[0L].runs[0L].text)
     }
 
+    private fun related(pkg: OpcPackage, path: String, name: String): String {
+        for (r in pkg.relationships(path)) {
+            if (!r.external && r.type == relNS + "/" + name) {
+                assertTrue(pkg.requireBytes(r.target).size > 0L)
+                return r.target
+            }
+        }
+        throw IllegalStateException(Some("Missing " + name))
+    }
+
+    @Test fun separateMasterThemesAndMatchingPlaceholders() {
+        val title = PptxShape("标题", placeholder = "title")
+        val body = PptxShape("正文", placeholder = "body", placeholderIndex = 1L)
+        val cover = PptxSlide([title, body, body.{text: "复制"}], notes = "讲者备注")
+        val second = PptxSlide([title, body])
+        val last = PptxSlide([body.{placeholder: "subTitle"}], notes = "尾页")
+        val bytes = writePptx(PptxPresentation([cover, second, last]))
+        val pkg = readOpc(bytes)
+        val root = "ppt/presentation.xml"
+        val master = related(pkg, root, "slideMaster")
+        val noteMaster = related(pkg, root, "notesMaster")
+        val theme = related(pkg, master, "theme")
+        assertEquals(theme, related(pkg, root, "theme"))
+        assertTrue(theme != related(pkg, noteMaster, "theme"))
+        val notes = related(pkg, "ppt/slides/slide1.xml", "notesSlide")
+        assertEquals(noteMaster, related(pkg, notes, "notesMaster"))
+        for (path in [notes, noteMaster]) {
+            val xml = String.fromUtf8(pkg.requireBytes(path))
+            assertTrue(xml.contains("type=\"sldImg\""))
+            assertTrue(xml.contains("type=\"body\""))
+        }
+        val first = related(pkg, "ppt/slides/slide1.xml", "slideLayout")
+        assertEquals(first, related(pkg, "ppt/slides/slide2.xml", "slideLayout"))
+        assertTrue(first != related(pkg, "ppt/slides/slide3.xml", "slideLayout"))
+        assertEquals(master, related(pkg, first, "slideMaster"))
+        val xml = String.fromUtf8(pkg.requireBytes(first))
+        assertTrue(xml.contains("type=\"title\""))
+        assertTrue(xml.contains("type=\"body\""))
+        val back = readPptx(bytes)
+        assertEquals("讲者备注", back.slides[0L].notes)
+        assertEquals("尾页", back.slides[2L].notes)
+        assertEquals("body", back.slides[0L].shapes[1L].placeholder)
+        assertEquals("", back.slides[0L].shapes[2L].placeholder)
+        assertEquals("复制", back.slides[0L].shapes[2L].text)
+        assertEquals("subTitle", back.slides[2L].shapes[0L].placeholder)
+    }
+
     @Test fun extensionStoresBytesWithoutActivation() {
         val o = OfficeObject(
             "ole",

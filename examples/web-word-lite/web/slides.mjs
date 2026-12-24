@@ -196,12 +196,12 @@ export function mountSlides({host, toolbar, model, reading, change, notify}) {
     change(() => Object.assign(target,values), () => Object.assign(target,prior));
   }
   function format(values) { if (canText(selected)) patch(selected,{...values,formatted:true}); }
-  function editValue(target,key,value) {
+  function editValue(target,values) {
     // Keep native composition and caret state while the host records history.
     writing = true;
-    try { patch(target,{[key]:value}); } finally { writing = false; }
+    try { patch(target,values); } finally { writing = false; }
   }
-  notes.oninput = () => editValue(slide(),"notes",notes.value);
+  notes.oninput = () => editValue(slide(),{notes:notes.value});
   function insertSlide(copy) {
     if (readonly()) return;
     const at = slide() ? index + 1 : 0;
@@ -459,7 +459,32 @@ export function mountSlides({host, toolbar, model, reading, change, notify}) {
     node.append(field);
     editing = field;
     if (item.kind === "table") field.style.background = "white";
-    field.oninput = () => editValue(item,"text",field.value);
+    const originalSize = item.size || 18;
+    field.oninput = () => {
+      const values = {text:field.value};
+      if (item.kind !== "table" && field.clientHeight > 0 && field.clientWidth > 0) {
+        // Measure only the active textbox. Use the same point size in the
+        // saved model, the slide and its thumbnail, in one undo operation.
+        const fits = size => {
+          field.style.fontSize = size + "px";
+          return field.scrollHeight <= field.clientHeight && field.scrollWidth <= field.clientWidth;
+        };
+        let next = originalSize;
+        if (!fits(next)) {
+          let lo = Math.min(1, next), hi = next;
+          for (let i = 0; i < 10 && hi - lo > 0.1; i++) {
+            const mid = (lo + hi) / 2;
+            if (fits(mid)) lo = mid;
+            else hi = mid;
+          }
+          // Leave room for differences in font fallback on desktop Office.
+          next = Math.max(1, Math.floor(lo * 9.7) / 10);
+          field.style.fontSize = next + "px";
+        }
+        if (next !== item.size) Object.assign(values, {size:next, formatted:true});
+      }
+      editValue(item,values);
+    };
     field.onblur = () => {
       if (field !== editing) return;
       editing = undefined;

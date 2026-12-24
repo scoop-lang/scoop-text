@@ -78,11 +78,16 @@ async page => {
   await locator(".sl-edit").fill(after);
   await page.keyboard.press("Control+Enter");
   await label(after).waitFor();
+  const fits = () => label(after).evaluate(el => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth);
+  check(await fits(), "Edited slide text overflows its shape");
   await click("#panel-undo");
   await label(before).waitFor();
   await click("#panel-redo");
   await label(after).waitFor();
-  await roundTrips(["pptx","ppt","odp","dps"], async () => label(after).waitFor());
+  await roundTrips(["pptx","ppt","odp","dps"], async ext => {
+    await label(after).waitFor();
+    if (ext === "pptx") check(await fits(), "Text overflow after PPTX export");
+  });
   await click("#mode");
   await label(after).locator("..").dblclick();
   await page.keyboard.press("Delete");

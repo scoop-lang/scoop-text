@@ -5,8 +5,62 @@ import scoop.office.pptx.*
 import scoop.test.*
 import scoop.text.*
 
+private fun field(bytes: Array<Byte>, offset: Long): Long {
+    var value = 0L
+    for (i in 0L..<4L)
+        value = value or ((bytes[offset + i].toLong() and 255L) shl (8L * i))
+    return value
+}
+
 @Test
 private class BinaryPowerPoint {
+    @Test fun powerPointClassAndUnicodePropertySets() {
+        val bytes = writePpt(PptxPresentation([PptxSlide([])]))
+        // CFB version 3, first directory sector, first entry CLSID.
+        val clsid = (field(bytes, 48L) + 1L) * 512L + 80L
+        assertEquals(0x64818d10L, field(bytes, clsid))
+        assertEquals(0x11cf4f9bL, field(bytes, clsid + 4L))
+        assertEquals(0xaa00ea86L, field(bytes, clsid + 8L))
+        assertEquals(0xe829b900L, field(bytes, clsid + 12L))
+        val streams = readCfb(bytes)
+        val summary = cfbStream(streams, "\u{0005}SummaryInformation")!!
+        val document = cfbStream(streams, "\u{0005}DocumentSummaryInformation")!!
+        assertEquals(0xf29f85e0L, field(summary, 28L))
+        assertEquals(0x10684ff9L, field(summary, 32L))
+        assertEquals(0x000891abL, field(summary, 36L))
+        assertEquals(0xd9b3272bL, field(summary, 40L))
+        assertEquals(0xd5cdd502L, field(document, 28L))
+        assertEquals(0x101b2e9cL, field(document, 32L))
+        assertEquals(0x00089793L, field(document, 36L))
+        assertEquals(0xaef92c2bL, field(document, 40L))
+        for (data in [summary, document]) {
+            assertEquals(72L, data.size)
+            assertEquals(0xfffeL, field(data, 0L))
+            assertEquals(1L, field(data, 24L))
+            val setStart = field(data, 44L)
+            assertEquals(data.size, setStart + field(data, setStart))
+            assertEquals(1L, field(data, setStart + 4L))
+            assertEquals(1L, field(data, setStart + 8L)) // PID_CODEPAGE
+            val pos = setStart + field(data, setStart + 12L)
+            assertEquals(2L, field(data, pos)) // VT_I2
+            assertEquals(1200L, field(data, pos + 4L))
+        }
+    }
+
+    @Test fun mainMasterDeclaresTitleBodyAndFooterPlaceholders() {
+        val streams = readCfb(writePpt(PptxPresentation([PptxSlide([])])))
+        val user = cfbStream(streams, "Current User")!!
+        val data = cfbStream(streams, "PowerPoint Document")!!
+        val edit = field(user, 16L)
+        val directory = field(data, edit + 20L)
+        val master = field(data, directory + 16L)
+        assertEquals(1016L, field(data, master) shr 16L)
+        assertEquals(1007L, field(data, master + 8L) shr 16L)
+        assertEquals(1L, field(data, master + 16L))
+        assertEquals(0x09070201L, field(data, master + 20L))
+        assertEquals(8L, field(data, master + 24L))
+    }
+
     @Test fun realCompoundStreamsAndSlideOrder() {
         val title = PptxShape(
             "中文\nSecond 𠮟",

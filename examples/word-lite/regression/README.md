@@ -16,14 +16,14 @@ python -m pip install Pillow
 
 ```sh
 python examples/word-lite/run.py --docx-regression /tmp/word-lite-check
-python examples/word-lite/run.py --docx-regression /tmp/word-lite-live --refresh-word --check-export
+python examples/word-lite/run.py --docx-regression ~/tmp/word-lite-live --refresh-word --check-export
 ```
 
-Word 可能提示授予自动化及输出目录访问权限。脚本在临时目录中以只读方式打开唯一命名的副本，分页后导出 PDF，仅关闭该副本。已留存一套参照 PDF 时，可复用其中的原件 PDF 和 `version.txt`，并用已构建的程序独立复测。以下命令中的 `--check-export` 仍会调用 Word，并在指定 PDF 目录更新 `export-*` 文件。只复测应用时，将该选项改成 `--check-reimport`，即可用 Word Lite 再导入新 DOCX。
+首次运行可能需要允许自动化控制 Word。脚本把交给 Word 的只读副本和临时 PDF 都放在 `~/tmp` 的独立子目录中，仅关闭该副本，再将结果移入指定的报告目录。已留存一套参照 PDF 时，可复用其中的原件 PDF 和 `version.txt`，并用已构建的程序独立复测。以下命令中的 `--check-export` 仍会调用 Word，并在指定 PDF 目录更新 `export-*` 文件。只复测应用时，将该选项改成 `--check-reimport`，即可用 Word Lite 再导入新 DOCX。
 
 ```sh
-python examples/word-lite/regression/compare.py /path/to/word-lite /tmp/word-lite-compare \
-  --pdf-dir /tmp/word-lite-live/Word-PDF --check-export --check-native
+python examples/word-lite/regression/compare.py /path/to/word-lite ~/tmp/word-lite-compare \
+  --pdf-dir ~/tmp/word-lite-live/Word-PDF --check-export --check-native
 ```
 
 [原生 DOCX 库](../../../src/scoop.office.docx/README.md)负责文件读写。Python 仅调度构建和测试、校验原件摘要、读取参照 PDF 和对比应用输出。导入或导出文档本身不要求安装 Python、Word 或 PDF 工具。普通工作区测试会运行两库与应用的 Scoop 测试。视觉对照需要单独运行，使用同一台 Mac 和匹配的字体最容易重现。文档请求的字体不可用时，系统后备字体可能导致折行和分页变化。应用可使用本机 Word 附带的部分字体，仓库不分发这些字体。

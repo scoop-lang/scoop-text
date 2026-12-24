@@ -1,5 +1,6 @@
 package scoop.office.pptx
 
+import scoop.collections.HashMap
 import scoop.office.objects.OfficeObject
 import scoop.office.opc.*
 import scoop.text.*
@@ -9,7 +10,7 @@ private val prefix = "application/vnd.openxmlformats-officedocument.presentation
 
 private val main = "ppt/presentation.xml"
 
-private val layout = "ppt/slideLayouts/slideLayout1.xml"
+private val notesTheme = "ppt/theme/theme2.xml"
 
 private val master = "ppt/slideMasters/slideMaster1.xml"
 
@@ -79,7 +80,7 @@ private fun XmlWriter.identify(tag: String, t: PptxShape, id: Long) {
     startElement("p:nv" + tag + "Pr")
     val name = if (t.name == "") "Shape " + id.toString() else t.name
     emptyElement("p:cNvPr", [a("id", id.toString()), a("name", name), a("descr", t.description)])
-    if (tag == "Sp" && (t.kind == "text" || t.kind == "object"))
+    if (tag == "Sp" && t.placeholder == "" && (t.kind == "text" || t.kind == "object"))
         emptyElement("p:cNvSpPr", [a("txBox", "1")])
     else
         emptyElement("p:cNv" + tag + "Pr")
@@ -400,7 +401,76 @@ private class PowerPoint(private val deck: PptxPresentation) {
         }
         w.endElement()
     }
-    private fun slide(path: String, page: PptxSlide, idx: Long) {
+    private val layoutPaths = ArrayList<String>()
+    private val layouts = HashMap<String, String>()
+
+    // Keep valid placeholder links, including decks that give one index
+    // different roles on different layouts. A copied shape may repeat an
+    // index. Its resolved content and transform then stand on their own.
+    private fun normalize(page: PptxSlide): PptxSlide {
+        val seen = HashMap<Long, Boolean>()
+        val shapes = Array<PptxShape>(page.shapes.size) { i ->
+            val t = page.shapes[i]
+            val idx = t.placeholderIndex
+            if (t.placeholder == "")
+                t
+            else if (idx < 0L || idx >= 4294967295L || seen[idx] == Some(true))
+                t.{placeholder: "", placeholderIndex: 0L}
+            else {
+                seen[idx] = true
+                t
+            }
+        }
+        return page.{shapes: shapes}
+    }
+
+    private fun layoutFor(page: PptxSlide): String {
+        val key = StringBuilder()
+        val slots = ArrayList<PptxShape>()
+        for (t in page.shapes) {
+            if (t.placeholder == "") continue
+            key.append(t.placeholder)
+            key.append(":")
+            key.append(t.placeholderIndex.toString())
+            key.append("/")
+            slots
+                .add(
+                    PptxShape(
+                        "",
+                        t.x,
+                        t.y,
+                        t.width,
+                        t.height,
+                        placeholder = t.placeholder,
+                        placeholderIndex = t.placeholderIndex
+                    )
+                )
+        }
+        val signature = key.toString()
+        val previous = layouts[signature] ?: ""
+        if (previous != "") return previous
+        val path = "ppt/slideLayouts/slideLayout" + (layoutPaths.size + 1L).toString() + ".xml"
+        val kind = if (slots.size == 0L) "blank" else "cust"
+        content(
+            path,
+            "slideLayout",
+            xml("p:sldLayout", [a("type", kind), a("preserve", "1")]) { w ->
+                template(w, path, slots.toArray())
+                w.colorMap()
+            }
+        )
+        val _ = relate(path, "slideMaster", master)
+        layoutPaths.add(path)
+        layouts[signature] = path
+        return path
+    }
+
+    private fun noteSlots(text: String): Array<PptxShape> = [
+        PptxShape("", 24.0, 36.0, 492.0, 312.0, placeholder = "sldImg"),
+        PptxShape(text, 24.0, 376.0, 492.0, 280.0, placeholder = "body", placeholderIndex = 1L)
+    ]
+
+    private fun slide(path: String, page: PptxSlide, idx: Long, slideLayout: String) {
         val data = xml("p:sld", [a("show", bit(!page.hidden))]) { w ->
             w.startElement("p:cSld", [a("name", page.name)])
             w.startElement("p:bg")
@@ -417,32 +487,14 @@ private class PowerPoint(private val deck: PptxPresentation) {
             w.colorMap()
         }
         content(path, "slide", data)
-        val _ = relate(path, "slideLayout", layout)
+        val _ = relate(path, "slideLayout", slideLayout)
         if (page.notes != "") {
             val notes = "ppt/notesSlides/notesSlide" + idx.toString() + ".xml"
             content(
                 notes,
                 "notesSlide",
                 xml("p:notes", []) { w ->
-                    w.startElement("p:cSld")
-                    w.startElement("p:spTree")
-                    w.group()
-                    shape(
-                        w,
-                        notes,
-                        PptxShape(
-                            page.notes,
-                            24.0,
-                            376.0,
-                            492.0,
-                            280.0,
-                            placeholder = "body",
-                            placeholderIndex = 1L
-                        ),
-                        2L
-                    )
-                    w.endElement()
-                    w.endElement()
+                    template(w, notes, noteSlots(page.notes))
                     w.colorMap()
                 }
             )
@@ -452,10 +504,12 @@ private class PowerPoint(private val deck: PptxPresentation) {
         }
     }
 
-    private fun template(w: XmlWriter) {
+    private fun template(w: XmlWriter, path: String, slots: Array<PptxShape>) {
         w.startElement("p:cSld")
         w.startElement("p:spTree")
         w.group()
+        for (i in 0L..<slots.size)
+            shape(w, path, slots[i], i + 2L)
         w.endElement()
         w.endElement()
     }
@@ -464,31 +518,33 @@ private class PowerPoint(private val deck: PptxPresentation) {
         if (deck.width <= 0.0 || deck.height <= 0.0)
             throw IllegalArgumentException(Some("invalid slide size"))
         val _ = relate("", "officeDocument", main)
-        content(
-            layout,
-            "slideLayout",
-            xml("p:sldLayout", [a("type", "blank"), a("preserve", "1")]) { w ->
-                template(w)
-                w.colorMap()
-            }
-        )
-        val _ = relate(layout, "slideMaster", master)
+        val pages = Array<PptxSlide>(deck.slides.size) { i -> normalize(deck.slides[i]) }
+        val pageLayouts = Array<String>(pages.size) { i -> layoutFor(pages[i]) }
+        if (pages.size == 0L) {
+            val _ = layoutFor(PptxSlide([]))
+        }
         content(
             master,
             "slideMaster",
             xml("p:sldMaster", []) { w ->
-                template(w)
+                template(w, master, [])
                 w.masterColors()
                 w.startElement("p:sldLayoutIdLst")
-                w
-                    .emptyElement(
-                        "p:sldLayoutId",
-                        [a("id", "2147483649"), a("r:id", relate(master, "slideLayout", layout))]
-                    )
+                for (i in 0L..<layoutPaths.size) {
+                    val link = relate(master, "slideLayout", layoutPaths[i])
+                    w
+                        .emptyElement(
+                            "p:sldLayoutId",
+                            [a("id", (2147483649L + i).toString()), a("r:id", link)]
+                        )
+                }
                 w.endElement()
             }
         )
-        pkg.add(theme, "application/vnd.openxmlformats-officedocument.theme+xml", defaultTheme())
+        val themeMime = "application/vnd.openxmlformats-officedocument.theme+xml"
+        val themeBytes = defaultTheme()
+        pkg.add(theme, themeMime, themeBytes)
+        val _ = relate(main, "theme", theme)
         val _ = relate(master, "theme", theme)
         content(
             main,
@@ -507,11 +563,13 @@ private class PowerPoint(private val deck: PptxPresentation) {
                             notesMaster,
                             "notesMaster",
                             xml("p:notesMaster", []) { m ->
-                                template(m)
+                                template(m, notesMaster, noteSlots(""))
                                 m.masterColors()
                             }
                         )
-                        val _ = relate(notesMaster, "theme", theme)
+                        // PowerPoint repairs a package if both masters own the same theme part.
+                        pkg.add(notesTheme, themeMime, themeBytes)
+                        val _ = relate(notesMaster, "theme", notesTheme)
                         w.startElement("p:notesMasterIdLst")
                         w
                             .emptyElement(
@@ -529,7 +587,7 @@ private class PowerPoint(private val deck: PptxPresentation) {
                             "p:sldId",
                             [a("id", (256L + i).toString()), a("r:id", relate(main, "slide", path))]
                         )
-                    slide(path, deck.slides[i], i + 1L)
+                    slide(path, pages[i], i + 1L, pageLayouts[i])
                 }
                 w.endElement()
                 w.emptyElement("p:sldSz", [a("cx", units(deck.width)), a("cy", units(deck.height))])

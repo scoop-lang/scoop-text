@@ -26,19 +26,23 @@ def fixtures():
 def refresh(directory, generated=None):
     directory.mkdir(exist_ok=True, parents=True)
     files = fixtures()
+    # Word on macOS prompts for access to individual files in /private/tmp.
+    # Keep both paths seen by Apple Events under the user's temporary folder.
+    home_tmp = Path.home() / "tmp"
+    home_tmp.mkdir(exist_ok=True)
+    prefix = "" if generated is None else "export-"
     for reference in sorted(files.values()):
         path = reference if generated is None else generated / reference.name
-        prefix = "" if generated is None else "export-"
-        with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
+        with tempfile.TemporaryDirectory(dir=home_tmp, prefix="scoop-word-") as scratch:
             source = Path(scratch) / (Path(scratch).name + "-" + path.name)
             shutil.copyfile(path, source)
-            pdf = (directory / source.with_suffix(".pdf").name).resolve()
+            pdf = source.with_suffix(".pdf")
             version = subprocess.check_output(
                 ["osascript", HERE / "word.applescript", source, pdf, source.name],
                 text=True,
                 timeout=920,
             ).strip()
-            pdf.replace(directory / (prefix + path.stem + ".pdf"))
+            shutil.move(pdf, directory / (prefix + path.stem + ".pdf"))
             print(path.name, version, flush=True)
     (directory / (prefix + "version.txt")).write_text(version + "\n", encoding="utf-8")
 

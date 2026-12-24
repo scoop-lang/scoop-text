@@ -1,0 +1,242 @@
+package scoop.office.xls
+
+import scoop.bytes.*
+import scoop.charset.*
+import scoop.collections.*
+import scoop.office.cfb.*
+import scoop.office.xlsx.*
+import scoop.text.*
+
+private fun ByteArrayBuilder.cell(c: XlsxCell) {
+    biff(c.row >= 0L && c.row < 65536L && c.column >= 0L && c.column < 256L, "worksheet dimensions")
+    word(c.row)
+    word(c.column)
+    word(c.style + 1L)
+}
+
+private fun ByteArrayBuilder.formula(c: XlsxCell) {
+    val expression = formulaTokens(c.formula)
+    val label = c.kind == "text" || c.kind == "date" || c.kind == "time"
+    emit(6L) { body ->
+        body.cell(c)
+        if (c.kind == "number" && c.value != "")
+            body.real(c.value.toDouble())
+        else {
+            val id = if (label)
+                0L
+            else if (c.kind == "boolean") 1L else if (c.kind == "error") 2L else 3L
+            body.word(id)
+            body
+                .word(
+                    if (id == 2L) errorCode(c.value) else if (id == 1L && c.value == "1") 1L else 0L
+                )
+            body.word(0L)
+            body.word(65535L)
+        }
+        body.word(2L)
+        body.dword(0L)
+        body.word(expression.size)
+        body.append(expression)
+    }
+    if (label) emit(0x207L) { r -> r.text(c.value) }
+}
+
+private fun ByteArrayBuilder.writeCell(c: XlsxCell, strings: Strings) {
+    if (c.formula != "") {
+        formula(c);
+        return
+    }
+    when (c.kind) {
+        case "blank" -> emit(0x201L) { r -> r.cell(c) }
+        case "number" ->
+            emit(0x203L) { r ->
+                r.cell(c);
+                r.real(c.value.toDouble())
+            }
+        case "boolean" ->
+            emit(0x205L) { r ->
+                r.cell(c);
+                r.word(if (c.value == "1") 1L else 0L)
+            }
+        case "error" ->
+            emit(0x205L) { r ->
+                r.cell(c);
+                r.byte(errorCode(c.value));
+                r.byte(1L)
+            }
+        else ->
+            emit(0xFDL) { r ->
+                r.cell(c);
+                r.dword(strings.reference(c.value))
+            }
+    }
+}
+
+private fun ByteArrayBuilder.merges(sheet: XlsxSheet) {
+    var start = 0L
+    while (start < sheet.merges.size) {
+        val first = start
+        val count = if (sheet.merges.size - start > 1027L) 1027L else sheet.merges.size - start
+        emit(0xE5L) { r ->
+            r.word(count)
+            for (i in first..<(first + count)) {
+                val m = sheet.merges[i]
+                biff(m.lastRow < 65536L && m.lastColumn < 256L, "merged area")
+                r.word(m.row);
+                r.word(m.lastRow)
+                r.word(m.column);
+                r.word(m.lastColumn)
+            }
+        }
+        start += count
+    }
+}
+
+private fun sheetData(sheet: XlsxSheet, selected: Boolean, strings: Strings): Array<Byte> {
+    val out = ByteArrayBuilder()
+    out.start(0x10L)
+    for (col in sheet.columns) {
+        biff(
+            col.first >= 0L && col.first <= col.last && col.last < 256L && col.width < 256.0,
+            "column bounds"
+        )
+        out
+            .emit(0x7DL) { r ->
+                r.word(col.first);
+                r.word(col.last)
+                r.word(if (col.width > 0.0) (col.width * 256.0).toLong() else 2048L)
+                r.word(1L);
+                r.word(if (col.hidden) 1L else 0L);
+                r.word(0L)
+            }
+    }
+    val cells = xlsxCells(sheet)
+    var lastColumn = 0L
+    for (c in cells)
+        if (c.column >= lastColumn) lastColumn = c.column + 1L
+    val cols = lastColumn
+    out
+        .emit(0x200L) { r ->
+            r.dword(if (cells.size > 0L) cells[0L].row else 0L)
+            r.dword(if (cells.size > 0L) cells[cells.size - 1L].row + 1L else 0L)
+            r.word(0L);
+            r.word(cols);
+            r.word(0L)
+        }
+    val rows = sheet.rows.sortedBy { row -> row.index }
+    var i = 0L
+    var j = 0L
+    while (i < cells.size || j < rows.size) {
+        val row = if (i < cells.size) cells[i].row else 65536L
+        val meta = if (j < rows.size) rows[j].index else 65536L
+        val index = if (meta <= row) meta else row
+        biff(index >= 0L && index < 65536L, "row index")
+        if (index == meta) {
+            val info = rows[j]
+            out
+                .emit(0x208L) { r ->
+                    r.word(index);
+                    r.word(0L);
+                    r.word(cols)
+                    r.word(if (info.height > 0.0) (info.height * 20.0).toLong() else 255L)
+                    r.dword(0L);
+                    r.dword(256L + 64L + (if (info.hidden) 32L else 0L))
+                }
+            j += 1L
+        }
+        while (i < cells.size && cells[i].row == index) {
+            out.writeCell(cells[i], strings)
+            i += 1L
+        }
+    }
+    val frozen = sheet.frozenColumns > 0L || sheet.frozenRows > 0L
+    out
+        .emit(0x23EL) { r ->
+            r.word(0x00B6L + (if (selected) 0x0600L else 0L) + (if (frozen) 8L else 0L))
+            r.dword(0L);
+            r.dword(64L);
+            r.blank(8L)
+        }
+    if (frozen)
+        out
+            .emit(0x41L) { r ->
+                r.word(sheet.frozenColumns);
+                r.word(sheet.frozenRows)
+                r.word(sheet.frozenRows);
+                r.word(sheet.frozenColumns)
+                r
+                    .word(
+                        if (sheet.frozenColumns == 0L)
+                            2L
+                        else if (sheet.frozenRows == 0L) 1L else 0L
+                    )
+            }
+    out.merges(sheet)
+    out.record(0xAL)
+    return out.toByteArray()
+}
+
+private fun bounds(book: XlsxWorkbook, start: Long, parts: ArrayList<Array<Byte>>): Array<Byte> {
+    val out = ByteArrayBuilder()
+    var offset = start
+    for (i in 0L..<book.sheets.size) {
+        val position = offset
+        val s = book.sheets[i]
+        biff(Charset.Utf16LE.encode(s.name).size <= 62L, "sheet name length")
+        out
+            .emit(0x85L) { b ->
+                b.dword(position)
+                b.word(if (s.hidden) 1L else 0L)
+                b.text(s.name, true)
+            }
+        offset += parts[i].size
+    }
+    return out.toByteArray()
+}
+
+/** Produce a CFB document with BIFF8 global and worksheet substreams. */
+public fun writeXls(book: XlsxWorkbook): Array<Byte> {
+    validateXlsx(book)
+    biff(book.sheets.size <= 4096L, "sheet count")
+    val out = ByteArrayBuilder()
+    val strings = Strings()
+    val sheets = ArrayList<Array<Byte>>()
+    for (i in 0L..<book.sheets.size)
+        sheets.add(sheetData(book.sheets[i], i == book.active, strings))
+    out.start(5L)
+    out.emit(0x42L) { r -> r.word(1200L) }
+    out
+        .emit(0x13DL) { r ->
+            for (i in 0L..<sheets.size)
+                r.word(i + 1L)
+        }
+    out
+        .emit(0x3DL) { r ->
+            r.dword(0L);
+            r.word(15000L);
+            r.word(11000L);
+            r.word(0x38L)
+            r.word(book.active);
+            r.word(0L);
+            r.word(1L);
+            r.word(600L)
+        }
+    out.emit(0x22L) { r -> r.word(if (book.date1904) 1L else 0L) }
+    out.emit(0x0EL) { r -> r.word(1L) }
+    writeStyles(out, book.styles)
+    val tail = ByteArrayBuilder()
+    tail
+        .emit(0x8CL) { r ->
+            r.word(1L);
+            r.word(1L)
+        }
+    strings.write(tail)
+    tail.record(0x0AL)
+    val start = out.size + bounds(book, 0L, sheets).size + tail.size
+    out.append(bounds(book, start, sheets))
+    out.append(tail.toByteArray())
+    for (s in sheets)
+        out.append(s)
+    if (out.size < 4096L) out.blank(4096L - out.size)
+    return writeCfb([CfbStream("Workbook", out.toByteArray())])
+}

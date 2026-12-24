@@ -1,0 +1,233 @@
+package scoop.office.doc
+
+import scoop.bytes.*
+import scoop.charset.Charset
+import scoop.office.docx.*
+import scoop.text.*
+
+internal class Buffer {
+    private val bytes = ByteArrayBuilder()
+    val size: Long get() = bytes.size
+    fun data(): Array<Byte> = bytes.toByteArray()
+    fun add(data: Array<Byte>) {
+        val _ = bytes.append(data)
+    }
+    fun byte(value: Long) {
+        val _ = bytes.append(value.toByte())
+    }
+    fun short(value: Long) {
+        byte(value);
+        byte(value shr 8L)
+    }
+    fun word(value: Long) {
+        short(value);
+        short(value shr 16L)
+    }
+    fun pad(n: Long) {
+        for (_ in 0L..<n)
+            byte(0L)
+    }
+    fun text(s: String) {
+        add(Charset.Utf16LE.encode(s))
+    }
+    fun option(code: Long, value: Long) {
+        short(code);
+        byte(value)
+    }
+    fun flag(code: Long, enabled: Boolean) {
+        if (enabled) option(code, 1L)
+    }
+    fun metric(code: Long, value: Long) {
+        short(code);
+        short(value)
+    }
+    fun number(code: Long, value: Long) {
+        short(code);
+        word(value)
+    }
+    fun record(code: Long, instance: Long, body: Array<Byte>) {
+        short(instance);
+        short(code);
+        word(body.size);
+        add(body)
+    }
+}
+
+internal fun MutableArray<Byte>.put(at: Long, value: Long, count: Long = 2L) {
+    for (i in 0L..<count)
+        this[at + i] = (value shr (i * 8L)).toByte()
+}
+
+internal fun twips(value: Double): Long = (value * 20.0 + (if (value < 0.0) -0.5 else 0.5)).toLong()
+
+internal struct Span(val end: Long, val properties: Array<Byte>)
+
+/** Pack character and paragraph property exceptions from the back of a
+ * 512-byte FKP. The offset array and descriptors grow from its front. */
+internal fun formatPages(word: Buffer, spans: ArrayList<Span>, paragraph: Boolean): Array<Byte> {
+    val offsets = Buffer()
+    val pages = Buffer()
+    var next = 0L
+    var start = 1024L
+    val descriptor = if (paragraph) 13L else 1L
+    while (next < spans.size) {
+        val page = MutableArray<Byte>(512L) { _ -> 0.toByte() }
+        var tail = 510L
+        val first = next
+        val positions = Buffer()
+        pages.word(word.size / 512L)
+        offsets.word(start)
+        while (next < spans.size) {
+            val span = spans[next]
+            val bytes = span.properties
+            valid(bytes.size <= if (paragraph) 480L else 255L, "property run too large")
+            val skip = bytes.size == 0L
+            val point = if (skip) tail else tail - (bytes.size / 2L + 1L) * 2L
+            val count = next - first + 1L
+            if (4L + count * (4L + descriptor) > point) break
+            page.put((count - 1L) * 4L, start, 4L)
+            if (!skip) {
+                var address = point
+                if (paragraph && bytes.size % 2L == 0L) address += 1L
+                page[address] = (if (paragraph) (bytes.size + 1L) / 2L else bytes.size).toByte()
+                for (i in 0L..<bytes.size)
+                    page[address + 1L + i] = bytes[i]
+            }
+            positions.byte(if (skip) 0L else point / 2L)
+            positions.pad(descriptor - 1L)
+            start = span.end
+            next += 1L
+            tail = point
+        }
+        val count = next - first
+        valid(count > 0L, "cannot fit FKP")
+        page.put(count * 4L, start, 4L)
+        val packed = positions.data()
+        for (i in 0L..<packed.size)
+            page[4L * (count + 1L) + i] = packed[i]
+        page[511L] = count.toByte()
+        word.add(page.toArray())
+    }
+    offsets.word(start)
+    offsets.add(pages.data())
+    return offsets.data()
+}
+
+internal fun styleSheet(): Array<Byte> {
+    // STSHI followed by 15 built-in style slots. Direct formatting is
+    // written to FKPs, with Normal as the paragraph base.
+    val styles = Buffer()
+    for (v in [18L, 15L, 10L, 1L, 91L, 15L, 2L, 0L, 0L, 0L])
+        styles.short(v)
+    for (i in 0L..<15L) {
+        if (i != 0L && i != 10L) {
+            styles.short(0L);
+            continue
+        }
+        val normal = i == 0L
+        val name = if (normal) "Normal" else "Default Paragraph Font"
+        val style = Buffer()
+        style.short(if (normal) 0x4000L else 0x4041L)
+        style.short(if (normal) 0xfff1L else 0xfff2L)
+        style.short(if (normal) 2L else 0xa1L)
+        style.short(0L)
+        style.short(0L)
+        style.short(name.charLength)
+        style.text(name)
+        style.short(0L)
+        if (normal) {
+            style.short(2L);
+            style.short(0L)
+        }
+        style.short(0L)
+        styles.short(style.size)
+        styles.add(style.data())
+    }
+    return styles.data()
+}
+
+internal fun fontTable(names: ArrayList<String>): Array<Byte> {
+    val fonts = Buffer()
+    fonts.short(names.size)
+    fonts.short(0L)
+    for (name in names) {
+        val utf = Charset.Utf16LE.encode(name)
+        valid(utf.size <= 128L, "font name too long")
+        fonts.byte(41L + utf.size)
+        fonts.byte(0x16L)
+        fonts.short(400L)
+        fonts.pad(36L)
+        fonts.add(utf)
+        fonts.short(0L)
+    }
+    return fonts.data()
+}
+
+internal fun sectionTable(word: Buffer, section: DocxSection, chars: Long): Array<Byte> {
+    val sepx = Buffer()
+    sepx.metric(0xb01fL, twips(section.width))
+    sepx.metric(0xb020L, twips(section.height))
+    sepx.metric(0xb021L, twips(section.left))
+    sepx.metric(0xb022L, twips(section.right))
+    sepx.metric(0x9023L, twips(section.top))
+    sepx.metric(0x9024L, twips(section.bottom))
+    if (section.columns > 1L) {
+        sepx.metric(0x500bL, section.columns - 1L)
+        sepx.metric(0x900cL, twips(section.gap))
+    }
+    val result = Buffer()
+    result.word(0L)
+    result.word(chars)
+    result.short(0L)
+    result.word(word.size)
+    result.short(0L)
+    result.word(-1L)
+    word.short(sepx.size)
+    word.add(sepx.data())
+    return result.data()
+}
+
+internal fun documentProperties(tab: Double): Array<Byte> {
+    val dop = MutableArray<Byte>(500L) { _ -> 0.toByte() }
+    dop.put(0L, 0x22L)
+    dop.put(2L, 0x4L)
+    dop.put(10L, twips(tab))
+    dop.put(14L, 360L)
+    dop.put(32L, 1L)
+    dop.put(54L, 1L)
+    return dop.toArray()
+}
+
+internal fun unicodeClx(chars: Long): Array<Byte> {
+    val clx = Buffer()
+    clx.byte(2L)
+    clx.word(16L)
+    clx.word(0L)
+    clx.word(chars)
+    clx.short(0L)
+    clx.word(1024L)
+    clx.short(0L)
+    return clx.data()
+}
+
+/** Fib97 with a single Unicode piece and a 1Table stream. */
+internal fun fib(chars: Long, length: Long, pictures: Boolean): MutableArray<Byte> {
+    val header = MutableArray<Byte>(1024L) { _ -> 0.toByte() }
+    header.put(0L, 0xa5ecL)
+    header.put(2L, 0xc1L)
+    header.put(6L, 0x409L)
+    header.put(10L, if (pictures) 0x1208L else 0x1200L)
+    header.put(12L, 0xbfL)
+    header.put(19L, 16L, 1L)
+    header.put(24L, 1024L, 4L)
+    header.put(28L, 1024L + chars * 2L, 4L)
+    header.put(32L, 14L)
+    header.put(60L, 0x409L)
+    header.put(62L, 22L)
+    header.put(64L, length, 4L)
+    header.put(76L, chars, 4L)
+    for (i in [112L, 124L, 136L])
+        header.put(i, 0xfffffL, 4L)
+    header.put(152L, 93L)
+    return header
+}

@@ -19,6 +19,7 @@ internal class InlineType(val kind: String, val build: (String, LayoutEngine?) -
 internal val inlineTypes = [formulaType]
 
 internal fun embeddedArt(kind: String, source: String, engine: LayoutEngine? = None): InlineArt {
+    if (kind.startsWith("office:")) return passiveArt(kind)
     if (kind.startsWith("image:")) {
         val fields = kind.split(':')
         if (fields.size != 4L) throw IllegalArgumentException(Some("invalid image"))

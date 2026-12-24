@@ -1,0 +1,117 @@
+package scoop.office.ods
+
+import scoop.office.xlsx.*
+import scoop.text.*
+
+/** Map references and argument separators without changing literals. */
+private fun readReference(part: String): String {
+    if (part.startsWith('.')) return part.substring(1L)
+    val dot = part.lastIndexOf('.')
+    if (dot < 0L) return part
+    val name = part.substring(if (part.startsWith('$')) 1L else 0L, dot)
+    return name + "!" + part.substring(dot + 1L)
+}
+
+internal fun readFormula(source: String): String {
+    if (source == "") return ""
+    val s = source.substringAfter('=')
+    val data = s.toMutableCharArray()
+    var i = 0L
+    var quoted = false
+    val out = StringBuilder()
+    while (i < data.size) {
+        val ch = data[i]
+        if (ch == '"') quoted = !quoted
+        if (!quoted && ch == '[') {
+            val j = s.indexOf(']', i)
+            if (j > i) {
+                val address = s.substring(i + 1L, j)
+                out.append(readReference(address.substringBefore(':')))
+                if (address.contains(':'))
+                    out.append(":" + readReference(address.substringAfter(':')))
+                i = j + 1L
+                continue
+            }
+        }
+        out.append(if (!quoted && ch == ';') ',' else ch)
+        i += 1L
+    }
+    return out.toString()
+}
+
+private fun name(c: Char): Boolean = (c >= 'A' && c <= 'Z') ||
+    (c >= 'a' && c <= 'z') ||
+    (c >= '0' && c <= '9') ||
+    c ==
+    '$' ||
+    c ==
+    '_' ||
+    c ==
+    '.' ||
+    c.code >
+    127
+
+private struct Address(val text: String, val after: Long)
+
+private fun reference(chars: MutableArray<Char>, s: String, start: Long): Address? {
+    var i = start
+    if (i >= chars.size) return None
+    if (chars[i] == '\'') {
+        i += 1L
+        while (i < chars.size) {
+            val c = chars[i]
+            i += 1L
+            if (c == '\'') {
+                if (i >= chars.size || chars[i] != '\'') break
+                i += 1L
+            }
+        }
+    } else {
+        while (i < chars.size && name(chars[i]))
+            i += 1L
+    }
+    var prefix = ""
+    var anchor = start
+    if (i < chars.size && chars[i] == '!') {
+        prefix = s.substring(start, i)
+        i += 1L
+        anchor = i
+        while (i < chars.size && name(chars[i]))
+            i += 1L
+    }
+    if (i == anchor || (i < chars.size && chars[i] == '(')) return None
+    val address = s.substring(anchor, i)
+    if (parseXlsxAddress(address)?.row == None) return None
+    return Some(Address(prefix + "." + address, i))
+}
+
+internal fun writeFormula(s: String): String {
+    val chars = s.toMutableCharArray()
+    val out = StringBuilder()
+    out.append("of:=")
+    var quoted = false
+    var i = 0L
+    while (i < chars.size) {
+        val ch = chars[i]
+        if (ch == '"') quoted = !quoted
+        if (!quoted && (name(ch) || ch == '\'') && (i == 0L || !name(chars[i - 1L]))) {
+            val first = reference(chars, s, i)
+            if (first?.after != None) {
+                i = first!!.after
+                out.append("[" + first!!.text)
+                if (i < chars.size && chars[i] == ':') {
+                    val second = reference(chars, s, i + 1L)
+                    if (second?.after != None) {
+                        out.append(":" + second!!.text)
+                        i = second!!.after
+                    }
+                }
+                out.append("]")
+                continue
+            }
+        }
+        out.append(if (!quoted && ch == ',') ';' else ch)
+        i += 1L
+    }
+    return out.toString()
+}

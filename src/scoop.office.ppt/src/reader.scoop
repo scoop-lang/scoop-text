@@ -1,0 +1,377 @@
+package scoop.office.ppt
+
+import scoop.flatMap
+import scoop.charset.*
+import scoop.collections.HashMap
+import scoop.office.cfb.*
+import scoop.office.objects.OfficeObject
+import scoop.office.pptx.*
+import scoop.text.*
+
+private fun requirePpt(condition: Boolean, what: String) {
+    if (!condition) throw IllegalArgumentException(Some("Invalid PPT " + what))
+}
+
+private fun Array<Byte>.u16(p: Long): Long = (this[p].toLong() and 255L) or
+    ((this[p + 1L].toLong() and 255L) shl 8L)
+
+private fun Array<Byte>.u32(p: Long): Long = u16(p) or (u16(p + 2L) shl 16L)
+
+/** Record payloads always retain their parent bounds. recLen is unsigned and
+ * the large counts in a persist directory are validated before indexing. */
+private class Record(val data: Array<Byte>, val at: Long, limit: Long) {
+    init {
+        requirePpt(at >= 0L && at + 8L <= limit && limit <= data.size, "record header")
+    }
+    val kind = data.u16(at + 2L)
+    val instance = data.u16(at) shr 4L
+    val start = at + 8L
+    val length = data.u32(at + 4L)
+    val end = start + length
+    init {
+        requirePpt(end <= limit, "record length")
+    }
+
+    fun short(p: Long): Long {
+        requirePpt(p >= 0L && p + 2L <= length, "short")
+        return data.u16(start + p)
+    }
+    fun word(p: Long): Long {
+        requirePpt(p >= 0L && p + 4L <= length, "word")
+        return data.u32(start + p)
+    }
+    fun bytes(offset: Long = 0L): Array<Byte> {
+        requirePpt(offset >= 0L && offset <= length, "byte span")
+        return Array<Byte>(length - offset) { i -> data[start + offset + i] }
+    }
+    fun text(): String {
+        val raw = if (kind == 4008L)
+            Charset.Iso8859_1.decode(bytes())
+        else
+            Charset.Utf16LE.decodeLossy(bytes())
+        return raw.replace("\r", "\n").replace("\u{b}", "\n").replace("\u{0}", "")
+    }
+    fun each(callback: (Record) -> Unit) {
+        var p = start
+        while (p < end) {
+            val item = Record(data, p, end)
+            callback(item)
+            p = item.end
+        }
+    }
+    fun child(id: Long, which: Long = -1L): Record? {
+        var p = start
+        while (p < end) {
+            val item = Record(data, p, end)
+            if (item.kind == id && (which < 0L || item.instance == which)) return Some(item)
+            p = item.end
+        }
+        return None
+    }
+}
+
+private fun rgb(n: Long): String {
+    val value = ((n and 255L) shl 16L) or (n and 65280L) or ((n shr 16L) and 255L)
+    return value.toString(16).padStart(6L, '0').uppercaseAscii()
+}
+
+private class TextBlock(val kind: Long) {
+    var value = ""
+    var font = PptxFont(if (kind == 0L || kind == 6L) 32.0 else 18.0)
+    var align = "left"
+
+    fun read(item: Record) {
+        if (item.kind == 4000L || item.kind == 4008L) value = item.text()
+        if (item.kind != 4001L || item.length < 18L) return
+        // StyleTextPropAtom. A complex PF run can have a variable-length
+        // tab list. Keep its text if the subset understood here is exceeded.
+        val pm = item.word(6L)
+        var p = 10L
+        if (pm == 2048L && item.length >= 20L) {
+            align = when (item.short(p)) {
+                case 1L -> "center"
+                case 2L -> "right"
+                case 3L -> "justify"
+                else -> "left"
+            }
+            p += 2L
+        } else if (pm != 0L) return
+        if (p + 8L > item.length) return
+        val cm = item.word(p + 4L)
+        p += 8L
+        if ((cm and 65535L) != 0L && p + 2L <= item.length) {
+            val flags = item.short(p)
+            font = font.{
+                bold: (flags and 1L) != 0L,
+                italic: (flags and 2L) != 0L,
+                underline: (flags and 4L) != 0L
+            }
+            p += 2L
+        }
+        if ((cm and 65536L) != 0L) p += 2L
+        if ((cm and 14680064L) != 0L) return
+        if ((cm and 131072L) != 0L && p + 2L <= item.length) {
+            font = font.{size: item.short(p).toDouble()}
+            p += 2L
+        }
+        if ((cm and 262144L) != 0L && p + 4L <= item.length) font = font.{color: rgb(item.word(p))}
+    }
+}
+
+private class PageRef(val persist: Long, val id: Long) {
+    val outline = ArrayList<TextBlock>()
+    var name = ""
+}
+
+private fun pageList(doc: Record, instance: Long): Array<PageRef> {
+    val pages = ArrayList<PageRef>()
+    val group = doc.child(4080L, instance) ?: return []
+    group
+        .each { entry ->
+            if (entry.kind == 1011L) {
+                pages.add(PageRef(entry.word(0L), entry.word(12L)))
+            } else if (pages.size > 0L) {
+                val page = pages[pages.size - 1L]
+                if (entry.kind == 3999L)
+                    page.outline.add(TextBlock(entry.word(0L)))
+                else if (page.outline.size > 0L) page.outline[page.outline.size - 1L].read(entry)
+            }
+        }
+    return pages.toArray()
+}
+
+/** MS-PPT 2.1.2 and 2.3. Newer incremental saves supersede older offsets
+ * individually. Scanning the physical stream would revive deleted slides. */
+private class Directory(private val stream: Array<Byte>, user: Array<Byte>) {
+    private val offsets = HashMap<Long, Long>()
+    private var documentId = 0L
+    init {
+        val header = Record(user, 0L, user.size)
+        requirePpt(
+            header.kind == 4086L && header.word(4L) == 0xE391C05FL,
+            "current user or encrypted presentation"
+        )
+        var pos = header.word(8L)
+        var edits = 0L
+        while (pos != 0L) {
+            val edit = Record(stream, pos, stream.size)
+            requirePpt(edit.kind == 4085L && edits < 8192L, "edit chain")
+            if (edits == 0L) documentId = edit.word(16L)
+            val dir = Record(stream, edit.word(12L), pos)
+            requirePpt(dir.kind == 6001L || dir.kind == 6002L, "persist directory")
+            var p = 0L
+            while (p < dir.length) {
+                val block = dir.word(p)
+                val first = block and 1048575L
+                val count = block shr 20L
+                p += 4L
+                requirePpt(count > 0L && p + count * 4L <= dir.length, "directory entry")
+                for (i in 0L..<count) {
+                    val id = first + i
+                    if (offsets[id] == None) offsets[id] = dir.word(p)
+                    p += 4L
+                }
+            }
+            val prev = edit.word(8L)
+            requirePpt(prev < pos, "edit order")
+            pos = prev
+            edits += 1L
+        }
+    }
+    fun find(id: Long, type: Long): Record {
+        val offset = offsets[id] ?:
+            throw IllegalArgumentException(Some("missing PPT persist object"))
+        val rec = Record(stream, offset, stream.size)
+        requirePpt(rec.kind == type, "persist object type")
+        return rec
+    }
+    fun document(): Record = find(documentId, 1000L)
+}
+
+private class Pictures(doc: Record, private val bytes: Array<Byte>) {
+    private val entries = ArrayList<Record>()
+    init {
+        val store = doc
+            .child(1035L)
+            .flatMap { r -> r.child(61440L) }
+            .flatMap { r -> r.child(61441L) }
+        when (store) {
+            case Some(val records) ->
+                records.each { item -> if (item.kind == 61447L) entries.add(item) }
+            case None -> Unit
+        }
+    }
+    fun fill(box: PptxShape, index: Long): PptxShape {
+        if (index <= 0L || index > entries.size || bytes.size == 0L) return box
+        val offset = entries[index - 1L].word(28L)
+        if (offset + 8L > bytes.size) return box
+        val image = Record(bytes, offset, bytes.size)
+        val mime = when (image.kind) {
+            case 61469L -> "image/jpeg"
+            case 61470L -> "image/png"
+            case 61471L -> "image/bmp"
+            case 61482L -> "image/jpeg"
+            else -> ""
+        }
+        if (mime == "") return box
+        val skip = if ((image.instance and 1L) == 0L) 17L else 33L
+        return box.{kind: "picture", mime: mime, image: image.bytes(skip)}
+    }
+}
+
+private fun Record.prop(id: Long): Long? {
+    requirePpt(instance * 6L <= length, "shape properties")
+    for (i in 0L..<instance) {
+        val p = i * 6L
+        if ((short(p) and 16383L) == id) return Some(word(p + 2L))
+    }
+    return None
+}
+
+private fun Record.paint(id: Long, flags: Long, mask: Long): String {
+    val flag = prop(flags)
+    if (flag != None && (flag!! and mask) == 0L) return ""
+    val value = prop(id) ?: return ""
+    return if (value <= 16777215L) rgb(value) else ""
+}
+
+private fun Record.position(index: Long): Double = if (length == 8L)
+    ((short(index * 2L) + 32768L) % 65536L - 32768L).toDouble() / 8.0
+else
+    word(index * 4L).toInt().toDouble() / 8.0
+
+private class Reader(val pictures: Pictures, val ref: PageRef) {
+    val shapes = ArrayList<PptxShape>()
+    private val seen = HashMap<Long, Boolean>()
+    var background = "FFFFFF"
+
+    private fun shape(container: Record) {
+        val source = container.child(61450L) ?: return
+        val flags = source.word(4L)
+        if ((flags and 5L) != 0L) return
+        val props = container.child(61451L)
+        val fill = props?.paint(385L, 447L, 16L) ?: ""
+        if ((flags and 1024L) != 0L) {
+            if (fill != "") background = fill
+            return
+        }
+        val frame = container.child(61456L) ?: container.child(61455L) ?: return
+        if (frame.length != 8L && frame.length != 16L) return
+        val group = frame.kind == 61455L
+        val x = frame.position(if (group) 0L else 1L)
+        val y = frame.position(if (group) 1L else 0L)
+        val width = frame.position(2L) - x
+        val height = frame.position(3L) - y
+        val title = container.child(61453L)
+        var text = TextBlock(4L)
+        if (title?.kind != None) {
+            val content = title!!
+            val index = content.child(3998L)?.word(0L) ?: -1L
+            if (index >= 0L && index < ref.outline.size) {
+                text = ref.outline[index]
+                seen[index] = true
+            } else {
+                text = TextBlock(content.child(3999L)?.word(0L) ?: 4L)
+                val target = text
+                content.each { r -> target.read(r) }
+            }
+        }
+        val kind = when (source.instance) {
+            case 1L -> "rect"
+            case 2L -> "roundRect"
+            case 3L -> "ellipse"
+            case 4L -> "diamond"
+            case 20L -> "line"
+            case 75L -> "picture"
+            else -> "text"
+        }
+        val style = if (text.kind == 0L || text.kind == 6L)
+            "title"
+        else if (text.kind == 1L || text.kind == 2L) "body" else ""
+        val stroke = props?.paint(448L, 511L, 8L) ?: ""
+        var box = PptxShape(
+            text.value, x, y, width, height, kind, font = text.font, fill = fill, stroke = stroke,
+            align = text.align, placeholder = style,
+            flipX = (flags and 64L) != 0L, flipY = (flags and 128L) != 0L
+        )
+        val picture = props.flatMap { r -> r.prop(260L) } ?: 0L
+        if (picture > 0L) box = pictures.fill(box, picture)
+        if ((flags and 16L) != 0L)
+            box = box.{
+                kind: "object",
+                embedded: Some(OfficeObject("ole", "OLE", preview = box.image))
+            }
+        shapes.add(box)
+    }
+    private fun walk(container: Record, depth: Long) {
+        requirePpt(depth <= 64L, "shape group depth")
+        container
+            .each { item ->
+                if (item.kind == 61444L)
+                    shape(item)
+                else if (item.kind == 61442L || item.kind == 61443L) walk(item, depth + 1L)
+            }
+    }
+    fun parse(page: Record) {
+        val drawing = page.child(1036L)
+        if (drawing?.kind != None) walk(drawing!!, 0L)
+        for (i in 0L..<ref.outline.size) {
+            val block = ref.outline[i]
+            if (seen[i] == None && block.value != "")
+                shapes
+                    .add(
+                        PptxShape(
+                            block.value,
+                            36.0,
+                            36.0 + 72.0 * i.toDouble(),
+                            612.0,
+                            64.0,
+                            font = block.font
+                        )
+                    )
+        }
+    }
+}
+
+public fun readPpt(bytes: Array<Byte>, limits: CfbLimits = CfbLimits()): PptxPresentation {
+    val files = readCfb(bytes, limits)
+    val stream = cfbStream(files, "PowerPoint Document") ?:
+        throw IllegalArgumentException(Some("not a PPT document"))
+    val user = cfbStream(files, "Current User") ?:
+        throw IllegalArgumentException(Some("missing Current User stream"))
+    val index = Directory(stream, user)
+    val doc = index.document()
+    val atom = doc.child(1001L) ?: throw IllegalArgumentException(Some("missing DocumentAtom"))
+    val width = atom.word(0L).toDouble() / 8.0
+    val height = atom.word(4L).toDouble() / 8.0
+    requirePpt(width > 0.0 && height > 0.0, "slide size")
+    val pictures = Pictures(doc, cfbStream(files, "Pictures") ?: [])
+    val notes = HashMap<Long, String>()
+    for (note in pageList(doc, 2L)) {
+        val page = index.find(note.persist, 1008L)
+        val reader = Reader(pictures, note)
+        reader.parse(page)
+        val lines = StringBuilder()
+        var first = true
+        for (item in reader.shapes)
+            if (item.placeholder == "body" && item.text != "") {
+                if (!first) lines.append("\n")
+                first = false
+                lines.append(item.text)
+            }
+        notes[note.id] = lines.toString()
+    }
+    val slides = ArrayList<PptxSlide>()
+    val seen = HashMap<Long, Boolean>()
+    for (ref in pageList(doc, 0L)) {
+        requirePpt(seen[ref.persist] == None, "duplicate slide reference")
+        seen[ref.persist] = true
+        val page = index.find(ref.persist, 1006L)
+        val reader = Reader(pictures, ref)
+        reader.parse(page)
+        val note = page.child(1007L)?.word(16L) ?: 0L
+        val name = page.child(4026L, 3L)?.text() ?: ""
+        slides.add(PptxSlide(reader.shapes.toArray(), name, reader.background, notes[note] ?: ""))
+    }
+    return PptxPresentation(slides.toArray(), width, height)
+}

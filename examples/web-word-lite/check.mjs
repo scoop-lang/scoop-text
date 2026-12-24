@@ -5,6 +5,8 @@ import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { checkPaging, checkPageBodies } from "./tests/paging.mjs";
+import { checkFormats } from "./tests/formats.mjs";
+import "./tests/calculate.mjs";
 
 const root = pathToFileURL(resolve(process.argv[2], "index.html"));
 const html = await readFile(root, "utf8");
@@ -84,6 +86,7 @@ try {
   }
   assert(files >= 10);
   console.log("Verified editing, failed-open recovery and DOCX round trips", {files, pages});
+  await checkFormats(run,base);
   if (process.argv.includes("--all-pages")) await checkPageBodies(run);
 } finally {
   engine.close();

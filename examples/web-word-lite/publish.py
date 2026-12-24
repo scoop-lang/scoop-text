@@ -10,8 +10,9 @@ import time
 
 from release_tree import ASSETS, release_id
 
-PREFIX = "artifacts/word-lite/"
-PUBLIC = "https://registry.scoop-lang.org/" + PREFIX
+PREFIX = "artifacts/office-lite/"
+LEGACY = "artifacts/word-lite/"
+PUBLIC = "https://registry.scoop-lang.org/"
 TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -52,7 +53,7 @@ def validate(site):
     return sorted(expected)
 
 
-def upload(path, key, cache):
+def upload(path, key, cache, prefix=PREFIX):
     subprocess.run(
         [
             "aws",
@@ -63,7 +64,7 @@ def upload(path, key, cache):
             "--bucket",
             os.environ["R2_BUCKET_NAME"],
             "--key",
-            PREFIX + key,
+            prefix + key,
             "--body",
             path,
             "--content-type",
@@ -76,7 +77,7 @@ def upload(path, key, cache):
     )
 
 
-def verify(path, key, download):
+def verify(path, key, download, prefix=PREFIX):
     expected = TYPES[path.suffix].split(";")[0]
     for attempt in range(5):
         result = subprocess.run(
@@ -89,7 +90,7 @@ def verify(path, key, download):
                 download,
                 "--write-out",
                 "%{content_type}",
-                PUBLIC + key,
+                PUBLIC + prefix + key,
             ],
             capture_output=True,
             text=True,
@@ -99,12 +100,12 @@ def verify(path, key, download):
             and result.stdout.split(";")[0] == expected
             and download.read_bytes() == path.read_bytes()
         ):
-            print("Verified", PUBLIC + key, flush=True)
+            print("Verified", PUBLIC + prefix + key, flush=True)
             return
         if attempt < 4:
             time.sleep(2**attempt)
     raise RuntimeError(
-        f"Public bytes or Content-Type mismatch at {PUBLIC}{key} "
+        f"Public bytes or Content-Type mismatch at {PUBLIC}{prefix}{key} "
         f"(expected {expected}, got {result.stdout}, {result.stderr})"
     )
 
@@ -114,7 +115,7 @@ def publish(site, assets):
         "workflow_dispatch",
         "refs/heads/main",
     ):
-        raise ValueError("Only a manual main branch run may publish Word Lite")
+        raise ValueError("Only a manual main branch run may publish Office Lite")
     for name in (
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
@@ -133,6 +134,16 @@ def publish(site, assets):
         for key in ("index.html", ""):
             upload(site / "index.html", key, "no-cache")
             verify(site / "index.html", key, download)
+        # Keep the established Word Lite URL, pointing at the already verified
+        # Office assets. Previously opened tabs keep their immutable resources.
+        legacy = Path(tmp) / "index.html"
+        legacy.write_text((site / "index.html").read_text().replace(
+            '="./releases/', '="/' + PREFIX + 'releases/'
+        ))
+        for key in ("index.html", ""):
+            upload(legacy, key, "no-cache", LEGACY)
+            verify(legacy, key, download, LEGACY)
+
 
 
 if __name__ == "__main__":

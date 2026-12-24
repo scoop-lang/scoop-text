@@ -1,0 +1,83 @@
+package scoop.office.wps
+
+import scoop.office.cfb.*
+import scoop.office.doc.*
+import scoop.office.docx.*
+import scoop.office.ppt.*
+import scoop.office.pptx.*
+import scoop.office.xls.*
+import scoop.office.xlsx.*
+
+/** WPS Office compatibility families. The file extension is never used to
+ * select the binary vs. XML decoder. Microsoft Works is a different format. */
+private fun packaged(bytes: Array<Byte>): Boolean = bytes.size >=
+    4L &&
+    bytes[0L] ==
+    80.toByte() &&
+    bytes[1L] ==
+    75.toByte() &&
+    bytes[2L] ==
+    3.toByte() &&
+    bytes[3L] ==
+    4.toByte()
+
+public fun readWps(data: Array<Byte>): DocxDocument = if (packaged(data))
+    readDocx(data)
+else
+    readDoc(data)
+
+public fun readEt(data: Array<Byte>): XlsxWorkbook = if (packaged(data))
+    readXlsx(data)
+else
+    readXls(data)
+
+public fun readDps(data: Array<Byte>): PptxPresentation = if (packaged(data))
+    readPptx(data)
+else
+    readPpt(data)
+
+/** Known private streams are opaque. Passing an empty profile requests
+ * fresh compatibility records, not a copy of the source file's active data. */
+public struct WpsExtras(val writer: Array<Byte> = [], val spreadsheet: Array<Byte> = [])
+
+public fun readWpsExtras(data: Array<Byte>): WpsExtras {
+    if (packaged(data)) return WpsExtras()
+    val parts = readCfb(data)
+    return WpsExtras(cfbStream(parts, "WpsCustomData") ?: [], cfbStream(parts, "ETExtData") ?: [])
+}
+
+private fun classId(low: Int, high: Int): Array<Byte> {
+    val fields = [low, high, 2, 0, 0, 0, 0, 0, 192, 0, 0, 0, 0, 0, 0, 70]
+    return Array<Byte>(16L) { i -> fields[i].toByte() }
+}
+
+private fun wrapped(data: Array<Byte>, name: String, extra: Array<Byte>, cls: Array<Byte>): Array<
+    Byte
+> {
+    val parts = ArrayList<CfbStream>()
+    for (p in readCfb(data))
+        if (p.name != name) parts.add(p)
+    if (extra.size > 0L) parts.add(CfbStream(name, extra))
+    return writeCfb(parts.toArray(), rootClassId = cls)
+}
+
+/** The default profile matches observed public forms. Private fields are
+ * opaque. WordDocument and table streams are generated from the model. */
+public fun writeWps(doc: DocxDocument, extras: WpsExtras = WpsExtras()): Array<Byte> {
+    val profile = if (extras.writer.size > 0L)
+        extras.writer
+    else
+        Array<Byte>(28L) { i -> if (i == 0L) 3.toByte() else 0.toByte() }
+    return wrapped(writeDoc(doc), "WpsCustomData", profile, classId(6, 9))
+}
+
+/** BIFF8 compatibility profile. ET-specific records are caller-supplied. */
+public fun writeEt(book: XlsxWorkbook, extras: WpsExtras = WpsExtras()): Array<Byte> = wrapped(
+    writeXls(book),
+    "ETExtData",
+    extras.spreadsheet,
+    classId(32, 8)
+)
+
+/** PowerPoint-compatible binary slide records. */
+public fun writeDps(deck: PptxPresentation): Array<Byte> = writePpt(deck)

@@ -1,0 +1,33 @@
+package scoop.office.odf
+
+import scoop.test.*
+
+@Test
+private class Packages {
+    @Test
+    fun manifestAndResources() {
+        for (kind in ["text", "presentation", "spreadsheet"]) {
+            val part = OdfFile("Pictures/图&像.png", [8.toByte()], "image/png")
+            val zip = writeOdf(OdfPackage(kind, "<test>内容</test>", "<styles/>", [part]))
+            assertEquals(0.toByte(), zip[8L])
+            assertEquals(0, zip[6L].toInt() and 8)
+            assertTrue(zip[18L].toInt() > 0)
+            assertEquals(0.toByte(), zip[28L])
+            assertEquals("mimetype", String.fromUtf8(Array<Byte>(8L) { i -> zip[30L + i] }))
+            val p = readOdf(zip)
+            assertEquals(kind, p.kind)
+            assertEquals("<test>内容</test>", p.content)
+            assertEquals("<styles/>", p.styles)
+            assertEquals("image/png", p.file("./Pictures/图&像.png")!!.mime)
+            assertEquals(8.toByte(), p.files[0L].data[0L])
+        }
+    }
+    @Test
+    fun rejectsAmbiguity() {
+        for (name in ["content.xml", "mimetype", "a/../image.jpg", "file:///tmp/a", "/secret"]) {
+            assertFailsWith<IllegalArgumentException> {
+                writeOdf(OdfPackage("text", "<text/>", files = [OdfFile(name, [])]))
+            }
+        }
+    }
+}

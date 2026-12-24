@@ -1,4 +1,4 @@
-name: Publish Word Lite
+name: Publish Office Lite
 
 on:
   workflow_dispatch:
@@ -7,6 +7,8 @@ on:
       - .github/workflows/publish-word-lite.yml
       - .github/scoop-version
       - examples/web-word-lite/**
+      - examples/office-lite/**
+      - src/scoop.office*/**
       - examples/word-lite/src/**
 
 permissions:
@@ -38,7 +40,7 @@ jobs:
           version: ${{ steps.toolchain.outputs.version }}
           target: wasm32-unknown-wasmgc
       - uses: scoop-lang/scoop-base-cones/.github/actions/install-emscripten@151c2248196a7ef5790cd40433bb9788330a51d84f6126f37c95fb919e4df7b3
-      - name: Build from published Cones and run the linked engine
+      - name: Build Office Lite and run the linked engine
         working-directory: examples/web-word-lite
         run: |
           scoop fmt --check src/*.scoop
@@ -46,9 +48,10 @@ jobs:
           python build.py "$RUNNER_TEMP/site"
           python publish.py "$RUNNER_TEMP/site"
           node check.mjs "$RUNNER_TEMP/site"
+          python -m unittest discover -s ../office-lite -p 'test_*.py'
       - uses: actions/upload-artifact@v7
         with:
-          name: word-lite
+          name: office-lite
           path: ${{ runner.temp }}/site
           if-no-files-found: error
           retention-days: 7
@@ -65,7 +68,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: word-lite
+          name: office-lite
           path: ${{ runner.temp }}/site
       - name: Upload immutable files, verify public bytes, then switch the HTML entry
         env:
@@ -77,4 +80,4 @@ jobs:
           R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
         run: |
           python3 examples/web-word-lite/publish.py "$RUNNER_TEMP/site" --publish
-          echo "[打开 Word Lite](https://registry.scoop-lang.org/artifacts/word-lite/index.html)" >> "$GITHUB_STEP_SUMMARY"
+          echo "[打开 Office Lite](https://registry.scoop-lang.org/artifacts/office-lite/index.html)" >> "$GITHUB_STEP_SUMMARY"

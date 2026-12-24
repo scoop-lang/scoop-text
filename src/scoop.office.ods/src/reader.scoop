@@ -1,0 +1,324 @@
+package scoop.office.ods
+
+import scoop.office.objects.OfficeObject
+import scoop.office.odf.*
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.xml.*
+
+private fun XmlElement.count(key: String): Long {
+    val value = t(key, "1").toLongOrNone() ?: 0L
+    valid(value >= 1L && value <= 1048576L, "repeat or span")
+    return value
+}
+
+private class Text(private val doc: OdfPackage) {
+    val output = StringBuilder()
+    var link = ""
+    val objects = ArrayList<XlsxDrawing>()
+    private var spaces = 0L
+    private fun frame(e: XmlElement) {
+        val image = e.child(draw, "image")
+        val embedded = e.child(draw, "object")
+        val ole = e.child(draw, "object-ole")
+        val objectNode = if (embedded.name != "_") embedded else if (ole.name != "_") ole else image
+        val kind = if (embedded.name != "_")
+            "object"
+        else if (ole.name != "_") "ole" else if (image.name != "_") "image" else "shape"
+        val href = objectNode.attr(xlink, "href")
+        val hrefName = e.attr(draw, "name", href)
+        var media = doc.file(href)
+        if (media?.name == None) media = doc.file(href + "/content.xml")
+        val picture = doc.file(image.attr(xlink, "href"))
+        val item = OfficeObject(
+            kind,
+            hrefName,
+            media?.data ?: [],
+            media?.mime ?: "",
+            picture?.data ?: []
+        )
+        objects
+            .add(
+                XlsxDrawing(
+                    0L,
+                    0L,
+                    item,
+                    points(e.attr(svg, "width"), 96.0),
+                    points(e.attr(svg, "height"), 60.0)
+                )
+            )
+    }
+    private fun inline(e: XmlElement) {
+        if (e.namespaceUri == Some(draw) && e.localName == "frame") {
+            frame(e);
+            return
+        }
+        if (e.namespaceUri == Some(textNS))
+            when (e.localName) {
+                case "s" -> {
+                    val n = e.attr(textNS, "c", "1").toLongOrNone() ?: 1L
+                    valid(n >= 0L && n <= 1048576L - spaces, "text space count")
+                    spaces += n
+                    for (_ in 0L..<n)
+                        output.append(" ")
+                }
+
+                case "line-break" -> output.append("\n")
+                case "tab" -> output.append("\t")
+                case "a" -> link = e.attr(xlink, "href")
+                else -> Unit
+            }
+        for (child in e.children)
+            when (child) {
+                case XmlNode.Element(val element) -> inline(element)
+                case XmlNode.Text(val value) -> output.append(value)
+                case XmlNode.CData(val value) -> output.append(value)
+                else -> Unit
+            }
+    }
+    fun collect(e: XmlElement): String {
+        var first = true
+        for (p in e.elements()) {
+            if (p.namespaceUri == Some(draw) && p.localName == "frame") frame(p)
+            if (p.namespaceUri != Some(textNS) || p.localName != "p") continue
+            if (!first) output.append("\n")
+            first = false
+            inline(p)
+        }
+        return output.toString()
+    }
+}
+
+private class Spreadsheet(private val doc: OdfPackage, private val limits: XlsxLimits) {
+    private val styles = Styles(limits)
+    private val sheets = ArrayList<XlsxSheet>()
+    private var total = 0L
+    private var drawings = 0L
+    private var activeName = ""
+
+    private fun settings(node: XmlElement) {
+        if (node.attr(config, "name") == "ActiveTable")
+            activeName = node.textContent
+        else
+            for (item in node.elements())
+                settings(item)
+    }
+
+    private fun cell(
+        e: XmlElement,
+        row: Long,
+        col: Long,
+        text: Text,
+        defaultStyle: String
+    ): XlsxCell {
+        val ty = e.attr(office, "value-type")
+        val label = text.collect(e)
+        var value = e.attr(office, "value", label)
+        val kind = when (ty) {
+            case "boolean" -> {
+                val raw = e.attr(office, "boolean-value")
+                value = if (raw == "true" || raw == "1") "1" else "0"
+                "boolean"
+            }
+
+            case "float" -> "number"
+            case "percentage" -> "number"
+            case "currency" -> "number"
+
+            case "date" -> {
+                value = e.attr(office, "date-value", label);
+                "date"
+            }
+
+            case "time" -> {
+                value = e.attr(office, "time-value", label);
+                "time"
+            }
+
+            case "string" -> {
+                value = e.attr(office, "string-value", label);
+                "text"
+            }
+
+            else -> if (label == "") "blank" else "text"
+        }
+        val ext = e
+            .attr(
+                "urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0",
+                "value-type"
+            )
+        val isError = ext == "error"
+        return XlsxCell(
+            row, col, if (isError) label else value, if (isError) "error" else kind, readFormula(
+                e.t("formula")
+            ),
+            styles.index(e.t("style-name", defaultStyle)), text.link
+        )
+    }
+
+    private fun rows(block: XmlElement, output: ArrayList<XmlElement>) {
+        for (e in block.elements()) {
+            if (e.namespaceUri != Some(table)) continue
+            when (e.localName) {
+                case "table-row" -> output.add(e)
+                case "table-rows" -> rows(e, output)
+                case "table-row-group" -> rows(e, output)
+                case "table-header-rows" -> rows(e, output)
+                else -> Unit
+            }
+        }
+    }
+
+    private fun sheet(node: XmlElement): XlsxSheet {
+        val entries = ArrayList<XlsxCell>()
+        val merged = ArrayList<XlsxMerge>()
+        val columns = ArrayList<XlsxColumn>()
+        val defaults = ArrayList<String>()
+        val rowInfo = ArrayList<XlsxRow>()
+        val objects = ArrayList<XlsxDrawing>()
+        var index = 0L
+        for (e in node.elements()) {
+            if (e.namespaceUri != Some(table)) continue
+            if (e.localName == "shapes") {
+                val shapes = Text(doc)
+                val _ = shapes.collect(e)
+                for (d in shapes.objects) {
+                    drawings += 1L;
+                    valid(drawings <= limits.objects, "drawing count");
+                    objects.add(d)
+                }
+            }
+            if (e.localName != "table-column") continue
+            val n = e.count("number-columns-repeated")
+            valid(n <= 16384L - index, "column count")
+            val defaultName = e.t("default-cell-style-name")
+            val width = styles.width(e.t("style-name"))
+            columns
+                .add(
+                    XlsxColumn(
+                        index,
+                        index + n - 1L,
+                        width,
+                        e.t("visibility", "visible") != "visible"
+                    )
+                )
+            for (_ in 0L..<n)
+                defaults.add(defaultName)
+            index += n
+        }
+        val source = ArrayList<XmlElement>()
+        rows(node, source)
+        var r = 0L
+        for (row in source) {
+            val copies = row.count("number-rows-repeated")
+            valid(copies <= 1048576L - r, "row count")
+            val hidden = row.t("visibility", "visible") != "visible"
+            val height = styles.height(row.t("style-name"))
+            val before = entries.size
+            var c = 0L
+            for (e in row.elements()) {
+                if (e.namespaceUri !=
+                    Some(table) ||
+                    (e.localName != "table-cell" && e.localName != "covered-table-cell")
+                )
+                    continue
+                val width = e.count("number-columns-repeated")
+                valid(width <= 16384L - c, "cell repeat")
+                if (e.localName == "covered-table-cell") {
+                    c += width;
+                    continue
+                }
+                val text = Text(doc)
+                val def = row
+                    .t("default-cell-style-name", if (c < defaults.size) defaults[c] else "")
+                val base = cell(e, r, c, text, def)
+                val right = e.count("number-columns-spanned")
+                val down = e.count("number-rows-spanned")
+                val merge = right > 1L || down > 1L
+                if (base.kind ==
+                    "blank" &&
+                    base.formula ==
+                    "" &&
+                    text.objects.size ==
+                    0L &&
+                    !merge &&
+                    (e.t("style-name") == "" || copies > 1L || width > 1L)
+                ) {
+                    c += width;
+                    continue
+                }
+                val amount = width * copies
+                valid(amount <= limits.cells - total, "materialized cell count")
+                total += amount
+                valid(
+                    right + width - 1L <= 16384L - c && down + copies - 1L <= 1048576L - r,
+                    "merged bounds"
+                )
+                for (dr in 0L..<copies)
+                    for (dc in 0L..<width) {
+                        val nr = r + dr
+                        val nc = c + dc
+                        entries
+                            .add(
+                                base.{
+                                    row: nr,
+                                    column: nc,
+                                    formula: shiftXlsxFormula(base.formula, dr, dc)
+                                }
+                            )
+                        if (merge) merged.add(XlsxMerge(nr, nc, nr + down - 1L, nc + right - 1L))
+                        for (d in text.objects) {
+                            drawings += 1L
+                            valid(drawings <= limits.objects, "drawing count")
+                            objects.add(d.{row: nr, column: nc})
+                        }
+                    }
+                c += width
+            }
+            if ((height > 0.0 || hidden) && (copies <= 1L || entries.size > before))
+                for (dr in 0L..<copies)
+                    rowInfo.add(XlsxRow(r + dr, height, hidden))
+            r += copies
+        }
+        val sheet = XlsxSheet(
+            node.t("name"),
+            entries.toArray(),
+            merged.toArray(),
+            columns.toArray(),
+            rowInfo.toArray(),
+            styles.hidden(node.t("style-name")),
+            objects.toArray()
+        )
+        return sheet.{cells: xlsxCells(sheet)}
+    }
+    fun read(): XlsxWorkbook {
+        val settingsFile = doc.file("settings.xml")
+        if (settingsFile?.name != None) settings(Xml.parse(settingsFile!!.data).root)
+        if (doc.styles != "") styles.load(Xml.parse(doc.styles).root)
+        val parsed = Xml.parse(doc.content)
+        val root = parsed.root
+        styles.load(root)
+        val spreadsheet = root.child(office, "body").child(office, "spreadsheet")
+        val date1904 = spreadsheet
+            .child(table, "calculation-settings")
+            .child(table, "null-date")
+            .t("date-value") ==
+            "1904-01-01"
+        var active = 0L
+        for (item in spreadsheet.elements()) {
+            if (item.namespaceUri != Some(table) || item.localName != "table") continue
+            valid(sheets.size < limits.sheets, "sheet count")
+            if (item.t("name") == activeName) active = sheets.size
+            val tab = sheet(item)
+            sheets.add(tab)
+        }
+        valid(sheets.size > 0L, "missing tables")
+        return XlsxWorkbook(sheets.toArray(), styles.array(), active, date1904)
+    }
+}
+
+public fun readOds(bytes: Array<Byte>, limits: XlsxLimits = XlsxLimits()): XlsxWorkbook {
+    val doc = readOdf(bytes)
+    valid(doc.kind == "spreadsheet", "not a spreadsheet")
+    return Spreadsheet(doc, limits).read()
+}

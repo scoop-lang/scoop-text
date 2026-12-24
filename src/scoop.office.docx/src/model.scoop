@@ -1,5 +1,7 @@
 package scoop.office.docx
 
+import scoop.office.objects.OfficeObject
+
 /** Physical measurements are in points. Offsets in the page and table models are zero based. */
 public struct DocxFont(
     val latin: String = "Times New Roman",
@@ -45,7 +47,9 @@ public struct DocxRun(
     val field: String = "",
     val tag: String = "",
     val breakType: String = "",
-    val noteFont: DocxFont? = None
+    val noteFont: DocxFont? = None,
+    /** Passive payload. text is the visible fallback. */
+    val embedded: OfficeObject? = None
 )
 
 public struct DocxLevel(

@@ -1,0 +1,336 @@
+package scoop.office.odp
+
+import scoop.office.odf.*
+import scoop.office.pptx.*
+import scoop.text.*
+import scoop.xml.*
+
+private fun a(key: String, value: String): XmlAttribute = XmlAttribute(key, value)
+
+private fun pt(v: Double): String = v.toString() + "pt"
+
+private fun document(name: String, body: (XmlWriter) -> Unit): String {
+    val buffer = StringBuilder()
+    val w = XmlWriter { text -> buffer.append(text) }
+    w.declaration()
+    w
+        .startElement(
+            "office:document-" + name,
+            [
+                a("xmlns:office", od + "office:1.0"),
+                a("xmlns:style", od + "style:1.0"),
+                a("xmlns:fo", od + "xsl-fo-compatible:1.0"),
+                a("xmlns:svg", od + "svg-compatible:1.0"),
+                a("xmlns:draw", od + "drawing:1.0"),
+                a("xmlns:text", od + "text:1.0"),
+                a("xmlns:table", od + "table:1.0"),
+                a("xmlns:presentation", od + "presentation:1.0"),
+                a("xmlns:xlink", linkNS),
+                a("xmlns:scoop", passive),
+                a("office:version", "1.3")
+            ]
+        )
+    body(w)
+    w.endElement()
+    w.finish()
+    return buffer.toString()
+}
+
+private fun XmlWriter.style(name: String, family: String) {
+    startElement("style:style", [a("style:name", name), a("style:family", family)])
+}
+
+private fun XmlWriter.font(f: PptxFont) {
+    emptyElement(
+        "style:text-properties",
+        [
+            a("fo:font-family", f.family),
+            a("fo:font-size", pt(f.size)),
+            a("fo:color", "#" + f.color),
+            a("fo:font-style", if (f.italic) "italic" else "normal"),
+            a("fo:font-weight", if (f.bold) "bold" else "normal"),
+            a("style:text-underline-style", if (f.underline) "solid" else "none")
+        ]
+    )
+}
+
+/** Preserve spaces even at paragraph edges, where ODF collapses literals. */
+private fun XmlWriter.characters(value: String) {
+    var buf = StringBuilder()
+    for (c in value) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            val s = buf.toString()
+            if (s != "") {
+                text(s)
+                buf = StringBuilder()
+            }
+            emptyElement(
+                if (c == ' ') "text:s" else if (c == '\t') "text:tab" else "text:line-break"
+            )
+        } else
+            buf.append(c)
+    }
+    val tail = buf.toString()
+    if (tail != "") text(tail)
+}
+
+private fun XmlWriter.writeText(t: PptxShape, id: String) {
+    var j = 0L
+    for (p in pptxParagraphs(t)) {
+        val key = id + "P" + j.toString()
+        startElement("text:p", [a("text:style-name", key)])
+        for (i in 0L..<p.runs.size) {
+            val run = p.runs[i]
+            if (run.hyperlink != "")
+                startElement("text:a", [a("xlink:type", "simple"), a("xlink:href", run.hyperlink)])
+            startElement("text:span", [a("text:style-name", key + "T" + i.toString())])
+            characters(run.text)
+            endElement()
+            if (run.hyperlink != "") endElement()
+        }
+        endElement()
+        j += 1L
+    }
+}
+
+private fun XmlWriter.table(value: String) {
+    val rows = value.split('\n')
+    var cols = 1L
+    for (row in rows) {
+        val n = row.split('\t').size
+        if (n > cols) cols = n
+    }
+    if (cols > 1000000L / rows.size)
+        throw IllegalArgumentException(Some("too many ODP table cells"))
+    startElement("table:table")
+    for (_ in 0L..<cols)
+        emptyElement("table:table-column")
+    for (row in rows) {
+        startElement("table:table-row")
+        val items = row.split('\t')
+        for (i in 0L..<cols) {
+            startElement("table:table-cell", [a("office:value-type", "string")])
+            startElement("text:p")
+            if (i < items.size) characters(items[i])
+            endElement()
+            endElement()
+        }
+        endElement()
+    }
+    endElement()
+}
+
+private class Writer(val deck: PptxPresentation) {
+    private val parts = ArrayList<OdfFile>()
+    private fun styleDoc(): String = document("styles") { w ->
+        w.emptyElement("office:styles")
+        w.startElement("office:automatic-styles")
+        w.startElement("style:page-layout", [a("style:name", "Slide")])
+        w
+            .emptyElement(
+                "style:page-layout-properties",
+                [
+                    a("fo:page-width", pt(deck.width)),
+                    a("fo:page-height", pt(deck.height)),
+                    a(
+                        "style:print-orientation",
+                        if (deck.width >= deck.height) "landscape" else "portrait"
+                    )
+                ]
+            )
+        w.endElement()
+        w.endElement()
+        w.startElement("office:master-styles")
+        w
+            .emptyElement(
+                "style:master-page",
+                [a("style:name", "Default"), a("style:page-layout-name", "Slide")]
+            )
+        w.endElement()
+    }
+
+    private fun styles(w: XmlWriter) {
+        w.startElement("office:automatic-styles")
+        for (i in 0L..<deck.slides.size) {
+            val slide = deck.slides[i]
+            val page = "S" + i.toString()
+            w.style(page, "drawing-page")
+            w
+                .emptyElement(
+                    "style:drawing-page-properties",
+                    [a("draw:fill", "solid"), a("draw:fill-color", "#" + slide.background)]
+                )
+            w.endElement()
+            for (j in 0L..<slide.shapes.size) {
+                val t = slide.shapes[j]
+                val id = page + "G" + j.toString()
+                w.style(id, "graphic")
+                val attr = ArrayList<XmlAttribute>()
+                attr.add(a("draw:fill", if (t.fill == "") "none" else "solid"))
+                attr.add(a("draw:stroke", if (t.stroke == "") "none" else "solid"))
+                if (t.fill != "") attr.add(a("draw:fill-color", "#" + t.fill))
+                if (t.stroke != "") attr.add(a("svg:stroke-color", "#" + t.stroke))
+                w.emptyElement("style:graphic-properties", attr.toArray())
+                w.font(t.font)
+                w.endElement()
+                if (t.kind == "picture" || t.kind == "table") continue
+                var line = 0L
+                for (p in pptxParagraphs(t)) {
+                    val key = id + "P" + line.toString()
+                    w.style(key, "paragraph")
+                    w.emptyElement("style:paragraph-properties", [a("fo:text-align", p.align)])
+                    w.endElement()
+                    for (r in 0L..<p.runs.size) {
+                        w.style(key + "T" + r.toString(), "text")
+                        w.font(p.runs[r].font)
+                        w.endElement()
+                    }
+                    line += 1L
+                }
+            }
+        }
+        w.endElement()
+    }
+
+    private fun resource(data: Array<Byte>, mime: String, media: Boolean): String {
+        val ext = when (mime) {
+            case "image/jpeg" -> ".jpg"
+            case "image/png" -> ".png"
+            case "image/svg+xml" -> ".svg"
+            case "image/gif" -> ".gif"
+            else -> ".bin"
+        }
+        val name = (if (media) "Pictures/P" else "Data/D") + parts.size.toString() + ext
+        parts
+            .add(
+                OdfFile(
+                    name,
+                    data,
+                    if (media && mime.startsWith("image/")) mime else "application/octet-stream"
+                )
+            )
+        return name
+    }
+    private fun shape(w: XmlWriter, t: PptxShape, id: String) {
+        val tag = when (t.kind) {
+            case "rect" -> "draw:rect"
+            case "ellipse" -> "draw:ellipse"
+            case "line" -> "draw:line"
+            else -> "draw:frame"
+        }
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(a("draw:name", t.name))
+        attrs.add(a("draw:style-name", id))
+        if (tag == "draw:line") {
+            attrs.add(a("svg:x1", pt(if (t.flipX) t.x + t.width else t.x)))
+            attrs.add(a("svg:y1", pt(if (t.flipY) t.y + t.height else t.y)))
+            attrs.add(a("svg:x2", pt(if (t.flipX) t.x else t.x + t.width)))
+            attrs.add(a("svg:y2", pt(if (t.flipY) t.y else t.y + t.height)))
+        } else {
+            attrs.add(a("svg:x", pt(t.x)))
+            attrs.add(a("svg:y", pt(t.y)))
+            attrs.add(a("svg:width", pt(t.width)))
+            attrs.add(a("svg:height", pt(t.height)))
+        }
+        val role = when (t.placeholder) {
+            case "title" -> "title"
+            case "ctrTitle" -> "title"
+            case "subTitle" -> "subtitle"
+            case "body" -> "outline"
+            else -> ""
+        }
+        if (role != "" && tag == "draw:frame") attrs.add(a("presentation:class", role))
+        when (t.embedded) {
+            case Some(val item) -> {
+                attrs.add(a("scoop:kind", item.kind))
+                attrs.add(a("scoop:name", item.name))
+                attrs.add(a("scoop:program", item.program))
+                attrs.add(a("scoop:mime", item.mime))
+                if (item.data.size != 0L) attrs.add(a("scoop:data", resource(item.data, "", false)))
+                if (item.preview.size != 0L)
+                    attrs.add(a("scoop:preview", resource(item.preview, "", false)))
+            }
+
+            case None -> Unit
+        }
+        w.startElement(tag, attrs.toArray())
+        if (t.kind == "picture" && t.image.size > 0L) {
+            val path = resource(t.image, t.mime, true)
+            w
+                .emptyElement(
+                    "draw:image",
+                    [
+                        a("xlink:href", path),
+                        a("xlink:type", "simple"),
+                        a("xlink:show", "embed"),
+                        a("xlink:actuate", "onLoad")
+                    ]
+                )
+        } else if (t.kind == "table")
+            w.table(t.text)
+        else if (t.kind != "picture") {
+            if (tag == "draw:frame") w.startElement("draw:text-box")
+            w.writeText(t, id)
+            if (tag == "draw:frame") w.endElement()
+        }
+        w.endElement()
+    }
+
+    fun write(): Array<Byte> {
+        if (deck.width <= 0.0 || deck.height <= 0.0)
+            throw IllegalArgumentException(Some("invalid ODP slide size"))
+        val content = document("content") { w ->
+            styles(w)
+            w.startElement("office:body")
+            w.startElement("office:presentation")
+            for (i in 0L..<deck.slides.size) {
+                val slide = deck.slides[i]
+                val page = "S" + i.toString()
+                w
+                    .startElement(
+                        "draw:page",
+                        [
+                            a(
+                                "draw:name",
+                                if (slide.name == "") "Slide " + (i + 1L).toString() else slide.name
+                            ),
+                            a("draw:style-name", page),
+                            a("draw:master-page-name", "Default"),
+                            a("presentation:visibility", if (slide.hidden) "hidden" else "visible")
+                        ]
+                    )
+                for (j in 0L..<slide.shapes.size)
+                    shape(w, slide.shapes[j], page + "G" + j.toString())
+                if (slide.notes != "") {
+                    w.startElement("presentation:notes")
+                    w
+                        .startElement(
+                            "draw:frame",
+                            [
+                                a("presentation:class", "notes"),
+                                a("svg:x", "24pt"),
+                                a("svg:y", "360pt"),
+                                a("svg:width", "492pt"),
+                                a("svg:height", "300pt")
+                            ]
+                        )
+                    w.startElement("draw:text-box")
+                    for (line in slide.notes.split('\n')) {
+                        w.startElement("text:p")
+                        w.characters(line)
+                        w.endElement()
+                    }
+                    w.endElement()
+                    w.endElement()
+                    w.endElement()
+                }
+                w.endElement()
+            }
+            w.endElement()
+            w.endElement()
+        }
+        return writeOdf(OdfPackage("presentation", content, styleDoc(), parts.toArray()))
+    }
+}
+
+public fun writeOdp(presentation: PptxPresentation): Array<Byte> = Writer(presentation).write()

@@ -1,0 +1,174 @@
+package scoop.office.xlsx
+
+import scoop.office.objects.OfficeObject
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private val xdr = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+
+private val art = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+internal fun readDrawings(
+    pkg: OpcPackage,
+    sheet: XmlElement,
+    rels: Array<OpcRelationship>,
+    limit: Long
+): Array<XlsxDrawing> {
+    val all = ArrayList<XlsxDrawing>()
+    for (r in rels) {
+        if (r.external) continue
+        if (r.type.endsWith("/oleObject") ||
+            r.type.endsWith("/control") ||
+            r.type.endsWith("/package")
+        ) {
+            requireSheet(all.size < limit, "Too many sheet objects")
+            val kind = if (r.type.endsWith("/control")) "activex" else "ole"
+            var program = ""
+            for (o in sheet.child("oleObjects").elements())
+                if (o.id() == r.id) program = o.attr("progId")
+            val item = OfficeObject(
+                kind,
+                r.target,
+                pkg.requireBytes(r.target),
+                pkg.contentType(r.target),
+                program = program
+            )
+            all.add(XlsxDrawing(0L, 0L, item))
+        }
+        if (!r.type.endsWith("/drawing")) continue
+        val drawing = Xml.parse(pkg.requireBytes(r.target)).root
+        val links = pkg.relationships(r.target)
+        for (anchor in drawing.elements()) {
+            if (!anchor.localName.endsWith("Anchor")) continue
+            requireSheet(all.size < limit, "Too many drawings")
+            val from = anchor.child("from")
+            val ext = anchor.first("ext")
+            val row = from.child("row").textContent.toLongOrNone() ?: 0L
+            val column = from.child("col").textContent.toLongOrNone() ?: 0L
+            val width = ext.measure("cx", 1219200.0) / 12700.0
+            val height = ext.measure("cy", 762000.0) / 12700.0
+            val title = anchor.first("cNvPr").attr("name")
+            val image = anchor.first("blip").id("embed")
+            val chart = anchor.first("chart").id()
+            val path = if (image != "")
+                target(links, "image", image)
+            else if (chart != "") target(links, "chart", chart) else ""
+            val kind = if (image != "") "image" else if (chart != "") "chart" else "shape"
+            val item = if (path != "")
+                OfficeObject(kind, title, pkg.requireBytes(path), pkg.contentType(path))
+            else
+                OfficeObject(
+                    kind,
+                    title,
+                    anchor.first("txBody").textContent.toByteArray(),
+                    "text/plain"
+                )
+            all.add(XlsxDrawing(row, column, item, width, height))
+        }
+    }
+    return all.toArray()
+}
+
+private fun XmlWriter.coord(name: String, n: Long) {
+    startElement("xdr:" + name)
+    text(n.toString())
+    endElement()
+}
+
+private fun XmlWriter.shape(
+    id: String,
+    objectName: String,
+    picture: Boolean,
+    w: String,
+    h: String
+) {
+    val title = if (objectName == "") "Object " + id else objectName
+    startElement(if (picture) "xdr:pic" else "xdr:sp")
+    startElement(if (picture) "xdr:nvPicPr" else "xdr:nvSpPr")
+    emptyElement("xdr:cNvPr", [a("id", id), a("name", title)])
+    emptyElement(if (picture) "xdr:cNvPicPr" else "xdr:cNvSpPr")
+    endElement()
+    if (picture) {
+        startElement("xdr:blipFill")
+        emptyElement("a:blip", [a("r:embed", "img" + id)])
+        startElement("a:stretch")
+        emptyElement("a:fillRect")
+        endElement()
+        endElement()
+    }
+    startElement("xdr:spPr")
+    startElement("a:xfrm")
+    emptyElement("a:off", [a("x", "0"), a("y", "0")])
+    emptyElement("a:ext", [a("cx", w), a("cy", h)])
+    endElement()
+    startElement("a:prstGeom", [a("prst", "rect")])
+    emptyElement("a:avLst")
+    endElement()
+    endElement()
+    if (!picture) {
+        startElement("xdr:txBody")
+        emptyElement("a:bodyPr")
+        emptyElement("a:lstStyle")
+        startElement("a:p")
+        startElement("a:r")
+        startElement("a:t")
+        text(title)
+        endElement()
+        endElement()
+        endElement()
+        endElement()
+    }
+    endElement()
+}
+
+internal fun writeDrawings(
+    builder: OpcBuilder,
+    sheetPath: String,
+    index: String,
+    sheet: XlsxSheet
+) {
+    val path = "xl/drawings/drawing" + index + ".xml"
+    val data = xmlPart("xdr:wsDr", [a("xmlns:xdr", xdr), a("xmlns:a", art), a("xmlns:r", relNS)]) {
+        xml
+        ->
+        for (i in 0L..<sheet.drawings.size) {
+            val d = sheet.drawings[i]
+            val item = d.item
+            val id = (i + 1L).toString()
+            val w = (d.width * 12700.0).toLong().toString()
+            val h = (d.height * 12700.0).toLong().toString()
+            val ext = when (item.mime) {
+                case "image/png" -> "png"
+                case "image/jpeg" -> "jpeg"
+                case "image/gif" -> "gif"
+                case "image/bmp" -> "bmp"
+                case "image/tiff" -> "tif"
+                case "image/x-emf" -> "emf"
+                case "image/x-wmf" -> "wmf"
+                case "image/emf" -> "emf"
+                case "image/wmf" -> "wmf"
+                else -> ""
+            }
+            val image = item.kind == "image" && ext != "" && item.data.size > 0L
+            if (image) {
+                val media = "xl/media/image" + index + "-" + id + "." + ext
+                builder.add(media, item.mime, item.data)
+                builder.relate(path, OpcRelationship("img" + id, relNS + "/image", media))
+            }
+            xml.startElement("xdr:oneCellAnchor")
+            xml.startElement("xdr:from")
+            xml.coord("col", d.column)
+            xml.coord("colOff", 0L)
+            xml.coord("row", d.row)
+            xml.coord("rowOff", 0L)
+            xml.endElement()
+            xml.emptyElement("xdr:ext", [a("cx", w), a("cy", h)])
+            xml.shape(id, item.name, image, w, h)
+            xml.emptyElement("xdr:clientData")
+            xml.endElement()
+        }
+    }
+    builder.add(path, "application/vnd.openxmlformats-officedocument.drawing+xml", data)
+    builder.relate(sheetPath, OpcRelationship("drawing1", relNS + "/drawing", path))
+}

@@ -357,7 +357,18 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
 
     private fun objectRun(b: ParagraphBuilder, r: DocxRun, image: DocxPicture?) {
         val key = ObjectKey.Text("import-" + offset.toString())
-        if (image?.part != None) {
+        if (r.embedded?.kind != None) {
+            val name = officeKind(r.embedded!!)
+            val art = passiveArt(name)
+            embeds.add(Embed(key, name))
+            b
+                .objectItem(
+                    key,
+                    r.text,
+                    LogicalSize(art.width, art.height),
+                    ObjectAlignment.Baseline(art.baseline)
+                )
+        } else if (image?.part != None) {
             val p = image!!
             val w = fromPoints(p.width)
             val h = fromPoints(p.height)
@@ -439,7 +450,15 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 }
             }
             val start = offset
-            if (r.picture?.part != None || r.tag == "scoop.math" || r.tag == "scoop.review")
+            if (r.embedded?.kind !=
+                None ||
+                r.picture?.part !=
+                None ||
+                r.tag ==
+                "scoop.math" ||
+                r.tag ==
+                "scoop.review"
+            )
                 objectRun(b, r, r.picture)
             else {
                 val raw = r.text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\u{2028}")

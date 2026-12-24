@@ -1,0 +1,281 @@
+package scoop.office.xlsx
+
+import scoop.collections.HashMap
+import scoop.text.*
+import scoop.xml.*
+
+private val palette = [
+    "000000",
+    "FFFFFF",
+    "FF0000",
+    "00FF00",
+    "0000FF",
+    "FFFF00",
+    "FF00FF",
+    "00FFFF",
+    "000000",
+    "FFFFFF",
+    "FF0000",
+    "00FF00",
+    "0000FF",
+    "FFFF00",
+    "FF00FF",
+    "00FFFF",
+    "800000",
+    "008000",
+    "000080",
+    "808000",
+    "800080",
+    "008080",
+    "C0C0C0",
+    "808080",
+    "9999FF",
+    "993366",
+    "FFFFCC",
+    "CCFFFF",
+    "660066",
+    "FF8080",
+    "0066CC",
+    "CCCCFF",
+    "000080",
+    "FF00FF",
+    "FFFF00",
+    "00FFFF",
+    "800080",
+    "800000",
+    "008080",
+    "0000FF",
+    "00CCFF",
+    "CCFFFF",
+    "CCFFCC",
+    "FFFF99",
+    "99CCFF",
+    "FF99CC",
+    "CC99FF",
+    "FFCC99",
+    "3366FF",
+    "33CCCC",
+    "99CC00",
+    "FFCC00",
+    "FF9900",
+    "FF6600",
+    "666699",
+    "969696",
+    "003366",
+    "339966",
+    "003300",
+    "333300",
+    "993300",
+    "993366",
+    "333399",
+    "333333"
+]
+
+public fun xlsxIndexedColor(id: Long): String = if (id >= 0L && id < palette.size)
+    palette[id]
+else
+    ""
+
+private fun XmlElement.on(name: String): Boolean {
+    val property = child(name)
+    val v = property.attr("val")
+    return property.name != "_" && v != "false" && v != "0" && v != "none"
+}
+
+private class StyleReader(sheet: XmlElement, theme: XmlElement) {
+    private val scheme = theme.first("clrScheme")
+    private val fonts = sheet.child("fonts").elements()
+    private val fills = sheet.child("fills").elements()
+    private val borders = sheet.child("borders").elements()
+    private val formats = HashMap<Long, String>()
+    private val colors = sheet.child("colors").child("indexedColors").elements()
+
+    init {
+        for (n in sheet.child("numFmts").elements())
+            formats[n.number("numFmtId")] = n.attr("formatCode")
+    }
+
+    private fun color(node: XmlElement): String {
+        val index = node.number("indexed", -1L)
+        val rgb = node.attr("rgb")
+        if (rgb.charLength == 8L) return rgb.substring(2L)
+        if (rgb.charLength == 6L) return rgb
+        if (index >= 0L) {
+            if (index < colors.size) {
+                val custom = colors[index].attr("rgb");
+                return if (custom.charLength == 8L) custom.substring(2L) else custom
+            }
+            return xlsxIndexedColor(index)
+        }
+        val which = node.number("theme", -1L)
+        val names = [
+            "lt1",
+            "dk1",
+            "lt2",
+            "dk2",
+            "accent1",
+            "accent2",
+            "accent3",
+            "accent4",
+            "accent5",
+            "accent6",
+            "hlink",
+            "folHlink"
+        ]
+        if (which < 0L || which >= names.size) return ""
+        val item = scheme.child(names[which])
+        for (v in item.elements())
+            return v.attr("lastClr", v.attr("val"))
+        return ""
+    }
+
+    fun style(xf: XmlElement): XlsxStyle {
+        val f = xf.number("fontId")
+        val font = if (f >= 0L && f < fonts.size) fonts[f] else missing
+        val b = xf.number("borderId")
+        val border = if (b >= 0L && b < borders.size) borders[b] else missing
+        val g = xf.number("fillId")
+        val fill = if (g >= 0L && g < fills.size) fills[g].child("patternFill") else missing
+        val alignment = xf.child("alignment")
+        val format = xf.number("numFmtId")
+        return XlsxStyle(
+            font.child("name").attr("val", "Calibri"), font.child("sz").measure("val", 11.0),
+            font.on("b"), font.on("i"), font.on("u"), font.on("strike"), color(font.child("color")),
+            if (fill.attr("patternType") == "none") "" else color(fill.child("fgColor")),
+            alignment.attr("horizontal"), alignment.attr("vertical"), alignment.has("wrapText"),
+            formats[format] ?: xlsxNumberFormat(format),
+            border.child("left").attr("style"), border.child("right").attr("style"),
+            border.child("top").attr("style"), border.child("bottom").attr("style")
+        )
+    }
+}
+
+internal fun readStyles(sheet: XmlElement, theme: XmlElement, limits: XlsxLimits): Array<
+    XlsxStyle
+> {
+    val formats = sheet.child("cellXfs").elements()
+    if (formats.size == 0L) return [XlsxStyle()]
+    requireSheet(formats.size <= limits.styles, "Too many XLSX styles")
+    val reader = StyleReader(sheet, theme)
+    return Array<XlsxStyle>(formats.size) { i -> reader.style(formats[i]) }
+}
+
+private fun XmlWriter.fill(kind: String, color: String = "") {
+    startElement("fill")
+    startElement("patternFill", [a("patternType", kind)])
+    if (color != "") {
+        emptyElement("fgColor", [a("rgb", "FF" + color)])
+        emptyElement("bgColor", [a("indexed", "64")])
+    }
+    endElement()
+    endElement()
+}
+
+private fun XmlWriter.edge(side: String, style: String) {
+    if (style == "") emptyElement(side) else emptyElement(side, [a("style", style)])
+}
+
+private fun XmlWriter.font(s: XlsxStyle) {
+    startElement("font")
+    if (s.bold) emptyElement("b")
+    if (s.italic) emptyElement("i")
+    if (s.underline) emptyElement("u")
+    if (s.strike) emptyElement("strike")
+    emptyElement("sz", [a("val", s.size.toString())])
+    if (s.color != "") emptyElement("color", [a("rgb", "FF" + s.color)])
+    emptyElement("name", [a("val", s.font)])
+    endElement()
+}
+
+internal fun writeStyles(styles: Array<XlsxStyle>): Array<Byte> = xmlPart(
+    "styleSheet",
+    [a("xmlns", spreadsheetNS)]
+) { xml ->
+    val custom = ArrayList<String>()
+    val codes = HashMap<String, Long>()
+    codes["General"] = 0L
+    for (style in styles) {
+        val fmt = style.numberFormat
+        if (codes[fmt] == None && fmt != "") {
+            codes[fmt] = 164L + custom.size
+            custom.add(fmt)
+        }
+    }
+    if (custom.size > 0L) {
+        xml.startElement("numFmts", [a("count", custom.size.toString())])
+        for (fmt in custom)
+            xml
+                .emptyElement(
+                    "numFmt",
+                    [a("numFmtId", codes[fmt]!!.toString()), a("formatCode", fmt)]
+                )
+        xml.endElement()
+    }
+    val count = [a("count", styles.size.toString())]
+    xml.startElement("fonts", count)
+    for (s in styles)
+        xml.font(s)
+    xml.endElement()
+    val fills = HashMap<String, Long>()
+    fills[""] = 0L
+    val order = ArrayList<String>()
+    for (s in styles) {
+        if (fills[s.background] != None) continue
+        fills[s.background] = order.size + 2L
+        order.add(s.background)
+    }
+    xml.startElement("fills", [a("count", (order.size + 2L).toString())])
+    xml.fill("none")
+    xml.fill("gray125")
+    for (color in order)
+        xml.fill("solid", color)
+    xml.endElement()
+    xml.startElement("borders", count)
+    for (s in styles) {
+        xml.startElement("border")
+        xml.edge("left", s.left)
+        xml.edge("right", s.right)
+        xml.edge("top", s.top)
+        xml.edge("bottom", s.bottom)
+        xml.emptyElement("diagonal")
+        xml.endElement()
+    }
+    xml.endElement()
+    xml.startElement("cellStyleXfs", [a("count", "1")])
+    xml
+        .emptyElement(
+            "xf",
+            [a("numFmtId", "0"), a("fontId", "0"), a("fillId", "0"), a("borderId", "0")]
+        )
+    xml.endElement()
+    xml.startElement("cellXfs", count)
+    for (i in 0L..<styles.size) {
+        val s = styles[i]
+        xml
+            .startElement(
+                "xf",
+                [
+                    a("numFmtId", (codes[s.numberFormat] ?: 0L).toString()),
+                    a("fontId", i.toString()),
+                    a("fillId", fills[s.background]!!.toString()),
+                    a("borderId", i.toString()),
+                    a("xfId", "0"),
+                    a("applyNumberFormat", "1"),
+                    a("applyFont", "1"),
+                    a("applyFill", "1"),
+                    a("applyBorder", "1"),
+                    a("applyAlignment", "1")
+                ]
+            )
+        val attrs = ArrayList<XmlAttribute>()
+        if (s.alignment != "") attrs.add(a("horizontal", s.alignment))
+        if (s.vertical != "") attrs.add(a("vertical", s.vertical))
+        if (s.wrap) attrs.add(a("wrapText", "1"))
+        if (attrs.size > 0L) xml.emptyElement("alignment", attrs.toArray())
+        xml.endElement()
+    }
+    xml.endElement()
+    xml.startElement("cellStyles", [a("count", "1")])
+    xml.emptyElement("cellStyle", [a("name", "Normal"), a("xfId", "0"), a("builtinId", "0")])
+    xml.endElement()
+}

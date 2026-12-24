@@ -1,0 +1,117 @@
+package scoop.office.docx
+
+import scoop.office.objects.OfficeObject
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private val passiveRelation = "https://scoop-lang.org/office/relationships/object"
+
+private val tagPrefix = "scoop:office-object:"
+
+private fun internalPart(rels: Array<OpcRelationship>, id: String, kind: String = ""): String {
+    if (id == "") return ""
+    for (link in rels)
+        if (link.id == id && !link.external && (kind == "" || link.type == kind)) return link.target
+    return ""
+}
+
+/** Keep ActiveX binary persistence (or the descriptor, if there is no
+ * persistence stream). Neither external links nor object servers are opened. */
+internal fun embeddedRun(
+    node: XmlElement,
+    pkg: OpcPackage,
+    rels: Array<OpcRelationship>,
+    font: DocxFont,
+    url: String
+): DocxRun {
+    var entry = node.first("control")
+    val control = entry.name != "_"
+    if (!control) entry = node.first("OLEObject")
+    if (entry.name == "_") entry = node.first("objectEmbed")
+    if (entry.name == "_") entry = node.first("objectLink")
+    var path = internalPart(rels, entry.link())
+    val kind = if (control) "activex" else "ole"
+    var program = entry.attribute("ProgID") ?: entry.attr("progId")
+    if (control && path != "" && pkg.contentType(path).endsWith("+xml")) {
+        val xml = Xml.parse(pkg.requireBytes(path)).root
+        for (attr in xml.attributes)
+            if (attr.localName == "classid") program = attr.value
+        val binary = internalPart(pkg.relationships(path), xml.link())
+        if (binary != "") path = binary
+    }
+    val preview = internalPart(rels, node.first("imagedata").link())
+    val name = entry.attr("name", node.first("shape").attribute("alt") ?: "")
+    val payload = OfficeObject(
+        kind,
+        name,
+        pkg.bytes(path) ?: [],
+        pkg.contentType(path),
+        pkg.bytes(preview) ?: [],
+        program
+    )
+    val label = if (name != "")
+        name
+    else if (program != "") program else if (control) "ActiveX" else "OLE"
+    return DocxRun("[" + label + "]", font, url, embedded = Some(payload))
+}
+
+/** Emit a plain content control and an inert custom part. A host can recover
+ * bytes without reintroducing an executable control in a generated document. */
+internal fun writePassive(
+    item: OfficeObject,
+    pkg: OpcBuilder,
+    source: String,
+    number: String
+): String {
+    val path = "word/scoopObjects/item" + number
+    val descriptor = path + ".xml"
+    val id = "rId" + number
+    val text = StringBuilder()
+    val writer = XmlWriter { chunk -> text.append(chunk) }
+    writer
+        .emptyElement(
+            "object",
+            [
+                XmlAttribute("xmlns", passiveRelation),
+                XmlAttribute("kind", item.kind),
+                XmlAttribute("name", item.name),
+                XmlAttribute("mime", item.mime),
+                XmlAttribute("program", item.program)
+            ]
+        )
+    writer.finish()
+    pkg.add(descriptor, "application/xml", text.toString().toByteArray())
+    pkg.relate(source, OpcRelationship(id, passiveRelation, descriptor))
+    fun data(kind: String, bytes: Array<Byte>) {
+        if (bytes.size == 0L) return
+        val part = path + "-" + kind + ".bin"
+        pkg.add(part, "application/octet-stream", bytes)
+        pkg.relate(descriptor, OpcRelationship(kind, passiveRelation + "/" + kind, part))
+    }
+    data("data", item.data)
+    data("preview", item.preview)
+    return tagPrefix + id
+}
+
+internal fun readPassive(
+    label: String,
+    pkg: OpcPackage,
+    rels: Array<OpcRelationship>
+): OfficeObject? {
+    if (!label.startsWith(tagPrefix)) return None
+    val path = internalPart(rels, label.substring(tagPrefix.charLength), passiveRelation)
+    if (path == "") return None
+    val item = Xml.parse(pkg.requireBytes(path)).root
+    if (item.namespaceUri != Some(passiveRelation) || item.localName != "object") return None
+    val links = pkg.relationships(path)
+    fun data(kind: String): Array<Byte> = pkg
+        .bytes(internalPart(links, kind, passiveRelation + "/" + kind)) ?:
+        []
+    return Some(
+        OfficeObject(
+            item.attribute("kind") ?: "object", item.attribute("name") ?: "", data("data"),
+            item.attribute("mime") ?: "", data("preview"), item.attribute("program") ?: ""
+        )
+    )
+}

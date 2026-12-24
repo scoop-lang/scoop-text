@@ -1,0 +1,83 @@
+package scoop.office.pptx
+
+import scoop.office.objects.OfficeObject
+import scoop.text.*
+
+/** Sizes and shape coordinates are in points. Colors use six RGB hex digits. */
+public struct PptxFont(
+    val size: Double = 18.0,
+    val family: String = "Arial",
+    val color: String = "202124",
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false
+)
+
+public struct PptxRun(val text: String, val font: PptxFont = PptxFont(), val hyperlink: String = "")
+
+public struct PptxParagraph(
+    val runs: Array<PptxRun>,
+    val align: String = "left",
+    val level: Long = 0L,
+    val bullet: String = ""
+)
+
+/** Slide order and drawing order follow the arrays. The plain text is authoritative
+ * for direct edits. Paragraph formatting is reused while its text still matches.
+ * A table uses tabs between cells and line feeds between rows. */
+public struct PptxShape(
+    val text: String = "",
+    val x: Double = 0.0,
+    val y: Double = 0.0,
+    val width: Double = 300.0,
+    val height: Double = 54.0,
+    val kind: String = "text",
+    val name: String = "",
+    val font: PptxFont = PptxFont(),
+    val fill: String = "",
+    val stroke: String = "",
+    val rotation: Double = 0.0,
+    val align: String = "left",
+    val image: Array<Byte> = [],
+    val mime: String = "",
+    val paragraphs: Array<PptxParagraph> = [],
+    val placeholder: String = "",
+    val embedded: OfficeObject? = None,
+    val description: String = "",
+    val placeholderIndex: Long = 0L,
+    val flipX: Boolean = false,
+    val flipY: Boolean = false
+)
+
+public struct PptxSlide(
+    val shapes: Array<PptxShape>,
+    val name: String = "",
+    val background: String = "FFFFFF",
+    val notes: String = "",
+    val hidden: Boolean = false
+)
+
+public struct PptxPresentation(
+    val slides: Array<PptxSlide>,
+    val width: Double = 960.0,
+    val height: Double = 540.0
+)
+
+public fun pptxText(paragraphs: Array<PptxParagraph>): String {
+    val buffer = StringBuilder()
+    for (i in 0L..<paragraphs.size) {
+        if (i != 0L) buffer.append("\n")
+        for (run in paragraphs[i].runs)
+            buffer.append(run.text)
+    }
+    return buffer.toString()
+}
+
+public fun pptxParagraphs(shape: PptxShape): Array<PptxParagraph> {
+    if (shape.paragraphs.size > 0L && pptxText(shape.paragraphs) == shape.text)
+        return shape.paragraphs
+    val result = ArrayList<PptxParagraph>()
+    for (line in shape.text.split('\n'))
+        result.add(PptxParagraph([PptxRun(line, shape.font)], shape.align))
+    return result.toArray()
+}

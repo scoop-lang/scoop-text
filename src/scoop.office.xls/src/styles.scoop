@@ -1,0 +1,216 @@
+package scoop.office.xls
+
+import scoop.bytes.*
+import scoop.collections.HashMap
+import scoop.office.xlsx.*
+import scoop.text.*
+
+private val horizontal = [
+    "",
+    "left",
+    "center",
+    "right",
+    "fill",
+    "justify",
+    "centerContinuous",
+    "distributed"
+]
+
+private val vertical = ["top", "center", "bottom", "justify", "distributed"]
+
+private val borders = [
+    "",
+    "thin",
+    "medium",
+    "dashed",
+    "dotted",
+    "thick",
+    "double",
+    "hair",
+    "mediumDashed",
+    "dashDot",
+    "mediumDashDot",
+    "dashDotDot",
+    "mediumDashDotDot",
+    "slantDashDot"
+]
+
+private fun option(choices: Array<String>, i: Long): String = if (i >= 0L && i < choices.size)
+    choices[i]
+else
+    ""
+
+private fun code(choices: Array<String>, value: String, defaultCode: Long = 0L): Long {
+    for (i in 0L..<choices.size)
+        if (choices[i] == value) return i
+    return defaultCode
+}
+
+private val digits = "0123456789ABCDEF"
+
+private fun hex(n: Long): String = digits.substring(n / 16L, n / 16L + 1L) +
+    digits.substring(n % 16L, n % 16L + 1L)
+
+internal class Styles {
+    val formats = HashMap<Long, String>()
+    val fonts = ArrayList<Array<Byte>>()
+    val cells = ArrayList<Array<Byte>>()
+    val palette = ArrayList<String>()
+
+    fun colors(data: Array<Byte>) {
+        for (i in 0L..<data.u16(0L)) {
+            val j = i * 4L + 2L
+            palette.add(hex(data.byteAt(j)) + hex(data.byteAt(j + 1L)) + hex(data.byteAt(j + 2L)))
+        }
+    }
+    private fun color(index: Long): String = if (index >= 8L && index < palette.size + 8L)
+        palette[index - 8L]
+    else
+        xlsxIndexedColor(index)
+
+    fun build(): Array<XlsxStyle> {
+        val styles = ArrayList<XlsxStyle>()
+        for (d in cells) {
+            val index = d.u16(0L)
+            val face = if (index >= 5L) index - 1L else index
+            var s = XlsxStyle()
+            if (face < fonts.size && fonts[face].size >= 16L) {
+                val f = fonts[face]
+                val flags = f.u16(2L)
+                s = XlsxStyle(
+                    f.stringAt(14L, true), f.u16(0L).toDouble() / 20.0,
+                    f.u16(6L) >= 600L, (flags and 2L) != 0L, f.byteAt(10L) != 0L, (flags and 8L) !=
+                        0L, color(f.u16(4L))
+                )
+            }
+            val align = d.byteAt(6L)
+            val fmt = d.u16(2L)
+            val border = d.u16(10L)
+            styles
+                .add(
+                    s.{
+                        alignment: option(horizontal, align and 7L),
+                        vertical: option(vertical, (align shr 4L) and 7L),
+                        wrap: (align and 8L) != 0L,
+                        numberFormat: formats[fmt] ?: xlsxNumberFormat(fmt),
+                        background: if ((d.byteAt(17L) shr 2L) != 0L)
+                            color(d.u16(18L) and 127L)
+                        else
+                            "",
+                        left: option(borders, border and 15L),
+                        right: option(borders, (border shr 4L) and 15L),
+                        top: option(borders, (border shr 8L) and 15L),
+                        bottom: option(borders, (border shr 12L) and 15L)
+                    }
+                )
+        }
+        return if (styles.size == 0L) [XlsxStyle()] else styles.toArray()
+    }
+}
+
+private class Palette {
+    val colors = ArrayList<String>()
+    fun index(value: String, automatic: Long): Long {
+        if (value.charLength != 6L) return automatic
+        val color = value.uppercaseAscii()
+        for (i in 0L..<colors.size)
+            if (colors[i] == color) return i + 8L
+        for (c in color)
+            if (!digits.contains(c)) return automatic
+        if (colors.size >= 56L) return automatic
+        colors.add(color)
+        return 7L + colors.size
+    }
+    fun emit(out: ByteArrayBuilder) {
+        if (colors.size == 0L) return
+        out
+            .emit(0x92L) { p ->
+                p.word(56L)
+                for (i in 0L..<56L) {
+                    val rgb = if (i < colors.size) colors[i] else xlsxIndexedColor(i + 8L)
+                    val data = rgb.toMutableCharArray()
+                    for (j in [0L, 2L, 4L])
+                        p.byte(digits.indexOf(data[j]) * 16L + digits.indexOf(data[j + 1L]))
+                    p.byte(0L)
+                }
+            }
+    }
+}
+
+internal fun writeStyles(out: ByteArrayBuilder, styles: Array<XlsxStyle>) {
+    val palette = Palette()
+    biff(styles.size <= 4030L, "too many cell formats")
+    val fmts = HashMap<String, Long>()
+    fmts["General"] = 0L
+    var next = 164L
+    for (s in styles) {
+        out
+            .emit(0x31L) { f ->
+                f.word((s.size * 20.0).toLong())
+                f.word((if (s.italic) 2L else 0L) + (if (s.strike) 8L else 0L))
+                f.word(palette.index(s.color, 0x7FFFL))
+                f.word(if (s.bold) 700L else 400L)
+                f.word(0L)
+                f.byte(if (s.underline) 1L else 0L)
+                f.blank(3L)
+                f.text(s.font, true)
+            }
+    }
+    for (s in styles) {
+        if (fmts[s.numberFormat] != None || s.numberFormat == "") continue
+        val index = next
+        fmts[s.numberFormat] = index
+        next += 1L
+        out
+            .emit(0x41EL) { f ->
+                f.word(index);
+                f.text(s.numberFormat)
+            }
+    }
+    out
+        .emit(0xE0L) { f ->
+            f.dword(0L);
+            f.word(0xFFF5L);
+            f.word(32L);
+            f.blank(10L);
+            f.word(0x20C0L)
+        }
+    for (i in 0L..<styles.size) {
+        val s = styles[i]
+        val fill = palette.index(s.background, 64L)
+        out
+            .emit(0xE0L) { f ->
+                f.word(if (i >= 4L) i + 1L else i)
+                f.word(fmts[s.numberFormat] ?: 0L)
+                f.word(1L)
+                f
+                    .byte(
+                        code(horizontal, s.alignment) +
+                            code(vertical, s.vertical, 2L) *
+                            16L +
+                            (if (s.wrap) 8L else 0L)
+                    )
+                f.word(0L)
+                f.byte(0xFCL)
+                f
+                    .word(
+                        code(borders, s.left) +
+                            code(borders, s.right) *
+                            16L +
+                            code(borders, s.top) *
+                            256L +
+                            code(borders, s.bottom) *
+                            4096L
+                    )
+                f.word(0L)
+                f.dword(if (fill == 64L) 0L else 0x04000000L)
+                f.word(65L * 128L + fill)
+            }
+    }
+    out
+        .emit(0x293L) { f ->
+            f.word(0x8000L);
+            f.word(0xFF00L)
+        }
+    palette.emit(out)
+}

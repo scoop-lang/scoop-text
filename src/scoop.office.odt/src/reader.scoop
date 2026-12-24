@@ -1,0 +1,337 @@
+package scoop.office.odt
+
+import scoop.collections.HashMap
+import scoop.office.docx.*
+import scoop.office.objects.OfficeObject
+import scoop.office.odf.*
+import scoop.text.*
+import scoop.xml.*
+
+/** Repetition attributes can expand a compact XML fragment into a very
+ * large table. Budget the expanded model, separately from ZIP limits. */
+public struct OdtLimits(val items: Long = 524288L, val characters: Long = 16777216L)
+
+private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
+    private val styles = Styles()
+    private val blocks = ArrayList<DocxBlock>()
+    private var left = limits.items
+    private var chars = limits.characters
+    private var serial = 0L
+    private fun take(n: Long = 1L) {
+        odtCheck(n >= 1L && left >= n, "element budget")
+        left -= n
+    }
+    private fun count(e: XmlElement, name: String): Long {
+        val n = e.getAttr(tableNS, name, "1").toLongOrNone() ?: 0L
+        odtCheck(n > 0L && n <= limits.items, "table repeat")
+        return n
+    }
+    private fun frame(e: XmlElement, font: DocxFont): DocxRun {
+        val name = e.getAttr(draw, "name")
+        val image = e.child(draw, "image")
+        val pic = pkg.file(image.getAttr(xlink, "href"))
+        for (node in e.elements()) {
+            if (node.isTag(draw, "object") ||
+                node.isTag(draw, "object-ole") ||
+                node.isTag(draw, "plugin")
+            ) {
+                val href = node.getAttr(xlink, "href")
+                val part = pkg.file(href) ?: pkg.file(href + "/content.xml") ?: OdfFile("", [])
+                val kind = if (node.localName == "object-ole") "ole" else node.localName
+                val item = OfficeObject(
+                    kind,
+                    name,
+                    part.data,
+                    part.mime,
+                    pic?.data ?: [],
+                    node.getAttr(draw, "class-id")
+                )
+                return DocxRun(
+                    "[" + (if (name == "") kind else name) + "]",
+                    font,
+                    embedded = Some(item)
+                )
+            }
+        }
+        if (pic?.name != None) {
+            val place = e.getAttr(textNS, "anchor-type", "as-char")
+            val p = DocxPicture(
+                pic!!.name, pic!!.data, e.getAttr(svg, "width").points(72.0), e
+                    .getAttr(svg, "height")
+                    .points(72.0),
+                e.child(svg, "desc").textContent, place != "as-char", "wrapSquare", false,
+                if (place == "page") "page" else "column", if (place == "page")
+                    "page"
+                else
+                    "paragraph",
+                e.getAttr(svg, "x").points(), e.getAttr(svg, "y").points(), "", ""
+            )
+            return DocxRun("", font, picture = Some(p))
+        }
+        val fallback = e.child(draw, "text-box").textContent
+        return DocxRun(
+            if (fallback == "") "[图形]" else fallback,
+            font,
+            embedded = Some(OfficeObject("drawing", name))
+        )
+    }
+
+    private fun runs(e: XmlElement, out: ArrayList<DocxRun>, font: DocxFont, url: String = "") {
+        fun literal(text: String, field: String = "") {
+            take()
+            chars -= text.charLength
+            odtCheck(chars >= 0L, "text limit")
+            out.add(DocxRun(text, font, url, field = field))
+        }
+        for (child in e.children) {
+            when (child) {
+                case Text(val s) -> literal(s)
+                case CData(val s) -> literal(s)
+
+                case Element(val el) -> {
+                    if (el.isTag(draw, "frame")) {
+                        take()
+                        out.add(frame(el, font))
+                    } else if (el.namespaceUri == Some(textNS)) {
+                        when (el.localName) {
+                            case "span" ->
+                                runs(
+                                    el,
+                                    out,
+                                    styles.font(el.getAttr(textNS, "style-name"), font),
+                                    url
+                                )
+                            case "a" -> runs(el, out, font, el.getAttr(xlink, "href"))
+
+                            case "s" -> {
+                                val n = el.getAttr(textNS, "c", "1").toLongOrNone() ?: 0L
+                                odtCheck(n > 0L && n <= chars && n <= 1048576L, "space count")
+                                literal(String.fromChars(Array<Char>(n) { _ -> ' ' }))
+                            }
+
+                            case "tab" -> literal("\t")
+                            case "line-break" -> literal("\n")
+                            case "page-number" -> literal(el.textContent, "PAGE")
+                            case "page-count" -> literal(el.textContent, "NUMPAGES")
+
+                            case "note" -> {
+                                take()
+                                val note = el.child(textNS, "note-body").textContent
+                                out
+                                    .add(
+                                        DocxRun(
+                                            el.child(textNS, "note-citation").textContent, font,
+                                            note = note,
+                                            endnote = el.getAttr(textNS, "note-class") == "endnote"
+                                        )
+                                    )
+                            }
+
+                            case "soft-page-break" -> Unit
+                            else -> runs(el, out, font, url)
+                        }
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+    }
+
+    private fun paragraph(e: XmlElement, list: DocxNumbering? = None): DocxParagraph {
+        take()
+        val style = styles.paragraph(e).{numbering: list}
+        val text = ArrayList<DocxRun>()
+        runs(e, text, style.font)
+        return DocxParagraph(style, text.toArray())
+    }
+    private fun paragraphs(e: XmlElement): Array<DocxParagraph> {
+        val result = ArrayList<DocxParagraph>()
+        for (p in e.elements()) {
+            if (p.isTag(textNS, "p") || p.isTag(textNS, "h"))
+                result.add(paragraph(p))
+            else if (p.isTag(textNS, "list") ||
+                p.isTag(textNS, "list-item") ||
+                p.isTag(textNS, "section")
+            ) {
+                for (item in paragraphs(p))
+                    result.add(item)
+            }
+        }
+        return result.toArray()
+    }
+
+    private fun table(root: XmlElement): DocxTable {
+        val widths = ArrayList<Double>()
+        val rows = ArrayList<DocxRow>()
+        val down = HashMap<Long, Long>()
+        fun row(e: XmlElement, header: Boolean) {
+            take()
+            val cells = ArrayList<DocxCell>()
+            var column = 0L
+            var covered = 0L
+            for (tc in e.elements()) {
+                if (!tc.isTag(tableNS, "table-cell") && !tc.isTag(tableNS, "covered-table-cell"))
+                    continue
+                for (_ in 0L..<count(tc, "number-columns-repeated")) {
+                    take()
+                    val hidden = tc.localName == "covered-table-cell"
+                    if (hidden && covered > 0L) {
+                        covered -= 1L;
+                        continue
+                    }
+                    val span = count(tc, "number-columns-spanned")
+                    val depth = count(tc, "number-rows-spanned")
+                    val merge = if (depth > 1L)
+                        "restart"
+                    else if (hidden && (down[column] ?: 0L) > rows.size) "continue" else ""
+                    if (depth > 1L) down[column] = rows.size + depth
+                    val props = styles
+                        .get("table-cell", tc.getAttr(tableNS, "style-name"))
+                        .child(styleNS, "table-cell-properties")
+                    val fill = props.getAttr(fo, "background-color")
+                    val padding = props.getAttr(fo, "padding").points(0.0)
+                    var width = 0.0
+                    for (i in column..<(column + span)) {
+                        if (i >= widths.size) break
+                        width += widths[i]
+                    }
+                    cells
+                        .add(
+                            DocxCell(
+                                paragraphs(tc), span, width, if (fill.startsWith('#'))
+                                    fill.substring(1L)
+                                else
+                                    "",
+                                props.getAttr(styleNS, "vertical-align", "top"), merge, padding,
+                                padding, padding, padding
+                            )
+                        )
+                    column += span
+                    odtCheck(column <= 16384L, "column limit")
+                    covered = span - 1L
+                }
+            }
+            rows.add(DocxRow(cells.toArray(), header, true, 0.0, false))
+        }
+        fun group(e: XmlElement, header: Boolean) {
+            for (node in e.elements()) {
+                if (node.namespaceUri != Some(tableNS)) continue
+                when (node.localName) {
+                    case "table-column" -> {
+                        val props = styles
+                            .get("table-column", node.getAttr(tableNS, "style-name"))
+                            .child(styleNS, "table-column-properties")
+                        val number = count(node, "number-columns-repeated")
+                        take(number)
+                        odtCheck(widths.size + number <= 16384L, "column limit")
+                        for (_ in 0L..<number)
+                            widths.add(props.getAttr(styleNS, "column-width").points())
+                    }
+
+                    case "table-header-rows" -> group(node, true)
+                    case "table-rows" -> group(node, header)
+                    case "table-row-group" -> group(node, header)
+                    case "table-columns" -> group(node, header)
+                    case "table-row" ->
+                        for (_ in 0L..<count(node, "number-rows-repeated"))
+                            row(node, header)
+                    else -> Unit
+                }
+            }
+        }
+        group(root, false)
+        var sum = 0.0
+        for (value in widths)
+            sum += value
+        return DocxTable(rows.toArray(), widths.toArray(), sum, 0.0, "start", 0.0, true)
+    }
+    private fun listing(e: XmlElement, level: Long, style: String, id: String) {
+        val key = e.getAttr(textNS, "style-name", style)
+        val levels = ArrayList<DocxLevel>()
+        for (l in styles.get("list", key).elements()) {
+            if (l.namespaceUri != Some(textNS)) continue
+            val bullet = l.localName == "list-level-style-bullet"
+            val symbol = if (bullet)
+                l.getAttr(textNS, "bullet-char", "•")
+            else
+                l.getAttr(styleNS, "num-prefix") +
+                    "%" +
+                    (levels.size + 1L).toString() +
+                    l.getAttr(styleNS, "num-suffix", ".")
+            levels
+                .add(
+                    DocxLevel(
+                        l.getAttr(textNS, "start-value").toLongOrNone() ?: 1L,
+                        if (bullet) "bullet" else "decimal",
+                        symbol
+                    )
+                )
+        }
+        while (levels.size <= level)
+            levels.add(DocxLevel(pattern = "%" + (levels.size + 1L).toString() + "."))
+        val numbering = DocxNumbering(id, level, levels.toArray())
+        for (item in e.elements()) {
+            var first = item.isTag(textNS, "list-item")
+            for (child in item.elements()) {
+                if (child.isTag(textNS, "list"))
+                    listing(child, level + 1L, key, id)
+                else if (child.isTag(textNS, "p") || child.isTag(textNS, "h")) {
+                    blocks
+                        .add(
+                            DocxBlock
+                                .Paragraph(paragraph(child, if (first) Some(numbering) else None))
+                        )
+                    first = false
+                }
+            }
+        }
+    }
+    private fun body(e: XmlElement) {
+        for (el in e.elements()) {
+            if (el.isTag(textNS, "p") || el.isTag(textNS, "h"))
+                blocks.add(DocxBlock.Paragraph(paragraph(el)))
+            else if (el.isTag(tableNS, "table"))
+                blocks.add(DocxBlock.Table(table(el)))
+            else if (el.isTag(textNS, "list")) {
+                serial += 1L;
+                listing(el, 0L, "", serial.toString())
+            } else if (el.isTag(textNS, "section") ||
+                el.isTag(textNS, "list-item") ||
+                el.isTag(textNS, "index-body") ||
+                el.isTag(textNS, "table-of-content")
+            )
+                body(el)
+        }
+    }
+    fun read(): DocxDocument {
+        odtCheck(pkg.kind == "text", "kind")
+        val root = Xml.parse(pkg.content).root
+        if (pkg.styles != "") styles.collect(Xml.parse(pkg.styles).root)
+        styles.collect(root)
+        val document = root.child(office, "body").child(office, "text")
+        odtCheck(document.name != "_", "body")
+        body(document)
+        val master = styles.master
+        val top = DocxBand(
+            paragraphs(master.child(styleNS, "header")),
+            even = paragraphs(master.child(styleNS, "header-left"))
+        )
+        val bottom = DocxBand(
+            paragraphs(master.child(styleNS, "footer")),
+            even = paragraphs(master.child(styleNS, "footer-left"))
+        )
+        val region = styles.section().{header: top, footer: bottom}
+        return DocxDocument(
+            blocks.toArray(),
+            [region],
+            evenAndOdd = top.even.size + bottom.even.size > 0L
+        )
+    }
+}
+
+public fun readOdt(data: Array<Byte>, limits: OdtLimits = OdtLimits()): DocxDocument = Reader(
+    readOdf(data),
+    limits
+)
+    .read()

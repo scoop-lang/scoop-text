@@ -1,0 +1,41 @@
+package scoop.examples.wordlite
+
+import scoop.office.objects.*
+import scoop.io.encoding.Base64
+import scoop.text.*
+import scoop.graphics.*
+import scoop.json.*
+
+/** Opaque data follows the inline item through moves, undo, source files and
+ * DOCX round trips. The painter only receives a passive, bounded label. */
+internal fun officeKind(obj: OfficeObject): String = "office:" +
+    Json
+        .stringify(
+            jsonArray {
+                add(JsonValue.fromString(obj.kind))
+                add(JsonValue.fromString(obj.name))
+                add(JsonValue.fromString(obj.mime))
+                add(JsonValue.fromString(obj.program))
+                add(JsonValue.fromString(Base64.Default.encode(obj.data)))
+                add(JsonValue.fromString(Base64.Default.encode(obj.preview)))
+            }
+        )
+
+internal fun officeItem(kind: String): OfficeObject {
+    val a = Json.parse(kind.substring(7L))
+    return OfficeObject(
+        a[0L].asString(), a[1L].asString(), Base64.Default.decode(a[4L].asString()),
+        a[2L].asString(), Base64.Default.decode(a[5L].asString()), a[3L].asString()
+    )
+}
+
+internal fun passiveArt(kind: String): InlineArt {
+    val item = officeItem(kind)
+    val info = ObjectPresenter().present(item)
+    val text = if (info.label.charLength > 11L) info.label.substring(0L, 10L) + "…" else info.label
+    return InlineArt(166.0, 30.0, 22.0) { studio, c, x, y ->
+        c.drawRect(Rect(x, y, 166.0, 30.0), Paint(wash))
+        c.drawRect(Rect(x, y, 3.0, 30.0), Paint(teal))
+        studio.label(c, text, x + 10.0, y + 6.0, 12.0, ink)
+    }
+}

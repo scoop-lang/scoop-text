@@ -233,7 +233,17 @@ private class Exporter(private val doc: Story) {
                 }
                 if (obj.range.start != pos) continue
                 val kind = doc.objectKind(obj.key)
-                if (kind.startsWith("image:")) {
+                if (kind.startsWith("office:")) {
+                    runs
+                        .add(
+                            DocxRun(
+                                obj.alternateText,
+                                current,
+                                url,
+                                embedded = Some(officeItem(kind))
+                            )
+                        )
+                } else if (kind.startsWith("image:")) {
                     val data = Base64.Default.decode(kind.split(':')[3L])
                     val image = DocxPicture(
                         picturePart(data), data, points(obj.size.inline), points(obj.size.block),
@@ -461,4 +471,6 @@ private class Exporter(private val doc: Story) {
     }
 }
 
-internal fun exportDocument(story: Story): Array<Byte> = writeDocx(Exporter(story).build())
+internal fun documentModel(story: Story): DocxDocument = Exporter(story).build()
+
+internal fun exportDocument(story: Story): Array<Byte> = writeDocx(documentModel(story))

@@ -47,7 +47,7 @@ class Channel {
   }
 }
 
-const read = new Set(["state", "export", "save", "formulaSource"]);
+const read = new Set(["state", "export", "save", "formulaSource", "panelOpen", "panelSave"]);
 const files = new Set(["open", "load", "new", "example"]);
 const spawn = name => new Worker(new URL("./worker.mjs", import.meta.url), { type: "module", name });
 

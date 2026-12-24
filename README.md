@@ -1,6 +1,6 @@
 # scoop-text
 
-**Scoop 文档分页、段落排版与 Unicode 文本索引**
+**Scoop 办公文件读写、文档分页、段落排版与 Unicode 文本索引**
 
 给定一段带样式的文字、固定字体或系统字面快照和可用空间，排出可以绘制、选择和继续排版的行。段落可以跨越宽度不同的栏，在图片两侧使用不相交的区间。引擎关闭后，片段仍保留字形位置、对象、文字映射和查询几何。
 
@@ -10,6 +10,12 @@
 | --- | --- |
 | [scoop.text](src/scoop.text/README.md) | 原文索引、字素、词句边界、双向分析、脚本与断行。无需图形后端。 |
 | [scoop.text.layout](src/scoop.text.layout/README.md) | 增量排版、断词与最优分行、绕排分页、竖排、注音、编辑和办公宿主。 |
+| [scoop.office](src/scoop.office/README.md) | 识别、打开、生成和同类格式转换。文字、工作簿与演示文稿各有独立模型。 |
+| [scoop.office.objects](src/scoop.office.objects/README.md) | 嵌入项的原始数据、预览与宿主自定义呈现。 |
+| [scoop.office.cfb](src/scoop.office.cfb/README.md) | 二进制复合文件容器，供 DOC、XLS、PPT 和 [WPS 兼容文件](src/scoop.office.wps/README.md)使用。 |
+| [scoop.office.odf](src/scoop.office.odf/README.md) | ODT、ODS、ODP 共享的 OpenDocument 包。 |
+| [scoop.office.xlsx](src/scoop.office.xlsx/README.md) | 工作簿、工作表、单元格、样式与公式模型。 |
+| [scoop.office.pptx](src/scoop.office.pptx/README.md) | 演示页、形状、文字、图片与备注模型。 |
 | [scoop.office.opc](src/scoop.office.opc/README.md) | 基于 Scoop ZIP 和 XML 读写 OPC 包、部件、内容类型和关系。 |
 | [scoop.office.docx](src/scoop.office.docx/README.md) | 独立解析和生成 DOCX，提供不依赖排版引擎或应用的文档模型。 |
 | [scoop.document.layout](src/scoop.document.layout/README.md) | 文档流、样式和编号、分节多栏、表格分片、浮动锚点、脚注尾注、目录和增量分页。 |
@@ -19,9 +25,17 @@
 | [scoop.text.layout.compat](src/scoop.text.layout.compat/README.md) | 同源字体、新旧富文本同步构建、旧样式、位置和几何转换。 |
 | [scoop.text.layout.ui](src/scoop.text.layout.ui/README.md) | 将 `scoop.ui` 的 `inlineView` 作为真实子控件测量、排版、绘制和交互。 |
 
-## 试用 Word Lite
+## 试用 Office Lite
 
-[直接打开网页版](https://registry.scoop-lang.org/artifacts/word-lite/index.html)，在浏览器本地编辑、查找和下载 DOCX。详见[网页构建及验收说明](examples/web-word-lite/README.md)。
+[在线打开](https://registry.scoop-lang.org/artifacts/office-lite/index.html)或使用[桌面启动器](examples/office-lite/README.md)。文字、表格和演示各自保留一份文档，可选择下载格式。文件在本机处理，兼容范围见[格式说明](src/scoop.office/README.md)及[网页构建与验收](examples/web-word-lite/README.md)。
+
+```sh
+python3.13 examples/office-lite/run.py --open demo.xlsx
+python3.13 examples/office-lite/run.py --open proposal.odp --read-only
+python3.13 examples/word-lite/run.py --convert report.doc report.odt
+```
+
+## 原生 Word Lite
 
 运行 `python3.13 examples/word-lite/run.py --open demo.docx` 直接打开文档。用[自动化排版回归](examples/word-lite/regression/README.md)复测 10 份原件，并在安装了 Word 的 Mac 上核对重新生成的 DOCX。
 

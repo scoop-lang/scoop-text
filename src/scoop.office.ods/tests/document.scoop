@@ -1,0 +1,96 @@
+package scoop.office.ods
+
+import scoop.office.odf.*
+import scoop.office.xlsx.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class OpenSpreadsheet {
+    @Test fun sparseAndStyled() {
+        val styles = [
+            XlsxStyle(),
+            XlsxStyle(
+                bold = true,
+                italic = true,
+                underline = true,
+                background = "007755",
+                color = "FFFFFF",
+                numberFormat = "0.00%",
+                wrap = true
+            )
+        ]
+        val data = [
+            XlsxCell(0L, 0L, " 两  行\n&数据\t ", style = 1L, hyperlink = "https://example.test/中文"),
+            XlsxCell(1L, 0L, "1", "number"),
+            XlsxCell(2L, 0L, "2", "number"),
+            XlsxCell(3L, 0L, "3", "number", "SUM(A2:A3)"),
+            XlsxCell(4L, 0L, "1", "boolean", "A3>A2"),
+            XlsxCell(5L, 0L, "2026-02-28", "date"),
+            XlsxCell(6L, 0L, "PT12H30M00S", "time"),
+            XlsxCell(1048575L, 16383L, "尾")
+        ]
+        val sheet = XlsxSheet(
+            "中文",
+            data,
+            [XlsxMerge(0L, 0L, 0L, 3L)],
+            [XlsxColumn(0L, 2L, 16.0)],
+            [XlsxRow(0L, 18.0)]
+        )
+        val book = XlsxWorkbook([XlsxSheet("隐藏", hidden = true), sheet], styles, 1L, true)
+        val bytes = writeOds(book)
+        val raw = readOdf(bytes)
+        assertEquals("spreadsheet", raw.kind)
+        assertTrue(raw.content.contains("of:=SUM([.A2:.A3])"))
+        assertTrue(bytes.size < 30000L)
+        val result = readOds(bytes)
+        assertEquals(1L, result.active)
+        assertTrue(result.date1904 && result.sheets[0L].hidden)
+        val s = result.sheets[1L]
+        assertEquals("中文", s.name)
+        assertEquals(3L, s.merges[0L].lastColumn)
+        assertEquals(16.0, s.columns[0L].width)
+        assertEquals(18.0, s.rows[0L].height)
+        assertEquals(8L, s.cells.size)
+        for (i in 0L..<data.size) {
+            assertEquals(data[i].value, s.cells[i].value)
+            assertEquals(data[i].formula, s.cells[i].formula)
+            assertEquals(data[i].kind, s.cells[i].kind)
+        }
+        assertEquals(data[0L].hyperlink, s.cells[0L].hyperlink)
+        val heading = result.styles[s.cells[0L].style]
+        assertTrue(heading.bold && heading.italic && heading.underline)
+        assertEquals("0.00%", heading.numberFormat)
+        assertEquals("007755", heading.background)
+    }
+
+    @Test fun repeatedCells() {
+        val doc = OdfPackage(
+            "spreadsheet",
+            "<o:document-content xmlns:o='" +
+                office +
+                "' xmlns:t='" +
+                table +
+                "' xmlns:p='" +
+                textNS +
+                "'>" +
+                "<o:body><o:spreadsheet><t:table t:name='A'><t:table-row t:number-rows-repeated='2'>" +
+                "<t:table-cell t:number-columns-repeated='3' o:value-type='float' o:value='3' t:formula='of:=[.A2]+1'/>" +
+                "<t:table-cell o:value-type='string'><p:p>A<p:s p:c='3'/>B</p:p></t:table-cell>" +
+                "</t:table-row></t:table></o:spreadsheet></o:body></o:document-content>"
+        )
+        val bytes = writeOdf(doc)
+        val result = readOds(bytes)
+        val cells = result.sheets[0L].cells
+        assertEquals(8L, cells.size)
+        assertEquals("C3+1", cells[6L].formula)
+        assertEquals("A   B", cells[7L].value)
+        assertFailsWith<IllegalArgumentException> { readOds(bytes, XlsxLimits(cells = 5L)) }
+    }
+
+    @Test fun quotedFormulas() {
+        val s = "IF(A1>2,\"A1,B2\",SUM($B$2:C3))"
+        assertEquals("of:=IF([.A1]>2;\"A1,B2\";SUM([.$B$2:.C3]))", writeFormula(s))
+        assertEquals(s, readFormula(writeFormula(s)))
+    }
+}

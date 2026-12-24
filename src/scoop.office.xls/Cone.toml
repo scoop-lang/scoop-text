@@ -1,0 +1,27 @@
+schema = 1
+
+[cone]
+group = "scoop"
+name = "scoop.office.xls"
+version = "0.1.0"
+kind = "library"
+description = "Excel 97–2003 BIFF8 二进制工作簿读写"
+categories = ["text"]
+keywords = ["电子表格", "spreadsheet", "xls"]
+authors = [{ name = "Chen Xu", email = "windoze@0d0a.com" }]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/scoop-lang/scoop-text"
+homepage = "https://scoop-lang.org/"
+documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.xls/README.md"
+readme = "README.md"
+
+[dependencies]
+"scoop:scoop.charset" = "0.1.6"
+"scoop:scoop.core" = "0.1.0"
+"scoop:scoop.std" = "0.1.0"
+"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.0" }
+"scoop:scoop.office.cfb" = { path = "../scoop.office.cfb", version = "0.1.0" }
+"scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
+
+[test-dependencies]
+"scoop:scoop.test" = "0.1.0"

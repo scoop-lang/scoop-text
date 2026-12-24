@@ -3,14 +3,14 @@ import mount from "./engine.web/app.mjs";
 
 const commands = ["state", "open", "export", "render", "hit", "move", "type", "erase",
   "command", "find", "size", "image", "formula", "example", "new", "load", "save", "formulaSource", "editFormula",
-  "paginate", "geometry", "place", "anchor", "restore"];
+  "paginate", "geometry", "place", "anchor", "restore", "panelOpen", "panelSave"];
 const encoder = new TextEncoder();
 
 export async function startEngine(progress = () => {}) {
   const port = { decoder: new TextDecoder(), progress };
   globalThis.wordLitePort = port;
   const app = await mount();
-  if (!port.dispatch || !app?.close) throw new Error("Word Lite 引擎启动失败");
+  if (!port.dispatch || !app?.close) throw new Error("Office Lite 引擎启动失败");
 
   function run({ kind, args = [], text = "", data = "" }) {
     const op = commands.indexOf(kind);

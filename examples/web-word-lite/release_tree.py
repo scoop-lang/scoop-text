@@ -1,4 +1,4 @@
-"""Canonical contents and public identity of a Word Lite release."""
+"""Canonical contents and public identity of an Office Lite release."""
 
 import hashlib
 
@@ -10,6 +10,12 @@ ASSETS = {
     "session.mjs",
     "mark.svg",
     "editor.css",
+    "workspace.css",
+    "workspace.mjs",
+    "sheet.mjs",
+    "calculate.mjs",
+    "slides.mjs",
+    "slides.css",
     "engine.web/app.mjs",
     "engine.web/app.wasm",
     "engine.web/native.mjs",

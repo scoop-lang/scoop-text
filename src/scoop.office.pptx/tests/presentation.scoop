@@ -1,0 +1,130 @@
+package scoop.office.pptx
+
+import scoop.office.objects.*
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class PresentationML {
+    @Test fun slidesTextTablesNotesAndImages() {
+        val a = PptxFont(26.0, "Aptos", "153253", true)
+        val b = PptxFont(14.0, "Arial", "116699", italic = true)
+        val p = PptxParagraph(
+            [PptxRun("开场", a), PptxRun(" & ©", b, "https://example.org/a?b=c&d=1")],
+            "center"
+        )
+        val original = PptxPresentation(
+            [
+                PptxSlide(
+                    [
+                        PptxShape(
+                            "开场 & ©",
+                            24.0,
+                            36.0,
+                            font = a,
+                            paragraphs = [p],
+                            rotation = 15.0
+                        ),
+                        PptxShape("名\t值\n苹果\t98", kind = "table"),
+                        PptxShape(
+                            kind = "picture",
+                            image = "preview".toByteArray(),
+                            mime = "image/png",
+                            description = "预览"
+                        )
+                    ],
+                    "序言", "B4A220", "备注\n第二行"
+                ),
+                PptxSlide([PptxShape("尾页", kind = "ellipse", fill = "FFC000")], hidden = true)
+            ]
+        )
+        val data = writePptx(original)
+        val doc = readPptx(data)
+        assertEquals(2L, doc.slides.size)
+        assertEquals(960.0, doc.width)
+        assertEquals("序言", doc.slides[0L].name)
+        assertEquals("B4A220", doc.slides[0L].background)
+        assertEquals("备注\n第二行", doc.slides[0L].notes)
+        val shapes = doc.slides[0L].shapes
+        assertEquals(3L, shapes.size)
+        assertEquals(24.0, shapes[0L].x)
+        assertEquals(15.0, shapes[0L].rotation)
+        assertEquals("center", shapes[0L].align)
+        assertEquals("开场 & ©", shapes[0L].text)
+        assertEquals("Aptos", shapes[0L].font.family)
+        val run = shapes[0L].paragraphs[0L].runs[1L]
+        assertTrue(run.font.italic)
+        assertEquals("https://example.org/a?b=c&d=1", run.hyperlink)
+        assertEquals("table", shapes[1L].kind)
+        assertEquals("名\t值\n苹果\t98", shapes[1L].text)
+        assertEquals("preview", String.fromUtf8(shapes[2L].image))
+        assertEquals("预览", shapes[2L].description)
+        assertTrue(doc.slides[1L].hidden)
+        assertEquals("ellipse", doc.slides[1L].shapes[0L].kind)
+        assertEquals("修改", pptxParagraphs(shapes[0L].{text: "修改"})[0L].runs[0L].text)
+    }
+
+    @Test fun extensionStoresBytesWithoutActivation() {
+        val o = OfficeObject(
+            "ole",
+            "Chart",
+            "data".toByteArray(),
+            "application/example",
+            "icon".toByteArray(),
+            "Example.Widget"
+        )
+        val bytes = writePptx(
+            PptxPresentation([PptxSlide([PptxShape("图表", kind = "object", embedded = Some(o))])])
+        )
+        for (r in readOpc(bytes).relationships("ppt/slides/slide1.xml"))
+            assertTrue(
+                !r.external && !r.type.endsWith("/oleObject") && !r.type.endsWith("/control")
+            )
+        val item = readPptx(bytes).slides[0L].shapes[0L].embedded!!
+        assertEquals("Example.Widget", item.program)
+        assertEquals("data", String.fromUtf8(item.data))
+        assertEquals("icon", String.fromUtf8(item.preview))
+    }
+
+    @Test fun strictRelationshipsAndNonstandardPaths() {
+        val rel = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+        val ns = " xmlns='http://purl.oclc.org/ooxml/presentationml/main' xmlns:r='" + rel + "'"
+        val pkg = OpcBuilder()
+        pkg
+            .add(
+                "root.xml",
+                "application/xml",
+                (
+                    "<presentation" +
+                        ns +
+                        "><sldIdLst><sldId r:id='b'/><sldId r:id='a'/></sldIdLst></presentation>"
+                )
+                    .toByteArray()
+            )
+        pkg.relate("", OpcRelationship("id", rel + "/officeDocument", "root.xml"))
+        for (label in ["a", "b"]) {
+            val path = "content/" + label + ".xml"
+            val data = "<sld" +
+                ns +
+                "><cSld name='" +
+                label +
+                "'><spTree><sp><txBody><p><r><t>Title</t></r><br/><r><t>" +
+                label +
+                "</t></r></p></txBody></sp></spTree></cSld></sld>"
+            pkg.add(path, "application/xml", data.toByteArray())
+            pkg.relate("root.xml", OpcRelationship(label, rel + "/slide", path))
+        }
+        val doc = readPptx(pkg.build())
+        assertEquals("b", doc.slides[0L].name)
+        assertEquals("Title\na", doc.slides[1L].shapes[0L].text)
+    }
+
+    @Test fun otherOpcKindsAndInvalidDimensionsAreRejected() {
+        val pkg = OpcBuilder()
+        pkg.add("word/main.xml", "application/xml", "<document/>".toByteArray())
+        pkg.relate("", OpcRelationship("main", relNS + "/officeDocument", "word/main.xml"))
+        assertFailsWith<IllegalArgumentException> { readPptx(pkg.build()) }
+        assertFailsWith<IllegalArgumentException> { writePptx(PptxPresentation([], 0.0)) }
+    }
+}

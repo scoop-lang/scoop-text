@@ -1,0 +1,187 @@
+package scoop.office.doc
+
+import scoop.office.cfb.*
+import scoop.office.docx.*
+import scoop.office.objects.OfficeObject
+import scoop.test.*
+
+private fun text(s: String): DocxParagraph = DocxParagraph(DocxParagraphStyle(), [DocxRun(s)])
+
+private fun paragraph(block: DocxBlock): DocxParagraph = when (block) {
+    case Paragraph(val p) -> p
+    else -> throw IllegalArgumentException()
+}
+
+@Test
+private class BinaryWord {
+    @Test fun unicodeAndFormattingCrossPageBoundaries() {
+        val blocks = Array<DocxBlock>(160L) { i ->
+            DocxBlock
+                .Paragraph(
+                    DocxParagraph(
+                        DocxParagraphStyle(alignment = "center", before = 4.0),
+                        [
+                            DocxRun("第 " + i.toString() + " 段 🌏"),
+                            DocxRun(
+                                "样例",
+                                DocxFont(
+                                    "Arial",
+                                    "宋体",
+                                    16.0,
+                                    bold = true,
+                                    italic = true,
+                                    color = "AF3100"
+                                )
+                            )
+                        ]
+                    )
+                )
+        }
+        val bytes = writeDoc(DocxDocument(blocks, [DocxSection(width = 600.0, left = 54.0)]))
+        val streams = readCfb(bytes)
+        assertTrue(isCfb(bytes))
+        assertEquals(0xa5ecL, cfbStream(streams, "WordDocument")!!.u16(0L))
+        assertTrue(cfbStream(streams, "1Table")!!.size >= 4096L)
+        val d = readDoc(bytes)
+        assertEquals(160L, d.blocks.size)
+        assertEquals(600.0, d.sections[0L].width)
+        assertEquals(54.0, d.sections[0L].left)
+        for (i in 0L..<160L) {
+            val p = paragraph(d.blocks[i])
+            assertEquals("center", p.style.alignment)
+            assertEquals(4.0, p.style.before)
+            assertEquals("第 " + i.toString() + " 段 🌏", p.runs[0L].text)
+            val font = p.runs[1L].font
+            assertEquals("Arial", font.latin)
+            assertEquals("宋体", font.eastAsia)
+            assertTrue(font.bold && font.italic)
+            assertEquals("AF3100", font.color)
+            assertEquals(16.0, font.size)
+        }
+    }
+
+    @Test fun rowAndCellBoundaries() {
+        val cell = DocxCell([text("首段"), text("次段")], 1L, 138.0, "", "top", "", 0.0, 0.0, 0.0, 0.0)
+        val row = DocxRow([cell, cell.{paragraphs: [text("第二列")]}], true, true, 0.0, false)
+        val table = DocxTable(
+            [row, row.{header: false}],
+            [138.0, 138.0],
+            276.0,
+            0.0,
+            "start",
+            0.0,
+            true
+        )
+        val result = readDoc(
+            writeDoc(DocxDocument([DocxBlock.Table(table), DocxBlock.Paragraph(text("表后"))]))
+        )
+        val t = when (result.blocks[0L]) {
+            case Table(val item) -> item
+            else -> throw IllegalArgumentException()
+        }
+        assertEquals(2L, t.rows.size)
+        assertEquals(2L, t.rows[0L].cells.size)
+        assertEquals(138.0, t.grid[0L])
+        assertTrue(t.rows[0L].header)
+        assertEquals("次段", t.rows[1L].cells[0L].paragraphs[1L].runs[0L].text)
+        assertEquals("表后", paragraph(result.blocks[1L]).runs[0L].text)
+    }
+
+    @Test fun picturePayloadAndPassiveFallback() {
+        val data = [
+            137.toByte(),
+            80.toByte(),
+            78.toByte(),
+            71.toByte(),
+            13.toByte(),
+            10.toByte(),
+            26.toByte(),
+            10.toByte()
+        ]
+        val pic = DocxPicture(
+            "p.png",
+            data,
+            42.0,
+            22.0,
+            "",
+            false,
+            "",
+            false,
+            "",
+            "",
+            0.0,
+            0.0,
+            "",
+            ""
+        )
+        val d = DocxDocument(
+            [
+                DocxBlock
+                    .Paragraph(
+                        DocxParagraph(
+                            DocxParagraphStyle(),
+                            [
+                                DocxRun("", picture = Some(pic)),
+                                DocxRun("[公式]", embedded = Some(OfficeObject("ole")))
+                            ]
+                        )
+                    )
+            ]
+        )
+        val runs = paragraph(readDoc(writeDoc(d)).blocks[0L]).runs
+        assertEquals(42.0, runs[0L].picture!!.width)
+        assertEquals(data.size, runs[0L].picture!!.data.size)
+        assertEquals("[公式]", runs[1L].text)
+    }
+
+    @Test fun largeRowPropertiesCanLiveInTheDataStream() {
+        val cell = DocxCell([text("单元格")], 1L, 120.0, "", "top", "", 0.0, 0.0, 0.0, 0.0)
+        val row = DocxRow([cell], false, true, 0.0, false)
+        val table = DocxTable([row, row], [120.0], 120.0, 0.0, "start", 0.0, true)
+        val original = readCfb(writeDoc(DocxDocument([DocxBlock.Table(table)])))
+        val word = cfbStream(original, "WordDocument")!!
+        val index = cfbStream(original, "1Table")!!
+        val page = BinaryFile(word, index, DocLimits()).formats(true)[1L]
+        val data = Buffer()
+        data.short(page.count - 2L)
+        data.add(word.part(page.offset + 2L, page.count - 2L))
+        val moved = MutableArray<Byte>(word.size) { i -> word[i] }
+        if (page.count % 2L == 0L)
+            moved.put(page.offset - 2L, 0x400L)
+        else {
+            moved[page.offset - 1L] = 5.toByte();
+            moved[page.offset + 8L] = 0.toByte()
+        }
+        moved.put(page.offset + 2L, 0x6646L)
+        moved.put(page.offset + 4L, 0L, 4L)
+        val rewritten = writeCfb(
+            [
+                CfbStream("WordDocument", moved.toArray()),
+                CfbStream("1Table", index),
+                CfbStream("Data", data.data())
+            ]
+        )
+        when (readDoc(rewritten).blocks[0L]) {
+            case Table(val parsed) -> {
+                assertEquals(2L, parsed.rows.size);
+                assertEquals(1L, parsed.rows[0L].cells.size)
+            }
+
+            else -> throw IllegalArgumentException()
+        }
+    }
+
+    @Test fun rejectsBadFibAndLimits() {
+        val doc = DocxDocument([DocxBlock.Paragraph(text("安全测试"))])
+        val bytes = writeDoc(doc)
+        assertFailsWith<IllegalArgumentException> {
+            val _ = readDoc(bytes, DocLimits(textUnits = 2L))
+        }
+        val streams = readCfb(bytes)
+        val word = cfbStream(streams, "WordDocument")!!
+        val bad = Array<Byte>(word.size) { i -> if (i == 11L) 129.toByte() else word[i] }
+        assertFailsWith<IllegalArgumentException> {
+            val _ = readDoc(writeCfb([CfbStream("WordDocument", bad)]))
+        }
+    }
+}

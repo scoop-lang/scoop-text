@@ -7,7 +7,9 @@ version = "0.1.0"
 kind = "executable"
 
 [dependencies]
-"scoop:scoop.office.docx" = { path = "../../src/scoop.office.docx", version = "0.1.0" }
+"scoop:scoop.office" = { path = "../../src/scoop.office", version = "0.1.0" }
+"scoop:scoop.office.docx" = { path = "../../src/scoop.office.docx", version = "0.1.1" }
+"scoop:scoop.office.objects" = { path = "../../src/scoop.office.objects", version = "0.1.0" }
 "scoop:scoop.document.view" = { path = "../../src/scoop.document.view", version = "0.1.0" }
 "scoop:scoop.document.editing" = { path = "../../src/scoop.document.editing", version = "0.1.0" }
 "scoop:scoop.document.layout" = { path = "../../src/scoop.document.layout", version = "0.1.0" }

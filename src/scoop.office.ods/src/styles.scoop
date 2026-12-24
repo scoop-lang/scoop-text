@@ -1,0 +1,179 @@
+package scoop.office.ods
+
+import scoop.collections.HashMap
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.xml.*
+
+internal val office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+
+internal val table = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+
+internal val style = "urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+
+internal val textNS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+
+internal val draw = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+
+internal val xlink = "http://www.w3.org/1999/xlink"
+
+internal val fo = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+
+internal val svg = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+
+internal val numberNS = "urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
+
+internal val config = "urn:oasis:names:tc:opendocument:xmlns:config:1.0"
+
+internal fun valid(ok: Boolean, msg: String) {
+    if (!ok) throw IllegalArgumentException(Some("Invalid ODS " + msg))
+}
+
+internal fun XmlElement.attr(ns: String, key: String, fallback: String = ""): String = attributeNS(
+    Some(ns),
+    key
+) ?:
+    fallback
+
+internal fun XmlElement.t(key: String, fallback: String = ""): String = attr(table, key, fallback)
+
+internal fun XmlElement.child(ns: String, key: String): XmlElement {
+    for (e in elements())
+        if (e.namespaceUri == Some(ns) && e.localName == key) return e
+    return XmlElement("_")
+}
+
+internal fun points(value: String, fallback: Double = 0.0): Double {
+    val n = value.charLength
+    if (n < 3L) return fallback
+    val unit = value.substring(n - 2L)
+    val measure = value.substring(0L, n - 2L).toDoubleOrNone() ?: return fallback
+    return when (unit) {
+        case "cm" -> measure * 72.0 / 2.54
+        case "mm" -> measure * 72.0 / 25.4
+        case "pt" -> measure
+        case "pc" -> measure * 12.0
+        case "in" -> measure * 72.0
+        case "px" -> measure * 0.75
+        else -> fallback
+    }
+}
+
+private fun color(s: String, fallback: String): String = if (s.startsWith('#') && s.charLength == 7L
+)
+    s.substring(1L).uppercaseAscii()
+else
+    fallback
+
+private fun border(property: String, fallback: String): String {
+    if (property == "") return fallback
+    if (property == "none") return ""
+    if (property.contains("dashed")) return "dashed"
+    if (property.contains("dotted")) return "dotted"
+    if (property.contains("double")) return "double"
+    return "thin"
+}
+
+private fun fmt(node: XmlElement): String {
+    if (node.localName == "date-style") return "yyyy-mm-dd"
+    if (node.localName == "time-style") return "hh:mm:ss"
+    val data = node.child(numberNS, "number")
+    if (data.name == "_") return "General"
+    val precision = data.attr(numberNS, "decimal-places").toLongOrNone() ?: return "General"
+    var result = if (data.attr(numberNS, "grouping") == "true") "#,##0" else "0"
+    if (precision > 0L && precision <= 30L) {
+        result += "."
+        for (_ in 0L..<precision)
+            result += "0"
+    }
+    return if (node.localName == "percentage-style") result + "%" else result
+}
+
+internal class Styles(private val limits: XlsxLimits) {
+    private val names = HashMap<String, XmlElement>()
+    private val formats = HashMap<String, String>()
+    private val positions = HashMap<String, Long>()
+    private val values = ArrayList<XlsxStyle>()
+    private val hidden = HashMap<String, Boolean>()
+    private val widths = HashMap<String, Double>()
+    private val heights = HashMap<String, Double>()
+
+    init {
+        values.add(XlsxStyle())
+    }
+    fun load(root: XmlElement) {
+        for (block in root.elements()) {
+            if (block.localName != "styles" && block.localName != "automatic-styles") continue
+            for (e in block.elements()) {
+                val name = e.attr(style, "name")
+                if (e.namespaceUri == Some(numberNS)) formats[name] = fmt(e)
+                if (e.namespaceUri != Some(style)) continue
+                when (e.attr(style, "family")) {
+                    case "table-cell" -> names[name] = e
+                    case "table-column" ->
+                        widths[name] = points(
+                            e.child(style, "table-column-properties").attr(style, "column-width")
+                        )
+                    case "table-row" ->
+                        heights[name] = points(
+                            e.child(style, "table-row-properties").attr(style, "row-height")
+                        )
+                    case "table" ->
+                        hidden[name] = e.child(style, "table-properties").t("display") == "false"
+                    else -> Unit
+                }
+            }
+        }
+    }
+    fun width(name: String): Double = (widths[name] ?: 0.0) / 5.25
+    fun height(name: String): Double = heights[name] ?: 0.0
+    fun hidden(name: String): Boolean = hidden[name] ?: false
+    fun array(): Array<XlsxStyle> = values.toArray()
+
+    private fun resolve(name: String, depth: Long): XlsxStyle {
+        val e = names[name] ?: return XlsxStyle()
+        valid(depth <= 32L, "style ancestry")
+        val parent = e.attr(style, "parent-style-name")
+        val s = if (parent == "") XlsxStyle() else resolve(parent, depth + 1L)
+        val t = e.child(style, "text-properties")
+        val p = e.child(style, "paragraph-properties")
+        val c = e.child(style, "table-cell-properties")
+        val general = c.attr(fo, "border")
+        val align = p.attr(fo, "text-align", s.alignment)
+        val vertical = c.attr(style, "vertical-align", s.vertical)
+        return s.{
+            font: t.attr(style, "font-name", t.attr(fo, "font-family", s.font)),
+            size: points(t.attr(fo, "font-size"), s.size),
+            bold: t.attr(fo, "font-weight", if (s.bold) "bold" else "normal") == "bold",
+            italic: t.attr(fo, "font-style", if (s.italic) "italic" else "normal") == "italic",
+            underline: t
+                .attr(style, "text-underline-style", if (s.underline) "solid" else "none") !=
+                "none",
+            strike: t.attr(style, "text-line-through-style", if (s.strike) "solid" else "none") !=
+                "none",
+            color: color(t.attr(fo, "color"), s.color),
+            background: color(c.attr(fo, "background-color"), s.background),
+            alignment: if (align == "start") "left" else if (align == "end") "right" else align,
+            vertical: if (vertical == "middle") "center" else vertical,
+            wrap: c.attr(fo, "wrap-option", if (s.wrap) "wrap" else "no-wrap") == "wrap",
+            numberFormat: formats[e.attr(style, "data-style-name")] ?: s.numberFormat,
+            left: border(c.attr(fo, "border-left", general), s.left),
+            right: border(c.attr(fo, "border-right", general), s.right),
+            top: border(c.attr(fo, "border-top", general), s.top),
+            bottom: border(c.attr(fo, "border-bottom", general), s.bottom)
+        }
+    }
+
+    fun index(name: String): Long {
+        if (name == "") return 0L
+        val i = positions[name]
+        if (i != None) return i!!
+        if (names[name]?.localName == None) return 0L
+        valid(values.size < limits.styles, "style count")
+        val value = resolve(name, 0L)
+        val next = values.size
+        values.add(value)
+        positions[name] = next
+        return next
+    }
+}

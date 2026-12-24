@@ -1,0 +1,151 @@
+package scoop.office.xls
+
+import scoop.bytes.*
+import scoop.charset.*
+import scoop.collections.HashMap
+import scoop.office.xlsx.*
+import scoop.text.*
+
+internal fun biff(ok: Boolean, reason: String) {
+    if (!ok) throw IllegalArgumentException(Some("Invalid BIFF8 " + reason))
+}
+
+internal fun Array<Byte>.byteAt(i: Long): Long {
+    biff(i >= 0L && i < size, "record length")
+    return this[i].toLong() and 255L
+}
+
+internal fun Array<Byte>.u16(i: Long): Long = byteAt(i) or (byteAt(i + 1L) shl 8L)
+
+internal fun Array<Byte>.u32(i: Long): Long = u16(i) or (u16(i + 2L) shl 16L)
+
+internal fun Array<Byte>.real(i: Long): Double = Double.fromBits(u32(i) or (u32(i + 4L) shl 32L))
+
+internal fun Array<Byte>.part(i: Long, n: Long): Array<Byte> {
+    biff(i >= 0L && i <= size && n >= 0L && n <= size - i, "field length")
+    return Array<Byte>(n) { j -> this[i + j] }
+}
+
+internal fun ByteArrayBuilder.byte(n: Long) {
+    append(n.toByte())
+}
+
+internal fun ByteArrayBuilder.word(n: Long) {
+    writeInt16(n.toShort(), ByteOrder.LittleEndian)
+}
+
+internal fun ByteArrayBuilder.dword(n: Long) {
+    writeInt32(n.toInt(), ByteOrder.LittleEndian)
+}
+
+internal fun ByteArrayBuilder.real(n: Double) {
+    writeDouble(n, ByteOrder.LittleEndian)
+}
+
+internal fun ByteArrayBuilder.blank(n: Long) {
+    for (_ in 0L..<n)
+        byte(0L)
+}
+
+internal fun ByteArrayBuilder.record(code: Long, bytes: Array<Byte> = []) {
+    biff(bytes.size <= 8224L, "record too long")
+    word(code)
+    word(bytes.size)
+    append(bytes)
+}
+
+internal fun ByteArrayBuilder.emit(code: Long, write: (ByteArrayBuilder) -> Unit) {
+    val body = ByteArrayBuilder()
+    write(body)
+    record(code, body.toByteArray())
+}
+
+internal fun Array<Byte>.utf16(): String = Charset
+    .Utf16LE
+    .decode(this, CharsetDecodeOptions(CharsetBomPolicy.Preserve))
+
+internal fun Array<Byte>.chars(at: Long, length: Long, wide: Boolean): String {
+    if (wide) return part(at, length * 2L).utf16()
+    biff(at >= 0L && length >= 0L && length <= size - at, "compressed text length")
+    val text = StringBuilder()
+    for (i in at..<(at + length))
+        text.append(byteAt(i).toInt().toChar())
+    return text.toString()
+}
+
+internal fun Array<Byte>.stringAt(at: Long, short: Boolean = false): String {
+    val length = if (short) byteAt(at) else u16(at)
+    val pos = at + (if (short) 1L else 2L)
+    val flags = byteAt(pos)
+    val start = pos +
+        1L +
+        (if ((flags and 8L) != 0L) 2L else 0L) +
+        (if ((flags and 4L) != 0L) 4L else 0L)
+    return chars(start, length, (flags and 1L) != 0L)
+}
+
+internal fun ByteArrayBuilder.text(value: String, short: Boolean = false) {
+    val data = Charset.Utf16LE.encode(value)
+    val n = data.size / 2L
+    biff(n <= 32767L && (!short || n <= 255L), "string length")
+    if (short) byte(n) else word(n)
+    byte(1L)
+    append(data)
+}
+
+internal class Records(val stream: Array<Byte>, var offset: Long) {
+    var code = 0L
+    var data: Array<Byte> = []
+
+    fun next() {
+        code = stream.u16(offset)
+        val len = stream.u16(offset + 2L)
+        biff(len <= 8224L, "record cap")
+        data = stream.part(offset + 4L, len)
+        offset += len + 4L
+    }
+    fun nextSegment() {
+        next()
+        biff(code == 0x003CL, "missing Continue")
+    }
+    fun start(kind: Long) {
+        next()
+        biff(
+            code == 0x0809L && data.u16(0L) == 0x0600L && data.u16(2L) == kind,
+            "workbook or worksheet header"
+        )
+    }
+}
+
+internal fun ByteArrayBuilder.start(kind: Long) {
+    emit(0x0809L) { out ->
+        out.word(0x0600L)
+        out.word(kind)
+        out.word(0x0DBBL)
+        out.word(0x07CCL)
+        out.dword(0x41L)
+        out.dword(6L)
+    }
+}
+
+internal fun errorName(id: Long): String = when (id) {
+    case 0L -> "#NULL!"
+    case 7L -> "#DIV/0!"
+    case 15L -> "#VALUE!"
+    case 23L -> "#REF!"
+    case 29L -> "#NAME?"
+    case 36L -> "#NUM!"
+    case 42L -> "#N/A"
+    else -> "#VALUE!"
+}
+
+internal fun errorCode(value: String): Long {
+    for (id in [0L, 7L, 15L, 23L, 29L, 36L, 42L])
+        if (errorName(id) == value) return id
+    return 15L
+}
+
+internal fun decimal(value: Double): String {
+    val n = value.toLong()
+    return if (n.toDouble() == value) n.toString() else value.toString()
+}

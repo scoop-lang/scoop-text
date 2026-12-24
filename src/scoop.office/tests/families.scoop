@@ -1,0 +1,46 @@
+package scoop.office
+
+import scoop.office.docx.*
+import scoop.office.xlsx.*
+import scoop.office.pptx.*
+import scoop.test.*
+
+@Test
+private class Families {
+    private fun roundtrip(doc: OfficeFile, family: String, formats: Array<String>) {
+        for (key in formats) {
+            val data = writeOffice(doc, key)
+            val info = inspectOffice(data)
+            assertEquals(family, info.family)
+            assertTrue(!info.macros)
+            val item = readOffice(data)
+            when (item) {
+                case Document(val t) -> assertTrue(t.blocks.size > 0L)
+                case Workbook(val w) -> assertEquals("3", w.sheets[0L].cells[0L].value)
+                case Presentation(val p) -> assertEquals(1L, p.slides.size)
+            }
+        }
+    }
+    @Test
+    fun detectAndConvert() {
+        val doc = OfficeFile
+            .Document(
+                DocxDocument(
+                    [
+                        DocxBlock
+                            .Paragraph(
+                                DocxParagraph(DocxParagraphStyle(), [DocxRun("一段正文")])
+                            )
+                    ]
+                )
+            )
+        val sheet = OfficeFile
+            .Workbook(XlsxWorkbook([XlsxSheet("工作", [XlsxCell(2L, 3L, "3", "number")])]))
+        val slides = OfficeFile.Presentation(PptxPresentation([PptxSlide([PptxShape("演示")])]))
+        roundtrip(doc, "text", ["docx", "doc", "wps", "odt"])
+        roundtrip(sheet, "sheet", ["xlsx", "xls", "et", "ods"])
+        roundtrip(slides, "slide", ["pptx", "ppt", "dps", "odp"])
+        assertFailsWith<IllegalArgumentException> { writeOffice(doc, "pptx") }
+        assertFailsWith<IllegalArgumentException> { writeOffice(sheet, "doc") }
+    }
+}

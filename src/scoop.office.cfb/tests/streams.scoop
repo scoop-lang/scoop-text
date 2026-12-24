@@ -1,0 +1,42 @@
+package scoop.office.cfb
+
+import scoop.test.*
+
+@Test
+private class Streams {
+    @Test
+    fun nestedAndMixed() {
+        val items = ArrayList<CfbStream>()
+        for (size in [0L, 1L, 63L, 64L, 65L, 4095L, 4096L, 8193L]) {
+            items.add(CfbStream("子目录/内容" + size.toString(), Array<Byte>(size) { i -> i.toByte() }))
+        }
+        items.add(CfbStream("WordDocument", [12.toByte()]))
+        val back = readCfb(writeCfb(items.toArray()))
+        assertEquals(items.size, back.size)
+        for (item in items) {
+            val payload = cfbStream(back, item.name)!!
+            assertEquals(item.data.size, payload.size)
+            for (i in 0L..<payload.size)
+                assertEquals(item.data[i], payload[i])
+        }
+        assertEquals(12.toByte(), cfbStream(back, "worddocument")!![0L])
+    }
+    @Test
+    fun extraDifat() {
+        val size = 7100001L
+        val data = Array<Byte>(size) { i -> (i + 3L).toByte() }
+        val back = readCfb(writeCfb([CfbStream("Workbook", data)]))
+        assertEquals(size, back[0L].data.size)
+        assertEquals(data[size - 1L], back[0L].data[size - 1L])
+    }
+    @Test
+    fun rejectsAliasCyclesAndTruncation() {
+        assertFailsWith<IllegalArgumentException> {
+            writeCfb([CfbStream("A", []), CfbStream("a", [])])
+        }
+        val raw = writeCfb([CfbStream("Data", Array<Byte>(4096L) { _ -> 0.toByte() })])
+        assertFailsWith<IllegalArgumentException> { readCfb(Array<Byte>(512L) { i -> raw[i] }) }
+        val bad = Array<Byte>(raw.size) { i -> if (i == raw.size - 512L) 0.toByte() else raw[i] }
+        assertFailsWith<IllegalArgumentException> { readCfb(bad) }
+    }
+}

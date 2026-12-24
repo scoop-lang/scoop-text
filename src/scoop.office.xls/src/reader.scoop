@@ -1,0 +1,296 @@
+package scoop.office.xls
+
+import scoop.office.cfb.*
+import scoop.office.objects.OfficeObject
+import scoop.office.xlsx.*
+import scoop.text.*
+
+private struct SheetOffset(val name: String, val offset: Long, val hidden: Boolean)
+
+private fun rk(n: Long): String {
+    val bits = n and 0xFFFFFFFCL
+    val value = if ((n and 2L) != 0L)
+        bits.toInt().toDouble() / 4.0
+    else
+        Double.fromBits(bits shl 32L)
+    return decimal(if ((n and 1L) != 0L) value / 100.0 else value)
+}
+
+private fun formula(source: Records, r: Long, c: Long, style: Long): XlsxCell {
+    val d = source.data
+    val tokens = d.part(22L, d.u16(20L))
+    val expr = describeFormula(tokens)
+    var kind = "number"
+    var cached = ""
+    if (d.u16(12L) != 65535L)
+        cached = decimal(d.real(6L))
+    else
+        when (d.byteAt(6L)) {
+            case 0L -> {
+                kind = "text"
+                source.next()
+                biff(source.code == 0x207L, "formula STRING")
+                cached = StringReader(source, 0L).read()
+            }
+
+            case 1L -> {
+                kind = "boolean";
+                cached = d.byteAt(8L).toString()
+            }
+
+            case 2L -> {
+                kind = "error";
+                cached = errorName(d.byteAt(8L))
+            }
+
+            else -> kind = "blank"
+        }
+    return XlsxCell(r, c, cached, kind, expr, style, tokens = if (expr == "") tokens else [])
+}
+
+private class Reader(private val data: Array<Byte>, private val limits: XlsxLimits) {
+    private val formats = Styles()
+    private var values: Array<String> = []
+    private val ids = ArrayList<Long>()
+    private val styles = ArrayList<XlsxStyle>()
+    private var cells = 0L
+
+    private fun style(raw: Long): Long {
+        if (raw >= ids.size) return 0L
+        return ids[raw]
+    }
+    private fun add(list: ArrayList<XlsxCell>, cell: XlsxCell) {
+        cells += 1L
+        biff(cells <= limits.cells && cell.column < 256L, "cell limit")
+        list.add(cell)
+    }
+
+    private fun sheet(sheet: SheetOffset, objects: Array<XlsxDrawing>): XlsxSheet {
+        val records = Records(data, sheet.offset)
+        records.start(0x10L)
+        val entries = ArrayList<XlsxCell>()
+        val merges = ArrayList<XlsxMerge>()
+        val rows = ArrayList<XlsxRow>()
+        val columns = ArrayList<XlsxColumn>()
+        var frozen = false
+        var top = 0L
+        var left = 0L
+        var nested = 0L
+        while (true) {
+            records.next()
+            val id = records.code
+            val d = records.data
+            if (id == 0x0809L) {
+                nested += 1L;
+                continue
+            }
+            if (id == 0xAL) {
+                if (nested == 0L) break
+                nested -= 1L
+                continue
+            }
+            if (nested > 0L) continue
+            when (id) {
+                case 0x23EL -> frozen = (d.u16(0L) and 8L) != 0L
+
+                case 0x41L -> {
+                    left = d.u16(0L);
+                    top = d.u16(2L)
+                }
+
+                case 0x7DL -> {
+                    val first = d.u16(0L)
+                    val last = d.u16(2L)
+                    if (first <= last && first < 256L)
+                        columns
+                            .add(
+                                XlsxColumn(
+                                    first,
+                                    if (last > 255L) 255L else last,
+                                    d.u16(4L).toDouble() / 256.0,
+                                    (d.u16(8L) and 1L) != 0L
+                                )
+                            )
+                }
+
+                case 0x208L -> {
+                    val flags = d.u16(12L)
+                    if ((flags and 96L) != 0L)
+                        rows
+                            .add(
+                                XlsxRow(
+                                    d.u16(0L),
+                                    (d.u16(6L) and 32767L).toDouble() / 20.0,
+                                    (flags and 32L) != 0L
+                                )
+                            )
+                }
+
+                case 0xE5L -> {
+                    val count = d.u16(0L)
+                    biff(merges.size + count <= limits.cells, "merged cells")
+                    for (k in 0L..<count) {
+                        val i = 2L + k * 8L
+                        merges.add(XlsxMerge(d.u16(i), d.u16(i + 4L), d.u16(i + 2L), d.u16(i + 6L)))
+                    }
+                }
+
+                case 0xBDL -> {
+                    val r = d.u16(0L)
+                    val first = d.u16(2L)
+                    val count = d.u16(d.size - 2L) - first + 1L
+                    biff(count > 0L && d.size == 6L + 6L * count, "MulRk")
+                    for (k in 0L..<count)
+                        add(
+                            entries,
+                            XlsxCell(
+                                r,
+                                first + k,
+                                rk(d.u32(6L + k * 6L)),
+                                "number",
+                                style = style(d.u16(4L + k * 6L))
+                            )
+                        )
+                }
+
+                case 0xBEL -> {
+                    val r = d.u16(0L)
+                    val first = d.u16(2L)
+                    val count = d.u16(d.size - 2L) - first + 1L
+                    biff(count > 0L && d.size == 6L + 2L * count, "MulBlank")
+                    for (k in 0L..<count)
+                        add(
+                            entries,
+                            XlsxCell(
+                                r,
+                                first + k,
+                                kind = "blank",
+                                style = style(d.u16(4L + k * 2L))
+                            )
+                        )
+                }
+
+                else -> {
+                    if (id !=
+                        0xFDL &&
+                        id !=
+                        0x204L &&
+                        id !=
+                        0x203L &&
+                        id !=
+                        0x27EL &&
+                        id !=
+                        0x205L &&
+                        id !=
+                        0x201L &&
+                        id !=
+                        6L &&
+                        id !=
+                        0xD6L
+                    )
+                        continue
+                    val r = d.u16(0L)
+                    val c = d.u16(2L)
+                    val xf = style(d.u16(4L))
+                    val cell = when (id) {
+                        case 0xFDL -> {
+                            val index = d.u32(6L)
+                            biff(index < values.size, "LabelSst index")
+                            XlsxCell(r, c, values[index], style = xf)
+                        }
+
+                        case 0x203L -> XlsxCell(r, c, decimal(d.real(6L)), "number", style = xf)
+                        case 0x27EL -> XlsxCell(r, c, rk(d.u32(6L)), "number", style = xf)
+                        case 0x205L ->
+                            if (d.byteAt(7L) == 0L)
+                                XlsxCell(r, c, d.byteAt(6L).toString(), "boolean", style = xf)
+                            else
+                                XlsxCell(r, c, errorName(d.byteAt(6L)), "error", style = xf)
+                        case 0x201L -> XlsxCell(r, c, kind = "blank", style = xf)
+                        case 6L -> formula(records, r, c, xf)
+                        else -> XlsxCell(r, c, d.stringAt(6L), style = xf)
+                    }
+                    add(entries, cell)
+                }
+            }
+        }
+        return XlsxSheet(
+            sheet.name, entries.toArray(), merges.toArray(), columns.toArray(), rows.toArray(),
+            sheet.hidden, objects,
+            if (frozen) top else 0L, if (frozen) left else 0L
+        )
+    }
+
+    fun read(objects: Array<XlsxDrawing>): XlsxWorkbook {
+        val records = Records(data, 0L)
+        records.start(5L)
+        val offsets = ArrayList<SheetOffset>()
+        var active = 0L
+        var date1904 = false
+        while (true) {
+            records.next()
+            val d = records.data
+            when (records.code) {
+                case 0xAL -> break
+                case 0x2FL ->
+                    throw IllegalArgumentException(Some("Encrypted XLS files are not supported"))
+
+                case 0x85L -> {
+                    if (d.byteAt(5L) != 0L) continue
+                    biff(offsets.size < limits.sheets, "worksheet count")
+                    offsets.add(SheetOffset(d.stringAt(6L, true), d.u32(0L), d.byteAt(4L) != 0L))
+                }
+
+                case 0xFCL -> values = readStrings(records, limits)
+                case 0x22L -> date1904 = d.u16(0L) != 0L
+                case 0x3DL -> active = d.u16(10L)
+                case 0x31L -> formats.fonts.add(d)
+                case 0x92L -> formats.colors(d)
+                case 0x41EL -> formats.formats[d.u16(0L)] = d.stringAt(2L)
+
+                case 0xE0L -> {
+                    biff(formats.cells.size < limits.styles, "format count")
+                    formats.cells.add(d)
+                }
+
+                else -> Unit
+            }
+        }
+        biff(offsets.size > 0L, "no worksheets")
+        val all = formats.build()
+        for (i in 0L..<formats.cells.size) {
+            if ((formats.cells[i].u16(4L) and 4L) != 0L)
+                ids.add(0L)
+            else {
+                ids.add(styles.size);
+                styles.add(all[i])
+            }
+        }
+        if (styles.size == 0L) styles.add(XlsxStyle())
+        val tables = ArrayList<XlsxSheet>()
+        for (offset in offsets) {
+            val table = sheet(offset, if (tables.size == 0L) objects else [])
+            tables.add(table)
+        }
+        return XlsxWorkbook(
+            tables.toArray(),
+            styles.toArray(),
+            if (active < tables.size) active else 0L,
+            date1904
+        )
+    }
+}
+
+public fun readXls(bytes: Array<Byte>, limits: XlsxLimits = XlsxLimits()): XlsxWorkbook {
+    val streams = readCfb(bytes)
+    val data = cfbStream(streams, "Workbook") ?:
+        throw IllegalArgumentException(Some("Missing Excel 97–2003 Workbook stream"))
+    val objects = ArrayList<XlsxDrawing>()
+    for (s in streams) {
+        if (s.name.startsWith("MBD") || s.name.startsWith("Ctls/")) {
+            biff(objects.size < limits.objects, "object count")
+            objects.add(XlsxDrawing(0L, 0L, OfficeObject("ole", s.name, s.data)))
+        }
+    }
+    return Reader(data, limits).read(objects.toArray())
+}

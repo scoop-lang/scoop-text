@@ -1,0 +1,374 @@
+package scoop.office.xls
+
+import scoop.bytes.*
+import scoop.office.xlsx.*
+import scoop.text.*
+
+private val symbols = ["+", "-", "*", "/", "^", "&", "<", "<=", "=", ">=", ">", "<>", " ", ",", ":"]
+
+private val levels = [3L, 3L, 4L, 4L, 5L, 2L, 1L, 1L, 1L, 1L, 1L, 1L, 8L, 7L, 9L]
+
+private struct FunctionId(val id: Long, val name: String, val count: Long = -1L)
+
+private val functions = [
+    FunctionId(0L, "COUNT"),
+    FunctionId(1L, "IF"),
+    FunctionId(2L, "ISNA", 1L),
+    FunctionId(3L, "ISERROR", 1L),
+    FunctionId(4L, "SUM"),
+    FunctionId(5L, "AVERAGE"),
+    FunctionId(6L, "MIN"),
+    FunctionId(7L, "MAX"),
+    FunctionId(8L, "ROW"),
+    FunctionId(9L, "COLUMN"),
+    FunctionId(10L, "NA", 0L),
+    FunctionId(15L, "SIN", 1L),
+    FunctionId(16L, "COS", 1L),
+    FunctionId(17L, "TAN", 1L),
+    FunctionId(18L, "ATAN", 1L),
+    FunctionId(19L, "PI", 0L),
+    FunctionId(20L, "SQRT", 1L),
+    FunctionId(21L, "EXP", 1L),
+    FunctionId(22L, "LN", 1L),
+    FunctionId(23L, "LOG10", 1L),
+    FunctionId(24L, "ABS", 1L),
+    FunctionId(25L, "INT", 1L),
+    FunctionId(26L, "SIGN", 1L),
+    FunctionId(27L, "ROUND", 2L),
+    FunctionId(31L, "MID", 3L),
+    FunctionId(32L, "LEN", 1L),
+    FunctionId(33L, "VALUE", 1L),
+    FunctionId(34L, "TRUE", 0L),
+    FunctionId(35L, "FALSE", 0L),
+    FunctionId(36L, "AND"),
+    FunctionId(37L, "OR"),
+    FunctionId(38L, "NOT", 1L),
+    FunctionId(39L, "MOD", 2L),
+    FunctionId(46L, "VAR"),
+    FunctionId(63L, "RAND", 0L),
+    FunctionId(65L, "DATE", 3L),
+    FunctionId(66L, "TIME", 3L),
+    FunctionId(67L, "DAY", 1L),
+    FunctionId(68L, "MONTH", 1L),
+    FunctionId(69L, "YEAR", 1L),
+    FunctionId(74L, "NOW", 0L),
+    FunctionId(97L, "ATAN2", 2L),
+    FunctionId(100L, "CHOOSE"),
+    FunctionId(101L, "HLOOKUP"),
+    FunctionId(102L, "VLOOKUP"),
+    FunctionId(112L, "LOWER", 1L),
+    FunctionId(113L, "UPPER", 1L),
+    FunctionId(115L, "LEFT"),
+    FunctionId(116L, "RIGHT"),
+    FunctionId(118L, "TRIM", 1L),
+    FunctionId(125L, "CELL"),
+    FunctionId(148L, "INDIRECT"),
+    FunctionId(169L, "COUNTA"),
+    FunctionId(183L, "PRODUCT"),
+    FunctionId(212L, "ROUNDUP", 2L),
+    FunctionId(213L, "ROUNDDOWN", 2L),
+    FunctionId(220L, "DAYS360"),
+    FunctionId(221L, "TODAY", 0L),
+    FunctionId(228L, "SUMPRODUCT"),
+    FunctionId(336L, "CONCATENATE"),
+    FunctionId(337L, "POWER", 2L),
+    FunctionId(344L, "SUBTOTAL"),
+    FunctionId(345L, "SUMIF"),
+    FunctionId(346L, "COUNTIF", 2L),
+    FunctionId(347L, "COUNTBLANK", 1L)
+]
+
+private fun ref(row: Long, col: Long): String {
+    val name = xlsxAddress(0L, col and 255L)
+    return (if ((col and 16384L) == 0L) "$" else "") +
+        name.substring(0L, name.charLength - 1L) +
+        (if ((col and 32768L) == 0L) "$" else "") +
+        (row + 1L).toString()
+}
+
+private fun pop(stack: ArrayList<String>): String {
+    biff(stack.size > 0L, "formula operands")
+    return stack.removeAt(stack.size - 1L)
+}
+
+/** Convert supported reverse Polish tokens to editable A1 text. Unknown
+ * operands leave the cached value and original bytes available to the host. */
+internal fun describeFormula(data: Array<Byte>): String {
+    val stack = ArrayList<String>()
+    var i = 0L
+    while (i < data.size) {
+        val raw = data.byteAt(i)
+        val code = if (raw >= 0x40L) (raw and 31L) + 32L else raw
+        i += 1L
+        if (code >= 3L && code <= 17L) {
+            val b = pop(stack)
+            val a = pop(stack)
+            stack.add(a + symbols[code - 3L] + b)
+            continue
+        }
+        when (code) {
+            case 18L -> stack.add("+" + pop(stack))
+            case 19L -> stack.add("-" + pop(stack))
+            case 20L -> stack.add(pop(stack) + "%")
+            case 21L -> stack.add("(" + pop(stack) + ")")
+            case 22L -> stack.add("")
+
+            case 23L -> {
+                val s = data.stringAt(i, true)
+                stack.add("\"" + s.replace("\"", "\"\"") + "\"")
+                i += 2L + data.byteAt(i) * (1L + (data.byteAt(i + 1L) and 1L))
+            }
+
+            case 25L -> {
+                val flag = data.byteAt(i)
+                if ((flag and 16L) != 0L) stack.add("SUM(" + pop(stack) + ")")
+                if ((flag and 4L) != 0L) return ""
+                i += 3L
+            }
+
+            case 28L -> {
+                stack.add(errorName(data.byteAt(i)));
+                i += 1L
+            }
+
+            case 29L -> {
+                stack.add(if (data.byteAt(i) == 0L) "FALSE" else "TRUE");
+                i += 1L
+            }
+
+            case 30L -> {
+                stack.add(data.u16(i).toString());
+                i += 2L
+            }
+
+            case 31L -> {
+                stack.add(decimal(data.real(i)));
+                i += 8L
+            }
+
+            case 36L -> {
+                stack.add(ref(data.u16(i), data.u16(i + 2L)));
+                i += 4L
+            }
+
+            case 37L -> {
+                stack
+                    .add(
+                        ref(data.u16(i), data.u16(i + 4L)) +
+                            ":" +
+                            ref(data.u16(i + 2L), data.u16(i + 6L))
+                    );
+                i += 8L
+            }
+
+            else -> {
+                if (code != 33L && code != 34L) return ""
+                var n = -1L
+                if (code == 34L) {
+                    n = data.byteAt(i);
+                    i += 1L
+                }
+                val id = data.u16(i)
+                i += 2L
+                var name = ""
+                for (fn in functions)
+                    if (fn.id == id) {
+                        name = fn.name
+                        if (n < 0L) n = fn.count
+                        break
+                    }
+                if (n < 0L || name == "" || n > stack.size) return ""
+                var args = ""
+                for (j in 0L..<n)
+                    args = pop(stack) + (if (j > 0L) "," else "") + args
+                stack.add(name + "(" + args + ")")
+            }
+        }
+        if (stack.size > 4096L) return ""
+    }
+    return if (stack.size == 1L && i == data.size) stack[0L] else ""
+}
+
+private struct Ref(val row: Long, val flags: Long)
+
+private fun parseRef(s: String): Ref {
+    val a = parseXlsxAddress(s) ?:
+        throw IllegalArgumentException(Some("Unsupported BIFF8 formula name " + s))
+    biff(a.column < 256L && a.row < 65536L, "reference out of bounds")
+    val fixed = s.startsWith('$')
+    val rowFixed = if (fixed) s.substring(1L).contains('$') else s.contains('$')
+    return Ref(a.row, a.column + (if (fixed) 0L else 16384L) + (if (rowFixed) 0L else 32768L))
+}
+
+private class FormulaParser(val source: String) {
+    private val c = source.toMutableCharArray()
+    private val out = ByteArrayBuilder()
+    private var i = 0L
+    private fun peek(): Char = if (i < c.size) c[i] else '\u{0}'
+    private fun spaces() {
+        while (peek() == ' ')
+            i += 1L
+    }
+    private fun digit(): Boolean = peek() >= '0' && peek() <= '9'
+    private fun word(): String {
+        val start = i
+        while (
+            digit() ||
+                (peek() >= 'A' && peek() <= 'Z') ||
+                (peek() >= 'a' && peek() <= 'z') ||
+                peek() ==
+                '$' ||
+                peek() ==
+                '_'
+        )
+            i += 1L
+        biff(i > start, "formula identifier")
+        return source.substring(start, i).uppercaseAscii()
+    }
+    private fun token(ch: Char) {
+        spaces()
+        biff(peek() == ch, "formula delimiter")
+        i += 1L
+    }
+    private fun call(name: String, depth: Long) {
+        token('(')
+        spaces()
+        var n = 0L
+        if (peek() != ')') {
+            while (true) {
+                if (peek() == ',' || peek() == ')') out.byte(22L) else expression(1L, depth + 1L)
+                n += 1L
+                if (peek() != ',') break
+                i += 1L
+                spaces()
+            }
+        }
+        token(')')
+        for (fn in functions)
+            if (name == fn.name) {
+                biff(n <= 30L && (fn.count < 0L || fn.count == n), "formula argument count")
+                if (fn.count < 0L) {
+                    out.byte(0x42L);
+                    out.byte(n)
+                } else
+                    out.byte(0x41L)
+                out.word(fn.id)
+                return
+            }
+        throw IllegalArgumentException(Some("Unsupported BIFF8 function " + name))
+    }
+    private fun number() {
+        val start = i
+        while (digit())
+            i += 1L
+        if (peek() == '.') {
+            i += 1L;
+            while (digit())
+                i += 1L
+        }
+        if (peek() == 'E' || peek() == 'e') {
+            i += 1L
+            if (peek() == '+' || peek() == '-') i += 1L
+            while (digit())
+                i += 1L
+        }
+        val n = source.substring(start, i).toDouble()
+        if (n >= 0.0 && n <= 65535.0 && n.toLong().toDouble() == n) {
+            out.byte(30L);
+            out.word(n.toLong())
+        } else {
+            out.byte(31L);
+            out.real(n)
+        }
+    }
+    private fun literal() {
+        i += 1L
+        val text = StringBuilder()
+        while (i < c.size) {
+            val ch = c[i]
+            i += 1L
+            if (ch == '"') {
+                if (peek() != '"') {
+                    out.byte(23L)
+                    out.text(text.toString(), true)
+                    return
+                }
+                i += 1L
+            }
+            text.append(ch)
+        }
+        throw IllegalArgumentException(Some("Unterminated formula string"))
+    }
+    private fun atom(depth: Long) {
+        spaces()
+        if (peek() == '(') {
+            i += 1L
+            expression(1L, depth + 1L)
+            token(')')
+            out.byte(21L)
+        } else if (peek() == '-' || peek() == '+') {
+            val sign = peek()
+            i += 1L
+            expression(6L, depth + 1L)
+            out.byte(if (sign == '-') 19L else 18L)
+        } else if (digit() || peek() == '.')
+            number()
+        else if (peek() == '"')
+            literal()
+        else {
+            val name = word()
+            spaces()
+            if (peek() == '(')
+                call(name, depth)
+            else if (name == "TRUE" || name == "FALSE") {
+                out.byte(29L)
+                out.byte(if (name == "TRUE") 1L else 0L)
+            } else {
+                val a = parseRef(name)
+                if (peek() == ':') {
+                    i += 1L
+                    val b = parseRef(word())
+                    out.byte(0x25L)
+                    out.word(a.row);
+                    out.word(b.row);
+                    out.word(a.flags);
+                    out.word(b.flags)
+                } else {
+                    out.byte(0x44L)
+                    out.word(a.row);
+                    out.word(a.flags)
+                }
+            }
+        }
+        spaces()
+        while (peek() == '%') {
+            out.byte(20L);
+            i += 1L;
+            spaces()
+        }
+    }
+    private fun expression(level: Long, depth: Long) {
+        biff(depth < 128L, "formula nesting")
+        atom(depth)
+        while (i < c.size) {
+            var op = -1L
+            for (j in 0L..<12L) {
+                val s = symbols[j]
+                if (s.charLength > c.size - i) continue
+                if (source.substring(i, i + s.charLength) == s) op = j
+            }
+            if (op < 0L || levels[op] < level) return
+            i += symbols[op].charLength
+            expression(levels[op] + 1L, depth + 1L)
+            out.byte(op + 3L)
+        }
+    }
+    fun encode(): Array<Byte> {
+        biff(c.size <= 8192L, "formula length")
+        expression(1L, 0L)
+        biff(i == c.size, "formula syntax")
+        return out.toByteArray()
+    }
+}
+
+internal fun formulaTokens(text: String): Array<Byte> = FormulaParser(text).encode()

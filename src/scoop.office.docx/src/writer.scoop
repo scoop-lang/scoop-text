@@ -203,6 +203,16 @@ private class Writer(val doc: DocxDocument) {
     }
 
     private fun run(x: XmlWriter, source: String, r: DocxRun) {
+        if (r.embedded?.kind != None) {
+            serial += 1L
+            val label = writePassive(r.embedded!!, pkg, source, serial.toString())
+            run(
+                x,
+                source,
+                r.{tag: label, embedded: None, text: if (r.text == "") "[对象]" else r.text}
+            )
+            return
+        }
         if (r.tag != "") {
             x.begin("sdt")
             x.begin("sdtPr")

@@ -1,0 +1,38 @@
+package scoop.office.objects
+
+/** Untrusted data. No automatic activation, external fetches or script execution. */
+public struct OfficeObject(
+    val kind: String,
+    val name: String = "",
+    val data: Array<Byte> = [],
+    val mime: String = "",
+    val preview: Array<Byte> = [],
+    val program: String = ""
+)
+
+public struct ObjectView(
+    val label: String,
+    val preview: Array<Byte> = [],
+    val description: String = ""
+)
+
+/** An application may build its own data view or bind a component to the
+ * original object. Return None to keep the default passive representation. */
+public class ObjectPresenter public constructor() {
+    private val views = ArrayList<(OfficeObject) -> ObjectView?>()
+
+    public fun register(handler: (OfficeObject) -> ObjectView?) {
+        views.add(handler)
+    }
+
+    public fun present(item: OfficeObject): ObjectView {
+        for (handler in views) {
+            val custom = handler(item)
+            if (custom?.label != None) return custom!!
+        }
+        val label = if (item.name != "")
+            item.name
+        else if (item.program != "") item.program else item.kind
+        return ObjectView(label, item.preview, item.mime)
+    }
+}

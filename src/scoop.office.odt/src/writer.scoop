@@ -1,0 +1,487 @@
+package scoop.office.odt
+
+import scoop.collections.HashMap
+import scoop.office.docx.*
+import scoop.office.odf.*
+import scoop.text.*
+import scoop.xml.*
+
+private fun a(name: String, value: String): XmlAttribute = XmlAttribute(name, value)
+
+private fun pt(n: Double): String = n.toString() + "pt"
+
+private fun xmlDocument(root: String, body: (XmlWriter) -> Unit): String {
+    val output = StringBuilder()
+    val x = XmlWriter { s -> output.append(s) }
+    x.declaration()
+    x
+        .startElement(
+            "office:document-" + root,
+            [
+                a("xmlns:office", office),
+                a("xmlns:style", styleNS),
+                a("xmlns:text", textNS),
+                a("xmlns:table", tableNS),
+                a("xmlns:fo", fo),
+                a("xmlns:draw", draw),
+                a("xmlns:svg", svg),
+                a("xmlns:xlink", xlink),
+                a("office:version", "1.3")
+            ]
+        )
+    body(x)
+    x.endElement()
+    x.finish()
+    return output.toString()
+}
+
+/** Use explicit text:s / text:tab / text:line-break so whitespace also
+ * survives at either end of a hyperlink or formatted span. */
+private fun XmlWriter.literal(s: String) {
+    var token = StringBuilder()
+    var spaces = 0L
+    for (c in s) {
+        if (c != ' ' && spaces > 0L) {
+            emptyElement("text:s", [a("text:c", spaces.toString())])
+            spaces = 0L
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            val part = token.toString()
+            if (part != "") {
+                text(part);
+                token = StringBuilder()
+            }
+            if (c == ' ')
+                spaces += 1L
+            else
+                emptyElement(if (c == '\t') "text:tab" else "text:line-break")
+        } else
+            token.append(c)
+    }
+    if (spaces > 0L)
+        emptyElement("text:s", [a("text:c", spaces.toString())])
+    else if (token.toString() != "") text(token.toString())
+}
+
+private struct StyleRecord(val family: String, val props: Array<XmlAttribute>)
+
+private class Writer(val doc: DocxDocument) {
+    val files = ArrayList<OdfFile>()
+    private val styles = ArrayList<StyleRecord>()
+    private val names = HashMap<String, String>()
+    private val faces = ArrayList<String>()
+    private val lists = ArrayList<DocxNumbering>()
+    private val listIds = HashMap<String, String>()
+    private val section = if (doc.sections.size > 0L) doc.sections[0L] else DocxSection()
+    private var tables = 0L
+
+    private fun face(name: String) {
+        if (name == "") return
+        for (s in faces)
+            if (s == name) return
+        faces.add(name)
+    }
+    private fun style(family: String, props: Array<XmlAttribute>): String {
+        val key = StringBuilder().append(family)
+        for (p in props)
+            key
+                .append("|")
+                .append(p.name)
+                .append("=")
+                .append(p.value.byteLength.toString())
+                .append(":")
+                .append(p.value)
+        val name = names[key.toString()]
+        if (name != None) return name!!
+        styles.add(StyleRecord(family, props))
+        val id = "S" + styles.size.toString()
+        names[key.toString()] = id
+        return id
+    }
+    private fun textStyle(f: DocxFont): String {
+        val props = ArrayList<XmlAttribute>()
+        if (f.latin != "") {
+            face(f.latin);
+            props.add(a("style:font-name", f.latin))
+        }
+        if (f.eastAsia != "") {
+            face(f.eastAsia);
+            props.add(a("style:font-name-asian", f.eastAsia))
+        }
+        props.add(a("fo:font-size", pt(f.size)))
+        props.add(a("style:font-size-asian", pt(f.size)))
+        if (f.bold) {
+            props.add(a("fo:font-weight", "bold"));
+            props.add(a("style:font-weight-asian", "bold"))
+        }
+        if (f.italic) {
+            props.add(a("fo:font-style", "italic"));
+            props.add(a("style:font-style-asian", "italic"))
+        }
+        if (f.underline) props.add(a("style:text-underline-style", "solid"))
+        if (f.strike) props.add(a("style:text-line-through-style", "solid"))
+        if (f.color.charLength == 6L) props.add(a("fo:color", "#" + f.color))
+        if (f.tracking != 0.0) props.add(a("fo:letter-spacing", pt(f.tracking)))
+        return style("text", props.toArray())
+    }
+    private fun paragraphStyle(s: DocxParagraphStyle): String {
+        val props = ArrayList<XmlAttribute>()
+        props.add(a("fo:text-align", if (s.alignment == "both") "justify" else s.alignment))
+        props.add(a("fo:margin-top", pt(s.before)))
+        props.add(a("fo:margin-bottom", pt(s.after)))
+        props.add(a("fo:margin-left", pt(s.left)))
+        props.add(a("fo:margin-right", pt(s.right)))
+        props.add(a("fo:text-indent", pt(s.firstLine)))
+        if (s.line > 0.0)
+            props
+                .add(
+                    a(
+                        "fo:line-height",
+                        if (s.lineRule == "auto")
+                            (s.line * 100.0 + 0.5).toLong().toString() + "%"
+                        else
+                            pt(s.line)
+                    )
+                )
+        if (s.keepNext) props.add(a("fo:keep-with-next", "always"))
+        if (s.keepLines) props.add(a("fo:keep-together", "always"))
+        if (s.pageBefore) props.add(a("fo:break-before", "page"))
+        return style("paragraph", props.toArray())
+    }
+    private fun cellStyle(c: DocxCell, borders: Boolean): String {
+        val props = ArrayList<XmlAttribute>()
+        props.add(a("fo:padding-left", pt(c.left)))
+        props.add(a("fo:padding-right", pt(c.right)))
+        props.add(a("fo:padding-top", pt(c.top)))
+        props.add(a("fo:padding-bottom", pt(c.bottom)))
+        if (borders) props.add(a("fo:border", "0.5pt solid #444444"))
+        if (c.background.charLength == 6L) props.add(a("fo:background-color", "#" + c.background))
+        return style("table-cell", props.toArray())
+    }
+    private fun columnStyle(width: Double): String = style(
+        "table-column",
+        [a("style:column-width", pt(width))]
+    )
+
+    private fun listStyle(n: DocxNumbering): String {
+        val key = n.id + ":" + n.level.toString()
+        val prior = listIds[key]
+        if (prior != None) return prior!!
+        lists.add(n)
+        val id = "L" + lists.size.toString()
+        listIds[key] = id
+        return id
+    }
+    private fun register(p: DocxParagraph) {
+        val _ = paragraphStyle(p.style)
+        if (p.style.numbering?.id != None) {
+            val _ = listStyle(p.style.numbering!!)
+        }
+        for (r in p.runs) {
+            val _ = textStyle(r.font)
+        }
+    }
+    private fun collect() {
+        for (block in doc.blocks) {
+            when (block) {
+                case Paragraph(val p) -> register(p)
+
+                case Table(val t) -> {
+                    for (width in t.grid)
+                        if (width > 0.0) {
+                            val _ = columnStyle(width)
+                        }
+                    for (row in t.rows)
+                        for (cell in row.cells) {
+                            val _ = cellStyle(cell, t.borders)
+                            for (p in cell.paragraphs)
+                                register(p)
+                        }
+                }
+            }
+        }
+        for (band in [section.header, section.footer])
+            for (parts in [band.normal, band.even])
+                for (p in parts)
+                    register(p)
+    }
+    private fun fonts(x: XmlWriter) {
+        x.startElement("office:font-face-decls")
+        for (name in faces)
+            x.emptyElement("style:font-face", [a("style:name", name), a("svg:font-family", name)])
+        x.endElement()
+    }
+    private fun definitions(x: XmlWriter, main: Boolean) {
+        x.startElement("office:automatic-styles")
+        for (i in 0L..<styles.size) {
+            val s = styles[i]
+            x
+                .startElement(
+                    "style:style",
+                    [a("style:name", "S" + (i + 1L).toString()), a("style:family", s.family)]
+                )
+            x.emptyElement("style:" + s.family + "-properties", s.props)
+            x.endElement()
+        }
+        for (i in 0L..<lists.size) {
+            val list = lists[i]
+            val level = if (list.level >= 0L && list.level < list.levels.size)
+                list.levels[list.level]
+            else
+                DocxLevel()
+            x.startElement("text:list-style", [a("style:name", "L" + (i + 1L).toString())])
+            if (level.format == "bullet")
+                x
+                    .emptyElement(
+                        "text:list-level-style-bullet",
+                        [
+                            a("text:level", "1"),
+                            a(
+                                "text:bullet-char",
+                                if (level.pattern.charLength == 1L) level.pattern else "•"
+                            )
+                        ]
+                    )
+            else
+                x
+                    .emptyElement(
+                        "text:list-level-style-number",
+                        [
+                            a("text:level", "1"),
+                            a("style:num-format", "1"),
+                            a("style:num-suffix", "."),
+                            a("text:start-value", level.start.toString())
+                        ]
+                    )
+            x.endElement()
+        }
+        if (!main) {
+            x.startElement("style:page-layout", [a("style:name", "sheet")])
+            x
+                .emptyElement(
+                    "style:page-layout-properties",
+                    [
+                        a("fo:page-width", pt(section.width)),
+                        a("fo:page-height", pt(section.height)),
+                        a(
+                            "style:print-orientation",
+                            if (section.width > section.height) "landscape" else "portrait"
+                        ),
+                        a("fo:margin-left", pt(section.left)),
+                        a("fo:margin-right", pt(section.right)),
+                        a("fo:margin-top", pt(section.top)),
+                        a("fo:margin-bottom", pt(section.bottom))
+                    ]
+                )
+            x.endElement()
+        }
+        x.endElement()
+    }
+
+    private fun image(x: XmlWriter, p: DocxPicture) {
+        val id = (files.size + 1L).toString()
+        val ext = p.part.substring(p.part.lastIndexOf('.') + 1L).lowercaseAscii()
+        val type = when (ext) {
+            case "png" -> "png"
+            case "jpg" -> "jpeg"
+            case "jpeg" -> "jpeg"
+            case "svg" -> "svg+xml"
+            case "gif" -> "gif"
+            case "webp" -> "webp"
+            case "bmp" -> "bmp"
+            else -> ""
+        }
+        if (type == "") {
+            x.literal(if (p.description == "") "[图片]" else p.description);
+            return
+        }
+        val path = "Pictures/image" + id + "." + ext
+        files.add(OdfFile(path, p.data, "image/" + type))
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(a("draw:name", "Picture" + id))
+        attrs.add(a("svg:width", pt(p.width)))
+        attrs.add(a("svg:height", pt(p.height)))
+        attrs.add(a("text:anchor-type", if (p.floating) "paragraph" else "as-char"))
+        if (p.floating) {
+            attrs.add(a("svg:x", pt(p.x)));
+            attrs.add(a("svg:y", pt(p.y)))
+        }
+        x.startElement("draw:frame", attrs.toArray())
+        x
+            .emptyElement(
+                "draw:image",
+                [
+                    a("xlink:href", path),
+                    a("xlink:type", "simple"),
+                    a("xlink:show", "embed"),
+                    a("xlink:actuate", "onLoad")
+                ]
+            )
+        if (p.description != "") {
+            x.startElement("svg:desc");
+            x.text(p.description);
+            x.endElement()
+        }
+        x.endElement()
+    }
+    private fun paragraph(x: XmlWriter, p: DocxParagraph) {
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(a("text:style-name", paragraphStyle(p.style)))
+        if (p.style.heading > 0L) attrs.add(a("text:outline-level", p.style.heading.toString()))
+        x.startElement(if (p.style.heading > 0L) "text:h" else "text:p", attrs.toArray())
+        for (r in p.runs) {
+            if (r.hyperlink != "")
+                x.startElement("text:a", [a("xlink:type", "simple"), a("xlink:href", r.hyperlink)])
+            x.startElement("text:span", [a("text:style-name", textStyle(r.font))])
+            if (r.picture?.part != None)
+                image(x, r.picture!!)
+            else if (r.note != "") {
+                x
+                    .startElement(
+                        "text:note",
+                        [a("text:note-class", if (r.endnote) "endnote" else "footnote")]
+                    )
+                x.startElement("text:note-citation");
+                x.text(r.text);
+                x.endElement()
+                x.startElement("text:note-body");
+                x.startElement("text:p");
+                x.literal(r.note);
+                x.endElement();
+                x.endElement()
+                x.endElement()
+            } else if (r.field == "PAGE" || r.field == "NUMPAGES") {
+                x.startElement(if (r.field == "PAGE") "text:page-number" else "text:page-count")
+                x.text(r.text);
+                x.endElement()
+            } else if (r.embedded?.kind != None && r.text == "")
+                x.literal("[对象]")
+            else
+                x.literal(r.text)
+            x.endElement()
+            if (r.hyperlink != "") x.endElement()
+        }
+        x.endElement()
+    }
+
+    private fun table(x: XmlWriter, t: DocxTable) {
+        tables += 1L
+        x.startElement("table:table", [a("table:name", "Table" + tables.toString())])
+        for (w in t.grid) {
+            if (w > 0.0)
+                x.emptyElement("table:table-column", [a("table:style-name", columnStyle(w))])
+            else
+                x.emptyElement("table:table-column")
+        }
+        var headers = false
+        for (i in 0L..<t.rows.size) {
+            val row = t.rows[i]
+            if (i == 0L && row.header) {
+                headers = true;
+                x.startElement("table:table-header-rows")
+            }
+            if (!row.header && headers) {
+                headers = false;
+                x.endElement()
+            }
+            x.startElement("table:table-row")
+            for (j in 0L..<row.cells.size) {
+                val c = row.cells[j]
+                odtCheck(c.span > 0L && c.span <= 16384L, "cell span")
+                if (c.merge == "continue") {
+                    for (_ in 0L..<c.span)
+                        x.emptyElement("table:covered-table-cell")
+                    continue
+                }
+                val attrs = ArrayList<XmlAttribute>()
+                attrs.add(a("table:style-name", cellStyle(c, t.borders)))
+                attrs.add(a("office:value-type", "string"))
+                if (c.span > 1L) attrs.add(a("table:number-columns-spanned", c.span.toString()))
+                if (c.merge == "restart") {
+                    var end = i + 1L
+                    while (
+                        end <
+                            t.rows.size &&
+                            j <
+                            t.rows[end].cells.size &&
+                            t.rows[end].cells[j].merge ==
+                            "continue"
+                    )
+                        end += 1L
+                    if (end > i + 1L)
+                        attrs.add(a("table:number-rows-spanned", (end - i).toString()))
+                }
+                x.startElement("table:table-cell", attrs.toArray())
+                for (p in c.paragraphs)
+                    paragraph(x, p)
+                x.endElement()
+                for (_ in 1L..<c.span)
+                    x.emptyElement("table:covered-table-cell")
+            }
+            x.endElement()
+        }
+        if (headers) x.endElement()
+        x.endElement()
+    }
+    private fun band(x: XmlWriter, key: String, paragraphs: Array<DocxParagraph>) {
+        if (paragraphs.size == 0L) return
+        x.startElement("style:" + key)
+        for (p in paragraphs)
+            paragraph(x, p)
+        x.endElement()
+    }
+    fun build(): Array<Byte> {
+        collect()
+        val stylesXml = xmlDocument("styles") { x ->
+            fonts(x)
+            x.emptyElement("office:styles")
+            definitions(x, false)
+            x.startElement("office:master-styles")
+            x
+                .startElement(
+                    "style:master-page",
+                    [a("style:name", "Standard"), a("style:page-layout-name", "sheet")]
+                )
+            band(x, "header", section.header.normal);
+            band(x, "header-left", section.header.even)
+            band(x, "footer", section.footer.normal);
+            band(x, "footer-left", section.footer.even)
+            x.endElement()
+            x.endElement()
+        }
+        val content = xmlDocument("content") { x ->
+            fonts(x)
+            definitions(x, true)
+            x.startElement("office:body")
+            x.startElement("office:text")
+            var active = ""
+            for (block in doc.blocks) {
+                val list = when (block) {
+                    case Paragraph(val p) -> p.style.numbering
+                    else -> None
+                }
+                val id = if (list?.id == None) "" else listStyle(list!!)
+                if (active != id) {
+                    if (active != "") x.endElement()
+                    if (id != "") x.startElement("text:list", [a("text:style-name", id)])
+                    active = id
+                }
+                when (block) {
+                    case Paragraph(val p) -> {
+                        if (id != "") x.startElement("text:list-item")
+                        paragraph(x, p)
+                        if (id != "") x.endElement()
+                    }
+
+                    case Table(val t) -> table(x, t)
+                }
+            }
+            if (active != "") x.endElement()
+            x.endElement();
+            x.endElement()
+        }
+        return writeOdf(OdfPackage("text", content, stylesXml, files.toArray()))
+    }
+}
+
+public fun writeOdt(document: DocxDocument): Array<Byte> = Writer(document).build()

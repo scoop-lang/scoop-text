@@ -1,0 +1,211 @@
+package scoop.office.cfb
+
+import scoop.charset.*
+import scoop.collections.HashMap
+import scoop.text.*
+
+public struct CfbStream(val name: String, val data: Array<Byte>)
+
+public struct CfbLimits(
+    val bytes: Long = 134217728L,
+    val entries: Long = 65536L,
+    val depth: Long = 96L
+)
+
+public fun cfbStream(streams: Array<CfbStream>, name: String): Array<Byte>? {
+    val key = name.lowercaseAscii()
+    for (stream in streams)
+        if (stream.name.lowercaseAscii() == key) return Some(stream.data)
+    return None
+}
+
+internal fun valid(ok: Boolean, section: String) {
+    if (!ok) throw IllegalArgumentException(Some("Invalid compound file: " + section))
+}
+
+internal val signature: Array<Int> = [208, 207, 17, 224, 161, 177, 26, 225]
+
+public fun isCfb(data: Array<Byte>): Boolean {
+    if (data.size < 8L) return false
+    for (i in 0L..<8L)
+        if (data[i] != signature[i].toByte()) return false
+    return true
+}
+
+internal fun safeName(name: String) {
+    valid(
+        name !=
+            "" &&
+            name !=
+            "." &&
+            name !=
+            ".." &&
+            !name.contains('/') &&
+            !name.contains('\\') &&
+            !name.contains('\u{0}') &&
+            !name.contains(':') &&
+            !name.contains('!'),
+        "directory name"
+    )
+}
+
+private fun Array<Byte>.u16(at: Long): Long = (this[at].toLong() and 255L) or
+    ((this[at + 1L].toLong() and 255L) shl 8L)
+
+private fun Array<Byte>.word(at: Long): Long = (u16(at) or (u16(at + 2L) shl 16L)).toInt().toLong()
+
+private fun sectors(size: Long, unit: Long): Long = (size + unit - 1L) / unit
+
+/** IDs are signed only to make the four reserved markers distinct. Never
+ * follow an allocation twice, including through a second directory entry. */
+private class Reader(private val file: Array<Byte>, private val limits: CfbLimits) {
+    private val version = file.u16(26L)
+    private val size = if (version == 3L) 512L else 4096L
+    private val count = file.size / size - 1L
+    private val used = MutableArray<Boolean>(count) { _ -> false }
+    private val fatIds = ArrayList<Long>()
+    private val streams = ArrayList<CfbStream>()
+    private val names = HashMap<String, Boolean>()
+    private var directory: Array<Byte> = []
+    private var mini: Array<Byte> = []
+    private var miniTable: Array<Byte> = []
+    private var tiny = MutableArray<Boolean>(0L) { _ -> false }
+    private var seen = MutableArray<Boolean>(0L) { _ -> false }
+
+    private fun sector(id: Long): Long {
+        valid(id >= 0L && id < count && !used[id], "sector chain")
+        used[id] = true
+        return (id + 1L) * size
+    }
+    private fun next(id: Long): Long {
+        val table = id / (size / 4L)
+        valid(table < fatIds.size, "FAT length")
+        return file.word((fatIds[table] + 1L) * size + (id * 4L) % size)
+    }
+    private fun chain(first: Long, bytes: Long, small: Boolean = false): Array<Byte> {
+        val unit = if (small) 64L else size
+        val source = if (small) mini else file
+        val positions = ArrayList<Long>()
+        var id = first
+        valid(bytes >= -1L && bytes <= file.size, "stream size")
+        if (bytes == 0L) return []
+        while (id != -2L) {
+            if (small) {
+                valid(
+                    id >= 0L && id < tiny.size && !tiny[id] && id * 4L + 4L <= miniTable.size,
+                    "mini stream"
+                )
+                tiny[id] = true
+                positions.add(id * unit)
+                id = miniTable.word(id * 4L)
+            } else {
+                positions.add(sector(id))
+                id = next(id)
+            }
+            if (bytes < 0L)
+                valid(positions.size <= sectors(limits.entries * 128L, size), "directory capacity")
+            else
+                valid(positions.size <= sectors(bytes, unit), "overlong chain")
+        }
+        val length = if (bytes < 0L) positions.size * unit else bytes
+        valid(positions.size == sectors(length, unit), "truncated chain")
+        return Array<Byte>(length) { i -> source[positions[i / unit] + i % unit] }
+    }
+
+    private fun entry(id: Long, parent: String, depth: Long) {
+        if (id == -1L) return
+        valid(depth <= limits.depth && id > 0L && id < seen.size && !seen[id], "directory tree")
+        seen[id] = true
+        val off = id * 128L
+        val d = directory
+        val kind = d[off + 66L].toInt()
+        valid(kind == 1 || kind == 2, "directory type")
+        val len = d.u16(off + 64L)
+        valid(
+            len >= 4L && len <= 64L && len % 2L == 0L && d.u16(off + len - 2L) == 0L,
+            "UTF-16 name"
+        )
+        val name = Charset.Utf16LE.decode(Array<Byte>(len - 2L) { j -> d[off + j] })
+        safeName(name)
+        val path = parent + name
+        val key = unicodeUppercase(path)
+        valid(names[key] == None, "duplicate name")
+        names[key] = true
+        entry(d.word(off + 68L), parent, depth + 1L)
+        if (kind == 1)
+            entry(d.word(off + 76L), path + "/", depth + 1L)
+        else {
+            val length = d.word(off + 120L)
+            valid(length >= 0L && (version == 3L || d.word(off + 124L) == 0L), "stream size")
+            streams.add(CfbStream(path, chain(d.word(off + 116L), length, length < 4096L)))
+        }
+        entry(d.word(off + 72L), parent, depth + 1L)
+    }
+    fun open(): Array<CfbStream> {
+        valid(
+            (version == 3L && file.u16(30L) == 9L || version == 4L && file.u16(30L) == 12L) &&
+                file.u16(28L) ==
+                65534L &&
+                file.u16(32L) ==
+                6L &&
+                file.word(56L) ==
+                4096L &&
+                file.size %
+                size ==
+                0L,
+            "header"
+        )
+        val fatCount = file.word(44L)
+        val difCount = file.word(72L)
+        valid(
+            fatCount >= 1L && fatCount <= count && difCount >= 0L && difCount <= count,
+            "FAT count"
+        )
+        var block = 76L
+        var slots = 109L
+        var nextDif = file.word(68L)
+        for (i in 0L..difCount) {
+            for (j in 0L..<slots) {
+                if (fatIds.size >= fatCount) break
+                val index = file.word(block + j * 4L)
+                val _ = sector(index)
+                fatIds.add(index)
+            }
+            if (i < difCount) {
+                block = sector(nextDif)
+                slots = size / 4L - 1L
+                nextDif = file.word(block + size - 4L)
+            }
+        }
+        valid(fatIds.size == fatCount && fatIds.size * (size / 4L) >= count, "DIFAT")
+        directory = chain(file.word(48L), -1L)
+        valid(
+            directory.size >=
+                128L &&
+                directory[66L].toInt() ==
+                5 &&
+                directory.size /
+                128L <=
+                limits.entries,
+            "root"
+        )
+        seen = MutableArray<Boolean>(directory.size / 128L) { _ -> false }
+        val miniCount = file.word(64L)
+        val miniSize = directory.word(120L)
+        valid(
+            miniCount >= 0L && miniCount <= count && miniSize >= 0L && miniSize % 64L == 0L,
+            "mini FAT size"
+        )
+        miniTable = chain(file.word(60L), miniCount * size)
+        mini = chain(directory.word(116L), miniSize)
+        tiny = MutableArray<Boolean>(mini.size / 64L) { _ -> false }
+        entry(directory.word(76L), "", 1L)
+        return streams.toArray()
+    }
+}
+
+public fun readCfb(data: Array<Byte>, limits: CfbLimits = CfbLimits()): Array<CfbStream> {
+    valid(data.size >= 1536L && data.size <= limits.bytes && isCfb(data), "signature or length")
+    valid(data.u16(26L) == 3L || data.size >= 12288L, "header length")
+    return Reader(data, limits).open()
+}

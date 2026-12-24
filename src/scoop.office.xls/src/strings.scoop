@@ -1,0 +1,106 @@
+package scoop.office.xls
+
+import scoop.bytes.*
+import scoop.charset.*
+import scoop.collections.HashMap
+import scoop.office.xlsx.*
+
+/** Continue adds a fresh compression byte only when a string's character
+ * array crosses a record boundary. Phonetic and rich text payloads do not. */
+internal class StringReader(private val source: Records, private var p: Long) {
+    private fun nextByte(): Long {
+        if (p == source.data.size) {
+            source.nextSegment();
+            p = 0L
+        }
+        val value = source.data.byteAt(p)
+        p += 1L
+        return value
+    }
+    private fun word(): Long = nextByte() + nextByte() * 256L
+    private fun skip(bytes: Long) {
+        var left = bytes
+        while (left > 0L) {
+            val available = source.data.size - p
+            if (left <= available) {
+                p += left;
+                return
+            }
+            left -= available
+            source.nextSegment()
+            p = 0L
+        }
+    }
+    fun read(): String {
+        val length = word()
+        val flags = nextByte()
+        val runs = if ((flags and 8L) != 0L) word() else 0L
+        val ext = if ((flags and 4L) != 0L) word() + word() * 65536L else 0L
+        var wide = (flags and 1L) != 0L
+        val buf = ByteArrayBuilder(length * 2L)
+        for (_ in 0L..<length) {
+            if (p == source.data.size) {
+                source.nextSegment()
+                p = 0L
+                wide = (nextByte() and 1L) != 0L
+            }
+            if (wide) buf.word(word()) else buf.word(nextByte())
+        }
+        skip(runs * 4L + ext)
+        return buf.toByteArray().utf16()
+    }
+}
+
+internal fun readStrings(source: Records, limits: XlsxLimits): Array<String> {
+    val count = source.data.u32(4L)
+    biff(count <= limits.strings && count <= source.data.u32(0L), "shared string count")
+    val reader = StringReader(source, 8L)
+    val values = ArrayList<String>()
+    for (_ in 0L..<count)
+        values.add(reader.read())
+    return values.toArray()
+}
+
+internal class Strings {
+    private val indices = HashMap<String, Long>()
+    private val items = ArrayList<String>()
+    private var references = 0L
+
+    fun reference(value: String): Long {
+        references += 1L
+        val existing = indices[value]
+        if (existing != None) return existing!!
+        val index = items.size
+        indices[value] = index
+        items.add(value)
+        return index
+    }
+
+    fun write(out: ByteArrayBuilder) {
+        val body = ByteArrayBuilder(8224L)
+        body.dword(references)
+        body.dword(items.size)
+        var code = 0x00FCL
+        for (s in items) {
+            val bytes = Charset.Utf16LE.encode(s)
+            biff(bytes.size <= 65534L, "SST character count")
+            if (body.size + 5L > 8224L) {
+                out.record(code, body.toByteArray())
+                code = 0x003CL
+                body.clear()
+            }
+            body.word(bytes.size / 2L)
+            body.byte(1L)
+            for (i in 0L..<(bytes.size / 2L)) {
+                if (body.size + 2L > 8224L) {
+                    out.record(code, body.toByteArray())
+                    code = 0x003CL
+                    body.clear()
+                    body.byte(1L)
+                }
+                body.word(bytes.u16(i * 2L))
+            }
+        }
+        out.record(code, body.toByteArray())
+    }
+}

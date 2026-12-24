@@ -1,0 +1,171 @@
+package scoop.office
+
+import scoop.office.cfb.*
+import scoop.office.doc.*
+import scoop.office.docx.*
+import scoop.office.xls.*
+import scoop.office.xlsx.*
+import scoop.office.ppt.*
+import scoop.office.pptx.*
+import scoop.office.odt.*
+import scoop.office.ods.*
+import scoop.office.odp.*
+import scoop.office.wps.*
+import scoop.archive.*
+import scoop.archive.zip.*
+import scoop.platform.io.*
+import scoop.text.*
+import scoop.xml.*
+
+/** Each family has a single editable semantic model across all file formats. */
+public enum OfficeFile {
+    Document(val text: DocxDocument),
+    Workbook(val book: XlsxWorkbook),
+    Presentation(val deck: PptxPresentation)
+}
+
+public struct OfficeInfo(val format: String, val family: String, val macros: Boolean = false)
+
+private fun unknown(): Nothing = throw IllegalArgumentException(
+    Some("Unsupported or ambiguous Office document")
+)
+
+private fun binary(data: Array<Byte>): OfficeInfo {
+    val streams = readCfb(data)
+    var macros = false
+    for (stream in streams) {
+        val name = "/" + stream.name.lowercaseAscii() + "/"
+        if (name.contains("/vba/") ||
+            name.contains("/_vba_project_cur/") ||
+            name.contains("/macros/")
+        )
+            macros = true
+    }
+    val text = cfbStream(streams, "WordDocument")?.size != None
+    val book = cfbStream(streams, "Workbook")?.size !=
+        None ||
+        cfbStream(streams, "Book")?.size !=
+        None
+    val slides = cfbStream(streams, "PowerPoint Document")?.size != None
+    if (text && !book && !slides)
+        return OfficeInfo(
+            if (cfbStream(streams, "WpsCustomData")?.size != None) "wps" else "doc",
+            "text",
+            macros
+        )
+    if (book && !text && !slides)
+        return OfficeInfo(
+            if (cfbStream(streams, "ETExtData")?.size != None) "et" else "xls",
+            "sheet",
+            macros
+        )
+    if (slides && !text && !book) return OfficeInfo("ppt", "slide", macros)
+    return unknown()
+}
+
+/** Probe only the ZIP directory and two small metadata parts. No URI is fetched.
+ * A compatible DPS without vendor metadata is indistinguishable from PPT. */
+public fun inspectOffice(data: Array<Byte>): OfficeInfo {
+    if (isCfb(data)) return binary(data)
+    var mime = ""
+    var types = ""
+    var macros = false
+    val limits = ArchiveLimits(8192L, 67108864L, 268435456L)
+    val zip = ZipArchive.open(data, ZipReadOptions(134217728L, limits))
+    try {
+        while (true) {
+            val file = zip.next() ?: break
+            val name = file.name.lowercaseAscii()
+            if (name.endsWith("/vbaproject.bin") || name.endsWith("/vbaproject.xml")) macros = true
+            if (file.name == "mimetype" && file.size <= 256L)
+                mime = String.fromUtf8(zip.readAllBytes())
+            if (file.name == "[Content_Types].xml" && file.size <= 4194304L) {
+                val document = Xml.parse(zip.readAllBytes())
+                val content = document.root
+                for (entry in content.elements()) {
+                    val value = (entry.attribute("ContentType") ?: "").lowercaseAscii()
+                    if (!value.endsWith(".main+xml")) continue
+                    val family = if (value.contains("wordprocessingml.") ||
+                        value.contains("ms-word.")
+                    )
+                        "docx"
+                    else if (value.contains("spreadsheetml.") || value.contains("ms-excel."))
+                        "xlsx"
+                    else if (value.contains("presentationml.") || value.contains("ms-powerpoint."))
+                        "pptx"
+                    else
+                        ""
+                    if (family != "") {
+                        if (types != "" && types != family) unknown()
+                        types = family
+                    }
+                }
+            }
+        }
+    } finally {
+        zip.close()
+    }
+    if (mime != "" && types != "") unknown()
+    return when (mime) {
+        case "application/vnd.oasis.opendocument.text" -> OfficeInfo("odt", "text", macros)
+        case "application/vnd.oasis.opendocument.spreadsheet" -> OfficeInfo("ods", "sheet", macros)
+        case "application/vnd.oasis.opendocument.presentation" -> OfficeInfo("odp", "slide", macros)
+        else ->
+            when (types) {
+                case "docx" -> OfficeInfo(types, "text", macros)
+                case "xlsx" -> OfficeInfo(types, "sheet", macros)
+                case "pptx" -> OfficeInfo(types, "slide", macros)
+                else -> unknown()
+            }
+    }
+}
+
+public fun readOffice(data: Array<Byte>, format: String = ""): OfficeFile {
+    val key = if (format == "") inspectOffice(data).format else format.lowercaseAscii()
+    return when (key) {
+        case "docx" -> OfficeFile.Document(readDocx(data))
+        case "doc" -> OfficeFile.Document(readDoc(data))
+        case "wps" -> OfficeFile.Document(readWps(data))
+        case "odt" -> OfficeFile.Document(readOdt(data))
+        case "xlsx" -> OfficeFile.Workbook(readXlsx(data))
+        case "xls" -> OfficeFile.Workbook(readXls(data))
+        case "et" -> OfficeFile.Workbook(readEt(data))
+        case "ods" -> OfficeFile.Workbook(readOds(data))
+        case "pptx" -> OfficeFile.Presentation(readPptx(data))
+        case "ppt" -> OfficeFile.Presentation(readPpt(data))
+        case "dps" -> OfficeFile.Presentation(readDps(data))
+        case "odp" -> OfficeFile.Presentation(readOdp(data))
+        else -> unknown()
+    }
+}
+
+/** Never silently flatten one family into another. */
+public fun writeOffice(file: OfficeFile, format: String): Array<Byte> {
+    val key = format.lowercaseAscii()
+    return when (file) {
+        case Document(val doc) ->
+            when (key) {
+                case "docx" -> writeDocx(doc)
+                case "doc" -> writeDoc(doc)
+                case "wps" -> writeWps(doc)
+                case "odt" -> writeOdt(doc)
+                else -> unknown()
+            }
+        case Workbook(val book) ->
+            when (key) {
+                case "xlsx" -> writeXlsx(book)
+                case "xls" -> writeXls(book)
+                case "et" -> writeEt(book)
+                case "ods" -> writeOds(book)
+                else -> unknown()
+            }
+        case Presentation(val deck) ->
+            when (key) {
+                case "pptx" -> writePptx(deck)
+                case "ppt" -> writePpt(deck)
+                case "dps" -> writeDps(deck)
+                case "odp" -> writeOdp(deck)
+                else -> unknown()
+            }
+    }
+}

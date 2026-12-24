@@ -1,0 +1,17 @@
+package scoop.office.objects
+
+import scoop.test.*
+
+@Test
+private class Views {
+    @Test
+    fun passiveOrCustom() {
+        val p = ObjectPresenter()
+        val data = OfficeObject("ole", "图表", [9.toByte()])
+        assertEquals("图表", p.present(data).label)
+        p.register { o -> if (o.kind == "ole") Some(ObjectView("嵌入图表", o.data)) else None }
+        assertEquals("嵌入图表", p.present(data).label)
+        assertEquals(9.toByte(), p.present(data).preview[0L])
+        assertEquals("ActiveX", p.present(OfficeObject("ActiveX")).label)
+    }
+}

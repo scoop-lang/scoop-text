@@ -1,0 +1,205 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private val typePrefix = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+
+private val bookPath = "xl/workbook.xml"
+
+private val namespaces = [a("xmlns", spreadsheetNS), a("xmlns:r", relNS)]
+
+private fun XmlWriter.cell(c: XlsxCell) {
+    val kind = when (c.kind) {
+        case "text" -> if (c.formula == "") "inlineStr" else "str"
+        case "error" -> "e"
+        case "boolean" -> "b"
+        case "date" -> "d"
+        case "time" -> if (c.formula == "") "inlineStr" else "str"
+        else -> "n"
+    }
+    startElement(
+        "c",
+        [a("r", xlsxAddress(c.row, c.column)), a("s", c.style.toString()), a("t", kind)]
+    )
+    if (c.formula != "") {
+        startElement("f")
+        text(c.formula)
+        endElement()
+    }
+    if (kind == "inlineStr") {
+        startElement("is")
+        startElement("t", [a("xml:space", "preserve")])
+        text(encodeString(c.value))
+        endElement()
+        endElement()
+    } else if (c.kind != "blank" && (c.value != "" || kind == "str")) {
+        startElement("v")
+        text(if (kind == "str") encodeString(c.value) else c.value)
+        endElement()
+    }
+    endElement()
+}
+
+private fun XmlWriter.rows(sheet: XlsxSheet, cells: Array<XlsxCell>) {
+    val props = sheet.rows.sortedBy { r -> r.index }
+    var i = 0L
+    var j = 0L
+    var last = -1L
+    startElement("sheetData")
+    while (i < cells.size || j < props.size) {
+        val next = if (i < cells.size) cells[i].row else 1048576L
+        val meta = if (j < props.size) props[j].index else 1048576L
+        val r = if (next < meta) next else meta
+        requireSheet(r > last && r < 1048576L, "Invalid row index")
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(a("r", (r + 1L).toString()))
+        if (meta == r) {
+            val row = props[j]
+            if (row.hidden) attrs.add(a("hidden", "1"))
+            if (row.height > 0.0) {
+                attrs.add(a("ht", row.height.toString()))
+                attrs.add(a("customHeight", "1"))
+            }
+            j += 1L
+        }
+        startElement("row", attrs.toArray())
+        while (i < cells.size && cells[i].row == r) {
+            cell(cells[i])
+            i += 1L
+        }
+        endElement()
+        last = r
+    }
+    endElement()
+}
+
+private fun XmlWriter.urls(cells: Array<XlsxCell>, builder: OpcBuilder, path: String) {
+    var index = 0L
+    for (c in cells) {
+        if (c.hyperlink == "") continue
+        if (index == 0L) startElement("hyperlinks")
+        index += 1L
+        val ref = a("ref", xlsxAddress(c.row, c.column))
+        if (c.hyperlink.startsWith('#'))
+            emptyElement("hyperlink", [ref, a("location", c.hyperlink.substring(1L))])
+        else {
+            val id = "url" + index.toString()
+            builder.relate(path, OpcRelationship(id, relNS + "/hyperlink", c.hyperlink, true))
+            emptyElement("hyperlink", [ref, a("r:id", id)])
+        }
+    }
+    if (index != 0L) endElement()
+}
+
+private fun XmlWriter.view(sheet: XlsxSheet) {
+    startElement("sheetViews")
+    startElement("sheetView", [a("workbookViewId", "0")])
+    val r = sheet.frozenRows
+    val c = sheet.frozenColumns
+    if (r > 0L || c > 0L) {
+        val pane = if (r > 0L && c > 0L) "bottomRight" else if (c > 0L) "topRight" else "bottomLeft"
+        emptyElement(
+            "pane",
+            [
+                a("xSplit", c.toString()),
+                a("ySplit", r.toString()),
+                a("topLeftCell", xlsxAddress(r, c)),
+                a("activePane", pane),
+                a("state", "frozen")
+            ]
+        )
+    }
+    endElement()
+    endElement()
+    if (sheet.columns.size > 0L) {
+        startElement("cols")
+        for (col in sheet.columns) {
+            requireSheet(
+                col.first >= 0L && col.first <= col.last && col.last < 16384L,
+                "Invalid column bounds"
+            )
+            val attrs = ArrayList<XmlAttribute>()
+            attrs.add(a("min", (col.first + 1L).toString()))
+            attrs.add(a("max", (col.last + 1L).toString()))
+            if (col.width > 0.0) {
+                attrs.add(a("width", col.width.toString()))
+                attrs.add(a("customWidth", "1"))
+            }
+            if (col.hidden) attrs.add(a("hidden", "1"))
+            emptyElement("col", attrs.toArray())
+        }
+        endElement()
+    }
+}
+
+private fun worksheet(builder: OpcBuilder, path: String, id: String, sheet: XlsxSheet): Array<
+    Byte
+> {
+    val cells = xlsxCells(sheet)
+    return xmlPart("worksheet", namespaces) { xml ->
+        xml.view(sheet)
+        xml.rows(sheet, cells)
+        if (sheet.autoFilter != "") xml.emptyElement("autoFilter", [a("ref", sheet.autoFilter)])
+        if (sheet.merges.size > 0L) {
+            xml.startElement("mergeCells", [a("count", sheet.merges.size.toString())])
+            for (m in sheet.merges)
+                xml
+                    .emptyElement(
+                        "mergeCell",
+                        [
+                            a(
+                                "ref",
+                                xlsxAddress(m.row, m.column) +
+                                    ":" +
+                                    xlsxAddress(m.lastRow, m.lastColumn)
+                            )
+                        ]
+                    )
+            xml.endElement()
+        }
+        xml.urls(cells, builder, path)
+        if (sheet.drawings.size > 0L) {
+            writeDrawings(builder, path, id, sheet)
+            xml.emptyElement("drawing", [a("r:id", "drawing1")])
+        }
+    }
+}
+
+public fun writeXlsx(book: XlsxWorkbook): Array<Byte> {
+    validateXlsx(book)
+    val builder = OpcBuilder()
+    builder.add("xl/styles.xml", typePrefix + "styles+xml", writeStyles(book.styles))
+    builder.relate(bookPath, OpcRelationship("styles", relNS + "/styles", "xl/styles.xml"))
+    val data = xmlPart("workbook", namespaces) { xml ->
+        xml.emptyElement("workbookPr", [a("date1904", if (book.date1904) "1" else "0")])
+        xml.startElement("bookViews")
+        xml.emptyElement("workbookView", [a("activeTab", book.active.toString())])
+        xml.endElement()
+        xml.startElement("sheets")
+        for (i in 0L..<book.sheets.size) {
+            val sheet = book.sheets[i]
+            val id = (i + 1L).toString()
+            val path = "xl/worksheets/sheet" + id + ".xml"
+            builder.add(path, typePrefix + "worksheet+xml", worksheet(builder, path, id, sheet))
+            builder.relate(bookPath, OpcRelationship("sheet" + id, relNS + "/worksheet", path))
+            xml
+                .emptyElement(
+                    "sheet",
+                    [
+                        a("name", encodeString(sheet.name)),
+                        a("sheetId", id),
+                        a("state", if (sheet.hidden) "hidden" else "visible"),
+                        a("r:id", "sheet" + id)
+                    ]
+                )
+        }
+        xml.endElement()
+        xml.emptyElement("calcPr", [a("calcId", "0"), a("fullCalcOnLoad", "1")])
+    }
+    builder.add(bookPath, typePrefix + "sheet.main+xml", data)
+    builder.relate("", OpcRelationship("workbook", relNS + "/officeDocument", bookPath))
+    return builder.build()
+}

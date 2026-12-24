@@ -1,0 +1,259 @@
+package scoop.office.doc
+
+import scoop.office.cfb.*
+import scoop.office.docx.*
+import scoop.text.*
+
+private fun writePicture(output: Buffer, picture: DocxPicture, sequence: Long): Boolean {
+    val raw = picture.data
+    if (raw.size < 8L) return false
+    val png = raw.u32(0L) == 0x474e5089L
+    if (!png && raw.u16(0L) != 0xd8ffL) return false
+    // Inline OfficeArt shape, image reference and one embedded bitmap.
+    val shape = Buffer()
+    val sp = Buffer()
+    sp.word(1024L + sequence)
+    sp.word(0xa00L)
+    shape.record(0xf00aL, 0x04b2L, sp.data())
+    val property = Buffer()
+    property.number(0x4104L, 1L)
+    shape.record(0xf00bL, 0x13L, property.data())
+    shape.record(0xf010L, 0L, [0.toByte(), 0.toByte(), 0.toByte(), 128.toByte()])
+    val uid = Buffer()
+    uid.word(sequence)
+    uid.word(raw.size)
+    uid.word(raw.u32(0L))
+    uid.word(raw.u32(raw.size - 4L))
+    val blip = Buffer()
+    blip.add(uid.data())
+    blip.byte(255L)
+    blip.add(raw)
+    val entry = Buffer()
+    val kind = if (png) 6L else 5L
+    entry.byte(kind)
+    entry.byte(kind)
+    entry.add(uid.data())
+    entry.short(255L)
+    entry.word(blip.size + 8L)
+    entry.word(1L)
+    entry.word(68L)
+    entry.word(0L)
+    entry.record(if (png) 0xf01eL else 0xf01dL, if (png) 0x6e00L else 0x46a0L, blip.data())
+    val pic = Buffer()
+    pic.word(68L + 16L + shape.size + entry.size)
+    pic.short(68L)
+    pic.short(100L)
+    pic.pad(6L)
+    pic.short(8L)
+    pic.pad(12L)
+    pic.short(twips(picture.width))
+    pic.short(twips(picture.height))
+    pic.short(1000L)
+    pic.short(1000L)
+    pic.pad(32L)
+    pic.record(0xf004L, 0xfL, shape.data())
+    pic.record(0xf007L, (kind shl 4L) + 2L, entry.data())
+    output.add(pic.data())
+    return true
+}
+
+private class Writer(val doc: DocxDocument) {
+    private val word = Buffer()
+    private val table = Buffer()
+    private val images = Buffer()
+    private val names = ArrayList<String>()
+    private val characters = ArrayList<Span>()
+    private val paragraphs = ArrayList<Span>()
+    private var sequence = 0L
+
+    private fun fontIndex(value: String): Long {
+        if (value == "") return 0L
+        for (i in 0L..<names.size)
+            if (names[i] == value) return i
+        valid(names.size < 32767L, "too many fonts")
+        names.add(value)
+        return names.size - 1L
+    }
+    private fun append(value: String, f: DocxFont, picture: Long = -1L) {
+        if (value == "") return
+        word.text(value)
+        val p = Buffer()
+        p.flag(0x0835L, f.bold)
+        p.flag(0x0836L, f.italic)
+        p.flag(0x0837L, f.strike)
+        p.flag(0x2a3eL, f.underline)
+        p.metric(0x4a43L, (f.size * 2.0 + 0.5).toLong())
+        p.metric(0x4a4fL, fontIndex(f.latin))
+        p.metric(0x4a51L, fontIndex(f.latin))
+        if (f.eastAsia != "") p.metric(0x4a50L, fontIndex(f.eastAsia))
+        if (f.tracking != 0.0) p.metric(0x8840L, twips(f.tracking))
+        if (f.shift != 0.0) p.metric(0x4845L, (f.shift * 2.0).toLong())
+        if (f.color.charLength == 6L) {
+            when (f.color.toLongOrNone(16)) {
+                case Some(val rgb) -> {
+                    p.short(0x6870L)
+                    p.byte(rgb shr 16L)
+                    p.byte(rgb shr 8L)
+                    p.byte(rgb)
+                    p.byte(0L)
+                }
+
+                case None -> Unit
+            }
+        }
+        if (picture >= 0L) {
+            p.number(0x6a03L, picture);
+            p.flag(0x0855L, true)
+        }
+        characters.add(Span(word.size, p.data()))
+    }
+    private fun run(r: DocxRun) {
+        if (r.picture?.part != None) {
+            sequence += 1L
+            val pos = images.size
+            if (writePicture(images, r.picture!!, sequence))
+                append("\u{1}", r.font, pos)
+            else
+                append("[图片]", r.font)
+        } else if (r.breakType == "page")
+            append("\u{c}", r.font)
+        else if (r.breakType == "column")
+            append("\u{e}", r.font)
+        else if (r.embedded?.kind != None && r.text == "")
+            append("[对象]", r.font)
+        else {
+            val text = StringBuilder()
+            for (ch in r.text) {
+                if (ch == '\n' || ch == '\r')
+                    text.append("\u{b}")
+                else if (ch == '\t' || ch.code >= 32) text.append(ch.toString())
+            }
+            append(text.toString(), r.font)
+        }
+    }
+    private fun paragraph(
+        p: DocxParagraph,
+        inside: Boolean = false,
+        cellEnd: Boolean = false,
+        row: DocxRow? = None
+    ) {
+        for (r in p.runs)
+            run(r)
+        val s = p.style
+        append(if (cellEnd) "\u{7}" else "\r", s.font)
+        val b = Buffer()
+        b.short(0L)
+        for (i in 1L..<alignments.size)
+            if (s.alignment == alignments[i]) b.option(0x2403L, i)
+        b.flag(0x2405L, s.keepLines)
+        b.flag(0x2406L, s.keepNext)
+        b.flag(0x2407L, s.pageBefore)
+        if (!s.widows) b.option(0x2431L, 0L)
+        if (s.heading > 0L) b.option(0x2640L, s.heading - 1L)
+        if (s.left != 0.0) b.metric(0x840fL, twips(s.left))
+        if (s.right != 0.0) b.metric(0x840eL, twips(s.right))
+        if (s.firstLine != 0.0) b.metric(0x8411L, twips(s.firstLine))
+        if (s.before != 0.0) b.metric(0xa413L, twips(s.before))
+        if (s.after != 0.0) b.metric(0xa414L, twips(s.after))
+        if (s.lineRule != "auto" || s.line != 1.0) {
+            if (s.lineRule == "auto") {
+                b.metric(0x6412L, (s.line * 240.0).toLong());
+                b.short(1L)
+            } else {
+                b.metric(0x6412L, twips(if (s.lineRule == "exact") -s.line else s.line));
+                b.short(0L)
+            }
+        }
+        b.flag(0x2416L, inside)
+        if (row?.header != None) {
+            b.flag(0x2417L, true)
+            b.flag(0x3404L, row!!.header)
+            val items = row!!.cells
+            valid(items.size <= 63L, "table column limit")
+            b.metric(0x9602L, 108L)
+            b.metric(0xd608L, 4L + items.size * 2L)
+            b.byte(items.size)
+            var x = 0L
+            b.short(0L)
+            for (cell in items) {
+                x += if (cell.width > 0.0) twips(cell.width) else 9360L / items.size
+                valid(x < 32768L, "table width")
+                b.short(x)
+            }
+        }
+        paragraphs.add(Span(word.size, b.data()))
+    }
+    private fun contents() {
+        val empty = DocxParagraph(DocxParagraphStyle(), [])
+        var needFinal = true
+        for (block in doc.blocks) {
+            when (block) {
+                case Paragraph(val p) -> {
+                    paragraph(p);
+                    needFinal = false
+                }
+
+                case Table(val t) -> {
+                    for (row in t.rows) {
+                        if (row.cells.size == 0L) continue
+                        for (cell in row.cells) {
+                            if (cell.paragraphs.size == 0L) paragraph(empty, true, true)
+                            for (i in 0L..<cell.paragraphs.size)
+                                paragraph(cell.paragraphs[i], true, i + 1L == cell.paragraphs.size)
+                        }
+                        paragraph(empty, true, true, Some(row))
+                    }
+                    needFinal = true
+                }
+            }
+        }
+        if (needFinal) paragraph(empty)
+    }
+    fun build(): Array<Byte> {
+        names.add("Times New Roman")
+        names.add("Symbol")
+        names.add("Arial")
+        word.pad(1024L)
+        contents()
+        val chars = (word.size - 1024L) / 2L
+        val section = sectionTable(
+            word,
+            if (doc.sections.size == 0L) DocxSection() else doc.sections[0L],
+            chars
+        )
+        word.pad((512L - word.size % 512L) % 512L)
+        val chpx = formatPages(word, characters, false)
+        val papx = formatPages(word, paragraphs, true)
+        if (word.size < 4096L) word.pad(4096L - word.size)
+        val header = fib(chars, word.size, images.size > 0L)
+        fun record(index: Long, data: Array<Byte>) {
+            header.put(154L + index * 8L, table.size, 4L)
+            header.put(158L + index * 8L, data.size, 4L)
+            table.add(data)
+        }
+        val styles = styleSheet()
+        record(1L, styles)
+        header.put(158L, styles.size, 4L)
+        record(6L, section)
+        record(12L, chpx)
+        record(13L, papx)
+        record(15L, fontTable(names))
+        record(31L, documentProperties(doc.defaultTabStop ?: 36.0))
+        record(33L, unicodeClx(chars))
+        if (table.size < 4096L) table.pad(4096L - table.size)
+        val body = word.data()
+        val streams = ArrayList<CfbStream>()
+        streams
+            .add(
+                CfbStream(
+                    "WordDocument",
+                    Array<Byte>(body.size) { i -> if (i < 1024L) header[i] else body[i] }
+                )
+            )
+        streams.add(CfbStream("1Table", table.data()))
+        if (images.size > 0L) streams.add(CfbStream("Data", images.data()))
+        return writeCfb(streams.toArray())
+    }
+}
+
+public fun writeDoc(document: DocxDocument): Array<Byte> = Writer(document).build()

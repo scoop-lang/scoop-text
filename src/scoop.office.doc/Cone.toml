@@ -1,0 +1,27 @@
+schema = 1
+
+[cone]
+group = "scoop"
+name = "scoop.office.doc"
+version = "0.1.0"
+kind = "library"
+description = "Word 97–2003 二进制文档读写"
+categories = ["text"]
+keywords = ["文字", "排版", "Unicode", "text", "layout"]
+authors = [{ name = "Chen Xu", email = "windoze@0d0a.com" }]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/scoop-lang/scoop-text"
+homepage = "https://scoop-lang.org/"
+documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.doc/README.md"
+readme = "README.md"
+
+[dependencies]
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.1" }
+"scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
+"scoop:scoop.core" = "0.1.0"
+"scoop:scoop.std" = "0.1.0"
+"scoop:scoop.charset" = "0.1.6"
+"scoop:scoop.office.cfb" = { path = "../scoop.office.cfb", version = "0.1.0" }
+
+[test-dependencies]
+"scoop:scoop.test" = "0.1.0"

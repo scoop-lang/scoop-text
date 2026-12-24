@@ -1,0 +1,140 @@
+package scoop.office.xlsx
+
+import scoop.office.opc.*
+import scoop.office.objects.*
+import scoop.test.*
+import scoop.xml.*
+
+@Test
+private class SpreadsheetML {
+    @Test fun editableSparseWorkbook() {
+        val style = XlsxStyle(
+            bold = true,
+            italic = true,
+            numberFormat = "0.000%",
+            background = "F0AABB",
+            color = "1A3262",
+            wrap = true,
+            top = "thin"
+        )
+        val cells = [
+            XlsxCell(2L, 1L, "4", "number", "SUM(B2,1)", 1L),
+            XlsxCell(
+                0L,
+                0L,
+                " 空格、中文 ✻ & < > _x005F_\u{1}",
+                hyperlink = "https://example.test/shop?a=1&b=2"
+            ),
+            XlsxCell(1L, 1L, "3", "number"),
+            XlsxCell(3L, 1L, "1", "boolean"),
+            XlsxCell(4L, 1L, "#N/A", "error"),
+            XlsxCell(5L, 1L, "2024-01-01", "date"),
+            XlsxCell(6L, 1L, "=1+1")
+        ]
+        val image = XlsxDrawing(
+            1L,
+            3L,
+            OfficeObject("image", "曲线", [17.toByte(), 19.toByte()], "image/png")
+        )
+        val sheet = XlsxSheet(
+            "索引",
+            cells,
+            [XlsxMerge(0L, 0L, 0L, 3L)],
+            [XlsxColumn(0L, 1L, 24.0)],
+            [XlsxRow(7L, 20.0, true)],
+            drawings = [image],
+            frozenRows = 1L,
+            autoFilter = "A2:B7"
+        )
+        val book = XlsxWorkbook([sheet, XlsxSheet("二")], [XlsxStyle(), style], 1L, true)
+        val data = writeXlsx(book)
+        val loaded = readXlsx(data)
+        assertTrue(loaded.date1904)
+        assertEquals(1L, loaded.active)
+        assertEquals("二", loaded.sheets[1L].name)
+        val s = loaded.sheets[0L]
+        assertEquals(7L, s.cells.size)
+        assertEquals(3L, s.merges[0L].lastColumn)
+        assertEquals(cells[1L].value, s.cells[0L].value)
+        assertEquals(cells[1L].hyperlink, s.cells[0L].hyperlink)
+        assertEquals("SUM(B2,1)", s.cells[2L].formula)
+        assertEquals("4", s.cells[2L].value)
+        assertEquals("boolean", s.cells[3L].kind)
+        assertEquals("error", s.cells[4L].kind)
+        assertEquals("date", s.cells[5L].kind)
+        assertEquals("", s.cells[6L].formula)
+        assertTrue(s.rows[0L].hidden)
+        assertEquals(24.0, s.columns[0L].width)
+        assertEquals(1L, s.frozenRows)
+        assertEquals("A2:B7", s.autoFilter)
+        assertEquals("0.000%", loaded.styles[1L].numberFormat)
+        assertTrue(loaded.styles[1L].bold && loaded.styles[1L].italic)
+        assertEquals("F0AABB", loaded.styles[1L].background)
+        assertEquals("thin", loaded.styles[1L].top)
+        assertEquals(19.toByte(), s.drawings[0L].item.data[1L])
+        assertFailsWith<IllegalArgumentException> {
+            readXlsx(data, workbookLimits = XlsxLimits(cells = 3L))
+        }
+    }
+
+    @Test fun sharedStringsAndFormulas() {
+        val b = OpcBuilder()
+        val root = "part/book.xml"
+        val values = "values.xml"
+        val table = "tabs/1.xml"
+        val xmlns = " xmlns='" + spreadsheetNS + "' xmlns:r='" + relNS + "'"
+        b
+            .add(
+                root,
+                "application/xml",
+                ("<workbook" + xmlns + "><sheets><sheet name='测试' r:id='A'/></sheets></workbook>")
+                    .toByteArray()
+            )
+        b
+            .add(
+                values,
+                "application/xml",
+                (
+                    "<sst" +
+                        xmlns +
+                        "><si><r><t>混</t></r><r><t>合</t></r><rPh><t>ignored</t></rPh></si></sst>"
+                )
+                    .toByteArray()
+            )
+        b
+            .add(
+                table,
+                "application/xml",
+                (
+                    "<worksheet" +
+                        xmlns +
+                        "><sheetData><row><c t='s'><v>0</v></c><c><f t='shared' si='0'>A1+$C$2</f><v>3</v></c></row><row r='7'><c r='B7'><f t='shared' si='0'/></c></row></sheetData></worksheet>"
+                )
+                    .toByteArray()
+            )
+        b.relate("", OpcRelationship("main", relNS + "/officeDocument", root))
+        b.relate(root, OpcRelationship("A", relNS + "/worksheet", table))
+        b.relate(root, OpcRelationship("S", relNS + "/sharedStrings", values))
+        val data = b.build()
+        val parsed = Xml.parse(readOpc(data).requireBytes(root)).root
+        assertEquals("workbook", parsed.localName)
+        assertEquals(Some(spreadsheetNS), parsed.namespaceUri)
+        assertEquals(1L, parsed.child("sheets").elements().size)
+        assertTrue(parsed.child("sheets").elements()[0L].ss("sheet"))
+        val book = readXlsx(data)
+        val cells = book.sheets[0L].cells
+        assertEquals("混合", cells[0L].value)
+        assertEquals("A7+$C$2", cells[2L].formula)
+        assertEquals("blank", cells[2L].kind)
+    }
+
+    @Test fun rejectCollisions() {
+        val a = XlsxCell(0L, 0L)
+        assertFailsWith<IllegalArgumentException> {
+            writeXlsx(XlsxWorkbook([XlsxSheet("S", [a, a])]))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            writeXlsx(XlsxWorkbook([XlsxSheet("s"), XlsxSheet("S")]))
+        }
+    }
+}

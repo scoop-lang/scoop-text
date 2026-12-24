@@ -1,0 +1,87 @@
+package scoop.office.docx
+
+import scoop.office.opc.*
+import scoop.office.objects.*
+import scoop.test.*
+import scoop.text.*
+
+private fun controls(): Array<Byte> {
+    val pkg = OpcBuilder()
+    val main = "word/main.xml"
+    pkg.relate("", OpcRelationship("main", linkNS + "/officeDocument", main))
+    pkg
+        .add(
+            main,
+            "application/xml",
+            (
+                "<w:document xmlns:w='" +
+                    wordNS +
+                    "' xmlns:r='" +
+                    linkNS +
+                    "' xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:v='urn:schemas-microsoft-com:vml'><w:body><w:p>" +
+                    "<w:r><w:object><v:shape><v:imagedata r:id='picture'/></v:shape><o:OLEObject ProgID='Example' r:id='embed'/></w:object></w:r>" +
+                    "<w:r><w:object><w:control w:name='Widget' r:id='widget'/></w:object></w:r>" +
+                    "<w:r><w:object><w:objectLink r:id='external' w:progId='External'/></w:object></w:r>" +
+                    "</w:p></w:body></w:document>"
+            )
+                .toByteArray()
+        )
+    pkg.add("word/sample.bin", "application/octet-stream", "example".toByteArray())
+    pkg.add("word/view.png", "image/png", "thumbnail".toByteArray())
+    pkg
+        .add(
+            "word/control.xml", "application/vnd.ms-office.activeX+xml",
+            (
+                "<ax:ocx xmlns:ax='urn:example' xmlns:r='" +
+                    linkNS +
+                    "' ax:classid='Class' r:id='blob'/>"
+            )
+                .toByteArray()
+        )
+    pkg.add("word/control.bin", "application/vnd.ms-office.activeX", "state".toByteArray())
+    pkg.relate(main, OpcRelationship("picture", linkNS + "/image", "word/view.png"))
+    pkg.relate(main, OpcRelationship("embed", linkNS + "/oleObject", "word/sample.bin"))
+    pkg.relate(main, OpcRelationship("widget", linkNS + "/control", "word/control.xml"))
+    pkg.relate("word/control.xml", OpcRelationship("blob", "urn:binary", "word/control.bin"))
+    pkg
+        .relate(
+            main,
+            OpcRelationship("external", linkNS + "/oleObject", "https://example.invalid/file", true)
+        )
+    return pkg.build()
+}
+
+@Test
+private class PassiveObjects {
+    @Test fun opaqueDataAndPreviewsSurviveWithoutAnActiveControl() {
+        val original = readDocx(controls())
+        val encoded = writeDocx(original)
+        for (link in readOpc(encoded).relationships("word/document.xml"))
+            assertTrue(
+                !link.external &&
+                    !link.type.endsWith("/oleObject") &&
+                    !link.type.endsWith("/control")
+            )
+        for (doc in [original, readDocx(encoded)]) {
+            val runs = when (doc.blocks[0L]) {
+                case Paragraph(val p) -> p.runs
+                else -> throw IllegalArgumentException()
+            }
+            assertEquals(3L, runs.size)
+            val ole = runs[0L].embedded!!
+            assertEquals("ole", ole.kind)
+            assertEquals("Example", ole.program)
+            assertEquals("example", String.fromUtf8(ole.data))
+            assertEquals("thumbnail", String.fromUtf8(ole.preview))
+            val active = runs[1L].embedded!!
+            assertEquals("activex", active.kind)
+            assertEquals("Class", active.program)
+            assertEquals("Widget", active.name)
+            assertEquals("state", String.fromUtf8(active.data))
+            assertEquals(0L, runs[2L].embedded!!.data.size)
+            val presenter = ObjectPresenter()
+            presenter.register { item -> if (item.kind == "ole") Some(ObjectView("自定义")) else None }
+            assertEquals("自定义", presenter.present(ole).label)
+        }
+    }
+}

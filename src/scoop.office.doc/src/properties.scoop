@@ -1,0 +1,131 @@
+package scoop.office.doc
+
+import scoop.office.docx.*
+import scoop.text.*
+
+internal val alignments = ["start", "center", "end", "both"]
+
+private fun hex(n: Long): String = (if (n < 16L) "0" else "") + n.toString(16).uppercaseAscii()
+
+/** [MS-DOC] 2.6. Skip unknown fixed and variable-width operands according
+ * to spra so an unsupported property doesn't desynchronise the next one. */
+internal class Properties(val names: Array<String>) {
+    var font = DocxFont(latin = if (names.size > 0L) names[0L] else "Times New Roman")
+    var para = DocxParagraphStyle()
+    var inside = false
+    var rowEnd = false
+    var header = false
+    var grid: Array<Double> = []
+    var pic = -1L
+    var huge = -1L
+    var objectFlag = false
+    var section = DocxSection()
+
+    fun apply(b: Array<Byte>, start: Long, count: Long) {
+        val end = start + count
+        var cursor = start
+        while (cursor + 2L < end) {
+            val code = b.u16(cursor)
+            cursor += 2L
+            val len = when (code shr 13L) {
+                case 0L -> 1L
+                case 1L -> 1L
+                case 2L -> 2L
+                case 3L -> 4L
+                case 4L -> 2L
+                case 5L -> 2L
+
+                case 6L -> {
+                    if (code == 0xd608L || code == 0xd606L) {
+                        if (cursor + 2L > end) return
+                        cursor += 2L
+                        b.u16(cursor - 2L) - 1L
+                    } else {
+                        cursor += 1L
+                        b.u8(cursor - 1L)
+                    }
+                }
+
+                else -> 3L
+            }
+            if (len < 0L || cursor + len > end) return
+            if (len == 0L) continue
+            val at = cursor
+            cursor += len
+            val arg = b.u8(at)
+            val value = if (len >= 2L) b.u16(at) else arg
+            val pt = if (len >= 2L) b.i16(at).toDouble() / 20.0 else 0.0
+            val flag = arg == 1L || arg == 129L
+            when (code) {
+                case 0x0835L -> font = font.{bold: flag}
+                case 0x0836L -> font = font.{italic: flag}
+                case 0x0837L -> font = font.{strike: flag}
+                case 0x2a3eL -> font = font.{underline: arg != 0L}
+                case 0x4a43L -> if (value > 0L) font = font.{size: value.toDouble() / 2.0}
+                case 0x4a4fL -> if (value < names.size) font = font.{latin: names[value]}
+                case 0x4a50L -> if (value < names.size) font = font.{eastAsia: names[value]}
+                case 0x8840L -> font = font.{tracking: pt}
+                case 0x4845L -> font = font.{shift: b.i16(at).toDouble() / 2.0}
+                case 0x6870L ->
+                    if (b.u8(at + 3L) == 0L)
+                        font = font.{color: hex(arg) + hex(b.u8(at + 1L)) + hex(b.u8(at + 2L))}
+                case 0x6a03L -> pic = b.u32(at)
+                case 0x0856L -> objectFlag = flag
+                case 0x080aL -> objectFlag = flag
+                case 0x2403L -> if (arg < 4L) para = para.{alignment: alignments[arg]}
+                case 0x2461L -> if (arg < 4L) para = para.{alignment: alignments[arg]}
+                case 0x2405L -> para = para.{keepLines: flag}
+                case 0x2406L -> para = para.{keepNext: flag}
+                case 0x2407L -> para = para.{pageBefore: flag}
+                case 0x2431L -> para = para.{widows: flag}
+                case 0x2640L -> if (arg < 9L) para = para.{heading: arg + 1L}
+                case 0x840eL -> para = para.{right: pt}
+                case 0x845dL -> para = para.{right: pt}
+                case 0x840fL -> para = para.{left: pt}
+                case 0x845eL -> para = para.{left: pt}
+                case 0x8411L -> para = para.{firstLine: pt}
+                case 0x8460L -> para = para.{firstLine: pt}
+                case 0xa413L -> para = para.{before: pt}
+                case 0xa414L -> para = para.{after: pt}
+                case 0x6412L ->
+                    para = if (b.u16(at + 2L) == 1L)
+                        para.{line: value.toDouble() / 240.0}
+                    else
+                        para.{
+                            line: if (pt < 0.0) -pt else pt,
+                            lineRule: if (pt < 0.0) "exact" else "atLeast"
+                        }
+                case 0x6646L -> huge = b.u32(at)
+                case 0x2416L -> inside = flag
+                case 0x2417L -> rowEnd = flag
+                case 0x3404L -> header = flag
+                case 0xd608L ->
+                    if (arg <= 63L && len >= 3L + 2L * arg)
+                        grid = Array<Double>(arg) { i ->
+                            (b.i16(at + 3L + i * 2L) - b.i16(at + 1L + i * 2L)).toDouble() / 20.0
+                        }
+                case 0xb01fL -> section = section.{width: value.toDouble() / 20.0}
+                case 0xb020L -> section = section.{height: value.toDouble() / 20.0}
+                case 0xb021L -> section = section.{left: pt}
+                case 0xb022L -> section = section.{right: pt}
+                case 0x9023L -> section = section.{top: pt}
+                case 0x9024L -> section = section.{bottom: pt}
+                case 0x500bL -> if (value < 45L) section = section.{columns: value + 1L}
+                case 0x900cL -> section = section.{gap: pt}
+                else -> Unit
+            }
+        }
+    }
+}
+
+internal fun BinaryFile.firstSection(): DocxSection {
+    val sections = record(6L)
+    val fields = Properties([])
+    if (sections.size >= 20L) {
+        val count = (sections.size - 4L) / 16L
+        val pos = sections.u32(4L * (count + 1L) + 2L)
+        if (pos + 2L <= word.size && pos + 2L + word.u16(pos) <= word.size)
+            fields.apply(word, pos + 2L, word.u16(pos))
+    }
+    return fields.section
+}

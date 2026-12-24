@@ -1,0 +1,24 @@
+package scoop.examples.wordlite
+
+import scoop.office.*
+import scoop.office.docx.*
+import scoop.text.*
+
+internal fun officeText(bytes: Array<Byte>, ext: String): DocxDocument = when (readOffice(
+    bytes,
+    ext
+)
+) {
+    case Document(val d) -> d
+    else -> throw IllegalArgumentException(Some("请选择文本文档"))
+}
+
+internal fun exportText(story: Story, ext: String): Array<Byte> = writeOffice(
+    OfficeFile.Document(documentModel(story)),
+    ext
+)
+
+internal fun textFormat(name: String): String {
+    val key = name.substring(name.lastIndexOf('.') + 1L).lowercaseAscii()
+    return if (key == "docx" || key == "doc" || key == "odt" || key == "wps") key else ""
+}

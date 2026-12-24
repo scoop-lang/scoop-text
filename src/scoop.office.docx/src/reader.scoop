@@ -167,6 +167,14 @@ private class Reader(val pkg: OpcPackage) {
                 case "br" ->
                     out.add(DocxRun("\n", font, url, breakType = e.attr("type", "textWrapping")))
 
+                case "object" -> out.add(embeddedRun(e, pkg, rels, font, url))
+                case "control" -> out.add(embeddedRun(e, pkg, rels, font, url))
+
+                case "pict" -> {
+                    if (e.first("control").name != "_" || e.first("OLEObject").name != "_")
+                        out.add(embeddedRun(e, pkg, rels, font, url))
+                }
+
                 case "drawing" -> {
                     val image = picture(e, rels)
                     if (image?.part != None)
@@ -185,15 +193,23 @@ private class Reader(val pkg: OpcPackage) {
                     inlineContent(e, font, rels, out, dest, tag)
                 }
 
-                case "sdt" ->
+                case "sdt" -> {
+                    val label = e.child("sdtPr").value("tag")
+                    val item = readPassive(label, pkg, rels)
+                    val at = out.size
                     inlineContent(
                         e.child("sdtContent"),
                         font,
                         rels,
                         out,
                         url,
-                        e.child("sdtPr").value("tag")
+                        if (item?.kind == None) label else tag
                     )
+                    if (item?.kind != None) {
+                        if (at == out.size) out.add(DocxRun("", font, url))
+                        out[at] = out[at].{embedded: item}
+                    }
+                }
 
                 case "fldSimple" -> {
                     val field = e.attr("instr").trim().substringBefore(' ')

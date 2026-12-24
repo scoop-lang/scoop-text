@@ -1,0 +1,506 @@
+package scoop.office.ppt
+
+import scoop.bytes.*
+import scoop.charset.*
+import scoop.office.cfb.*
+import scoop.office.pptx.*
+import scoop.text.*
+
+private fun ByteArrayBuilder.short(value: Long) {
+    writeUInt16(value.toUShort(), ByteOrder.LittleEndian)
+}
+
+private fun ByteArrayBuilder.word(value: Long) {
+    writeUInt32(value.toUInt(), ByteOrder.LittleEndian)
+}
+
+private fun ByteArrayBuilder.put(data: Array<Byte>) {
+    val _ = append(data)
+}
+
+private fun ByteArrayBuilder.header(
+    type: Long,
+    count: Long,
+    version: Long = 0L,
+    instance: Long = 0L
+) {
+    short(instance * 16L + version)
+    short(type)
+    word(count)
+}
+
+private fun ByteArrayBuilder.record(
+    type: Long,
+    version: Long = 0L,
+    instance: Long = 0L,
+    body: (ByteArrayBuilder) -> Unit
+) {
+    val value = ByteArrayBuilder()
+    body(value)
+    header(type, value.size, version, instance)
+    put(value.toByteArray())
+}
+
+private fun littleRGB(value: String): Long {
+    val n = value.toLongOrNone(16) ?: 0L
+    return ((n and 255L) shl 16L) or (n and 65280L) or ((n shr 16L) and 255L)
+}
+
+private fun masterUnit(pt: Double): Long = (pt * 8.0 + if (pt >= 0.0) 0.5 else -0.5).toLong()
+
+private fun ByteArrayBuilder.environment() {
+    record(1010L, 15L) { env ->
+        env
+            .record(2005L, 15L) { fonts ->
+                fonts
+                    .record(4023L) { font ->
+                        val name = Charset.Utf16LE.encode("Arial")
+                        font.put(name)
+                        font.put(Array<Byte>(68L - name.size) { _ -> 0.toByte() })
+                    }
+            }
+        env
+            .record(4004L) { cf ->
+                cf.word(128L);
+                cf.word(0L)
+            }
+        env
+            .record(4005L) { pf ->
+                pf.word(134217728L);
+                pf.word(0L)
+            }
+        env
+            .record(4009L) { si ->
+                si.word(2L);
+                si.short(1033L)
+            }
+        env
+            .record(4003L, 0L, 4L) { s ->
+                s.short(1L);
+                s.word(0L);
+                s.word(131072L);
+                s.short(18L)
+            }
+    }
+}
+
+private fun ByteArrayBuilder.persist(persistId: Long, id: Long, slide: Boolean) {
+    record(1011L) { atom ->
+        atom.word(persistId)
+        atom.word(if (slide) 4L else 0L)
+        atom.word(0L)
+        atom.word(id)
+        atom.word(0L)
+    }
+}
+
+private fun ByteArrayBuilder.colors(background: String, instance: Long = 1L) {
+    record(2032L, 0L, instance) { cs ->
+        for (
+            color in [
+                background,
+                "000000",
+                "808080",
+                "000000",
+                "CAE4E2",
+                "156D65",
+                "2B609D",
+                "834998"
+            ]
+        )
+            cs.word(littleRGB(color))
+    }
+}
+
+/** Inline Unicode text in OfficeArtClientTextbox avoids a dependency on the
+ * outline list for user-drawn objects. Style counts include the final mark. */
+private fun ByteArrayBuilder.textBox(shape: PptxShape, note: Boolean) {
+    val text = Charset.Utf16LE.encode(shape.text.replace("\n", "\r"))
+    val count = text.size / 2L + 1L
+    record(61453L, 15L) { box ->
+        box.record(3999L) { kind -> kind.word(if (note) 2L else 4L) }
+        box.record(4000L) { chars -> chars.put(text) }
+        box
+            .record(4001L) { runs ->
+                runs.word(count)
+                runs.short(0L)
+                runs.word(2048L)
+                val align = when (shape.align) {
+                    case "center" -> 1L
+                    case "right" -> 2L
+                    case "justify" -> 3L
+                    else -> 0L
+                }
+                runs.short(align)
+                runs.word(count)
+                runs.word(0x60007L)
+                val f = shape.font
+                runs
+                    .short(
+                        (if (f.bold) 1L else 0L) +
+                            (if (f.italic) 2L else 0L) +
+                            (if (f.underline) 4L else 0L)
+                    )
+                runs
+                    .short(
+                        if (f.size < 1.0)
+                            1L
+                        else if (f.size > 4000.0) 4000L else (f.size + 0.5).toLong()
+                    )
+                runs.word(0xfe000000L or littleRGB(f.color))
+            }
+    }
+}
+
+private fun ByteArrayBuilder.property(id: Long, value: Long) {
+    short(id)
+    word(value)
+}
+
+private fun ByteArrayBuilder.anchor(box: PptxShape) {
+    val edges = [
+        masterUnit(box.y),
+        masterUnit(box.x),
+        masterUnit(box.x + box.width),
+        masterUnit(box.y + box.height)
+    ]
+    var small = true
+    for (v in edges)
+        if (v < -32768L || v > 32767L) small = false
+    header(61456L, if (small) 8L else 16L)
+    for (v in edges)
+        if (small) short(v) else word(v)
+}
+
+private fun ByteArrayBuilder.shape(t: PptxShape, id: Long, blip: Long, note: Boolean) {
+    val kind = if (blip > 0L)
+        75L
+    else
+        when (t.kind) {
+            case "rect" -> 1L
+            case "roundRect" -> 2L
+            case "ellipse" -> 3L
+            case "diamond" -> 4L
+            case "line" -> 20L
+            else -> 202L
+        }
+    record(61444L, 15L) { sp ->
+        sp
+            .record(61450L, 2L, kind) { atom ->
+                atom.word(id)
+                atom.word(0xa00L + (if (t.flipX) 64L else 0L) + (if (t.flipY) 128L else 0L))
+            }
+        val options = ByteArrayBuilder()
+        if (blip > 0L) {
+            options.property(0x4104L, blip)
+        } else {
+            options.property(128L, id)
+            options.property(135L, 3L)
+            if (t.fill != "") options.property(385L, littleRGB(t.fill))
+            options.property(447L, if (t.fill != "") 0x100010L else 0x100000L)
+            if (t.stroke != "") options.property(448L, littleRGB(t.stroke))
+            options.property(511L, if (t.stroke != "") 0x80008L else 0x80000L)
+        }
+        sp.header(61451L, options.size, 3L, options.size / 6L)
+        sp.put(options.toByteArray())
+        sp.anchor(t)
+        if (blip == 0L && (t.text != "" || kind == 202L)) sp.textBox(t, note)
+    }
+}
+
+private class Drawings {
+    private val sizes = ArrayList<Long>()
+    private val entries = ByteArrayBuilder()
+    val pictures = ByteArrayBuilder()
+    private var imageCount = 0L
+    private var shapeCount = 0L
+    private var maxId = 0L
+
+    private fun image(shape: PptxShape): Long {
+        if (shape.image.size == 0L || (shape.mime != "image/png" && shape.mime != "image/jpeg"))
+            return 0L
+        if (imageCount >= 4095L) throw IllegalArgumentException(Some("PPT picture store full"))
+        val png = shape.mime == "image/png"
+        val kind = if (png) 6L else 5L
+        val offset = pictures.size
+        imageCount += 1L
+        // A stable file-local UID links the store entry to its blip.
+        val uid = ByteArrayBuilder()
+        uid.word(imageCount)
+        uid.word(offset)
+        uid.word(shape.image.size)
+        uid.word(kind)
+        pictures
+            .header(
+                if (png) 61470L else 61469L,
+                shape.image.size + 17L,
+                0L,
+                if (png) 0x6e0L else 0x46aL
+            )
+        pictures.put(uid.toByteArray())
+        val _ = pictures.append(255.toByte())
+        pictures.put(shape.image)
+        entries
+            .record(61447L, 2L, kind) { entry ->
+                entry.short(kind * 257L)
+                entry.put(uid.toByteArray())
+                entry.short(255L)
+                entry.word(shape.image.size + 25L)
+                entry.word(1L)
+                entry.word(offset)
+                entry.word(0L)
+            }
+        return imageCount
+    }
+
+    fun draw(dst: ByteArrayBuilder, slide: PptxSlide, note: Boolean = false) {
+        val drawing = sizes.size + 1L
+        val n = slide.shapes.size
+        if (drawing > 4095L || n > 1022L)
+            throw IllegalArgumentException(Some("too many PPT drawings or shapes"))
+        val base = drawing * 1024L
+        sizes.add(n + 2L)
+        shapeCount += n + 2L
+        maxId = base + n + 2L
+        dst
+            .record(1036L, 15L) { data ->
+                data
+                    .record(61442L, 15L) { dg ->
+                        dg
+                            .record(61448L, 0L, drawing) { header ->
+                                header.word(n + 1L)
+                                header.word(base + n + 1L)
+                            }
+                        dg
+                            .record(61443L, 15L) { tree ->
+                                tree
+                                    .record(61444L, 15L) { patriarch ->
+                                        patriarch
+                                            .record(61449L, 1L) { group ->
+                                                for (_ in 0L..<4L)
+                                                    group.word(0L)
+                                            }
+                                        patriarch
+                                            .record(61450L, 2L) { atom ->
+                                                atom.word(base);
+                                                atom.word(5L)
+                                            }
+                                    }
+                                for (i in 0L..<n) {
+                                    val t = slide.shapes[i]
+                                    tree.shape(t, base + 2L + i, image(t), note)
+                                }
+                            }
+                        dg
+                            .record(61444L, 15L) { background ->
+                                background
+                                    .record(61450L, 2L, 1L) { atom ->
+                                        atom.word(base + 1L);
+                                        atom.word(0xc00L)
+                                    }
+                                background
+                                    .record(61451L, 3L, 3L) { prop ->
+                                        prop.property(385L, littleRGB(slide.background))
+                                        prop.property(447L, 0x100010L)
+                                        prop.property(511L, 0x80000L)
+                                    }
+                            }
+                    }
+            }
+    }
+
+    fun group(dst: ByteArrayBuilder) {
+        dst
+            .record(1035L, 15L) { drawings ->
+                drawings
+                    .record(61440L, 15L) { group ->
+                        group
+                            .record(61446L) { header ->
+                                header.word(maxId)
+                                header.word(sizes.size + 1L)
+                                header.word(shapeCount)
+                                header.word(sizes.size)
+                                for (i in 0L..<sizes.size) {
+                                    header.word(i + 1L)
+                                    header.word(sizes[i])
+                                }
+                            }
+                        if (imageCount > 0L) {
+                            group.header(61441L, entries.size, 15L, imageCount)
+                            group.put(entries.toByteArray())
+                        }
+                        group
+                            .record(61451L, 3L, 2L) { props ->
+                                props.property(385L, 0x08000004L)
+                                props.property(448L, 0x08000001L)
+                            }
+                        group
+                            .record(61726L, 0L, 4L) { colors ->
+                                for (n in [0x08000004L, 0x08000001L, 0x08000002L, 0x100000F7L])
+                                    colors.word(n)
+                            }
+                    }
+            }
+    }
+}
+
+private fun ByteArrayBuilder.slideAtom(master: Boolean, note: Long = 0L) {
+    record(1007L, 2L) { atom ->
+        atom.word(if (master) 1L else 16L)
+        atom.word(0L)
+        atom.word(0L)
+        atom.word(if (master) 0L else 0x80000000L)
+        atom.word(note)
+        atom.word(0L)
+    }
+}
+
+private fun currentUser(edit: Long): Array<Byte> {
+    val owner = "Scoop"
+    val user = ByteArrayBuilder()
+    user
+        .record(4086L) { data ->
+            data.word(20L)
+            data.word(0xe391c05fL)
+            data.word(edit)
+            data.short(owner.charLength)
+            data.short(1012L)
+            data.word(3L)
+            data.put(owner.toByteArray())
+            data.word(8L)
+        }
+    user.put(Charset.Utf16LE.encode(owner))
+    return user.toByteArray()
+}
+
+/** Creates a PowerPoint 97–2003 CFB with a single complete edit. */
+public fun writePpt(presentation: PptxPresentation): Array<Byte> {
+    val deck = presentation
+    if (deck.width <= 0.0 || deck.height <= 0.0)
+        throw IllegalArgumentException(Some("invalid slide size"))
+    val records = ByteArrayBuilder()
+    val drawings = Drawings()
+    val offsets = ArrayList<Long>()
+    offsets.add(0L)
+    records
+        .record(1016L, 15L) { master ->
+            master.slideAtom(true)
+            master.colors("FFFFFF", 6L)
+            for (kind in [0L, 1L, 2L, 5L, 6L]) {
+                master
+                    .record(4003L, 0L, kind) { style ->
+                        style.short(1L)
+                        if (kind >= 5L) style.short(0L)
+                        style.word(0L)
+                        style.word(0L)
+                    }
+            }
+            drawings.draw(master, PptxSlide([]))
+            master.colors("FFFFFF")
+        }
+    var notesMaster = 0L
+    for (slide in deck.slides)
+        if (slide.notes != "") {
+            notesMaster = 3L
+            offsets.add(records.size)
+            records
+                .record(1008L, 15L) { notes ->
+                    notes
+                        .record(1009L, 1L) { atom ->
+                            atom.word(0x80000000L);
+                            atom.word(0L)
+                        }
+                    drawings.draw(notes, PptxSlide([]))
+                    notes.colors("FFFFFF")
+                }
+            break
+        }
+    val slideRefs = ByteArrayBuilder()
+    val noteRefs = ByteArrayBuilder()
+    for (i in 0L..<deck.slides.size) {
+        val slide = deck.slides[i]
+        val id = 256L + i
+        offsets.add(records.size)
+        slideRefs.persist(offsets.size + 1L, id, true)
+        records
+            .record(1006L, 15L) { page ->
+                page.slideAtom(false, if (slide.notes == "") 0L else id)
+                drawings.draw(page, slide)
+                page.colors(slide.background)
+                if (slide.name != "")
+                    page.record(4026L, 0L, 3L) { n -> n.put(Charset.Utf16LE.encode(slide.name)) }
+            }
+        if (slide.notes != "") {
+            offsets.add(records.size)
+            noteRefs.persist(offsets.size + 1L, id, false)
+            records
+                .record(1008L, 15L) { notes ->
+                    notes
+                        .record(1009L, 1L) { atom ->
+                            atom.word(id);
+                            atom.word(7L)
+                        }
+                    drawings
+                        .draw(
+                            notes,
+                            PptxSlide([PptxShape(slide.notes, 36.0, 360.0, 468.0, 320.0)]),
+                            true
+                        )
+                    notes.colors("FFFFFF")
+                }
+        }
+    }
+    val noteId = notesMaster
+    val stream = ByteArrayBuilder()
+    stream
+        .record(1000L, 15L) { doc ->
+            doc
+                .record(1001L, 1L) { params ->
+                    params.word(masterUnit(deck.width))
+                    params.word(masterUnit(deck.height))
+                    params.word(4320L)
+                    params.word(5760L)
+                    params.word(1L)
+                    params.word(2L)
+                    params.word(noteId)
+                    params.word(0L)
+                    params.short(1L)
+                    params.short(6L)
+                    params.word(0L)
+                }
+            doc.environment()
+            drawings.group(doc)
+            doc.record(4080L, 15L, 1L) { list -> list.persist(2L, 0x80000000L, false) }
+            doc.record(4080L, 15L) { list -> list.put(slideRefs.toByteArray()) }
+            if (noteRefs.size > 0L)
+                doc.record(4080L, 15L, 2L) { list -> list.put(noteRefs.toByteArray()) }
+            doc.header(1002L, 0L)
+        }
+    val base = stream.size
+    stream.put(records.toByteArray())
+    val directory = stream.size
+    stream
+        .record(6002L) { dir ->
+            dir.word(((offsets.size + 1L) shl 20L) or 1L)
+            dir.word(0L)
+            for (p in offsets)
+                dir.word(base + p)
+        }
+    val edit = stream.size
+    stream
+        .record(4085L) { info ->
+            info.word(256L)
+            info.word(0x03000000L)
+            info.word(0L)
+            info.word(directory)
+            info.word(1L)
+            info.word(offsets.size + 2L)
+            info.word(1L)
+        }
+    val files = ArrayList<CfbStream>()
+    files.add(CfbStream("Current User", currentUser(edit)))
+    files.add(CfbStream("PowerPoint Document", stream.toByteArray()))
+    if (drawings.pictures.size > 0L)
+        files.add(CfbStream("Pictures", drawings.pictures.toByteArray()))
+    return writeCfb(files.toArray())
+}

@@ -1,0 +1,317 @@
+package scoop.office.ods
+
+import scoop.collections.*
+import scoop.office.odf.*
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.xml.*
+
+private val namespaces = [
+    attr("xmlns:office", office),
+    attr("xmlns:table", table),
+    attr("xmlns:style", style),
+    attr("xmlns:text", textNS),
+    attr("xmlns:draw", draw),
+    attr("xmlns:xlink", xlink),
+    attr("xmlns:fo", fo),
+    attr("xmlns:svg", svg),
+    attr("xmlns:number", numberNS),
+    attr("xmlns:of", "urn:oasis:names:tc:opendocument:xmlns:of:1.2"),
+    attr("xmlns:calcext", "urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0"),
+    attr("office:version", "1.3")
+]
+
+private fun XmlWriter.textContent(value: String, link: String) {
+    for (line in value.split('\n')) {
+        startElement("text:p")
+        if (link != "")
+            startElement("text:a", [attr("xlink:type", "simple"), attr("xlink:href", link)])
+        var start = 0L
+        var index = 0L
+        var whitespace = 0L
+        for (ch in line) {
+            if (ch == ' ' || ch == '\t') {
+                if (start < index) text(line.substring(start, index))
+                if (ch == ' ')
+                    whitespace += 1L
+                else {
+                    if (whitespace > 0L)
+                        emptyElement("text:s", [attr("text:c", whitespace.toString())])
+                    whitespace = 0L
+                    emptyElement("text:tab")
+                }
+                start = index + 1L
+            } else if (whitespace > 0L) {
+                emptyElement("text:s", [attr("text:c", whitespace.toString())])
+                whitespace = 0L
+            }
+            index += 1L
+        }
+        if (whitespace > 0L) emptyElement("text:s", [attr("text:c", whitespace.toString())])
+        if (start < index) text(line.substring(start, index))
+        if (link != "") endElement()
+        endElement()
+    }
+}
+
+private fun XmlWriter.frame(d: XlsxDrawing, files: ArrayList<OdfFile>) {
+    val item = d.item
+    startElement(
+        "draw:frame",
+        [
+            attr("draw:name", item.name),
+            attr("svg:width", d.width.toString() + "pt"),
+            attr("svg:height", d.height.toString() + "pt")
+        ]
+    )
+    val ext = when (item.mime) {
+        case "image/png" -> "png"
+        case "image/jpeg" -> "jpeg"
+        case "image/gif" -> "gif"
+        case "image/bmp" -> "bmp"
+        case "image/x-emf" -> "emf"
+        case "image/x-wmf" -> "wmf"
+        else -> ""
+    }
+    if (item.kind == "image" && ext != "" && item.data.size > 0L) {
+        val name = "Pictures/image" + files.size.toString() + "." + ext
+        files.add(OdfFile(name, item.data, item.mime))
+        emptyElement(
+            "draw:image",
+            [
+                attr("xlink:href", name),
+                attr("xlink:type", "simple"),
+                attr("xlink:show", "embed"),
+                attr("xlink:actuate", "onLoad")
+            ]
+        )
+    } else {
+        startElement("draw:text-box")
+        textContent(if (item.name == "") item.kind else item.name, "")
+        endElement()
+    }
+    endElement()
+}
+
+private fun XmlWriter.cell(
+    c: XlsxCell,
+    merge: XlsxMerge?,
+    drawings: ArrayList<XlsxDrawing>?,
+    files: ArrayList<OdfFile>
+) {
+    val attrs = ArrayList<XmlAttribute>()
+    attrs.add(attr("table:style-name", "ce" + c.style.toString()))
+    if (merge?.row != None) {
+        attrs
+            .add(
+                attr(
+                    "table:number-columns-spanned",
+                    (merge!!.lastColumn - c.column + 1L).toString()
+                )
+            )
+        attrs.add(attr("table:number-rows-spanned", (merge!!.lastRow - c.row + 1L).toString()))
+    }
+    if (c.formula != "") attrs.add(attr("table:formula", writeFormula(c.formula)))
+    val type = when (c.kind) {
+        case "blank" -> ""
+        case "number" -> if (c.value == "") "" else "float"
+        case "boolean" -> "boolean"
+        case "date" -> "date"
+        case "time" -> "time"
+        else -> "string"
+    }
+    if (type != "") attrs.add(attr("office:value-type", type))
+    when (type) {
+        case "float" -> attrs.add(attr("office:value", c.value))
+        case "boolean" ->
+            attrs.add(attr("office:boolean-value", if (c.value == "1") "true" else "false"))
+        case "date" -> attrs.add(attr("office:date-value", c.value))
+        case "time" -> attrs.add(attr("office:time-value", c.value))
+        case "string" -> attrs.add(attr("office:string-value", c.value))
+        else -> Unit
+    }
+    if (c.kind == "error") attrs.add(attr("calcext:value-type", "error"))
+    startElement("table:table-cell", attrs.toArray())
+    if (type != "") textContent(c.value, c.hyperlink)
+    if (drawings?.size != None)
+        for (d in drawings!!)
+            frame(d, files)
+    endElement()
+}
+
+private fun XmlWriter.columns(sheet: XlsxSheet, id: String) {
+    var end = 0L
+    for (c in sheet.columns.sortedBy { col -> col.first }) {
+        valid(c.first >= end && c.last >= c.first && c.last < 16384L, "column span")
+        if (c.first > end)
+            emptyElement(
+                "table:table-column",
+                [attr("table:number-columns-repeated", (c.first - end).toString())]
+            )
+        val attrs = ArrayList<XmlAttribute>()
+        if (c.width > 0.0) attrs.add(attr("table:style-name", "co" + id + c.first.toString()))
+        if (c.hidden) attrs.add(attr("table:visibility", "collapse"))
+        attrs.add(attr("table:number-columns-repeated", (c.last - c.first + 1L).toString()))
+        emptyElement("table:table-column", attrs.toArray())
+        end = c.last + 1L
+    }
+}
+
+private fun location(row: Long, col: Long): Long {
+    valid(row >= 0L && row < 1048576L && col >= 0L && col < 16384L, "cell coordinate")
+    return row * 16384L + col
+}
+
+/** Sort only populated positions. Blank runs are encoded as repeated rows
+ * and columns. Merge coverage has a separate bound on materialization. */
+private class Grid(sheet: XlsxSheet) {
+    private val rows = HashMap<Long, XlsxRow>()
+    private val cells = HashMap<Long, XlsxCell>()
+    private val keys = ArrayList<Long>()
+    private val merges = HashMap<Long, XlsxMerge>()
+    private val covered = HashMap<Long, Boolean>()
+    private val drawings = HashMap<Long, ArrayList<XlsxDrawing>>()
+    private fun touch(r: Long, c: Long): Long {
+        val k = location(r, c)
+        if (cells[k]?.row == None) {
+            keys.add(k)
+            cells[k] = XlsxCell(r, c, kind = "blank")
+        }
+        return k
+    }
+    init {
+        for (c in xlsxCells(sheet))
+            cells[touch(c.row, c.column)] = c
+        for (r in sheet.rows) {
+            val _ = touch(r.index, 0L)
+            rows[r.index] = r
+        }
+        for (d in sheet.drawings) {
+            val k = touch(d.row, d.column)
+            val list = drawings[k] ?: ArrayList<XlsxDrawing>()
+            list.add(d)
+            drawings[k] = list
+        }
+        var total = 0L
+        for (m in sheet.merges) {
+            val start = location(m.row, m.column)
+            total +=(m.lastRow - m.row + 1L) * (m.lastColumn - m.column + 1L)
+            valid(total <= 1000000L, "merge area")
+            for (r in m.row..m.lastRow)
+                for (c in m.column..m.lastColumn) {
+                    val k = touch(r, c)
+                    valid(covered[k] == None && merges[k]?.row == None, "overlapping merges")
+                    if (k == start) merges[k] = m else covered[k] = true
+                }
+        }
+    }
+    fun write(xml: XmlWriter, id: String, files: ArrayList<OdfFile>) {
+        val order = keys.sorted()
+        var i = 0L
+        var nextRow = 0L
+        while (i < order.size) {
+            val r = order[i] / 16384L
+            if (r > nextRow) {
+                xml
+                    .startElement(
+                        "table:table-row",
+                        [attr("table:number-rows-repeated", (r - nextRow).toString())]
+                    )
+                xml.emptyElement("table:table-cell")
+                xml.endElement()
+            }
+            val info = rows[r] ?: XlsxRow(r)
+            val attrs = ArrayList<XmlAttribute>()
+            if (info.height > 0.0) attrs.add(attr("table:style-name", "ro" + id + r.toString()))
+            if (info.hidden) attrs.add(attr("table:visibility", "collapse"))
+            xml.startElement("table:table-row", attrs.toArray())
+            var column = 0L
+            while (i < order.size && order[i] / 16384L == r) {
+                val k = order[i]
+                val c = k % 16384L
+                if (c > column)
+                    xml
+                        .emptyElement(
+                            "table:table-cell",
+                            [attr("table:number-columns-repeated", (c - column).toString())]
+                        )
+                if (covered[k] != None)
+                    xml.emptyElement("table:covered-table-cell")
+                else
+                    xml.cell(cells[k]!!, merges[k], drawings[k], files)
+                i += 1L
+                column = c + 1L
+            }
+            xml.endElement()
+            nextRow = r + 1L
+        }
+        if (order.size == 0L) {
+            xml.startElement("table:table-row")
+            xml.emptyElement("table:table-cell")
+            xml.endElement()
+        }
+    }
+}
+
+private fun settings(sheet: String): OdfFile {
+    val output = StringBuilder()
+    val x = XmlWriter { token -> output.append(token) }
+    x
+        .startElement(
+            "office:document-settings",
+            [
+                attr("xmlns:office", office),
+                attr("xmlns:config", config),
+                attr("xmlns:ooo", "http://openoffice.org/2004/office"),
+                attr("office:version", "1.3")
+            ]
+        )
+    x.startElement("office:settings")
+    x.startElement("config:config-item-set", [attr("config:name", "ooo:view-settings")])
+    x.startElement("config:config-item-map-indexed", [attr("config:name", "Views")])
+    x.startElement("config:config-item-map-entry")
+    x
+        .startElement(
+            "config:config-item",
+            [attr("config:name", "ActiveTable"), attr("config:type", "string")]
+        )
+    x.text(sheet)
+    for (_ in 0L..<6L)
+        x.endElement()
+    x.finish()
+    return OdfFile("settings.xml", output.toString().toByteArray(), "text/xml")
+}
+
+public fun writeOds(book: XlsxWorkbook): Array<Byte> {
+    validateXlsx(book)
+    val files = ArrayList<OdfFile>()
+    files.add(settings(book.sheets[book.active].name))
+    val output = StringBuilder()
+    val x = XmlWriter { token -> output.append(token) }
+    x.declaration()
+    x.startElement("office:document-content", namespaces)
+    x.formats(book)
+    x.startElement("office:body")
+    x.startElement("office:spreadsheet")
+    if (book.date1904) {
+        x.startElement("table:calculation-settings")
+        x.emptyElement("table:null-date", [attr("table:date-value", "1904-01-01")])
+        x.endElement()
+    }
+    for (i in 0L..<book.sheets.size) {
+        val sheet = book.sheets[i]
+        val id = i.toString() + "_"
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(attr("table:name", sheet.name))
+        if (sheet.hidden) attrs.add(attr("table:style-name", "Hidden"))
+        x.startElement("table:table", attrs.toArray())
+        x.columns(sheet, id)
+        Grid(sheet).write(x, id, files)
+        x.endElement()
+    }
+    x.endElement()
+    x.endElement()
+    x.endElement()
+    x.finish()
+    return writeOdf(OdfPackage("spreadsheet", output.toString(), files = files.toArray()))
+}

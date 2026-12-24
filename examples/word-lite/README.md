@@ -1,5 +1,7 @@
 # Word Lite
 
+文字、表格和演示的统一入口见 [Office Lite](../office-lite/README.md)。本目录保留原生文字窗口，支持 DOCX、DOC、ODT、WPS 和应用源文件。
+
 用一份可编辑的中文文档验收[段落内核](../../src/scoop.text.layout/README.md)、[文档分页](../../src/scoop.document.layout/README.md)和[真实嵌入控件](../../src/scoop.text.layout.ui/README.md)。程序默认打开《把街道还给步行的人》。加 `--advanced` 打开[带目录、插图和注释的样本](src/advanced.scoop)。
 
 **编辑校订样本**使用 `--editing`。双击正文公式可修改源码，工具栏提供逐条修订、批注讨论、本地校对和查找替换。[查看操作、扩展接口和限制](EDITING.md)。
@@ -77,6 +79,8 @@ python3.13 examples/word-lite/run.py --open target/proof.docx
 [后台线程](src/background.scoop)独占正文排版引擎。[WordLayout](src/pages.scoop)按需提供段落和表格。长文档通常通过 `DocumentPager` 分批返回可用页，短文档和含目录、脚注或尾注的文档通过 `DocumentSession` 在后台返回完整结果。两条路径都能取消过期任务。离屏导出使用独立的完整排版结果。
 
 原生 `.wordlite.json` 保存字符和段落属性、样式名称、编号模板、对象键、图片数据、锚点、目录开关、脚注尾注、批注、书签与链接。原生文件还会保存公式源码、批注讨论和可恢复的未决修订。撤销栈、校对缓存和 View 私有状态不进文件。窗口直接读写原生 JSON，可导出当前页 PNG 或 RTF。RTF 只导出，使用替代文字和生成的编号。
+
+使用 [scoop.office](../../src/scoop.office/README.md) 可在没有窗口的情况下转换同类文件。用 `python3.13 examples/word-lite/run.py --convert source.xls output.ods` 把工作簿另存为 ODS。输出必须是新文件。DOC、ODT 和 WPS 在文字窗口里使用同一套编辑模型，未支持的结构、宏及嵌入项可能降级或丢失，务必保留原件。
 
 [scoop.office.docx](../../src/scoop.office.docx/README.md) 直接读写 DOCX 字节。可用 `--open 文件.docx` 或窗口的打开命令载入，另存时指定 `.docx`。命令行的 `--read-only` 和 `--preview` 也使用同一[导入适配器](src/office.scoop)。它把段落和字符样式、编号、表格网格、图片、脚注、页边距与页眉页脚转换为应用模型。审阅组件和公式通过 `scoop.review` 和 `scoop.math` 标签恢复，由应用决定如何显示和编辑。
 

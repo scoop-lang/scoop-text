@@ -37,6 +37,7 @@ private fun sendBox(kind: Int, page: Long, r: LayoutRect) {
 internal class WebEditor {
     private val studio: Studio = Studio(Some(fontPack([FontEntry("sans-serif", incoming(2))])))
     private val pages: WebPages = WebPages(studio)
+    private val panels = Panels()
     private var actions: Actions = Actions(Editor(sample()), Some(studio.layout))
     private val editor: Editor get() = actions.editor
     private var generation = 1
@@ -107,10 +108,16 @@ internal class WebEditor {
         val before = e.documentVersion
         when (command) {
             case 0 -> Unit
-            case 1 -> open(importDocument(readDocx(incoming(0)), Some(studio.layout)))
+            case 1 ->
+                open(
+                    importDocument(
+                        officeText(incoming(0), if (text == "") "docx" else text),
+                        Some(studio.layout)
+                    )
+                )
 
             case 2 -> {
-                output(exportDocument(e.doc))
+                output(exportText(e.doc, if (text == "") "docx" else text))
                 return
             }
 
@@ -222,6 +229,16 @@ internal class WebEditor {
 
             case 23 -> {
                 pages.restore(page, argument(1), argument(2), argument(3))
+                return
+            }
+
+            case 24 -> {
+                reply(3, panels.open(text, incoming(0)))
+                return
+            }
+
+            case 25 -> {
+                output(panels.save(text, String.fromUtf8(incoming(0))))
                 return
             }
 

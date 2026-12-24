@@ -1,0 +1,109 @@
+package scoop.office.odp
+
+import scoop.office.objects.*
+import scoop.office.odf.*
+import scoop.office.pptx.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class OpenDocumentPresentation {
+    @Test fun mixedContentAndResources() {
+        val face = PptxFont(25.0, "Noto Sans", "AD6514", true, false, true)
+        val original = PptxPresentation(
+            [
+                PptxSlide(
+                    [
+                        PptxShape(
+                            "  中 & 文  \tX\n第二行",
+                            42.5,
+                            70.0,
+                            550.0,
+                            110.0,
+                            font = face,
+                            align = "center"
+                        ),
+                        PptxShape(kind = "ellipse", fill = "FEAE46", stroke = "333333"),
+                        PptxShape(
+                            kind = "picture",
+                            image = "png1".toByteArray(),
+                            mime = "image/png"
+                        ),
+                        PptxShape("项目\t单价\n茶\t2", kind = "table")
+                    ],
+                    "编辑",
+                    "223344",
+                    " 第一步 \n 第二步",
+                    true
+                )
+            ],
+            900.0,
+            600.0
+        )
+        val bytes = writeOdp(original)
+        val odf = readOdf(bytes)
+        assertEquals("presentation", odf.kind)
+        assertEquals("image/png", odf.files[0L].mime)
+        val result = readOdp(bytes)
+        assertEquals(900.0, result.width)
+        assertEquals(600.0, result.height)
+        assertEquals(1L, result.slides.size)
+        val slide = result.slides[0L]
+        assertEquals("编辑", slide.name)
+        assertEquals("223344", slide.background)
+        assertTrue(slide.hidden)
+        assertEquals(" 第一步 \n 第二步", slide.notes)
+        assertEquals(4L, slide.shapes.size)
+        assertEquals(42.5, slide.shapes[0L].x)
+        assertEquals("  中 & 文  \tX\n第二行", slide.shapes[0L].text)
+        assertEquals("center", slide.shapes[0L].align)
+        assertEquals("Noto Sans", slide.shapes[0L].font.family)
+        assertEquals("AD6514", slide.shapes[0L].font.color)
+        assertTrue(slide.shapes[0L].font.bold)
+        assertEquals("ellipse", slide.shapes[1L].kind)
+        assertEquals("FEAE46", slide.shapes[1L].fill)
+        assertEquals("png1", String.fromUtf8(slide.shapes[2L].image))
+        assertEquals("项目\t单价\n茶\t2", slide.shapes[3L].text)
+    }
+
+    @Test fun embeddedPayloadIsPassive() {
+        val item = OfficeObject(
+            "ole",
+            "Data",
+            "binary".toByteArray(),
+            "application/custom",
+            "thumbnail".toByteArray()
+        )
+        val data = writeOdp(
+            PptxPresentation(
+                [PptxSlide([PptxShape("Data", kind = "object", embedded = Some(item))])]
+            )
+        )
+        val box = readOdp(data).slides[0L].shapes[0L]
+        assertEquals("object", box.kind)
+        assertEquals("binary", String.fromUtf8(box.embedded!!.data))
+        assertEquals("thumbnail", String.fromUtf8(box.embedded!!.preview))
+        assertTrue(!readOdf(data).content.contains("draw:object-ole"))
+    }
+
+    @Test fun prefixesMixedUnitsAndExternalImages() {
+        val content = "<o:document-content xmlns:o='" +
+            od +
+            "office:1.0' xmlns:d='" +
+            od +
+            "drawing:1.0' xmlns:s='" +
+            od +
+            "svg-compatible:1.0' xmlns:t='" +
+            od +
+            "text:1.0' xmlns:l='" +
+            linkNS +
+            "'><o:body><o:presentation><d:page><d:frame s:x='1in' s:y='3pc' s:width='120px'><d:text-box><t:p>one<t:tab/>two<t:s t:c='3'/>three</t:p></d:text-box></d:frame><d:frame><d:image l:href='https://example.org/missing'/></d:frame></d:page></o:presentation></o:body></o:document-content>"
+        val boxes = readOdp(writeOdf(OdfPackage("presentation", content))).slides[0L].shapes
+        assertEquals(72.0, boxes[0L].x)
+        assertEquals(36.0, boxes[0L].y)
+        assertEquals(90.0, boxes[0L].width)
+        assertEquals("one\ttwo   three", boxes[0L].text)
+        assertEquals(0L, boxes[1L].image.size)
+        assertFailsWith<IllegalArgumentException> { readOdp(writeOdf(OdfPackage("text", content))) }
+    }
+}

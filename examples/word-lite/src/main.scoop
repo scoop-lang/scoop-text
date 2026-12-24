@@ -6,6 +6,10 @@ import scoop.platform.fs.writeAllBytes
 import scoop.platform.fs.writeText
 
 fun main(args: Array<String>) {
+    if (args.size == 4L && args[1L] == "--convert") {
+        convertFile(Path.fromString(args[2L]), Path.fromString(args[3L]))
+        return
+    }
     if (args.size == 4L && args[1L] == "--export-docx") {
         val source = Path.fromString(args[2L])
         val output = Path.fromString(args[3L])

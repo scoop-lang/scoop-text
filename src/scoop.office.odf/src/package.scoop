@@ -1,0 +1,151 @@
+package scoop.office.odf
+
+import scoop.archive.*
+import scoop.archive.zip.*
+import scoop.collections.HashMap
+import scoop.platform.io.*
+import scoop.text.*
+import scoop.xml.*
+
+private val ns = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"
+
+private val prefix = "application/vnd.oasis.opendocument."
+
+private val manifest = "META-INF/manifest.xml"
+
+public struct OdfFile(val name: String, val data: Array<Byte>, val mime: String = "")
+
+public struct OdfPackage(
+    val kind: String,
+    val content: String,
+    val styles: String = "",
+    val files: Array<OdfFile> = []
+) {
+    public fun file(path: String): OdfFile? {
+        val key = if (path.startsWith("./")) path.substring(2L) else path
+        for (part in files)
+            if (part.name == key) return Some(part)
+        return None
+    }
+}
+
+private fun checkPart(ok: Boolean, name: String) {
+    if (!ok) throw IllegalArgumentException(Some("Invalid OpenDocument part " + name))
+}
+
+private fun pathCheck(name: String) {
+    checkPart(!name.contains('\\') && !name.contains(':') && !name.contains('\u{0}'), name)
+    for (part in name.split('/'))
+        checkPart(part != "." && part != ".." && part != "", name)
+}
+
+private fun supported(kind: String): Boolean = kind ==
+    "text" ||
+    kind ==
+    "spreadsheet" ||
+    kind ==
+    "presentation"
+
+public fun readOdf(
+    data: Array<Byte>,
+    options: ZipReadOptions = ZipReadOptions(
+        134217728L, ArchiveLimits(8192L, 67108864L, 268435456L)
+    )
+): OdfPackage {
+    val parts = HashMap<String, Array<Byte>>()
+    val names = ArrayList<String>()
+    ZipArchive
+        .open(data, options)
+        .use { zip ->
+            while (true) {
+                val item = zip.next() ?: break
+                if (item.kind != ArchiveEntryKind.File) continue
+                val name = item.name
+                pathCheck(name)
+                checkPart(parts[name]?.size == None, name)
+                parts[name] = zip.readAllBytes()
+                names.add(name)
+            }
+        }
+    val types = HashMap<String, String>()
+    val root = Xml
+        .parse(parts[manifest] ?: throw IllegalArgumentException(Some("Missing ODF manifest")))
+        .root
+    checkPart(root.localName == "manifest" && root.namespaceUri == Some(ns), manifest)
+    for (e in root.elements()) {
+        if (e.localName != "file-entry" || e.namespaceUri != Some(ns)) continue
+        val path = e.attributeNS(Some(ns), "full-path") ?: continue
+        checkPart(types[path] == None, path)
+        for (child in e.elements())
+            if (child.localName == "encryption-data")
+                throw IllegalArgumentException(Some("Encrypted OpenDocument"))
+        types[path] = e.attributeNS(Some(ns), "media-type") ?: ""
+    }
+    val mime = String.fromUtf8(parts["mimetype"] ?: (types["/"] ?: "").toByteArray())
+    checkPart(mime.startsWith(prefix) && (types["/"] ?: mime) == mime, "mimetype")
+    val kind = mime.substring(prefix.charLength)
+    checkPart(supported(kind), kind)
+    val extra = ArrayList<OdfFile>()
+    for (name in names) {
+        if (name == manifest || name == "mimetype" || name == "content.xml" || name == "styles.xml")
+            continue
+        extra.add(OdfFile(name, parts[name]!!, types[name] ?: ""))
+    }
+    val content = parts["content.xml"] ?:
+        throw IllegalArgumentException(Some("Missing ODF content"))
+    return OdfPackage(
+        kind,
+        String.fromUtf8(content),
+        String.fromUtf8(parts["styles.xml"] ?: []),
+        extra.toArray()
+    )
+}
+
+private fun entry(w: XmlWriter, path: String, mime: String) {
+    w
+        .emptyElement(
+            "manifest:file-entry",
+            [XmlAttribute("manifest:full-path", path), XmlAttribute("manifest:media-type", mime)]
+        )
+}
+
+public fun writeOdf(doc: OdfPackage): Array<Byte> {
+    checkPart(supported(doc.kind), doc.kind)
+    checkPart(doc.content != "", "content.xml")
+    val names = HashMap<String, Boolean>()
+    val mime = prefix + doc.kind
+    val metadata = StringBuilder()
+    val w = XmlWriter { piece -> metadata.append(piece) }
+    w
+        .startElement(
+            "manifest:manifest",
+            [XmlAttribute("xmlns:manifest", ns), XmlAttribute("manifest:version", "1.3")]
+        )
+    entry(w, "/", mime)
+    val files = ArrayList<OdfFile>()
+    files.add(OdfFile("content.xml", doc.content.toByteArray(), "text/xml"))
+    if (doc.styles != "") files.add(OdfFile("styles.xml", doc.styles.toByteArray(), "text/xml"))
+    for (file in doc.files)
+        files.add(file)
+    for (file in files) {
+        val name = file.name
+        pathCheck(name)
+        checkPart(name != "mimetype" && name != manifest && names[name] == None, name)
+        names[name] = true
+        entry(w, name, file.mime)
+    }
+    w.endElement()
+    w.finish()
+    val sink = ArchiveByteSink()
+    // The package signature must be the first member and uncompressed.
+    ZipArchive
+        .create(sink, ZipWriteOptions(ZipMethod.Stored))
+        .use { archive ->
+            archive.addFile("mimetype", mime.toByteArray())
+            for (file in files)
+                archive.addFile(file.name, file.data)
+            archive.addFile(manifest, metadata.toString().toByteArray())
+            archive.finish()
+        }
+    return finalizeStored(sink.toByteArray())
+}

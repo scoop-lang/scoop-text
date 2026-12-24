@@ -175,8 +175,11 @@ private class Session(
                         }
 
                         case "另存为" ->
-                            if (path.decodeUtf8Lossy().lowercaseAscii().endsWith(".docx"))
-                                path.writeAllBytes(exportDocument(editor.doc))
+                            if (textFormat(path.decodeUtf8Lossy()) != "")
+                                path
+                                    .writeAllBytes(
+                                        exportText(editor.doc, textFormat(path.decodeUtf8Lossy()))
+                                    )
                             else
                                 path.writeText(saveStory(editor.doc))
                         case "导出 RTF" -> path.writeText(rtf(editor.doc))

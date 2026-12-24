@@ -1,0 +1,70 @@
+package scoop.office.odf
+
+private fun Array<Byte>.number(offset: Long, width: Long = 4L): Long {
+    var result = 0L
+    for (i in 0L..<width)
+        result = result or ((this[offset + i].toLong() and 255L) shl (8L * i))
+    return result
+}
+
+private fun MutableArray<Byte>.field(offset: Long, value: Long, width: Long = 4L) {
+    for (i in 0L..<width)
+        this[offset + i] = (value shr (8L * i)).toByte()
+}
+
+/** The streaming ZIP writer uses data descriptors. Some ODF readers scan
+ * stored members without consulting the central directory, so they require
+ * sizes and CRCs in the local headers. This only runs on our own single-disk
+ * stored archive, never on input bytes. Derive all offsets from the directory. */
+internal fun finalizeStored(zip: Array<Byte>): Array<Byte> {
+    val end = zip.size - 22L
+    val start = zip.number(end + 16L)
+    val total = zip.number(end + 10L, 2L)
+    val localOffsets = ArrayList<Long>()
+    val records = ArrayList<Long>()
+    var record = start
+    for (_ in 0L..<total) {
+        if (zip.number(record) != 0x02014b50L || zip.number(record + 10L, 2L) != 0L)
+            throw IllegalStateException(Some("ODF requires stored package entries"))
+        localOffsets.add(zip.number(record + 42L))
+        records.add(record)
+        record += 46L +
+            zip.number(record + 28L, 2L) +
+            zip.number(record + 30L, 2L) +
+            zip.number(record + 32L, 2L)
+    }
+    localOffsets.add(start)
+    val packed = ArrayList<Long>()
+    var newStart = 0L
+    for (i in 0L..<total) {
+        val off = localOffsets[i]
+        val size = 30L +
+            zip.number(off + 26L, 2L) +
+            zip.number(off + 28L, 2L) +
+            zip.number(records[i] + 20L)
+        if (off + size > localOffsets[i + 1L])
+            throw IllegalStateException(Some("Invalid stored ZIP size"))
+        packed.add(newStart)
+        newStart += size
+    }
+    packed.add(newStart)
+    val removed = start - newStart
+    val result = MutableArray<Byte>(zip.size - removed) { i ->
+        if (i < start - removed) 0.toByte() else zip[i + removed]
+    }
+    for (i in 0L..<total) {
+        val here = packed[i]
+        val src = localOffsets[i]
+        for (j in 0L..<packed[i + 1L] - here)
+            result[here + j] = zip[src + j]
+        val entry = records[i]
+        val flags = zip.number(entry + 8L, 2L) and 0xfff7L
+        result.field(here + 6L, flags, 2L)
+        for (j in 0L..<12L)
+            result[here + 14L + j] = zip[entry + 16L + j]
+        result.field(entry - removed + 8L, flags, 2L)
+        result.field(entry - removed + 42L, here)
+    }
+    result.field(end - removed + 16L, newStart)
+    return result.toArray()
+}

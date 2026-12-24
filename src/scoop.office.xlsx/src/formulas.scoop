@@ -1,0 +1,104 @@
+package scoop.office.xlsx
+
+import scoop.text.*
+
+private fun letter(c: Char): Boolean = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+
+private fun digit(c: Char): Boolean = c >= '0' && c <= '9'
+
+private fun word(c: Char): Boolean = letter(c) || digit(c) || c == '_' || c == '.' || c.code > 127
+
+/** Expand a shared A1 formula. Leave literals, identifiers, quoted sheet names,
+ * structured references and the absolute axes of mixed references intact. */
+public fun shiftXlsxFormula(formula: String, rows: Long, columns: Long): String {
+    if (rows == 0L && columns == 0L) return formula
+    val chars = formula.toMutableCharArray()
+    val out = StringBuilder()
+    var i = 0L
+    var quoted = 0
+    while (i < chars.size) {
+        val ch = chars[i]
+        if (quoted != 0 || ch == '"' || ch == '\'' || ch == '[') {
+            if (quoted == 0)
+                quoted = if (ch == '[') ']'.code else ch.code
+            else if (quoted == ch.code) quoted = 0
+            out.append(ch)
+            i += 1L
+            continue
+        }
+        if ((ch == '$' || letter(ch)) && (i == 0L || !word(chars[i - 1L]))) {
+            val fixedColumn = ch == '$'
+            var j = if (fixedColumn) i + 1L else i
+            val start = j
+            while (j < chars.size && letter(chars[j]))
+                j += 1L
+            val end = j
+            val fixedRow = j < chars.size && chars[j] == '$'
+            if (fixedRow) j += 1L
+            val digits = j
+            while (j < chars.size && digit(chars[j]))
+                j += 1L
+            if (end >
+                start &&
+                end -
+                start <=
+                3L &&
+                j >
+                digits &&
+                (j == chars.size || (!word(chars[j]) && chars[j] != '!' && chars[j] != '('))
+            ) {
+                val address = parseXlsxAddress(formula.substring(i, j))
+                if (address?.row != None) {
+                    val r = address!!.row + (if (fixedRow) 0L else rows)
+                    val c = address!!.column + (if (fixedColumn) 0L else columns)
+                    if (r < 0L || r >= 1048576L || c < 0L || c >= 16384L)
+                        out.append("#REF!")
+                    else {
+                        if (fixedColumn) out.append("$")
+                        val name = xlsxAddress(0L, c)
+                        out.append(name.substring(0L, name.charLength - 1L))
+                        if (fixedRow) out.append("$")
+                        out.append((r + 1L).toString())
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.append(ch)
+        i += 1L
+    }
+    return out.toString()
+}
+
+/** Common Excel built-in number formats shared by BIFF and SpreadsheetML. */
+public fun xlsxNumberFormat(index: Long): String = when (index) {
+    case 1L -> "0"
+    case 2L -> "0.00"
+    case 3L -> "#,##0"
+    case 4L -> "#,##0.00"
+    case 9L -> "0%"
+    case 10L -> "0.00%"
+    case 11L -> "0.00E+00"
+    case 12L -> "# ?/?"
+    case 13L -> "# ??/??"
+    case 14L -> "mm-dd-yy"
+    case 15L -> "d-mmm-yy"
+    case 16L -> "d-mmm"
+    case 17L -> "mmm-yy"
+    case 18L -> "h:mm AM/PM"
+    case 19L -> "h:mm:ss AM/PM"
+    case 20L -> "h:mm"
+    case 21L -> "h:mm:ss"
+    case 22L -> "m/d/yy h:mm"
+    case 37L -> "#,##0 ;(#,##0)"
+    case 38L -> "#,##0 ;[Red](#,##0)"
+    case 39L -> "#,##0.00;(#,##0.00)"
+    case 40L -> "#,##0.00;[Red](#,##0.00)"
+    case 45L -> "mm:ss"
+    case 46L -> "[h]:mm:ss"
+    case 47L -> "mmss.0"
+    case 48L -> "##0.0E+0"
+    case 49L -> "@"
+    else -> "General"
+}

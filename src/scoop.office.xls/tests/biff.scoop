@@ -1,0 +1,95 @@
+package scoop.office.xls
+
+import scoop.office.cfb.*
+import scoop.office.xlsx.*
+import scoop.test.*
+
+@Test
+private class BiffWorkbook {
+    @Test fun nativeRecords() {
+        val cells = [
+            XlsxCell(0L, 0L, "销量🙂", style = 1L),
+            XlsxCell(1L, 0L, "1.25", "number"),
+            XlsxCell(2L, 0L, "-2", "number"),
+            XlsxCell(3L, 0L, "-0.75", "number", "SUM(A2:A3)"),
+            XlsxCell(4L, 0L, "#DIV/0!", "error"),
+            XlsxCell(5L, 0L, "1", "boolean", "A2>A3"),
+            XlsxCell(6L, 0L, "空", "text", "IF(A3<0,\"空\",\"满\")"),
+            XlsxCell(7L, 0L, "=A1")
+        ]
+        val first = XlsxSheet(
+            "汇总",
+            cells,
+            [XlsxMerge(0L, 0L, 0L, 2L)],
+            [XlsxColumn(0L, 1L, 17.5)],
+            [XlsxRow(3L, 18.0)],
+            frozenRows = 1L
+        )
+        val book = XlsxWorkbook(
+            [first, XlsxSheet("第二页")],
+            [
+                XlsxStyle(),
+                XlsxStyle(
+                    bold = true,
+                    background = "FFEEDD",
+                    color = "224466",
+                    numberFormat = "0.000"
+                )
+            ],
+            1L,
+            true
+        )
+        val data = writeXls(book)
+        val payload = cfbStream(readCfb(data), "Workbook")!!
+        assertEquals(0x809L, payload.u16(0L))
+        assertEquals(0x600L, payload.u16(4L))
+        val loaded = readXls(data)
+        assertTrue(loaded.date1904)
+        assertEquals(1L, loaded.active)
+        val s = loaded.sheets[0L]
+        assertEquals("第二页", loaded.sheets[1L].name)
+        assertEquals(1L, s.frozenRows)
+        assertEquals(2L, s.merges[0L].lastColumn)
+        assertEquals(17.5, s.columns[0L].width)
+        assertEquals(18.0, s.rows[0L].height)
+        assertTrue(loaded.styles[1L].bold)
+        assertEquals("224466", loaded.styles[1L].color)
+        assertEquals("FFEEDD", loaded.styles[1L].background)
+        assertEquals("0.000", loaded.styles[1L].numberFormat)
+        for (i in 0L..<cells.size) {
+            assertEquals(cells[i].kind, s.cells[i].kind)
+            assertEquals(cells[i].value, s.cells[i].value)
+            assertEquals(cells[i].formula, s.cells[i].formula)
+            assertEquals(cells[i].style, s.cells[i].style)
+        }
+        assertFailsWith<IllegalArgumentException> { readXls(data, XlsxLimits(cells = 1L)) }
+    }
+
+    @Test fun continuation() {
+        val text = StringBuilder()
+        for (_ in 0L..<5200L)
+            text.append("春😀")
+        val value = text.toString()
+        val sheet = XlsxSheet(
+            "长文本",
+            [XlsxCell(0L, 0L, value), XlsxCell(1L, 0L, "尾"), XlsxCell(1L, 1L, value)]
+        )
+        val data = writeXls(XlsxWorkbook([sheet]))
+        val loaded = readXls(data)
+        assertEquals(value, loaded.sheets[0L].cells[2L].value)
+        assertEquals("尾", loaded.sheets[0L].cells[1L].value)
+    }
+
+    @Test fun boundsAndFormulas() {
+        assertFailsWith<IllegalArgumentException> {
+            writeXls(XlsxWorkbook([XlsxSheet("A", [XlsxCell(65536L, 0L)])]))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            readXls(writeCfb([CfbStream("Workbook", [2.toByte()])]))
+        }
+        assertEquals(
+            "SUM($A$1:A7)*2+ROUND(D8,2)",
+            describeFormula(formulaTokens("SUM($A$1:A7)*2+ROUND(D8,2)"))
+        )
+    }
+}

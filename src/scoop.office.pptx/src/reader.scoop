@@ -1,0 +1,481 @@
+package scoop.office.pptx
+
+import scoop.collections.HashMap
+import scoop.office.objects.OfficeObject
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+internal val presentationNS = "http://schemas.openxmlformats.org/presentationml/2006/main"
+
+internal val drawingNS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+internal val relNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+private val strictPresentation = "http://purl.oclc.org/ooxml/presentationml/main"
+
+private val strictRel = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+
+private val blank = XmlElement("_")
+
+private fun XmlElement.child(tag: String): XmlElement {
+    for (e in elements())
+        if (e.localName == tag) return e
+    return blank
+}
+
+private fun XmlElement.first(tag: String): XmlElement {
+    if (localName == tag) return this
+    for (e in elements()) {
+        val result = e.first(tag)
+        if (result !== blank) return result
+    }
+    return blank
+}
+
+private fun XmlElement.rel(key: String = "id"): String = attributeNS(Some(relNS), key) ?:
+    attributeNS(Some(strictRel), key) ?:
+    ""
+
+private fun XmlElement.str(key: String, fallback: String = ""): String = attribute(key) ?: fallback
+
+private fun XmlElement.number(key: String, fallback: Long = 0L): Long = str(key).toLongOrNone() ?:
+    fallback
+
+private fun XmlElement.emu(key: String, fallback: Double = 0.0): Double {
+    return (str(key).toLongOrNone() ?: return fallback).toDouble() / 12700.0
+}
+
+private fun XmlElement.flag(key: String, fallback: Boolean = false): Boolean {
+    val value = attribute(key) ?: return fallback
+    return value == "1" || value == "true" || value == "on"
+}
+
+private fun XmlElement.requireRoot(tag: String) {
+    if (localName !=
+        tag ||
+        (namespaceUri != Some(presentationNS) && namespaceUri != Some(strictPresentation))
+    )
+        throw IllegalArgumentException(Some("not a PresentationML " + tag + " part"))
+}
+
+/** Relationship IDs are scoped to a single source part. An absent shape
+ * resource stays a placeholder. External targets are never opened. */
+private class Part(val pkg: OpcPackage, val path: String) {
+    val root = if (path == "") blank else Xml.parse(pkg.requireBytes(path)).root
+    private val links = if (path == "") [] else pkg.relationships(path)
+    fun target(kind: String, id: String = ""): String {
+        for (r in links) {
+            if (r.external || (id != "" && id != r.id)) continue
+            if (r.type == relNS + "/" + kind || r.type == strictRel + "/" + kind) return r.target
+        }
+        return ""
+    }
+    fun byId(id: String): String {
+        if (id != "")
+            for (r in links)
+                if (!r.external && r.id == id) return r.target
+        return ""
+    }
+    fun hyperlink(id: String): String {
+        for (r in links)
+            if (r.external && r.id == id && r.type.endsWith("/hyperlink")) return r.target
+        return ""
+    }
+}
+
+private fun XmlElement.schemeValue(): String = child("srgbClr")
+    .str("val", child("sysClr").str("lastClr"))
+
+private class Theme(master: XmlElement, theme: XmlElement) {
+    private val palette = theme.first("clrScheme")
+    private val names = master.child("clrMap")
+    private val fonts = theme.first("fontScheme")
+    fun color(e: XmlElement, fallback: String): String {
+        val rgb = e.schemeValue()
+        if (rgb != "") return rgb
+        val key = e.child("schemeClr").str("val")
+        if (key == "") return fallback
+        val name = names
+            .str(
+                key,
+                when (key) {
+                    case "tx1" -> "dk1"
+                    case "tx2" -> "dk2"
+                    case "bg1" -> "lt1"
+                    case "bg2" -> "lt2"
+                    else -> key
+                }
+            )
+        val v = palette.child(name).schemeValue()
+        return if (v != "") v else fallback
+    }
+    fun apply(e: XmlElement, base: PptxFont): PptxFont {
+        if (e === blank) return base
+        val size = e.number("sz")
+        val face = e.child("latin").str("typeface", e.child("ea").str("typeface", base.family))
+        val font = if (face.startsWith("+m"))
+            fonts
+                .child(if (face.startsWith("+mj")) "majorFont" else "minorFont")
+                .child("latin")
+                .str("typeface", base.family)
+        else
+            face
+        val u = e.str("u")
+        return PptxFont(
+            if (size > 0L) size.toDouble() / 100.0 else base.size,
+            font,
+            color(e.child("solidFill"), base.color),
+            e.flag("b", base.bold),
+            e.flag("i", base.italic),
+            if (u == "") base.underline else u != "none"
+        )
+    }
+}
+
+private struct Mapping(
+    val x: Double = 0.0,
+    val y: Double = 0.0,
+    val sx: Double = 1.0,
+    val sy: Double = 1.0
+) {
+    fun group(t: XmlElement): Mapping {
+        val off = t.child("off")
+        val ext = t.child("ext")
+        val origin = t.child("chOff")
+        val dims = t.child("chExt")
+        val w = dims.emu("cx")
+        val h = dims.emu("cy")
+        val ax = if (w > 0.0) sx * ext.emu("cx", w) / w else sx
+        val ay = if (h > 0.0) sy * ext.emu("cy", h) / h else sy
+        return Mapping(
+            x + off.emu("x") * sx - origin.emu("x") * ax,
+            y + off.emu("y") * sy - origin.emu("y") * ay,
+            ax,
+            ay
+        )
+    }
+}
+
+private fun XmlElement.placeholder(): XmlElement {
+    for (nv in elements())
+        if (nv.localName.startsWith("nv")) return nv.child("nvPr").child("ph")
+    return blank
+}
+
+private fun XmlElement.lookup(ph: XmlElement, master: Boolean): XmlElement {
+    if (ph === blank) return blank
+    var fallback = blank
+    val key = ph.number("idx")
+    val kind = ph.str("type", "obj")
+    for (item in child("spTree").elements()) {
+        val p = item.placeholder()
+        if (p === blank) continue
+        if (!master && key == p.number("idx")) return item
+        val here = p.str("type", "obj")
+        if (here == kind) return item
+        if ((kind == "ctrTitle" && here == "title") || (kind != "title" && here == "body"))
+            fallback = item
+    }
+    return fallback
+}
+
+private fun textValue(body: XmlElement): String {
+    val result = StringBuilder()
+    var first = true
+    for (p in body.elements())
+        if (p.localName == "p") {
+            if (!first) result.append("\n")
+            first = false
+            for (run in p.elements())
+                when (run.localName) {
+                    case "r" -> result.append(run.child("t").textContent)
+                    case "fld" -> result.append(run.child("t").textContent)
+                    case "br" -> result.append("\n")
+                    else -> Unit
+                }
+        }
+    return result.toString()
+}
+
+private fun notes(body: XmlElement): String {
+    val out = StringBuilder()
+    var first = true
+    for (e in body.child("cSld").child("spTree").elements()) {
+        if (e.placeholder().str("type", "body") != "body") continue
+        val str = textValue(e.child("txBody"))
+        if (str == "") continue
+        if (!first) out.append("\n")
+        first = false
+        out.append(str)
+    }
+    return out.toString()
+}
+
+private fun tableText(table: XmlElement): String {
+    val text = StringBuilder()
+    var first = true
+    for (row in table.elements())
+        if (row.localName == "tr") {
+            if (!first) text.append("\n")
+            first = false
+            var start = true
+            for (cell in row.elements())
+                if (cell.localName == "tc") {
+                    if (!start) text.append("\t")
+                    start = false
+                    text.append(textValue(cell.child("txBody")).replace("\n", " "))
+                }
+        }
+    return text.toString()
+}
+
+private class SlideReader(
+    val slide: Part,
+    val layout: XmlElement,
+    val master: XmlElement,
+    val palette: Theme,
+    val defaults: XmlElement
+) {
+    private val shapes = ArrayList<PptxShape>()
+    private val layoutBody = layout.child("cSld")
+    private val masterBody = master.child("cSld")
+    private fun paragraphs(
+        body: XmlElement,
+        style: String,
+        template: XmlElement,
+        original: XmlElement
+    ): Array<PptxParagraph> {
+        val out = ArrayList<PptxParagraph>()
+        for (p in body.elements())
+            if (p.localName == "p") {
+                val props = p.child("pPr")
+                val level = props.number("lvl")
+                val key = "lvl" + (level + 1L).toString() + "pPr"
+                var font = PptxFont()
+                var align = "l"
+                var bullet = ""
+                for (
+                    options in [
+                        defaults.child(key),
+                        master.child("txStyles").child(style).child(key),
+                        original.child("txBody").child("lstStyle").child(key),
+                        template.child("txBody").child("lstStyle").child(key),
+                        body.child("lstStyle").child(key),
+                        props
+                    ]
+                ) {
+                    font = palette.apply(options.child("defRPr"), font)
+                    align = options.str("algn", align)
+                    if (options.child("buNone") !== blank) bullet = ""
+                    bullet = options.child("buChar").str("char", bullet)
+                }
+                val runs = ArrayList<PptxRun>()
+                for (r in p.elements()) {
+                    if (r.localName == "br") {
+                        runs.add(PptxRun("\n", font));
+                        continue
+                    }
+                    if (r.localName != "r" && r.localName != "fld") continue
+                    val rp = r.child("rPr")
+                    runs
+                        .add(
+                            PptxRun(
+                                r.child("t").textContent,
+                                palette.apply(rp, font),
+                                slide.hyperlink(rp.child("hlinkClick").rel())
+                            )
+                        )
+                }
+                if (runs.size == 0L)
+                    runs.add(PptxRun("", palette.apply(p.child("endParaRPr"), font)))
+                val alignment = when (align) {
+                    case "ctr" -> "center"
+                    case "r" -> "right"
+                    case "just" -> "justify"
+                    else -> "left"
+                }
+                out.add(PptxParagraph(runs.toArray(), alignment, level, bullet))
+            }
+        return out.toArray()
+    }
+
+    private fun shape(e: XmlElement, map: Mapping) {
+        val ph = e.placeholder()
+        val template = layoutBody.lookup(ph, false)
+        val original = masterBody
+            .lookup(if (template === blank) ph else template.placeholder(), true)
+        val role = if (ph === blank)
+            ""
+        else
+            ph.str("type", template.placeholder().str("type", "obj"))
+        val style = if (role == "title" || role == "ctrTitle")
+            "titleStyle"
+        else if (role == "") "otherStyle" else "bodyStyle"
+        val props = e.child("spPr")
+        var tr = props.child("xfrm")
+        if (tr === blank) tr = e.child("xfrm")
+        if (tr === blank) tr = template.child("spPr").child("xfrm")
+        if (tr === blank) tr = original.child("spPr").child("xfrm")
+        val off = tr.child("off")
+        val ext = tr.child("ext")
+        val nv = e.first("cNvPr")
+        val name = nv.str("name")
+        val para = paragraphs(e.child("txBody"), style, template, original)
+        val font = if (para.size > 0L) para[0L].runs[0L].font else PptxFont()
+        val align = if (para.size > 0L) para[0L].align else "left"
+        val outline = props.child("ln")
+        var kind = props.child("prstGeom").str("prst", "text")
+        if (e.first("cNvSpPr").flag("txBox") || (role != "" && kind == "rect")) kind = "text"
+        val fill = if (props.child("noFill") !== blank)
+            ""
+        else
+            palette
+                .color(
+                    props.child("solidFill"),
+                    palette.color(e.child("style").child("fillRef"), "")
+                )
+        var box = PptxShape(
+            pptxText(para), map.x + map.sx * off.emu("x"), map.y + map.sy * off.emu("y"),
+            map.sx * ext.emu("cx", 300.0), map.sy * ext.emu("cy", 54.0), kind, name, font, fill,
+            palette.color(outline.child("solidFill"), ""), tr.number("rot").toDouble() / 60000.0,
+            align,
+            paragraphs = para, placeholder = role, placeholderIndex = ph.number("idx"),
+            description = nv.str("descr"), flipX = tr.flag("flipH"), flipY = tr.flag("flipV")
+        )
+        if (e.localName == "pic") {
+            val image = slide.byId(e.child("blipFill").child("blip").rel("embed"))
+            box = box.{
+                kind: "picture",
+                image: slide.pkg.bytes(image) ?: [],
+                mime: slide.pkg.contentType(image)
+            }
+        } else if (e.localName == "graphicFrame" || e.localName == "control") {
+            val frame = e.first("graphicData")
+            val table = frame.child("tbl")
+            if (table !== blank)
+                box = box.{kind: "table", text: tableText(table)}
+            else {
+                val ole = frame.first("oleObj")
+                val chart = frame.first("chart")
+                val control = e.localName == "control"
+                val objectKind = if (control)
+                    "activex"
+                else if (ole !== blank) "ole" else if (chart !== blank) "chart" else "graphic"
+                val obj = if (control) e else if (ole !== blank) ole else chart
+                val path = slide.byId(obj.rel())
+                val preview = slide.byId(frame.first("blip").rel("embed"))
+                val label = obj.str("name", name)
+                val item = OfficeObject(
+                    objectKind, label, slide.pkg.bytes(path) ?: [], slide.pkg.contentType(path),
+                    slide.pkg.bytes(preview) ?: [], obj.str("progId", frame.str("uri"))
+                )
+                box = box.{
+                    kind: "object",
+                    text: if (label == "") objectKind else label,
+                    embedded: Some(item)
+                }
+            }
+        }
+        val extension = e.child("extLst").first("object")
+        if (extension.namespaceUri == Some("urn:scoop:office:object")) {
+            val payload = slide.byId(extension.rel())
+            val preview = slide.byId(extension.rel("embed"))
+            val item = OfficeObject(
+                extension.str("kind"),
+                extension.str("name"),
+                slide.pkg.bytes(payload) ?: [],
+                extension.str("mime"),
+                slide.pkg.bytes(preview) ?: [],
+                extension.str("program")
+            )
+            box = box.{kind: "object", embedded: Some(item)}
+        }
+        shapes.add(box)
+    }
+    private fun tree(node: XmlElement, map: Mapping) {
+        for (e in node.elements()) {
+            when (e.localName) {
+                case "grpSp" -> tree(e, map.group(e.child("grpSpPr").child("xfrm")))
+
+                case "AlternateContent" -> {
+                    val choice = e.child("Choice")
+                    tree(if (choice === blank) e.child("Fallback") else choice, map)
+                }
+
+                case "sp" -> shape(e, map)
+                case "pic" -> shape(e, map)
+                case "cxnSp" -> shape(e, map)
+                case "graphicFrame" -> shape(e, map)
+                case "control" -> shape(e, map)
+                else -> Unit
+            }
+        }
+    }
+    fun compose(note: String): PptxSlide {
+        val common = slide.root.child("cSld")
+        var bg = "FFFFFF"
+        for (e in [masterBody, layoutBody, common]) {
+            val b = e.child("bg")
+            bg = palette
+                .color(b.child("bgPr").child("solidFill"), palette.color(b.child("bgRef"), bg))
+        }
+        tree(common.child("spTree"), Mapping())
+        tree(common.child("controls"), Mapping())
+        return PptxSlide(
+            shapes.toArray(),
+            common.str("name"),
+            bg,
+            note,
+            !slide.root.flag("show", true)
+        )
+    }
+}
+
+public fun readPptx(bytes: Array<Byte>, limits: OpcLimits = OpcLimits()): PptxPresentation {
+    val pkg = readOpc(bytes, limits)
+    var main = ""
+    for (r in pkg.relationships())
+        if (!r.external &&
+            (r.type == relNS + "/officeDocument" || r.type == strictRel + "/officeDocument")
+        )
+            main = r.target
+    val doc = Part(pkg, main)
+    doc.root.requireRoot("presentation")
+    val size = doc.root.child("sldSz")
+    val width = size.emu("cx", 720.0)
+    val height = size.emu("cy", 540.0)
+    if (width <= 0.0 || height <= 0.0)
+        throw IllegalArgumentException(Some("invalid PPTX slide size"))
+    val parts = HashMap<String, Part>()
+    val result = ArrayList<PptxSlide>()
+    val seen = HashMap<String, Boolean>()
+    for (e in doc.root.child("sldIdLst").elements()) {
+        if (e.localName != "sldId") continue
+        val path = doc.byId(e.rel())
+        if (path == "" || seen[path] == Some(true))
+            throw IllegalArgumentException(Some("missing or repeated slide"))
+        seen[path] = true
+        val slide = Part(pkg, path)
+        slide.root.requireRoot("sld")
+        val lp = slide.target("slideLayout")
+        val layout = parts[lp] ?: Part(pkg, lp)
+        parts[lp] = layout
+        val mp = layout.target("slideMaster")
+        val master = parts[mp] ?: Part(pkg, mp)
+        parts[mp] = master
+        val tp = master.target("theme")
+        val theme = parts[tp] ?: Part(pkg, tp)
+        parts[tp] = theme
+        val speakerNotes = Part(pkg, slide.target("notesSlide"))
+        val reader = SlideReader(
+            slide,
+            layout.root,
+            master.root,
+            Theme(master.root, theme.root),
+            doc.root.child("defaultTextStyle")
+        )
+        result.add(reader.compose(notes(speakerNotes.root)))
+    }
+    return PptxPresentation(result.toArray(), width, height)
+}

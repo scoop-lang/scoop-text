@@ -27,10 +27,28 @@ fun reflowSource(bytes: Array<Byte>): DocxDocument = readDocx(bytes)
 - `DocxTable` 提供网格、宽度、对齐、缩进、边框颜色以及统一的边框线宽。单元格单独保存段落数组、跨列数、纵向合并标记、填充和内边距。页眉、页脚按节保留默认、首页与偶数页变体。
 - `writeDocx(document)` 生成新的 Transitional DOCX，包括正文、使用到的编号、设置、页眉页脚、图片、脚注尾注、关系和内容类型。它将已解析样式写成直接格式。编辑后重新生成不会逐字节保留源包、主题、样式定义或未知扩展。
 
+## 自定义对象
+
+`DocxRun.embedded` 保存 [OfficeObject](../scoop.office.objects/README.md)。读取内嵌 OLE 或 ActiveX 时，保留可取得的持久化字节、预览和程序标识。宿主可以按 `kind`、`program` 或 `mime` 注册自己的组件，未匹配时显示 `run.text`。库不会启动对象、执行脚本或访问外部地址。
+
+```scoop
+import scoop.office.objects.*
+
+fun presenter(): ObjectPresenter {
+    val views = ObjectPresenter()
+    views.register { item ->
+        if (item.kind == "ole") Some(ObjectView("嵌入对象", item.preview)) else None
+    }
+    return views
+}
+```
+
+写出 DOCX 时，正文使用普通内容控件保存占位文字，原始对象数据和预览写入额外的惰性部件。用本库重新读取可恢复 `embedded`。其他编辑器可能删除这些扩展部件。控件原有的交互行为不会被重新激活。
+
 ## 边界
 
-读取兼容常用 Transitional 与 Strict 命名空间。支持 PAGE、NUMPAGES 和常用编号格式，其他复杂域使用已保存的结果。批注与修订历史、复杂域更新、嵌套表、任意 DrawingML 形状、VML、宏和 OLE 不在当前往返范围。正文按接受修订后的可见文字读取。脚注内容保留为文本，图片紧密轮廓写回时简化为矩形。该库没有实现完整 ECMA-376 校验。
+读取兼容常用 Transitional 与 Strict 命名空间。支持 PAGE、NUMPAGES 和常用编号格式，其他复杂域使用已保存的结果。批注与修订历史、复杂域更新、嵌套表、任意 DrawingML 形状、通用 VML 图形、宏和活动控件不在当前往返范围。正文按接受修订后的可见文字读取。脚注内容保留为文本，图片紧密轮廓写回时简化为矩形。该库没有实现完整 ECMA-376 校验。
 
-[Word Lite 适配器](../../examples/word-lite/src/office.scoop) 负责磅与显示单位的转换、选取本地字体、恢复组件、编辑偏移和分页。[导出适配器](../../examples/word-lite/src/office-export.scoop) 从编辑后的文档重建模型。未来的演示文稿与电子表格格式可以复用 OPC。ODF 和 WPS 按其实际容器独立选择解析层。
+[Word Lite 适配器](../../examples/word-lite/src/office.scoop) 负责磅与显示单位的转换、选取本地字体、恢复组件、编辑偏移和分页。[导出适配器](../../examples/word-lite/src/office-export.scoop) 从编辑后的文档重建模型。[DOC](../scoop.office.doc/README.md) 和 [ODT](../scoop.office.odt/README.md) 共用本文档模型。
 
 运行 `scoop test src/scoop.office.docx --release`，或查看 [10 份原件的 Word 对照](../../examples/word-lite/regression/README.md)。

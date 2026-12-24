@@ -1,0 +1,134 @@
+package scoop.office.odt
+
+import scoop.office.docx.*
+import scoop.office.odf.*
+import scoop.test.*
+
+private fun document(body: String, styles: String = "", files: Array<OdfFile> = []): Array<Byte> {
+    val xml = "<o:document-content xmlns:o='" +
+        office +
+        "' xmlns:t='" +
+        textNS +
+        "' xmlns:b='" +
+        tableNS +
+        "' xmlns:s='" +
+        styleNS +
+        "' xmlns:f='" +
+        fo +
+        "' xmlns:g='" +
+        draw +
+        "' xmlns:l='" +
+        xlink +
+        "' xmlns:v='" +
+        svg +
+        "'>" +
+        "<o:automatic-styles>" +
+        styles +
+        "</o:automatic-styles><o:body><o:text>" +
+        body +
+        "</o:text></o:body></o:document-content>"
+    return writeOdf(OdfPackage("text", xml, files = files))
+}
+
+private fun para(d: DocxDocument, index: Long = 0L): DocxParagraph = when (d.blocks[index]) {
+    case Paragraph(val p) -> p
+    else -> throw IllegalArgumentException(Some("paragraph expected"))
+}
+
+private fun words(p: DocxParagraph): String {
+    val s = StringBuilder()
+    for (r in p.runs)
+        s.append(r.text)
+    return s.toString()
+}
+
+@Test
+private class TextDocument {
+    @Test fun mixedContentAndInheritedStyles() {
+        val source = document(
+            "<t:h t:outline-level='2' t:style-name='b'>试写<t:s t:c='3'/><t:a l:href='https://example.org'><t:span t:style-name='em'>Link</t:span></t:a><t:tab/>尾<t:line-break/>换行</t:h>",
+            "<s:style s:name='a' s:family='paragraph'><s:text-properties f:font-weight='bold' f:font-size='16pt'/></s:style>" +
+                "<s:style s:name='b' s:family='paragraph' s:parent-style-name='a'><s:paragraph-properties f:text-align='center' f:margin-left='1in'/></s:style>" +
+                "<s:style s:name='em' s:family='text'><s:text-properties f:font-style='italic'/></s:style>"
+        )
+        val d = readOdt(source)
+        for (model in [d, readOdt(writeOdt(d))]) {
+            val p = para(model)
+            assertEquals("试写   Link\t尾\n换行", words(p))
+            assertEquals(2L, p.style.heading)
+            assertEquals(72.0, p.style.left)
+            assertEquals("center", p.style.alignment)
+            assertTrue(p.runs[2L].font.italic && p.runs[2L].font.bold)
+            assertEquals("https://example.org", p.runs[2L].hyperlink)
+            assertEquals(16.0, p.runs[2L].font.size)
+        }
+    }
+    @Test fun repeatedRowsAndSpanningCells() {
+        val source = document(
+            "<b:table><b:table-column b:number-columns-repeated='3'/>" +
+                "<b:table-header-rows><b:table-row><b:table-cell b:number-columns-spanned='2'><t:p>合并</t:p></b:table-cell><b:covered-table-cell/><b:table-cell><t:p>值</t:p></b:table-cell></b:table-row></b:table-header-rows>" +
+                "<b:table-row b:number-rows-repeated='3'><b:table-cell b:number-columns-repeated='3'><t:p>内容</t:p></b:table-cell></b:table-row></b:table>"
+        )
+        val d = readOdt(writeOdt(readOdt(source)))
+        val t = when (d.blocks[0L]) {
+            case Table(val value) -> value
+            else -> throw IllegalArgumentException()
+        }
+        assertEquals(4L, t.rows.size)
+        assertTrue(t.rows[0L].header)
+        assertEquals(2L, t.rows[0L].cells.size)
+        assertEquals(2L, t.rows[0L].cells[0L].span)
+        assertEquals("内容", words(t.rows[3L].cells[2L].paragraphs[0L]))
+        assertFailsWith<IllegalArgumentException> { readOdt(source, OdtLimits(items = 15L)) }
+    }
+    @Test fun imagesAndPassiveObjects() {
+        val data = document(
+            "<t:p><g:frame g:name='嵌入' v:width='36pt'><g:object-ole l:href='./Object.bin'/><g:image l:href='Pictures/preview.png'/></g:frame>" +
+                "<g:frame v:width='1in' v:height='36pt'><g:image l:href='Pictures/preview.png'/></g:frame></t:p>",
+            files = [
+                OdfFile("Object.bin", "raw".toByteArray()),
+                OdfFile("Pictures/preview.png", "image".toByteArray(), "image/png")
+            ]
+        )
+        val model = readOdt(data)
+        val run = para(model).runs[0L]
+        assertEquals("ole", run.embedded!!.kind)
+        assertEquals("raw", String.fromUtf8(run.embedded!!.data))
+        assertEquals("image", String.fromUtf8(run.embedded!!.preview))
+        val output = writeOdt(model)
+        val reload = para(readOdt(output))
+        assertEquals("[嵌入]", reload.runs[0L].text)
+        assertEquals(72.0, reload.runs[1L].picture!!.width)
+        assertEquals("image", String.fromUtf8(reload.runs[1L].picture!!.data))
+    }
+    @Test fun geometryListsAndNotes() {
+        val header = DocxParagraph(DocxParagraphStyle(), [DocxRun("页眉")])
+        val page = DocxSection(left = 51.0, width = 734.0, header = DocxBand([header]))
+        val list = DocxNumbering("a", 0L, [DocxLevel(3L)])
+        val item = DocxParagraph(
+            DocxParagraphStyle(numbering = Some(list)),
+            [DocxRun("甲"), DocxRun("1", note = "附注")]
+        )
+        val d = DocxDocument([DocxBlock.Paragraph(item), DocxBlock.Paragraph(item)], [page])
+        val out = readOdt(writeOdt(d))
+        assertEquals(51.0, out.sections[0L].left)
+        assertEquals(734.0, out.sections[0L].width)
+        assertEquals("页眉", words(out.sections[0L].header.normal[0L]))
+        assertEquals("附注", para(out, 1L).runs[1L].note)
+        assertEquals(3L, para(out).style.numbering!!.levels[0L].start)
+        assertEquals(para(out).style.numbering!!.id, para(out, 1L).style.numbering!!.id)
+    }
+    @Test fun malformedInputAndBudgets() {
+        val cycle = document(
+            "<t:p t:style-name='self'/>",
+            "<s:style s:name='self' s:family='paragraph' s:parent-style-name='self'/>"
+        )
+        assertFailsWith<IllegalArgumentException> { readOdt(cycle) }
+        assertFailsWith<IllegalArgumentException> {
+            readOdt(document("<t:p><t:s t:c='1000000000'/></t:p>"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            readOdt(writeOdf(OdfPackage("spreadsheet", "<s/>")))
+        }
+    }
+}

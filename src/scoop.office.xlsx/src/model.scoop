@@ -1,0 +1,203 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.office.objects.OfficeObject
+import scoop.text.*
+
+/** Measurements are in points. Colour strings are six sRGB hex digits or empty. */
+public struct XlsxStyle(
+    val font: String = "Calibri",
+    val size: Double = 11.0,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strike: Boolean = false,
+    val color: String = "",
+    val background: String = "",
+    val alignment: String = "",
+    val vertical: String = "",
+    val wrap: Boolean = false,
+    val numberFormat: String = "General",
+    val left: String = "",
+    val right: String = "",
+    val top: String = "",
+    val bottom: String = ""
+)
+
+/** Sparse, zero-based coordinates. Formula is A1 text without '='. Value is
+ * the cached result (not evaluated here). Text is never promoted to a formula. */
+public struct XlsxCell(
+    val row: Long,
+    val column: Long,
+    val value: String = "",
+    val kind: String = "text",
+    val formula: String = "",
+    val style: Long = 0L,
+    val hyperlink: String = "",
+    /** Unrecognized BIFF expression tokens can be inspected by the caller. */
+    val tokens: Array<Byte> = []
+)
+
+public struct XlsxMerge(val row: Long, val column: Long, val lastRow: Long, val lastColumn: Long)
+
+/** Inclusive column interval. Width is in standard character units. */
+public struct XlsxColumn(
+    val first: Long,
+    val last: Long,
+    val width: Double = 0.0,
+    val hidden: Boolean = false
+)
+
+public struct XlsxRow(val index: Long, val height: Double = 0.0, val hidden: Boolean = false)
+
+public struct XlsxDrawing(
+    val row: Long,
+    val column: Long,
+    val item: OfficeObject,
+    val width: Double = 96.0,
+    val height: Double = 60.0
+)
+
+public struct XlsxSheet(
+    val name: String,
+    val cells: Array<XlsxCell> = [],
+    val merges: Array<XlsxMerge> = [],
+    val columns: Array<XlsxColumn> = [],
+    val rows: Array<XlsxRow> = [],
+    val hidden: Boolean = false,
+    val drawings: Array<XlsxDrawing> = [],
+    val frozenRows: Long = 0L,
+    val frozenColumns: Long = 0L,
+    val autoFilter: String = ""
+)
+
+public struct XlsxWorkbook(
+    val sheets: Array<XlsxSheet>,
+    val styles: Array<XlsxStyle> = [XlsxStyle()],
+    val active: Long = 0L,
+    val date1904: Boolean = false
+)
+
+/** Limits apply to materialized entries regardless of source compression. */
+public struct XlsxLimits(
+    val sheets: Long = 1024L,
+    val cells: Long = 1000000L,
+    val strings: Long = 1000000L,
+    val styles: Long = 65536L,
+    val objects: Long = 4096L
+)
+
+internal fun requireSheet(ok: Boolean, reason: String) {
+    if (!ok) throw IllegalArgumentException(Some(reason))
+}
+
+public fun xlsxAddress(row: Long, column: Long): String {
+    requireSheet(
+        row >= 0L && row < 1048576L && column >= 0L && column < 16384L,
+        "Invalid worksheet coordinate"
+    )
+    var letters = ""
+    var n = column + 1L
+    while (n > 0L) {
+        val pos = (n - 1L) % 26L
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".substring(pos, pos + 1L) + letters
+        n = (n - 1L) / 26L
+    }
+    return letters + (row + 1L).toString()
+}
+
+public struct XlsxAddress(val row: Long, val column: Long)
+
+public fun parseXlsxAddress(address: String): XlsxAddress? {
+    val s = address.uppercaseAscii()
+    var i = if (s.startsWith('$')) 1L else 0L
+    var col = 0L
+    while (i < s.charLength) {
+        val letter = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".indexOf(s.substring(i, i + 1L))
+        if (letter < 0L) break
+        col = col * 26L + letter + 1L
+        if (col > 16384L) return None
+        i += 1L
+    }
+    if (col == 0L) return None
+    if (i < s.charLength && s.substring(i, i + 1L) == "$") i += 1L
+    if (i == s.charLength || !"123456789".contains(s.substring(i, i + 1L))) return None
+    val row = s.substring(i).toLongOrNone() ?: return None
+    if (row < 1L || row > 1048576L) return None
+    return Some(XlsxAddress(row - 1L, col - 1L))
+}
+
+/** Return an immutable row-major sequence. Reject duplicate cells rather
+ * than accidentally resolving collisions differently across formats. */
+public fun xlsxCells(sheet: XlsxSheet): Array<XlsxCell> {
+    val sorted = sheet.cells.sortedBy { c -> c.row * 16384L + c.column }
+    var previous = -1L
+    for (c in sorted) {
+        val index = c.row * 16384L + c.column
+        requireSheet(
+            c.row >=
+                0L &&
+                c.row <
+                1048576L &&
+                c.column >=
+                0L &&
+                c.column <
+                16384L &&
+                index >
+                previous,
+            "Invalid or duplicate cell in " + sheet.name
+        )
+        previous = index
+    }
+    return Array<XlsxCell>(sorted.size) { i -> sorted[i] }
+}
+
+public fun validateXlsx(book: XlsxWorkbook) {
+    requireSheet(
+        book.active >= 0L && book.active < book.sheets.size && book.styles.size > 0L,
+        "Worksheet or default style missing"
+    )
+    val names = HashMap<String, Boolean>()
+    var visible = false
+    for (sheet in book.sheets) {
+        val name = sheet.name.lowercaseAscii()
+        requireSheet(name != "" && names[name] == None, "Missing or duplicate sheet name")
+        names[name] = true
+        if (!sheet.hidden) visible = true
+        for (c in sheet.cells) {
+            requireSheet(c.style >= 0L && c.style < book.styles.size, "Undefined cell style")
+            when (c.kind) {
+                case "number" ->
+                    requireSheet(
+                        c.value.toDoubleOrNone() != None || (c.value == "" && c.formula != ""),
+                        "Invalid number"
+                    )
+                case "boolean" ->
+                    requireSheet(c.value == "1" || c.value == "0", "Invalid Boolean cell")
+                case "date" -> Unit
+                case "time" -> Unit
+                case "blank" -> Unit
+                case "text" -> Unit
+                case "error" -> Unit
+                else -> throw IllegalArgumentException(Some("Unsupported cell type " + c.kind))
+            }
+        }
+        for (m in sheet.merges)
+            requireSheet(
+                m.row >=
+                    0L &&
+                    m.column >=
+                    0L &&
+                    m.lastRow >=
+                    m.row &&
+                    m.lastColumn >=
+                    m.column &&
+                    m.lastRow <
+                    1048576L &&
+                    m.lastColumn <
+                    16384L,
+                "Invalid merge range"
+            )
+    }
+    requireSheet(visible, "A workbook must include one visible sheet")
+}

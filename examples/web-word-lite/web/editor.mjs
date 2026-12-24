@@ -1,3 +1,4 @@
+import { createWorkspace, familyOf } from "./workspace.mjs";
 import { Session } from "./session.mjs";
 import { decorate } from "./icons.mjs";
 
@@ -27,19 +28,46 @@ function fail(error) {
   $("loading").textContent = "请使用支持 WebAssembly GC 的新版浏览器，检查网络并刷新。";
   notify(error);
 }
-call("state").then(result => {
+const workspace = createWorkspace({
+  notify, call, status, focus: focusEditor, reading: () => reading,
+  wordChanged: () => changed, onSwitch: kind => {
+    if (kind === "text") { resize(); schedule(); }
+    else ime.blur();
+  }
+});
+call("state").then(async result => {
   apply(result, true);
   $("loading").hidden = true;
-  if (!small.matches) focusEditor();
+  document.querySelector("header").inert = false;
+  workspace.show("text");
+  const params = new URLSearchParams(location.search);
+  if (params.get("readonly") === "1") $("mode").click();
+  if (location.hostname === "127.0.0.1" && /^\/[a-f0-9]{32}\/index\.html$/.test(location.pathname)
+      && params.get("open") === "local") {
+    try {
+      const response = await fetch(new URL("./__document__", location.href), { cache: "no-store" });
+      if (!response.ok) throw new Error("本地文件读取失败");
+      const name = decodeURIComponent(response.headers.get("X-Office-Lite-Name"));
+      await openFile(new File([await response.blob()], name));
+    } catch (error) { notify(error.message); }
+  } else if (["slide", "sheet"].includes(params.get("app"))) workspace.show(params.get("app"));
+  else if (!small.matches) focusEditor();
 }).catch(error => fail(error.message));
 function focusEditor() {
-  if (!state || $("prompt").open || fileBusy) return;
+  if (!state || workspace.current !== "text" || $("prompt").open || fileBusy) return;
   placeInput();
   ime.focus({ preventScroll: true });
 }
 function status() {
-  $("status").textContent = fileBusy ? "正在处理文件…" : changed ? "有未下载的更改" : "本地文档";
-  document.title = (changed ? "• " : "") + ($("name").value || "未命名") + " · Word Lite";
+  const dirty = workspace.dirty();
+  const busy = fileBusy || workspace.busy;
+  $("switches").inert = busy;
+  $("surface").inert = busy;
+  $("panel-tools").inert = busy;
+  $("panel-actions").inert = busy;
+  for (const id of ["formats", "download", "mode", "files", "open", "name"]) $(id).disabled = busy;
+  $("status").textContent = busy ? "正在处理文件…" : dirty ? "有未下载的更改" : "本地文档";
+  document.title = (dirty ? "• " : "") + ($("name").value || "未命名") + " · Office Lite";
 }
 function apply(next, reset = false, reveal = false) {
   const redraw = next.generation !== state?.generation;
@@ -136,7 +164,7 @@ async function refreshGeometry() {
   } catch (error) { notify(error.message); }
 }
 async function edit(kind, text = "", args = [current], data = "", reveal = true) {
-  if (!state || fileBusy) return;
+  if (!state || fileBusy || workspace.current !== "text") return;
   if (reading && !["move", "hit"].includes(kind) && !(kind === "command" && text === "全选")) return;
   try { apply(await call(kind, text, args, data), false, reveal); }
   catch (error) { notify(error.message); }
@@ -254,7 +282,7 @@ $("page").onfocus = () => $("page").select();
 $("page").onkeydown = e => { if (e.key === "Enter") e.target.blur(); };
 $("page").onblur = () => { $("page").value = current + 1; };
 function schedule() {
-  if (scheduled || !state) return;
+  if (scheduled || !state || workspace.current !== "text") return;
   scheduled = true;
   requestAnimationFrame(() => {
     scheduled = false;
@@ -267,7 +295,7 @@ function schedule() {
   });
 }
 async function paint(top) {
-  if (rendering || stopped) return;
+  if (rendering || stopped || workspace.current !== "text") return;
   const first = Math.max(0, Math.floor(top / (pageHeight + gap)));
   const last = Math.min(pages.length - 1, Math.floor((top + viewport.clientHeight) / (pageHeight + gap)));
   const priorities = new Set([current]);
@@ -423,6 +451,15 @@ const command = (name, data = "") => edit("command", name, [bitmaps.get(current)
 document.addEventListener("keydown", event => {
   if (event.isComposing || composing || event.keyCode === 229 || $("prompt").open) return;
   const key = event.key, letter = key.toLowerCase(), mod = event.ctrlKey || event.metaKey;
+  if (workspace.current !== "text") {
+    if (key === "Escape") menu(false);
+    if (mod && ["s","o"].includes(letter)) {
+      event.preventDefault();
+      if (letter === "s") { document.activeElement.blur(); workspace.download(); }
+      else $("source").click();
+    }
+    return;
+  }
   if (key === "Escape") {
     menu(false);
     $("find").hidden = true;
@@ -560,6 +597,7 @@ $("mode").onclick = () => {
   ime.readOnly = reading;
   $("mode").setAttribute("aria-pressed", reading);
   document.body.classList.toggle("reading", reading);
+  workspace.redraw();
   focusEditor();
 };
 function showSearch() {
@@ -592,16 +630,19 @@ $("files").onclick = () => menu($("fileMenu").hidden);
 document.addEventListener("pointerdown", e => {
   if (!e.target.closest("#files,#fileMenu")) menu(false);
 });
-async function replaceDocument(kind, file) {
+async function replaceDocument(kind, file, ext = "") {
   if (!state || fileBusy) return;
   if (file && file.size > 64 * 1024 * 1024) return notify("请选择小于 64 MiB 的文件");
-  if (changed && !confirm("当前更改尚未下载，继续打开会丢失这些更改。继续吗？")) return;
+  if (changed && !confirm("当前文档的更改尚未下载，继续打开会丢失这些更改。继续吗？")) return;
   fileBusy = true;
   status();
   try {
     const data = file ? new Uint8Array(await file.arrayBuffer()) : "";
-    const next = await call(kind, "", [], data);
-    $("name").value = file ? file.name.replace(/\.(docx|wordlite|json)$/i, "") :
+    const next = await call(kind, ext, [], data);
+    if (workspace.current !== "text") workspace.show("text");
+    $("formats").value = kind === "open" ? ext : "docx";
+    $("formats").onchange();
+    $("name").value = file ? file.name.slice(0, file.name.lastIndexOf(".")) :
       kind === "new" ? "未命名文档" : "河岸街区观察笔记";
     apply(next, true);
   } catch (error) {
@@ -614,22 +655,30 @@ async function replaceDocument(kind, file) {
 }
 function openFile(file) {
   if (!file) return;
-  if (/\.docx$/i.test(file.name)) return replaceDocument("open", file);
-  if (/\.(json|wordlite)$/i.test(file.name)) return replaceDocument("load", file);
-  notify("支持 DOCX 和 Word Lite 源文件");
+  if (!state || fileBusy || workspace.busy) return notify("请稍等，准备就绪后再打开文件");
+  if (workspace.current !== "text") document.activeElement.blur();
+  if (file.size > 64 * 1024 * 1024) return notify("请选择小于 64 MiB 的文件");
+  const ext = file.name.split(".").pop().toLowerCase();
+  if (ext === "json" || ext === "wordlite") return replaceDocument("load", file);
+  const family = familyOf(ext);
+  if (family === "text") return replaceDocument("open", file, ext);
+  if (family) return workspace.open(family, file, ext);
+  notify("支持 DOCX、XLSX、PPTX、DOC、XLS、PPT、ODT、ODS、ODP、WPS、ET、DPS 与 Word Lite 源文件");
 }
 async function save(kind) {
+  if (workspace.current !== "text") return workspace.download();
   if (!state || fileBusy) return;
   fileBusy = true;
   status();
   const { generation } = state;
   try {
     const png = kind === "png", source = kind === "save";
-    const result = png ? await session.render(current, generation, state.complete) : await call(kind);
+    const format = $("formats").value;
+    const result = png ? await session.render(current, generation, state.complete) : await call(kind, format);
     const content = source ? result.source : result.bytes;
     if (!content) throw new Error("页面已变化，请重试");
-    const type = source ? "application/json" : png ? "image/png" : docx;
-    const extension = source ? ".wordlite" : png ? "-" + (current + 1) + ".png" : ".docx";
+    const type = source ? "application/json" : png ? "image/png" : format === "docx" ? docx : "application/octet-stream";
+    const extension = source ? ".wordlite" : png ? "-" + (current + 1) + ".png" : "." + format;
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([content], { type }));
     a.download = ($("name").value.trim() || "未命名文档") + extension;
@@ -659,11 +708,14 @@ $("fileMenu").onclick = event => {
   const kind = event.target.closest("[data-file]")?.dataset.file;
   menu(false);
   if (kind === "open") $("source").click();
-  else if (kind === "new" || kind === "example") replaceDocument(kind);
+  else if (kind === "new" || kind === "example") {
+    if (workspace.current === "text") replaceDocument(kind);
+    else workspace.reset(kind === "new");
+  }
   else if (kind) save(kind);
 };
 window.ondragover = event => { event.preventDefault(); };
 window.ondrop = event => { event.preventDefault(); openFile(event.dataTransfer.files[0]); };
 window.onbeforeunload = event => {
-  if (changed) { event.preventDefault(); event.returnValue = ""; }
+  if (workspace.anyDirty()) { event.preventDefault(); event.returnValue = ""; }
 };

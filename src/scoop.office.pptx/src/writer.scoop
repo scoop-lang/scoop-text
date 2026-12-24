@@ -1,0 +1,543 @@
+package scoop.office.pptx
+
+import scoop.office.objects.OfficeObject
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private val prefix = "application/vnd.openxmlformats-officedocument.presentationml."
+
+private val main = "ppt/presentation.xml"
+
+private val layout = "ppt/slideLayouts/slideLayout1.xml"
+
+private val master = "ppt/slideMasters/slideMaster1.xml"
+
+private val notesMaster = "ppt/notesMasters/notesMaster1.xml"
+
+private val theme = "ppt/theme/theme1.xml"
+
+private val objectNS = "urn:scoop:office:object"
+
+private fun a(key: String, value: String): XmlAttribute = XmlAttribute(key, value)
+
+private fun bit(value: Boolean): String = if (value) "1" else "0"
+
+private fun units(n: Double, scale: Double = 12700.0): String = (
+    n * scale + (if (n < 0.0) -0.5 else 0.5)
+)
+    .toLong()
+    .toString()
+
+private fun xml(root: String, attributes: Array<XmlAttribute>, body: (XmlWriter) -> Unit): Array<
+    Byte
+> {
+    val buf = StringBuilder()
+    val out = XmlWriter { s -> buf.append(s) }
+    val attrs = ArrayList<XmlAttribute>()
+    attrs.add(a("xmlns:p", presentationNS))
+    attrs.add(a("xmlns:a", drawingNS))
+    attrs.add(a("xmlns:r", relNS))
+    for (x in attributes)
+        attrs.add(x)
+    out.declaration()
+    out.startElement(root, attrs.toArray())
+    body(out)
+    out.endElement()
+    out.finish()
+    return buf.toString().toByteArray()
+}
+
+private fun XmlWriter.rgb(value: String) {
+    if (value == "")
+        emptyElement("a:noFill")
+    else {
+        startElement("a:solidFill")
+        emptyElement("a:srgbClr", [a("val", value)])
+        endElement()
+    }
+}
+
+private fun XmlWriter.transform(t: PptxShape, table: Boolean = false) {
+    if (table)
+        startElement("p:xfrm")
+    else
+        startElement(
+            "a:xfrm",
+            [
+                a("rot", units(t.rotation, 60000.0)),
+                a("flipH", bit(t.flipX)),
+                a("flipV", bit(t.flipY))
+            ]
+        )
+    emptyElement("a:off", [a("x", units(t.x)), a("y", units(t.y))])
+    emptyElement("a:ext", [a("cx", units(t.width)), a("cy", units(t.height))])
+    endElement()
+}
+
+private fun XmlWriter.identify(tag: String, t: PptxShape, id: Long) {
+    startElement("p:nv" + tag + "Pr")
+    val name = if (t.name == "") "Shape " + id.toString() else t.name
+    emptyElement("p:cNvPr", [a("id", id.toString()), a("name", name), a("descr", t.description)])
+    if (tag == "Sp" && (t.kind == "text" || t.kind == "object"))
+        emptyElement("p:cNvSpPr", [a("txBox", "1")])
+    else
+        emptyElement("p:cNv" + tag + "Pr")
+    startElement("p:nvPr")
+    if (t.placeholder != "")
+        emptyElement("p:ph", [a("type", t.placeholder), a("idx", t.placeholderIndex.toString())])
+    endElement()
+    endElement()
+}
+
+private fun XmlWriter.group() {
+    startElement("p:nvGrpSpPr")
+    emptyElement("p:cNvPr", [a("id", "1"), a("name", "")])
+    emptyElement("p:cNvGrpSpPr")
+    emptyElement("p:nvPr")
+    endElement()
+    emptyElement("p:grpSpPr")
+}
+
+private fun XmlWriter.colorMap() {
+    startElement("p:clrMapOvr")
+    emptyElement("a:masterClrMapping")
+    endElement()
+}
+
+private fun XmlWriter.masterColors() {
+    emptyElement(
+        "p:clrMap",
+        [
+            a("bg1", "lt1"),
+            a("tx1", "dk1"),
+            a("bg2", "lt2"),
+            a("tx2", "dk2"),
+            a("accent1", "accent1"),
+            a("accent2", "accent2"),
+            a("accent3", "accent3"),
+            a("accent4", "accent4"),
+            a("accent5", "accent5"),
+            a("accent6", "accent6"),
+            a("hlink", "hlink"),
+            a("folHlink", "folHlink")
+        ]
+    )
+}
+
+private fun defaultTheme(): Array<Byte> = xml("a:theme", [a("name", "Scoop")]) { w ->
+    w.startElement("a:themeElements")
+    w.startElement("a:clrScheme", [a("name", "Scoop")])
+    val labels = [
+        "dk1",
+        "lt1",
+        "dk2",
+        "lt2",
+        "accent1",
+        "accent2",
+        "accent3",
+        "accent4",
+        "accent5",
+        "accent6",
+        "hlink",
+        "folHlink"
+    ]
+    val colors = [
+        "000000",
+        "FFFFFF",
+        "203444",
+        "F2F5F6",
+        "0A7365",
+        "BD643F",
+        "4866A3",
+        "AA852D",
+        "7064AA",
+        "538EAA",
+        "005EA0",
+        "653988"
+    ]
+    for (i in 0L..<labels.size) {
+        w.startElement("a:" + labels[i])
+        w.emptyElement("a:srgbClr", [a("val", colors[i])])
+        w.endElement()
+    }
+    w.endElement()
+    w.startElement("a:fontScheme", [a("name", "Scoop")])
+    for (key in ["majorFont", "minorFont"]) {
+        w.startElement("a:" + key)
+        for (font in ["latin", "ea", "cs"])
+            w.emptyElement("a:" + font, [a("typeface", "Arial")])
+        w.endElement()
+    }
+    w.endElement()
+    w.startElement("a:fmtScheme", [a("name", "Scoop")])
+    for (kind in ["fillStyleLst", "lnStyleLst", "effectStyleLst", "bgFillStyleLst"]) {
+        w.startElement("a:" + kind)
+        for (j in 1L..3L) {
+            if (kind == "effectStyleLst") {
+                w.startElement("a:effectStyle")
+                w.emptyElement("a:effectLst")
+                w.endElement()
+            } else {
+                if (kind == "lnStyleLst") w.startElement("a:ln", [a("w", (j * 12700L).toString())])
+                w.startElement("a:solidFill")
+                w.emptyElement("a:schemeClr", [a("val", "phClr")])
+                w.endElement()
+                if (kind == "lnStyleLst") w.endElement()
+            }
+        }
+        w.endElement()
+    }
+    w.endElement()
+    w.endElement()
+}
+
+private class PowerPoint(private val deck: PptxPresentation) {
+    private val pkg = OpcBuilder()
+    private var serial = 0L
+    private fun relate(
+        source: String,
+        kind: String,
+        path: String,
+        external: Boolean = false
+    ): String {
+        serial += 1L
+        val id = "rId" + serial.toString()
+        val uri = if (kind == objectNS) kind else relNS + "/" + kind
+        pkg.relate(source, OpcRelationship(id, uri, path, external))
+        return id
+    }
+
+    private fun content(path: String, kind: String, data: Array<Byte>) {
+        pkg.add(path, prefix + kind + "+xml", data)
+    }
+
+    private fun resource(
+        source: String,
+        data: Array<Byte>,
+        mime: String,
+        picture: Boolean
+    ): String {
+        val ext = when (mime) {
+            case "image/jpeg" -> "jpeg"
+            case "image/png" -> "png"
+            case "image/gif" -> "gif"
+            case "image/svg+xml" -> "svg"
+            case "image/bmp" -> "bmp"
+            case "image/x-emf" -> "emf"
+            case "image/x-wmf" -> "wmf"
+            else -> "bin"
+        }
+        val file = (if (picture) "ppt/media/image" else "ppt/embeddings/item") +
+            serial.toString() +
+            "." +
+            ext
+        pkg
+            .add(
+                file,
+                if (picture && mime.startsWith("image/")) mime else "application/octet-stream",
+                data
+            )
+        return relate(source, if (picture) "image" else objectNS, file)
+    }
+
+    private fun objectData(w: XmlWriter, path: String, item: OfficeObject) {
+        // A passive custom extension keeps payload bytes but never creates an
+        // ActiveX control, an external link or a runnable OLE relationship.
+        w.startElement("p:extLst")
+        w.startElement("p:ext", [a("uri", objectNS)])
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(a("xmlns:s", objectNS))
+        attrs.add(a("kind", item.kind))
+        attrs.add(a("name", item.name))
+        attrs.add(a("mime", item.mime))
+        attrs.add(a("program", item.program))
+        if (item.data.size != 0L) attrs.add(a("r:id", resource(path, item.data, "", false)))
+        if (item.preview.size != 0L)
+            attrs.add(a("r:embed", resource(path, item.preview, "", false)))
+        w.emptyElement("s:object", attrs.toArray())
+        w.endElement()
+        w.endElement()
+    }
+
+    private fun text(w: XmlWriter, path: String, t: PptxShape, inCell: Boolean = false) {
+        w.startElement(if (inCell) "a:txBody" else "p:txBody")
+        w.emptyElement("a:bodyPr")
+        w.emptyElement("a:lstStyle")
+        for (p in pptxParagraphs(t)) {
+            w.startElement("a:p")
+            val align = when (p.align) {
+                case "center" -> "ctr"
+                case "right" -> "r"
+                case "justify" -> "just"
+                else -> "l"
+            }
+            w.startElement("a:pPr", [a("algn", align), a("lvl", p.level.toString())])
+            if (p.bullet == "")
+                w.emptyElement("a:buNone")
+            else
+                w.emptyElement("a:buChar", [a("char", p.bullet)])
+            w.endElement()
+            for (run in p.runs) {
+                val f = run.font
+                var first = true
+                for (piece in run.text.split('\n')) {
+                    if (!first) w.emptyElement("a:br")
+                    first = false
+                    w.startElement("a:r")
+                    w
+                        .startElement(
+                            "a:rPr",
+                            [
+                                a("sz", units(f.size, 100.0)),
+                                a("b", bit(f.bold)),
+                                a("i", bit(f.italic)),
+                                a("u", if (f.underline) "sng" else "none")
+                            ]
+                        )
+                    w.rgb(f.color)
+                    w.emptyElement("a:latin", [a("typeface", f.family)])
+                    if (run.hyperlink != "")
+                        w
+                            .emptyElement(
+                                "a:hlinkClick",
+                                [a("r:id", relate(path, "hyperlink", run.hyperlink, true))]
+                            )
+                    w.endElement()
+                    w.startElement("a:t")
+                    w.text(piece)
+                    w.endElement()
+                    w.endElement()
+                }
+            }
+            w.endElement()
+        }
+        w.endElement()
+    }
+
+    private fun table(w: XmlWriter, path: String, t: PptxShape, id: Long) {
+        val rows = t.text.split('\n')
+        var cols = 1L
+        for (row in rows) {
+            val n = row.split('\t').size
+            if (n > cols) cols = n
+        }
+        if (cols > 1000000L / rows.size)
+            throw IllegalArgumentException(Some("too many PPTX table cells"))
+        w.startElement("p:graphicFrame")
+        w.identify("GraphicFrame", t, id)
+        w.transform(t, true)
+        w.startElement("a:graphic")
+        w
+            .startElement(
+                "a:graphicData",
+                [a("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")]
+            )
+        w.startElement("a:tbl")
+        w.emptyElement("a:tblPr")
+        w.startElement("a:tblGrid")
+        for (_ in 0L..<cols)
+            w.emptyElement("a:gridCol", [a("w", units(t.width / cols.toDouble()))])
+        w.endElement()
+        for (row in rows) {
+            w.startElement("a:tr", [a("h", units(t.height / rows.size.toDouble()))])
+            val cells = row.split('\t')
+            for (col in 0L..<cols) {
+                w.startElement("a:tc")
+                text(
+                    w,
+                    path,
+                    PptxShape(
+                        if (col < cells.size) cells[col] else "",
+                        font = t.font,
+                        align = t.align
+                    ),
+                    true
+                )
+                w.emptyElement("a:tcPr")
+                w.endElement()
+            }
+            w.endElement()
+        }
+        for (_ in 0L..<4L)
+            w.endElement()
+    }
+
+    private fun shape(w: XmlWriter, path: String, t: PptxShape, id: Long) {
+        if (t.kind == "table") {
+            table(w, path, t, id)
+            return
+        }
+        val picture = t.kind == "picture" && t.image.size > 0L
+        w.startElement(if (picture) "p:pic" else "p:sp")
+        w.identify(if (picture) "Pic" else "Sp", t, id)
+        if (picture) {
+            w.startElement("p:blipFill")
+            w.emptyElement("a:blip", [a("r:embed", resource(path, t.image, t.mime, true))])
+            w.startElement("a:stretch")
+            w.emptyElement("a:fillRect")
+            w.endElement()
+            w.endElement()
+        }
+        w.startElement("p:spPr")
+        w.transform(t)
+        val kind = if (picture || t.kind == "picture" || t.kind == "object" || t.kind == "text")
+            "rect"
+        else
+            t.kind
+        w.startElement("a:prstGeom", [a("prst", kind)])
+        w.emptyElement("a:avLst")
+        w.endElement()
+        if (!picture) w.rgb(t.fill)
+        w.startElement("a:ln")
+        w.rgb(t.stroke)
+        w.endElement()
+        w.endElement()
+        if (!picture) text(w, path, t)
+        when (t.embedded) {
+            case Some(val item) -> objectData(w, path, item)
+            case None -> Unit
+        }
+        w.endElement()
+    }
+    private fun slide(path: String, page: PptxSlide, idx: Long) {
+        val data = xml("p:sld", [a("show", bit(!page.hidden))]) { w ->
+            w.startElement("p:cSld", [a("name", page.name)])
+            w.startElement("p:bg")
+            w.startElement("p:bgPr")
+            w.rgb(page.background)
+            w.endElement()
+            w.endElement()
+            w.startElement("p:spTree")
+            w.group()
+            for (i in 0L..<page.shapes.size)
+                shape(w, path, page.shapes[i], i + 2L)
+            w.endElement()
+            w.endElement()
+            w.colorMap()
+        }
+        content(path, "slide", data)
+        val _ = relate(path, "slideLayout", layout)
+        if (page.notes != "") {
+            val notes = "ppt/notesSlides/notesSlide" + idx.toString() + ".xml"
+            content(
+                notes,
+                "notesSlide",
+                xml("p:notes", []) { w ->
+                    w.startElement("p:cSld")
+                    w.startElement("p:spTree")
+                    w.group()
+                    shape(
+                        w,
+                        notes,
+                        PptxShape(
+                            page.notes,
+                            24.0,
+                            376.0,
+                            492.0,
+                            280.0,
+                            placeholder = "body",
+                            placeholderIndex = 1L
+                        ),
+                        2L
+                    )
+                    w.endElement()
+                    w.endElement()
+                    w.colorMap()
+                }
+            )
+            val _ = relate(path, "notesSlide", notes)
+            val _ = relate(notes, "slide", path)
+            val _ = relate(notes, "notesMaster", notesMaster)
+        }
+    }
+
+    private fun template(w: XmlWriter) {
+        w.startElement("p:cSld")
+        w.startElement("p:spTree")
+        w.group()
+        w.endElement()
+        w.endElement()
+    }
+
+    fun write(): Array<Byte> {
+        if (deck.width <= 0.0 || deck.height <= 0.0)
+            throw IllegalArgumentException(Some("invalid slide size"))
+        val _ = relate("", "officeDocument", main)
+        content(
+            layout,
+            "slideLayout",
+            xml("p:sldLayout", [a("type", "blank"), a("preserve", "1")]) { w ->
+                template(w)
+                w.colorMap()
+            }
+        )
+        val _ = relate(layout, "slideMaster", master)
+        content(
+            master,
+            "slideMaster",
+            xml("p:sldMaster", []) { w ->
+                template(w)
+                w.masterColors()
+                w.startElement("p:sldLayoutIdLst")
+                w
+                    .emptyElement(
+                        "p:sldLayoutId",
+                        [a("id", "2147483649"), a("r:id", relate(master, "slideLayout", layout))]
+                    )
+                w.endElement()
+            }
+        )
+        pkg.add(theme, "application/vnd.openxmlformats-officedocument.theme+xml", defaultTheme())
+        val _ = relate(master, "theme", theme)
+        content(
+            main,
+            "presentation.main",
+            xml("p:presentation", []) { w ->
+                w.startElement("p:sldMasterIdLst")
+                w
+                    .emptyElement(
+                        "p:sldMasterId",
+                        [a("id", "2147483648"), a("r:id", relate(main, "slideMaster", master))]
+                    )
+                w.endElement()
+                for (page in deck.slides)
+                    if (page.notes != "") {
+                        content(
+                            notesMaster,
+                            "notesMaster",
+                            xml("p:notesMaster", []) { m ->
+                                template(m)
+                                m.masterColors()
+                            }
+                        )
+                        val _ = relate(notesMaster, "theme", theme)
+                        w.startElement("p:notesMasterIdLst")
+                        w
+                            .emptyElement(
+                                "p:notesMasterId",
+                                [a("r:id", relate(main, "notesMaster", notesMaster))]
+                            )
+                        w.endElement()
+                        break
+                    }
+                w.startElement("p:sldIdLst")
+                for (i in 0L..<deck.slides.size) {
+                    val path = "ppt/slides/slide" + (i + 1L).toString() + ".xml"
+                    w
+                        .emptyElement(
+                            "p:sldId",
+                            [a("id", (256L + i).toString()), a("r:id", relate(main, "slide", path))]
+                        )
+                    slide(path, deck.slides[i], i + 1L)
+                }
+                w.endElement()
+                w.emptyElement("p:sldSz", [a("cx", units(deck.width)), a("cy", units(deck.height))])
+                w.emptyElement("p:notesSz", [a("cx", "6858000"), a("cy", "9144000")])
+            }
+        )
+        return pkg.build()
+    }
+}
+
+public fun writePptx(presentation: PptxPresentation): Array<Byte> = PowerPoint(presentation).write()

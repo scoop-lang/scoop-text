@@ -1,0 +1,205 @@
+package scoop.office.odt
+
+import scoop.collections.HashMap
+import scoop.office.docx.*
+import scoop.text.*
+import scoop.xml.*
+
+internal val office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+
+internal val textNS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+
+internal val tableNS = "urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+
+internal val styleNS = "urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+
+internal val fo = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"
+
+internal val svg = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+
+internal val draw = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+
+internal val xlink = "http://www.w3.org/1999/xlink"
+
+internal val missing = XmlElement("_")
+
+internal fun XmlElement.isTag(ns: String, key: String): Boolean = localName ==
+    key &&
+    namespaceUri ==
+    Some(ns)
+
+internal fun XmlElement.getAttr(ns: String, key: String, fallback: String = ""): String =
+    attributeNS(Some(ns), key) ?: fallback
+
+internal fun XmlElement.child(ns: String, key: String): XmlElement {
+    for (e in elements())
+        if (e.isTag(ns, key)) return e
+    return missing
+}
+
+internal fun odtCheck(ok: Boolean, key: String) {
+    if (!ok) throw IllegalArgumentException(Some("Invalid ODT " + key))
+}
+
+internal fun String.points(fallback: Double = 0.0): Double {
+    if (charLength < 3L) return fallback
+    val unit = substring(charLength - 2L)
+    val number = substring(0L, charLength - 2L).toDoubleOrNone() ?: return fallback
+    if (!(number >= -1000000.0 && number <= 1000000.0)) return fallback
+    return number *
+        when (unit) {
+            case "pt" -> 1.0
+            case "cm" -> 72.0 / 2.54
+            case "mm" -> 72.0 / 25.4
+            case "in" -> 72.0
+            case "pc" -> 12.0
+            case "px" -> 0.75
+            else -> return fallback
+        }
+}
+
+private fun String.scale(base: Double): Double {
+    val factor = substringBefore('%').toDoubleOrNone() ?: return base
+    return if (factor > 0.0 && factor <= 10000.0) factor * base / 100.0 else base
+}
+
+private fun XmlElement.switch(ns: String, name: String, old: Boolean): Boolean {
+    val value = attributeNS(Some(ns), name) ?: return old
+    return value !=
+        "normal" &&
+        value !=
+        "none" &&
+        value !=
+        "auto" &&
+        value !=
+        "false" &&
+        value !=
+        "400"
+}
+
+internal class Styles {
+    private val records = HashMap<String, XmlElement>()
+    private val faces = HashMap<String, String>()
+    var master = missing
+    fun collect(root: XmlElement) {
+        for (group in root.elements()) {
+            if (group.namespaceUri != Some(office) || group.localName == "body") continue
+            for (e in group.elements()) {
+                val name = e.getAttr(styleNS, "name")
+                if (e.isTag(styleNS, "style") || e.isTag(styleNS, "default-style")) {
+                    records[e.getAttr(styleNS, "family") + ":" + name] = e
+                } else if (e.isTag(styleNS, "font-face")) {
+                    val family = e.getAttr(svg, "font-family", name)
+                    faces[name] = if (family.startsWith('\'') &&
+                        family.endsWith('\'') &&
+                        family.charLength >=
+                        2L
+                    )
+                        family.substring(1L, family.charLength - 1L)
+                    else
+                        family
+                } else if (e.isTag(styleNS, "page-layout"))
+                    records["layout:" + name] = e
+                else if (e.isTag(styleNS, "master-page") && master.name == "_")
+                    master = e
+                else if (e.isTag(textNS, "list-style")) records["list:" + name] = e
+            }
+        }
+    }
+    fun get(family: String, name: String): XmlElement = records[family + ":" + name] ?: missing
+
+    private fun fontProps(e: XmlElement, base: DocxFont): DocxFont {
+        val s = e.child(styleNS, "text-properties")
+        if (s.name == "_") return base
+        val name = s.getAttr(styleNS, "font-name", s.getAttr(fo, "font-family", base.latin))
+        val east = s.getAttr(styleNS, "font-name-asian", base.eastAsia)
+        val value = s.getAttr(fo, "font-size")
+        val size = if (value.endsWith('%')) value.scale(base.size) else value.points(base.size)
+        val color = s.getAttr(fo, "color", "#" + base.color)
+        return base.{
+            latin: faces[name] ?: name,
+            eastAsia: faces[east] ?: east,
+            size: if (size > 0.0) size else base.size,
+            color: if (color.startsWith('#')) color.substring(1L) else base.color,
+            bold: s.switch(fo, "font-weight", base.bold),
+            italic: s.switch(fo, "font-style", base.italic),
+            underline: s.switch(styleNS, "text-underline-style", base.underline),
+            strike: s.switch(styleNS, "text-line-through-style", base.strike),
+            tracking: s.getAttr(fo, "letter-spacing").points(base.tracking)
+        }
+    }
+    private fun resolve(
+        family: String,
+        name: String,
+        base: DocxParagraphStyle,
+        depth: Long
+    ): DocxParagraphStyle {
+        odtCheck(depth <= 64L, "style inheritance")
+        val e = get(family, name)
+        if (e.name == "_") return base
+        val parent = e.getAttr(styleNS, "parent-style-name")
+        val prior = if (parent == "") base else resolve(family, parent, base, depth + 1L)
+        val style = prior.{font: fontProps(e, prior.font)}
+        val p = e.child(styleNS, "paragraph-properties")
+        if (p.name == "_") return style
+        val value = p.getAttr(fo, "line-height")
+        val leading = value.points()
+        val align = p.getAttr(fo, "text-align", style.alignment)
+        return style.{
+            alignment: when (align) {
+                case "justify" -> "both";
+                case "left" -> "start";
+                case "right" -> "end";
+                else -> align
+            },
+            left: p.getAttr(fo, "margin-left").points(style.left),
+            right: p.getAttr(fo, "margin-right").points(style.right),
+            before: p.getAttr(fo, "margin-top").points(style.before),
+            after: p.getAttr(fo, "margin-bottom").points(style.after),
+            firstLine: p.getAttr(fo, "text-indent").points(style.firstLine),
+            line: if (value.endsWith('%'))
+                value.scale(1.0)
+            else if (leading > 0.0) leading else style.line,
+            lineRule: if (value.endsWith('%'))
+                "auto"
+            else if (leading > 0.0) "exact" else style.lineRule,
+            pageBefore: p.getAttr(fo, "break-before", if (style.pageBefore) "page" else "auto") ==
+                "page",
+            keepNext: p.switch(fo, "keep-with-next", style.keepNext),
+            keepLines: p.switch(fo, "keep-together", style.keepLines)
+        }
+    }
+    fun font(name: String, base: DocxFont): DocxFont = resolve(
+        "text",
+        name,
+        DocxParagraphStyle(font = base),
+        0L
+    )
+        .font
+    fun paragraph(e: XmlElement): DocxParagraphStyle {
+        val name = e.getAttr(textNS, "style-name")
+        val base = resolve("paragraph", "", DocxParagraphStyle(), 0L)
+        val p = if (name == "") base else resolve("paragraph", name, base, 0L)
+        val level = if (e.localName == "h")
+            e.getAttr(textNS, "outline-level").toLongOrNone() ?: 1L
+        else
+            0L
+        return p.{id: name, name: name, heading: level}
+    }
+    fun section(): DocxSection {
+        val p = get("layout", master.getAttr(styleNS, "page-layout-name"))
+            .child(styleNS, "page-layout-properties")
+        val margin = p.getAttr(fo, "margin").points(72.0)
+        return DocxSection(
+            width = p.getAttr(fo, "page-width").points(612.0), height = p
+                .getAttr(fo, "page-height")
+                .points(792.0),
+            left = p.getAttr(fo, "margin-left").points(margin), right = p
+                .getAttr(fo, "margin-right")
+                .points(margin),
+            top = p.getAttr(fo, "margin-top").points(margin), bottom = p
+                .getAttr(fo, "margin-bottom")
+                .points(margin)
+        )
+    }
+}

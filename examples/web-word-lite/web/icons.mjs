@@ -1,4 +1,5 @@
 const shapes = {
+  slide: "M3 4h18v13H3zM12 17v4m-4 0h8M7 8h10M7 12h5",
   folder: "M3 18V5h7l2 3h8v3M3 19l3-8h16l-3 8z",
   eye: "M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0a3 3 0 0 1 6 0",
   download: "M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4",

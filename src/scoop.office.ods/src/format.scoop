@@ -1,0 +1,120 @@
+package scoop.office.ods
+
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.xml.*
+
+internal fun attr(name: String, value: String): XmlAttribute = XmlAttribute(name, value)
+
+private fun ArrayList<XmlAttribute>.border(name: String, value: String) {
+    if (value == "") return
+    val line = if (value == "dotted" || value == "dashed" || value == "double") value else "solid"
+    add(attr("fo:border-" + name, "0.75pt " + line + " #000000"))
+}
+
+private fun XmlWriter.formatStyle(index: String, code: String): Boolean {
+    if (code == "" || code == "General" || code == "@") return false
+    val date = code.lowercaseAscii().contains('y')
+    val percent = code.contains('%')
+    val kind = if (date) "date" else if (percent) "percentage" else "number"
+    startElement("number:" + kind + "-style", [attr("style:name", "n" + index)])
+    if (date) {
+        emptyElement("number:year", [attr("number:style", "long")])
+        startElement("number:text");
+        text("-");
+        endElement()
+        emptyElement("number:month", [attr("number:style", "long")])
+        startElement("number:text");
+        text("-");
+        endElement()
+        emptyElement("number:day", [attr("number:style", "long")])
+    } else {
+        var digits = 0L
+        for (c in code.substringAfter('.', "")) {
+            if (c != '0' && c != '#') break
+            digits += 1L
+        }
+        emptyElement(
+            "number:number",
+            [
+                attr("number:min-integer-digits", "1"),
+                attr("number:decimal-places", digits.toString()),
+                attr("number:grouping", if (code.contains(',')) "true" else "false")
+            ]
+        )
+        if (percent) {
+            startElement("number:text");
+            text("%");
+            endElement()
+        }
+    }
+    endElement()
+    return true
+}
+
+private fun XmlWriter.cellStyle(index: String, s: XlsxStyle) {
+    val styleAttrs = ArrayList<XmlAttribute>()
+    styleAttrs.add(attr("style:name", "ce" + index))
+    styleAttrs.add(attr("style:family", "table-cell"))
+    if (formatStyle(index, s.numberFormat))
+        styleAttrs.add(attr("style:data-style-name", "n" + index))
+    startElement("style:style", styleAttrs.toArray())
+    val cell = ArrayList<XmlAttribute>()
+    if (s.background != "") cell.add(attr("fo:background-color", "#" + s.background))
+    if (s.wrap) cell.add(attr("fo:wrap-option", "wrap"))
+    if (s.vertical == "top" || s.vertical == "bottom" || s.vertical == "center")
+        cell.add(attr("style:vertical-align", if (s.vertical == "center") "middle" else s.vertical))
+    cell.border("left", s.left);
+    cell.border("right", s.right);
+    cell.border("top", s.top);
+    cell.border("bottom", s.bottom)
+    emptyElement("style:table-cell-properties", cell.toArray())
+    val h = s.alignment
+    if (h == "left" || h == "center" || h == "right" || h == "justify")
+        emptyElement(
+            "style:paragraph-properties",
+            [attr("fo:text-align", if (h == "left") "start" else if (h == "right") "end" else h)]
+        )
+    val face = ArrayList<XmlAttribute>()
+    if (s.font != "") face.add(attr("fo:font-family", s.font))
+    if (s.size > 0.0) face.add(attr("fo:font-size", s.size.toString() + "pt"))
+    if (s.bold) face.add(attr("fo:font-weight", "bold"))
+    if (s.italic) face.add(attr("fo:font-style", "italic"))
+    if (s.underline) face.add(attr("style:text-underline-style", "solid"))
+    if (s.strike) face.add(attr("style:text-line-through-style", "solid"))
+    if (s.color != "") face.add(attr("fo:color", "#" + s.color))
+    emptyElement("style:text-properties", face.toArray())
+    endElement()
+}
+
+private fun XmlWriter.simpleStyle(name: String, family: String, property: XmlAttribute) {
+    startElement("style:style", [attr("style:name", name), attr("style:family", family)])
+    emptyElement("style:" + family + "-properties", [property])
+    endElement()
+}
+
+internal fun XmlWriter.formats(book: XlsxWorkbook) {
+    startElement("office:automatic-styles")
+    simpleStyle("Hidden", "table", attr("table:display", "false"))
+    for (i in 0L..<book.styles.size)
+        cellStyle(i.toString(), book.styles[i])
+    for (i in 0L..<book.sheets.size) {
+        val id = i.toString() + "_"
+        val sheet = book.sheets[i]
+        for (col in sheet.columns)
+            if (col.width > 0.0)
+                simpleStyle(
+                    "co" + id + col.first.toString(),
+                    "table-column",
+                    attr("style:column-width", (col.width * 5.25).toString() + "pt")
+                )
+        for (row in sheet.rows)
+            if (row.height > 0.0)
+                simpleStyle(
+                    "ro" + id + row.index.toString(),
+                    "table-row",
+                    attr("style:row-height", row.height.toString() + "pt")
+                )
+    }
+    endElement()
+}

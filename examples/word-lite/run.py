@@ -187,6 +187,10 @@ def main():
     )
     samples.add_argument("--open", type=Path, metavar="DOCUMENT")
     samples.add_argument(
+        "--convert", nargs=2, type=Path, metavar=("SOURCE", "DESTINATION"),
+        help="Convert a text, spreadsheet or presentation file to a new file of the same family",
+    )
+    samples.add_argument(
         "--advanced",
         action="store_true",
         help="Open the annotated multi-section example",
@@ -205,6 +209,12 @@ def main():
         or args.navigation_benchmark
         or args.continuity_benchmark
     )
+    if args.convert:
+        if args.read_only or args.preview or args.test or args.smoke or timed or args.docx_regression:
+            parser.error("--convert runs without a window or a benchmark")
+        source, destination = args.convert
+        if not source.is_file() or destination.exists() or destination.is_symlink():
+            parser.error("--convert requires an input file and an unused output name")
     if (args.refresh_word or args.check_export) and not args.docx_regression:
         parser.error("--refresh-word and --check-export require --docx-regression")
     if args.strict and not timed:
@@ -369,6 +379,8 @@ def main():
         if args.open:
             source = args.open.resolve()
             extra.extend(["--open", str(source)])
+        if args.convert:
+            extra = ["--convert", *(str(p.resolve()) for p in args.convert)]
         launch = cmd + (["--"] + extra if extra else [])
         if timed:
             output = subprocess.check_output(launch, text=True)

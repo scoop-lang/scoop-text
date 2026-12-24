@@ -1,0 +1,135 @@
+package scoop.office.xlsx
+
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+internal val spreadsheetNS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+internal val relNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+private val strictNS = "http://purl.oclc.org/ooxml/spreadsheetml/main"
+
+private val strictRel = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+
+internal val missing = XmlElement("_")
+
+internal fun XmlElement.ss(name: String): Boolean = localName ==
+    name &&
+    (namespaceUri == Some(spreadsheetNS) || namespaceUri == Some(strictNS))
+
+internal fun XmlElement.child(name: String): XmlElement {
+    for (item in elements())
+        if (item.localName == name) return item
+    return missing
+}
+
+internal fun XmlElement.first(name: String): XmlElement {
+    if (localName == name) return this
+    for (item in elements()) {
+        val result = item.first(name)
+        if (result.name != "_") return result
+    }
+    return missing
+}
+
+internal fun XmlElement.id(key: String = "id"): String = attributeNS(Some(relNS), key) ?:
+    attributeNS(Some(strictRel), key) ?:
+    ""
+
+internal fun XmlElement.attr(key: String, defaultValue: String = ""): String = attribute(key) ?:
+    defaultValue
+
+internal fun XmlElement.number(key: String, defaultValue: Long = 0L): Long = attr(key)
+    .toLongOrNone() ?:
+    defaultValue
+
+internal fun XmlElement.measure(key: String, defaultValue: Double = 0.0): Double = attr(key)
+    .toDoubleOrNone() ?:
+    defaultValue
+
+internal fun XmlElement.has(key: String): Boolean = attr(key) == "1" || attr(key) == "true"
+
+internal fun target(rels: Array<OpcRelationship>, kind: String, id: String = ""): String {
+    for (r in rels) {
+        if (r.external || (id != "" && r.id != id)) continue
+        if (r.type == relNS + "/" + kind || r.type == strictRel + "/" + kind) return r.target
+    }
+    return ""
+}
+
+internal fun a(key: String, value: String): XmlAttribute = XmlAttribute(key, value)
+
+internal fun xmlPart(
+    name: String,
+    attributes: Array<XmlAttribute>,
+    write: (XmlWriter) -> Unit
+): Array<Byte> {
+    val buffer = StringBuilder()
+    val xml = XmlWriter { part -> buffer.append(part) }
+    xml.declaration()
+    xml.startElement(name, attributes)
+    write(xml)
+    xml.endElement()
+    xml.finish()
+    return buffer.toString().toByteArray()
+}
+
+private val hex = "0123456789ABCDEF"
+
+private fun escapedUnit(chars: MutableArray<Char>, at: Long): Int {
+    if (at + 7L > chars.size || chars[at] != '_' || chars[at + 1L] != 'x' || chars[at + 6L] != '_')
+        return -1
+    var n = 0
+    for (i in (at + 2L)..<(at + 6L)) {
+        val digit = chars[i].code
+        if (digit >= 48 && digit <= 57)
+            n = n * 16 + digit - 48
+        else if (digit >= 65 && digit <= 70)
+            n = n * 16 + digit - 55
+        else if (digit >= 97 && digit <= 102) n = n * 16 + digit - 87 else return -1
+    }
+    return n
+}
+
+internal fun decodeString(value: String): String {
+    if (!value.contains("_x")) return value
+    val chars = value.toMutableCharArray()
+    val result = StringBuilder()
+    var i = 0L
+    while (i < chars.size) {
+        val n = escapedUnit(chars, i)
+        if (n >= 0 && (n < 55296 || n >= 57344)) {
+            result.append(n.toChar())
+            i += 7L
+        } else if (n >= 55296 && n < 56320 && escapedUnit(chars, i + 7L) in 56320..57343) {
+            result
+                .append((65536 + (n - 55296) * 1024 + escapedUnit(chars, i + 7L) - 56320).toChar())
+            i += 14L
+        } else {
+            result.append(chars[i])
+            i += 1L
+        }
+    }
+    return result.toString()
+}
+
+internal fun encodeString(value: String): String {
+    val chars = value.toMutableCharArray()
+    val result = StringBuilder()
+    for (i in 0L..<chars.size) {
+        val n = chars[i].code
+        if (n == 95 && escapedUnit(chars, i) >= 0)
+            result.append("_x005F_")
+        else if ((n < 32 && n != 9 && n != 10 && n != 13) || n == 65534 || n == 65535) {
+            result.append("_x")
+            for (power in [4096, 256, 16, 1]) {
+                val digit = (n / power % 16).toLong()
+                result.append(hex.substring(digit, digit + 1L))
+            }
+            result.append("_")
+        } else
+            result.append(chars[i])
+    }
+    return result.toString()
+}

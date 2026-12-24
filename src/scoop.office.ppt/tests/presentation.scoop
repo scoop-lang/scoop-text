@@ -1,0 +1,103 @@
+package scoop.office.ppt
+
+import scoop.office.cfb.*
+import scoop.office.pptx.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class BinaryPowerPoint {
+    @Test fun realCompoundStreamsAndSlideOrder() {
+        val title = PptxShape(
+            "中文\nSecond 𠮟",
+            18.0,
+            48.0,
+            260.0,
+            60.0,
+            font = PptxFont(26.0, color = "336699", bold = true),
+            align = "center"
+        )
+        val circle = PptxShape(
+            "",
+            120.0,
+            130.0,
+            70.0,
+            70.0,
+            kind = "ellipse",
+            fill = "AABBCC",
+            stroke = "332211"
+        )
+        val bytes = writePpt(
+            PptxPresentation(
+                [
+                    PptxSlide([title, circle], "开场", "81A4FF", "演讲者备注"),
+                    PptxSlide([PptxShape("Next")])
+                ]
+            )
+        )
+        assertTrue(isCfb(bytes))
+        val streams = readCfb(bytes)
+        val current = cfbStream(streams, "Current User")!!
+        val document = cfbStream(streams, "PowerPoint Document")!!
+        assertEquals(246.toByte(), current[2L])
+        assertEquals(15.toByte(), current[3L])
+        assertEquals(232.toByte(), document[2L])
+        assertEquals(3.toByte(), document[3L])
+        val deck = readPpt(bytes)
+        assertEquals(2L, deck.slides.size)
+        val slide = deck.slides[0L]
+        assertEquals("开场", slide.name)
+        assertEquals("演讲者备注", slide.notes)
+        assertEquals("81A4FF", slide.background)
+        assertEquals(title.text, slide.shapes[0L].text)
+        assertEquals(26.0, slide.shapes[0L].font.size)
+        assertTrue(slide.shapes[0L].font.bold)
+        assertEquals("336699", slide.shapes[0L].font.color)
+        assertEquals("center", slide.shapes[0L].align)
+        assertEquals("ellipse", slide.shapes[1L].kind)
+        assertEquals(120.0, slide.shapes[1L].x)
+        assertEquals(70.0, slide.shapes[1L].height)
+        assertEquals("AABBCC", slide.shapes[1L].fill)
+        assertEquals("332211", slide.shapes[1L].stroke)
+        assertEquals("Next", deck.slides[1L].shapes[0L].text)
+    }
+
+    @Test fun blipReferencesSelectTheirOwnBytes() {
+        val data = writePpt(
+            PptxPresentation(
+                [
+                    PptxSlide(
+                        [
+                            PptxShape(
+                                kind = "picture",
+                                mime = "image/png",
+                                image = "first".toByteArray()
+                            ),
+                            PptxShape(
+                                kind = "picture",
+                                mime = "image/jpeg",
+                                image = "second".toByteArray()
+                            )
+                        ]
+                    )
+                ]
+            )
+        )
+        val shapes = readPpt(data).slides[0L].shapes
+        assertEquals("image/png", shapes[0L].mime)
+        assertEquals("first", String.fromUtf8(shapes[0L].image))
+        assertEquals("image/jpeg", shapes[1L].mime)
+        assertEquals("second", String.fromUtf8(shapes[1L].image))
+    }
+
+    @Test fun unknownAndTruncatedContainersFail() {
+        val wrong = writeCfb([CfbStream("Workbook", [1.toByte()])])
+        assertFailsWith<IllegalArgumentException> { readPpt(wrong) }
+        val data = writePpt(PptxPresentation([PptxSlide([])]))
+        val current = cfbStream(readCfb(data), "Current User")!!
+        val truncated = writeCfb(
+            [CfbStream("Current User", current), CfbStream("PowerPoint Document", [0.toByte()])]
+        )
+        assertFailsWith<IllegalArgumentException> { readPpt(truncated) }
+    }
+}

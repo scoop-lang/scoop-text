@@ -1,4 +1,4 @@
-"""Build a standalone Word Lite from published Scoop packages."""
+"""Build Office Lite from the checked out Office formats and published dependencies."""
 
 import argparse
 import hashlib
@@ -69,9 +69,15 @@ def packages(project, cache):
         coordinate = node["coordinate"]
         if coordinate == resolution["root-coordinate"] or source["kind"] == "sysroot":
             continue
+        group, name, version = coordinate.split(":")
+        if source["kind"] == "path" and group == "scoop" and name in office_members():
+            path = (project / source["path"]).resolve()
+            if path != project.parent.resolve() / name:
+                raise ValueError(f"Unexpected Office dependency: {path}")
+            result[name] = path
+            continue
         if source.get("registry") != "https://registry.scoop-lang.org/":
             raise ValueError(f"Unpublished dependency: {coordinate}")
-        group, name, version = coordinate.split(":")
         # Scoop 0.1.10 uses registry-v6/<registry-id>/src/<group>/<name>/<version>.
         (path,) = (cache / "registry-v6").glob(f"*/src/{group}/{name}/{version}")
         result[name] = path
@@ -96,6 +102,8 @@ def notices(work, bundle, sdk, dependencies):
         add("scoop/VERSION", sdk / "VERSION")
         for license_file in sorted(ROOT.glob("LICENSE-*")):
             add(license_file.name, license_file)
+            for member in office_members():
+                add(member + "/" + license_file.name, license_file)
         for name, root in {"scoop": sdk / "share/licenses", **dependencies}.items():
             for path in sorted(root.rglob("*")):
                 if not path.is_file():
@@ -110,16 +118,27 @@ def notices(work, bundle, sdk, dependencies):
                 ):
                     add(f"{name}/{rel.as_posix()}", path)
         included = archive.namelist()
-        for prefix in ("scoop.office.docx/", "scoop.text.layout.skia/", "scoop/"):
+        for prefix in ("scoop.office.docx/", "scoop.office.xlsx/", "scoop.office.pptx/", "scoop.text.layout.skia/", "scoop/"):
             if not any(
                 name.startswith(prefix) and name != "scoop/VERSION" for name in included
             ):
                 raise ValueError(f"Missing notices for {prefix}")
 
 
-def compile_word_lite(work, bundle, offline):
-    sdk = toolchain()
-    project = work / "project"
+def office_members():
+    workspace = tomllib.loads((ROOT / "Cone.toml").read_text())["workspace"]
+    return [Path(d).name for d in workspace["members"] if d == "src/scoop.office" or d.startswith("src/scoop.office.")]
+
+
+def prepare_project(project):
+    # Stage only first-party Office sources at the same revision as the app.
+    # No test fixtures, compiler outputs or parent workspace overrides are copied.
+    for member in office_members():
+        folder = project.parent / member
+        source = ROOT / "src" / member
+        shutil.copytree(source / "src", folder / "src", dirs_exist_ok=True)
+        for file in ("Cone.toml", "README.md"):
+            shutil.copyfile(source / file, folder / file)
     for subdir in ("src", "native"):
         shutil.copytree(HERE / subdir, project / subdir)
     # Reuse the desktop application's model, commands and renderer verbatim.
@@ -128,7 +147,7 @@ def compile_word_lite(work, bundle, offline):
     shared = project / "src/shared"
     for name in (
         "actions", "commands", "document", "drawing", "editor", "objects",
-        "office-export", "office", "pages", "pictures", "sample", "search",
+        "office-export", "office", "office-files", "passive", "pages", "pictures", "sample", "search",
         "storage", "styles", "visible", "reading-anchor", "formula/controller", "formula/layout",
         "formula/source", "proofing/inspectors", "proofing/session",
         "review/changes", "review/commands",
@@ -136,7 +155,14 @@ def compile_word_lite(work, bundle, offline):
         path = Path(name + ".scoop")
         (shared / path.parent).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(desktop / path, shared / path)
-    shutil.copyfile(HERE / "Cone.toml", project / "Cone.toml")
+    manifest = (HERE / "Cone.toml").read_text().replace('"../../src/scoop.office', '"../scoop.office')
+    (project / "Cone.toml").write_text(manifest)
+
+
+def compile_word_lite(work, bundle, offline):
+    sdk = toolchain()
+    project = work / "project"
+    prepare_project(project)
     cache = Path(os.environ.get("SCOOP_PACKAGE_CACHE_DIR", work / "packages")).resolve()
     flags = ["--target", TARGET, "--sysroot", sdk]
     # Both source packages and target-specific static libraries must be cached.

@@ -1,0 +1,17 @@
+package scoop.office.xlsx
+
+import scoop.test.*
+
+@Test
+private class WorkbookTest {
+    @Test fun references() {
+        assertEquals("XFD1048576", xlsxAddress(1048575L, 16383L))
+        assertEquals(701L, parseXlsxAddress("$ZZ$12")!!.column)
+        assertTrue(parseXlsxAddress("XFE1")?.row == None)
+        assertTrue(parseXlsxAddress("12")?.row == None)
+        assertEquals(
+            "SUM(C3:$B4,$D$5)+LOG10(C3)+\"A1\"+'Q4'!C$1",
+            shiftXlsxFormula("SUM(A1:$B2,$D$5)+LOG10(A1)+\"A1\"+'Q4'!A$1", 2L, 2L)
+        )
+    }
+}

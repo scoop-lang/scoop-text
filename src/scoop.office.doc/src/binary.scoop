@@ -1,0 +1,178 @@
+package scoop.office.doc
+
+import scoop.charset.Charset
+import scoop.office.cfb.CfbLimits
+import scoop.office.docx.*
+import scoop.text.*
+
+/** Units count UTF-16 code units, including paragraph and cell marks. */
+public struct DocLimits(
+    val compound: CfbLimits = CfbLimits(),
+    val textUnits: Long = 16777216L,
+    val records: Long = 524288L
+)
+
+internal fun valid(ok: Boolean, label: String) {
+    if (!ok) throw IllegalArgumentException(Some("Invalid binary Word document: " + label))
+}
+
+internal fun Array<Byte>.u8(at: Long): Long = this[at].toLong() and 255L
+
+internal fun Array<Byte>.u16(at: Long): Long = u8(at) or (u8(at + 1L) shl 8L)
+
+internal fun Array<Byte>.i16(at: Long): Long = (u16(at) + 32768L) % 65536L - 32768L
+
+internal fun Array<Byte>.u32(at: Long): Long = u16(at) or (u16(at + 2L) shl 16L)
+
+internal fun Array<Byte>.part(offset: Long, count: Long): Array<Byte> {
+    valid(offset >= 0L && count >= 0L && offset <= size - count, "stream range")
+    return Array<Byte>(count) { i -> this[offset + i] }
+}
+
+internal struct Piece(val start: Long, val end: Long, val width: Long)
+
+internal struct Format(val start: Long, val end: Long, val offset: Long, val count: Long)
+
+internal fun Array<Format>.at(fc: Long): Format? {
+    var lo = 0L
+    var hi = size
+    while (lo < hi) {
+        val mid = (lo + hi) / 2L
+        if (this[mid].end <= fc) lo = mid + 1L else hi = mid
+    }
+    return if (lo < size && this[lo].start <= fc) Some(this[lo]) else None
+}
+
+/** FIB, CLX and the two bin tables use different units. Only CLX is
+ * indexed by character position. Bin tables and FKPs hold byte offsets. */
+internal class BinaryFile(val word: Array<Byte>, val table: Array<Byte>, val limits: DocLimits) {
+    private var pairs = 0L
+    private var characters = 0L
+    init {
+        valid(word.size >= 154L && word.u16(32L) == 14L, "FibRgW")
+        val longHeader = 34L + word.u16(32L) * 2L
+        valid(word.u16(longHeader) >= 22L, "FibRgLw")
+        pairs = longHeader + 2L + word.u16(longHeader) * 4L + 2L
+        valid(pairs <= word.size - 34L * 8L && word.u16(pairs - 2L) >= 34L, "FibRgFcLcb")
+        characters = word.u32(longHeader + 14L)
+        valid(characters > 0L && characters <= limits.textUnits, "ccpText")
+    }
+
+    fun record(index: Long): Array<Byte> {
+        val key = pairs + index * 8L
+        val length = word.u32(key + 4L)
+        if (length == 0L) return []
+        return table.part(word.u32(key), length)
+    }
+    fun pieces(): Array<Piece> {
+        val clx = record(33L)
+        var at = 0L
+        while (at < clx.size && clx.u8(at) == 1L) {
+            valid(at + 3L <= clx.size, "Prc")
+            at += 3L + clx.u16(at + 1L)
+        }
+        valid(at + 5L <= clx.size && clx.u8(at) == 2L, "Clx")
+        val length = clx.u32(at + 1L)
+        at += 5L
+        val count = (length - 4L) / 12L
+        valid(
+            count >
+                0L &&
+                count <=
+                limits.records &&
+                count *
+                12L +
+                4L ==
+                length &&
+                at +
+                length <=
+                clx.size &&
+                clx.u32(at) ==
+                0L,
+            "PlcPcd"
+        )
+        val offsets = at + (count + 1L) * 4L
+        val list = ArrayList<Piece>()
+        var current = 0L
+        for (i in 0L..<count) {
+            val next = least(characters, clx.u32(at + 4L + i * 4L))
+            val stored = clx.u32(offsets + 2L + i * 8L)
+            val width = if ((stored and 0x40000000L) != 0L) 1L else 2L
+            val start = (stored and 0x3fffffffL) / (3L - width)
+            val end = start + (next - current) * width
+            valid(next > current && end <= word.size && start >= word.u32(24L), "text piece")
+            list.add(Piece(start, end, width))
+            current = next
+            if (current == characters) break
+        }
+        valid(current == characters, "short piece table")
+        return list.toArray()
+    }
+
+    fun formats(paragraph: Boolean): Array<Format> {
+        val data = record(if (paragraph) 13L else 12L)
+        if (data.size == 0L) return []
+        val records = (data.size - 4L) / 8L
+        valid(
+            records >= 0L && records <= limits.records && records * 8L + 4L == data.size,
+            "PlcfBte"
+        )
+        val size = if (paragraph) 13L else 1L
+        val list = ArrayList<Format>()
+        var last = 0L
+        for (i in 0L..<records) {
+            val page = (data.u32((records + 1L + i) * 4L) and 0x3fffffL) * 512L
+            valid(page + 512L <= word.size, "FKP page number")
+            val count = word.u8(page + 511L)
+            val bx = page + 4L * (count + 1L)
+            valid(
+                bx + count * size <= page + 511L && list.size + count <= limits.records,
+                "FKP runs"
+            )
+            for (j in 0L..<count) {
+                val from = word.u32(page + 4L * j)
+                val to = word.u32(page + 4L * j + 4L)
+                val pos = word.u8(bx + j * size) * 2L
+                valid(from <= to && from >= last, "FKP offsets")
+                last = to
+                if (pos == 0L) {
+                    list.add(Format(from, to, 0L, 0L));
+                    continue
+                }
+                var at = page + pos
+                var n = word.u8(at)
+                at += 1L
+                if (paragraph) {
+                    if (n == 0L) {
+                        n = word.u8(at) * 2L
+                        at += 1L
+                    } else
+                        n = n * 2L - 1L
+                }
+                valid(at + n <= page + 511L, "FKP property size")
+                list.add(Format(from, to, at, n))
+            }
+        }
+        return list.toArray()
+    }
+
+    fun fonts(): Array<String> {
+        val names = record(15L)
+        if (names.size < 4L) return []
+        val output = ArrayList<String>()
+        var at = 4L
+        for (_ in 0L..<names.u16(0L)) {
+            if (at >= names.size) break
+            val end = at + 1L + names.u8(at)
+            if (end > names.size || at + 40L >= end) break
+            var stop = at + 40L
+            while (stop + 1L < end && names.u16(stop) != 0L)
+                stop += 2L
+            output.add(Charset.Utf16LE.decodeLossy(names.part(at + 40L, stop - at - 40L)))
+            at = end
+        }
+        return output.toArray()
+    }
+}
+
+internal fun least(a: Long, b: Long): Long = if (a < b) a else b

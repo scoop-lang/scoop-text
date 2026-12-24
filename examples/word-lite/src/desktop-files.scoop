@@ -1,17 +1,22 @@
 package scoop.examples.wordlite
 
-import scoop.office.docx.*
+import scoop.office.*
 import scoop.platform.fs.*
 import scoop.text.*
 
-internal fun readDocument(path: Path): Story = if (path
-    .decodeUtf8Lossy()
-    .lowercaseAscii()
-    .endsWith(".docx")
-)
-    importDocument(readDocx(path.readAllBytes()))
-else
-    readStory(path.readText())
+internal fun readDocument(path: Path): Story {
+    val ext = textFormat(path.decodeUtf8Lossy())
+    if (ext != "") return importDocument(officeText(path.readAllBytes(), ext))
+    return readStory(path.readText())
+}
+
+internal fun convertFile(source: Path, target: Path) {
+    if (source == target || target.exists()) throw IllegalArgumentException(Some("请选择不同的新文件"))
+    val name = target.decodeUtf8Lossy()
+    val output = name.substring(name.lastIndexOf('.') + 1L).lowercaseAscii()
+    val doc = readOffice(source.readAllBytes())
+    target.writeAllBytes(writeOffice(doc, output))
+}
 
 internal fun loadDictionary(vocabulary: Vocabulary) {
     val file = Path.fromString("/usr/share/dict/words")

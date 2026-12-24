@@ -1,0 +1,206 @@
+package scoop.office.cfb
+
+import scoop.charset.*
+import scoop.collections.*
+import scoop.comparisons.comparatorOf
+import scoop.text.*
+
+private class Node(val name: String, val id: Long, val kind: Int, val data: Array<Byte>) {
+    val label = Charset.Utf16LE.encode(name)
+    val fold = unicodeUppercase(name)
+    val children = ArrayList<Node>()
+    var size = data.size
+    var first = -2L
+    var left = -1L
+    var right = -1L
+    var child = -1L
+    var black = true
+}
+
+/** Balanced tree with the deepest incomplete row coloured red. */
+private fun tree(items: List<Node>, start: Long, end: Long, red: Long): Long {
+    if (start == end) return -1L
+    val mid = (start + end) / 2L
+    val item = items[mid]
+    item.black = red != 0L
+    item.left = tree(items, start, mid, red - 1L)
+    item.right = tree(items, mid + 1L, end, red - 1L)
+    return item.id
+}
+
+private fun directory(parts: Array<CfbStream>, limits: CfbLimits): Array<Node> {
+    val root = Node("Root Entry", 0L, 5, [])
+    val known = HashMap<String, Node>()
+    val all = ArrayList<Node>()
+    all.add(root)
+    var total = 0L
+    for (part in parts) {
+        var dir = root
+        var path = ""
+        val names = part.name.split('/')
+        valid(names.size > 0L && names.size <= limits.depth / 2L, "nesting")
+        total += part.data.size
+        valid(total <= limits.bytes, "payload size")
+        for (i in 0L..<names.size) {
+            val name = names[i]
+            safeName(name)
+            path += "/" + unicodeUppercase(name)
+            val last = i + 1L == names.size
+            val old = known[path]
+            if (old?.name != None) {
+                valid(!last && old!!.kind == 1, "duplicate stream")
+                dir = old!!
+            } else {
+                val node = Node(name, all.size, if (last) 2 else 1, if (last) part.data else [])
+                valid(node.label.size <= 62L && all.size < limits.entries, "directory size")
+                dir.children.add(node)
+                known[path] = node
+                all.add(node)
+                dir = node
+            }
+        }
+    }
+    for (dir in all) {
+        val kids = dir.children
+        if (kids.size == 0L) continue
+        kids
+            .sortWith(
+                comparatorOf<Node> { a, b ->
+                    if (a.label.size != b.label.size)
+                        a.label.size.compareTo(b.label.size)
+                    else
+                        a.fold.compareTo(b.fold)
+                }
+            )
+        var capacity = 1L
+        var red = 0L
+        while (capacity <= kids.size) {
+            red += 1L
+            capacity = capacity * 2L + 1L
+        }
+        dir.child = tree(kids, 0L, kids.size, red)
+    }
+    return all.toArray()
+}
+
+private fun blocks(size: Long, unit: Long): Long = (size + unit - 1L) / unit
+
+private fun MutableArray<Byte>.put(at: Long, value: Long, width: Long = 4L) {
+    for (i in 0L..<width)
+        this[at + i] = (value shr (i * 8L)).toByte()
+}
+
+private fun MutableArray<Byte>.copy(at: Long, data: Array<Byte>) {
+    for (i in 0L..<data.size)
+        this[at + i] = data[i]
+}
+
+private fun MutableArray<Byte>.link(at: Long, first: Long, count: Long) {
+    for (i in first..<first + count)
+        put(at + i * 4L, if (i + 1L == first + count) -2L else i + 1L)
+}
+
+/** Writes a version 3 compound file with 512-byte sectors. Streams below
+ * 4096 bytes are stored in the root mini stream, never padded into a large one. */
+public fun writeCfb(
+    parts: Array<CfbStream>,
+    limits: CfbLimits = CfbLimits(),
+    rootClassId: Array<Byte> = []
+): Array<Byte> {
+    valid(rootClassId.size == 0L || rootClassId.size == 16L, "root CLSID")
+    val entries = directory(parts, limits)
+    val root = entries[0L]
+    var large = 0L
+    var small = 0L
+    for (item in entries) {
+        if (item.size == 0L) continue
+        if (item.size < 4096L) {
+            item.first = small
+            small += blocks(item.size, 64L)
+        } else {
+            item.first = large
+            large += blocks(item.size, 512L)
+        }
+    }
+    root.size = small * 64L
+    if (small != 0L) root.first = large
+    val miniTable = large + blocks(root.size, 512L)
+    val dir = miniTable + blocks(small, 128L)
+    val dif = dir + blocks(entries.size, 4L)
+    var fats = 0L
+    var extensions = 0L
+    while (true) {
+        val need = blocks(dif + fats + extensions, 128L)
+        if (need == fats) break
+        fats = need
+        extensions = if (fats <= 109L) 0L else blocks(fats - 109L, 127L)
+    }
+    val fat = dif + extensions
+    val length = (fat + fats + 1L) * 512L
+    valid(length <= limits.bytes && length < 2147483648L, "total size")
+    val out = MutableArray<Byte>(length) { _ -> 0.toByte() }
+    for (i in 0L..<8L)
+        out[i] = signature[i].toByte()
+    out.put(24L, 62L, 2L)
+    out.put(26L, 3L, 2L)
+    out.put(28L, 65534L, 2L)
+    out.put(30L, 9L, 2L)
+    out.put(32L, 6L, 2L)
+    out.put(44L, fats)
+    out.put(48L, dir)
+    out.put(56L, 4096L)
+    out.put(60L, if (small == 0L) -2L else miniTable)
+    out.put(64L, dir - miniTable)
+    out.put(68L, if (extensions == 0L) -2L else dif)
+    out.put(72L, extensions)
+    for (j in 0L..<109L)
+        out.put(76L + 4L * j, if (j < fats) fat + j else -1L)
+    val fatBase = (fat + 1L) * 512L
+    val miniBase = (miniTable + 1L) * 512L
+    for (j in 0L..<fats * 128L)
+        out.put(fatBase + 4L * j, -1L)
+    for (j in 0L..<(dir - miniTable) * 128L)
+        out.put(miniBase + 4L * j, -1L)
+    for (i in 0L..<extensions) {
+        val base = (dif + i + 1L) * 512L
+        for (j in 0L..<127L) {
+            val k = 109L + i * 127L + j
+            out.put(base + j * 4L, if (k < fats) fat + k else -1L)
+        }
+        out.put(base + 508L, if (i + 1L < extensions) dif + i + 1L else -2L)
+        out.put(fatBase + (dif + i) * 4L, -4L)
+    }
+    for (i in 0L..<fats)
+        out.put(fatBase + (fat + i) * 4L, -3L)
+    out.link(fatBase, large, miniTable - large)
+    out.link(fatBase, miniTable, dir - miniTable)
+    out.link(fatBase, dir, dif - dir)
+    for (i in 0L..<(dif - dir) * 4L) {
+        val off = (1L + dir) * 512L + 128L * i
+        if (i >= entries.size) {
+            for (pos in [68L, 72L, 76L])
+                out.put(off + pos, -1L)
+            continue
+        }
+        val item = entries[i]
+        out.copy(off, item.label)
+        if (i == 0L) out.copy(off + 80L, rootClassId)
+        out.put(off + 64L, item.label.size + 2L, 2L)
+        out[off + 66L] = item.kind.toByte()
+        out[off + 67L] = (if (item.black) 1 else 0).toByte()
+        out.put(off + 68L, item.left)
+        out.put(off + 72L, item.right)
+        out.put(off + 76L, item.child)
+        out.put(off + 116L, if (item.kind == 1) 0L else item.first)
+        out.put(off + 120L, item.size)
+        if (item.kind != 2 || item.size == 0L) continue
+        if (item.size < 4096L) {
+            out.link(miniBase, item.first, blocks(item.size, 64L))
+            out.copy((large + 1L) * 512L + item.first * 64L, item.data)
+        } else {
+            out.link(fatBase, item.first, blocks(item.size, 512L))
+            out.copy((item.first + 1L) * 512L, item.data)
+        }
+    }
+    return out.toArray()
+}

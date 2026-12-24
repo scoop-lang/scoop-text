@@ -1,0 +1,218 @@
+package scoop.office.xlsx
+
+import scoop.collections.HashMap
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private fun stringItem(s: XmlElement): String {
+    val result = StringBuilder()
+    for (child in s.elements()) {
+        if (child.ss("t")) result.append(child.textContent)
+        if (child.ss("r")) result.append(child.child("t").textContent)
+    }
+    return decodeString(result.toString())
+}
+
+private class WorkbookReader(
+    val pkg: OpcPackage,
+    val limits: XlsxLimits,
+    val links: Array<OpcRelationship>
+) {
+    private var count = 0L
+    private var objects = 0L
+    private val strings = ArrayList<String>()
+    private var styles: Array<XlsxStyle> = []
+
+    private fun part(kind: String): XmlElement {
+        val path = target(links, kind)
+        return if (path == "") missing else Xml.parse(pkg.requireBytes(path)).root
+    }
+
+    private fun cell(
+        n: XmlElement,
+        row: Long,
+        col: Long,
+        formulas: HashMap<Long, XlsxCell>,
+        link: String
+    ): XlsxCell {
+        val raw = n.child("v").textContent
+        val f = n.child("f")
+        var formula = f.textContent
+        val si = f.number("si", -1L)
+        if (f.attr("t") == "shared" && formula == "") {
+            val original = formulas[si] ?:
+                throw IllegalArgumentException(Some("Shared formula has no master"))
+            formula = shiftXlsxFormula(original.formula, row - original.row, col - original.column)
+        }
+        var value = raw
+        val kind = when (n.attr("t")) {
+            case "s" -> {
+                val i = raw.toLongOrNone() ?: -1L
+                requireSheet(i >= 0L && i < strings.size, "Bad shared string index")
+                value = strings[i]
+                "text"
+            }
+
+            case "str" -> {
+                value = decodeString(raw)
+                "text"
+            }
+
+            case "inlineStr" -> {
+                value = stringItem(n.child("is"))
+                "text"
+            }
+
+            case "b" -> {
+                value = if (raw == "1" || raw == "true") "1" else "0"
+                "boolean"
+            }
+
+            case "d" -> "date"
+            case "e" -> "error"
+            else -> if (raw == "") "blank" else "number"
+        }
+        val style = n.number("s")
+        requireSheet(style >= 0L && style < styles.size, "Cell style index out of range")
+        val cell = XlsxCell(row, col, value, kind, formula, style, link)
+        if (f.attr("t") == "shared" && f.textContent != "") formulas[si] = cell
+        return cell
+    }
+
+    private fun hyperlinks(root: XmlElement, rels: Array<OpcRelationship>): HashMap<
+        String,
+        String
+    > {
+        val destinations = HashMap<String, String>()
+        for (rel in rels)
+            if (rel.type.endsWith("/hyperlink")) destinations[rel.id] = rel.target
+        val result = HashMap<String, String>()
+        for (item in root.child("hyperlinks").elements()) {
+            val ref = item.attr("ref").substringBefore(':')
+            val anchor = item.attr("location")
+            result[ref] = (destinations[item.id()] ?: "") + (if (anchor == "") "" else "#" + anchor)
+        }
+        return result
+    }
+
+    private fun worksheet(path: String, name: String, hidden: Boolean): XlsxSheet {
+        val sheet = Xml.parse(pkg.requireBytes(path)).root
+        requireSheet(sheet.ss("worksheet"), "Expected a worksheet")
+        val cells = ArrayList<XlsxCell>()
+        val rows = ArrayList<XlsxRow>()
+        val columns = ArrayList<XlsxColumn>()
+        val merges = ArrayList<XlsxMerge>()
+        val relationships = pkg.relationships(path)
+        val urls = hyperlinks(sheet, relationships)
+        val shared = HashMap<Long, XlsxCell>()
+        var nextRow = 0L
+        for (col in sheet.child("cols").elements()) {
+            if (!col.ss("col")) continue
+            val first = col.number("min") - 1L
+            val last = col.number("max") - 1L
+            requireSheet(first >= 0L && last >= first && last < 16384L, "Bad column range")
+            columns.add(XlsxColumn(first, last, col.measure("width"), col.has("hidden")))
+        }
+        for (row in sheet.child("sheetData").elements()) {
+            if (!row.ss("row")) continue
+            val r = row.number("r", nextRow + 1L) - 1L
+            requireSheet(r >= 0L && r < 1048576L, "Invalid row number")
+            nextRow = r + 1L
+            if (row.has("hidden") || row.attribute("ht") != None)
+                rows.add(XlsxRow(r, row.measure("ht"), row.has("hidden")))
+            var nextColumn = 0L
+            for (n in row.elements()) {
+                if (!n.ss("c")) continue
+                count += 1L
+                requireSheet(count <= limits.cells, "Too many cells")
+                val ref = n.attr("r")
+                val address = if (ref == "")
+                    XlsxAddress(r, nextColumn)
+                else
+                    parseXlsxAddress(ref) ?:
+                        throw IllegalArgumentException(Some("Invalid reference " + ref))
+                requireSheet(
+                    address.row == r && address.column < 16384L,
+                    "Cell coordinate disagrees with row"
+                )
+                nextColumn = address.column + 1L
+                cells.add(cell(n, r, address.column, shared, urls[ref] ?: ""))
+            }
+        }
+        for (merge in sheet.child("mergeCells").elements()) {
+            if (!merge.ss("mergeCell")) continue
+            val ref = merge.attr("ref")
+            val start = parseXlsxAddress(ref.substringBefore(':')) ?:
+                throw IllegalArgumentException(Some("Invalid merge"))
+            val end = parseXlsxAddress(ref.substringAfter(':')) ?:
+                throw IllegalArgumentException(Some("Invalid merge"))
+            requireSheet(
+                start.row <= end.row && start.column <= end.column && merges.size < limits.cells,
+                "Invalid merge range"
+            )
+            merges.add(XlsxMerge(start.row, start.column, end.row, end.column))
+        }
+        val pane = sheet.child("sheetViews").child("sheetView").child("pane")
+        val frozen = pane.attr("state").startsWith("frozen")
+        val shapes = readDrawings(pkg, sheet, relationships, limits.objects - objects)
+        objects += shapes.size
+        return XlsxSheet(
+            name, cells.toArray(), merges.toArray(), columns.toArray(), rows.toArray(), hidden,
+            shapes,
+            if (frozen) pane.measure("ySplit").toLong() else 0L, if (frozen)
+                pane.measure("xSplit").toLong()
+            else
+                0L, sheet.child("autoFilter").attr("ref")
+        )
+    }
+
+    fun read(path: String): XlsxWorkbook {
+        val document = Xml.parse(pkg.requireBytes(path))
+        val workbook = document.root
+        requireSheet(workbook.ss("workbook"), "Expected SpreadsheetML")
+        val sheets = ArrayList<XlsxSheet>()
+        val tabs = workbook.child("sheets").elements()
+        styles = readStyles(part("styles"), part("theme"), limits)
+        val sharedStrings = part("sharedStrings").elements()
+        for (s in sharedStrings) {
+            if (!s.ss("si")) continue
+            requireSheet(strings.size < limits.strings, "Too many shared strings")
+            strings.add(stringItem(s))
+        }
+        for (s in tabs) {
+            if (!s.ss("sheet")) continue
+            requireSheet(sheets.size < limits.sheets && s.id() != "", "Invalid sheet list")
+            val path = target(links, "worksheet", s.id())
+            if (path == "") {
+                if (target(links, "chartsheet", s.id()) != "") continue
+                throw IllegalArgumentException(Some("Missing worksheet relationship"))
+            }
+            val entry = worksheet(
+                path,
+                decodeString(s.attr("name")),
+                s.attr("state", "visible") != "visible"
+            )
+            sheets.add(entry)
+        }
+        requireSheet(sheets.size > 0L, "No worksheets")
+        val active = workbook.child("bookViews").child("workbookView").number("activeTab")
+        return XlsxWorkbook(
+            sheets.toArray(),
+            styles,
+            if (active >= 0L && active < sheets.size) active else 0L,
+            workbook.child("workbookPr").has("date1904")
+        )
+    }
+}
+
+public fun readXlsx(
+    bytes: Array<Byte>,
+    limits: OpcLimits = OpcLimits(),
+    workbookLimits: XlsxLimits = XlsxLimits()
+): XlsxWorkbook {
+    val pkg = readOpc(bytes, limits)
+    val path = target(pkg.relationships(), "officeDocument")
+    val reader = WorkbookReader(pkg, workbookLimits, pkg.relationships(path))
+    return reader.read(path)
+}

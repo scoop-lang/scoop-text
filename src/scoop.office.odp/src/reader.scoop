@@ -1,0 +1,358 @@
+package scoop.office.odp
+
+import scoop.collections.HashMap
+import scoop.office.objects.*
+import scoop.office.odf.*
+import scoop.office.pptx.*
+import scoop.text.*
+import scoop.xml.*
+
+internal val od = "urn:oasis:names:tc:opendocument:xmlns:"
+
+internal val passive = "urn:scoop:office:object"
+
+internal val linkNS = "http://www.w3.org/1999/xlink"
+
+private val empty = XmlElement("_")
+
+private fun XmlElement.attr(domain: String, key: String, default: String = ""): String {
+    val ns = if (domain == "xlink") linkNS else od + domain + ":1.0"
+    return attributeNS(Some(ns), key) ?: default
+}
+
+private fun XmlElement.child(key: String): XmlElement {
+    for (item in elements())
+        if (item.localName == key) return item
+    return empty
+}
+
+private fun XmlElement.find(key: String): XmlElement {
+    if (localName == key) return this
+    for (e in elements()) {
+        val v = e.find(key)
+        if (v !== empty) return v
+    }
+    return empty
+}
+
+private fun length(value: String, fallback: Double): Double {
+    if (value.charLength <= 2L) return fallback
+    val scale = when (value.substring(value.charLength - 2L)) {
+        case "mm" -> 72.0 / 25.4
+        case "cm" -> 72.0 / 2.54
+        case "in" -> 72.0
+        case "pt" -> 1.0
+        case "pc" -> 12.0
+        case "px" -> 0.75
+        else -> return fallback
+    }
+    val n = value.substring(0L, value.charLength - 2L).toDoubleOrNone() ?: return fallback
+    if (!(n >= -1000000.0 && n <= 1000000.0)) return fallback
+    return n * scale
+}
+
+private fun XmlElement.measure(name: String, default: Double = 0.0): Double = length(
+    attr("svg-compatible", name),
+    default
+)
+
+private fun color(value: String, fallback: String): String = if (value.startsWith("#") &&
+    value.charLength ==
+    7L
+)
+    value.substring(1L).uppercaseAscii()
+else
+    fallback
+
+private class Styles {
+    private val map = HashMap<String, XmlElement>()
+    private val layouts = HashMap<String, XmlElement>()
+    private val masters = HashMap<String, XmlElement>()
+    fun collect(root: XmlElement) {
+        for (group in root.elements()) {
+            if (group.localName !=
+                "automatic-styles" &&
+                group.localName !=
+                "styles" &&
+                group.localName !=
+                "master-styles"
+            )
+                continue
+            for (s in group.elements()) {
+                val id = s.attr("style", "name")
+                if (id == "") continue
+                when (s.localName) {
+                    case "style" -> map[id] = s
+                    case "page-layout" -> layouts[id] = s.child("page-layout-properties")
+                    case "master-page" -> masters[id] = s
+                    else -> Unit
+                }
+            }
+        }
+    }
+    fun master(p: XmlElement): XmlElement = masters[p.attr("drawing", "master-page-name")] ?: empty
+    fun layout(p: XmlElement): XmlElement = layouts[master(p).attr("style", "page-layout-name")] ?:
+        empty
+    fun prop(name: String, type: String, ns: String, attr: String, fallback: String = ""): String {
+        var current = name
+        for (_ in 0L..<32L) {
+            val item = map[current] ?: return fallback
+            val v = item.child(type + "-properties").attr(ns, attr)
+            if (v != "") return v
+            current = item.attr("style", "parent-style-name")
+        }
+        throw IllegalArgumentException(Some("cyclic ODP style " + name))
+    }
+    fun font(name: String, original: PptxFont): PptxFont {
+        if (name == "") return original
+        val weight = prop(name, "text", "xsl-fo-compatible", "font-weight")
+        val slant = prop(name, "text", "xsl-fo-compatible", "font-style")
+        val under = prop(name, "text", "style", "text-underline-style")
+        return PptxFont(
+            length(prop(name, "text", "xsl-fo-compatible", "font-size"), original.size),
+            prop(
+                name,
+                "text",
+                "style",
+                "font-name",
+                prop(name, "text", "xsl-fo-compatible", "font-family", original.family)
+            ),
+            color(prop(name, "text", "xsl-fo-compatible", "color"), original.color),
+            if (weight == "") original.bold else weight == "bold",
+            if (slant == "") original.italic else slant == "italic",
+            if (under == "") original.underline else under != "none"
+        )
+    }
+}
+
+private class Reader(val pkg: OdfPackage) {
+    private val styles = Styles()
+    private var spaces = 0L
+    private fun runs(e: XmlElement, base: PptxFont, url: String, out: ArrayList<PptxRun>) {
+        val font = styles.font(e.attr("text", "style-name"), base)
+        val target = if (e.localName == "a") e.attr("xlink", "href", url) else url
+        for (node in e.children)
+            when (node) {
+                case Text(val str) -> out.add(PptxRun(str, font, target))
+                case CData(val str) -> out.add(PptxRun(str, font, target))
+                case Element(val child) ->
+                    when (child.localName) {
+                        case "s" -> {
+                            val n = child.attr("text", "c").toLongOrNone() ?: 1L
+                            if (n < 1L || n > 1048576L || n > 16777216L - spaces)
+                                throw IllegalArgumentException(Some("excessive ODP whitespace"))
+                            spaces += n
+                            out.add(PptxRun("".padStart(n), font, target))
+                        }
+
+                        case "tab" -> out.add(PptxRun("\t", font, target))
+                        case "line-break" -> out.add(PptxRun("\n", font, target))
+                        else -> runs(child, font, target, out)
+                    }
+                else -> Unit
+            }
+    }
+    private fun paragraphs(
+        e: XmlElement,
+        font: PptxFont,
+        out: ArrayList<PptxParagraph>,
+        level: Long = 0L
+    ) {
+        for (p in e.elements()) {
+            if (p.localName == "p" || p.localName == "h") {
+                val fragments = ArrayList<PptxRun>()
+                runs(p, font, "", fragments)
+                if (fragments.size == 0L) fragments.add(PptxRun("", font))
+                val v = styles
+                    .prop(
+                        p.attr("text", "style-name"),
+                        "paragraph",
+                        "xsl-fo-compatible",
+                        "text-align",
+                        "left"
+                    )
+                val align = if (v == "start") "left" else if (v == "end") "right" else v
+                out
+                    .add(
+                        PptxParagraph(
+                            fragments.toArray(),
+                            align,
+                            if (level > 0L) level - 1L else 0L,
+                            if (level > 0L) "•" else ""
+                        )
+                    )
+            } else if (p.localName == "list")
+                paragraphs(p, font, out, level + 1L)
+            else if (p.localName == "list-item" || p.localName == "text-box")
+                paragraphs(p, font, out, level)
+        }
+    }
+    private fun table(e: XmlElement): String {
+        val result = StringBuilder()
+        var first = true
+        for (row in e.elements())
+            if (row.localName == "table-row") {
+                if (!first) result.append("\n")
+                first = false
+                var start = true
+                for (cell in row.elements())
+                    if (cell.localName == "table-cell" || cell.localName == "covered-table-cell") {
+                        if (!start) result.append("\t")
+                        start = false
+                        val lines = ArrayList<PptxParagraph>()
+                        paragraphs(cell, PptxFont(), lines)
+                        result.append(pptxText(lines.toArray()).replace("\n", " "))
+                    }
+            }
+        return result.toString()
+    }
+
+    private fun shape(e: XmlElement): PptxShape {
+        val style = e.attr("drawing", "style-name", e.attr("presentation", "style-name"))
+        val name = e.attr("drawing", "name")
+        val lines = ArrayList<PptxParagraph>()
+        val base = styles.font(style, PptxFont())
+        paragraphs(e, base, lines)
+        val font = if (lines.size == 0L) base else lines[0L].runs[0L].font
+        val align = if (lines.size == 0L) "left" else lines[0L].align
+        val fill = if (styles.prop(style, "graphic", "drawing", "fill") == "none")
+            ""
+        else
+            color(styles.prop(style, "graphic", "drawing", "fill-color"), "")
+        val stroke = if (styles.prop(style, "graphic", "drawing", "stroke") == "none")
+            ""
+        else
+            color(styles.prop(style, "graphic", "svg-compatible", "stroke-color"), "")
+        val kind = when (e.localName) {
+            case "frame" -> "text"
+            case "custom-shape" ->
+                when (e.child("enhanced-geometry").attr("drawing", "type")) {
+                    case "ellipse" -> "ellipse"
+                    case "diamond" -> "diamond"
+                    else -> "rect"
+                }
+            case "circle" -> "ellipse"
+            case "connector" -> "line"
+            case "path" -> "line"
+            else -> e.localName
+        }
+        val role = when (e.attr("presentation", "class")) {
+            case "title" -> "title"
+            case "subtitle" -> "subTitle"
+            case "outline" -> "body"
+            else -> ""
+        }
+        val x = e.measure("x", e.measure("x1"))
+        val y = e.measure("y", e.measure("y1"))
+        val w = e.measure("width", e.measure("x2", x + 300.0) - x)
+        val h = e.measure("height", e.measure("y2", y + 54.0) - y)
+        var box = PptxShape(
+            pptxText(lines.toArray()), if (w < 0.0) x + w else x, if (h < 0.0) y + h else y,
+            if (w < 0.0) -w else w, if (h < 0.0) -h else h, kind, name, font, fill, stroke, align =
+                align, paragraphs = lines.toArray(), placeholder = role, flipX = w < 0.0, flipY =
+                h < 0.0
+        )
+        val table = e.child("table")
+        val pic = e.child("image")
+        val item = if (e.child("object") !== empty) e.child("object") else e.child("object-ole")
+        val image = pkg.file(pic.attr("xlink", "href"))
+        if (table !== empty)
+            box = box.{kind: "table", text: table(table)}
+        else if (item !== empty || e.localName == "control" || e.child("plugin") !== empty) {
+            val data = pkg.file(item.attr("xlink", "href"))
+            val obj = OfficeObject(
+                if (e.localName == "control") "control" else "ole", name,
+                data?.data ?: [], data?.mime ?: "", image?.data ?: [], item
+                    .attr("drawing", "class-id")
+            )
+            box = box.{
+                kind: "object",
+                text: if (name != "") name else obj.kind,
+                embedded: Some(obj)
+            }
+        } else if (pic !== empty)
+            box = box.{kind: "picture", image: image?.data ?: [], mime: image?.mime ?: ""}
+        val metadata = e.attributeNS(Some(passive), "kind")
+        if (metadata != None) {
+            val path = e.attributeNS(Some(passive), "data") ?: ""
+            val preview = e.attributeNS(Some(passive), "preview") ?: ""
+            box = box.{
+                kind: "object",
+                embedded: Some(
+                    OfficeObject(
+                        metadata!!, e.attributeNS(Some(passive), "name") ?: "",
+                        pkg.file(path)?.data ?: [], e.attributeNS(Some(passive), "mime") ?: "", pkg
+                            .file(preview)
+                            ?.data ?:
+                            [], e.attributeNS(Some(passive), "program") ?: ""
+                    )
+                )
+            }
+        }
+        return box
+    }
+    private fun collect(p: XmlElement, out: ArrayList<PptxShape>) {
+        for (item in p.elements()) {
+            if (item.namespaceUri != Some(od + "drawing:1.0")) continue
+            if (item.localName == "g" || item.localName == "a")
+                collect(item, out)
+            else if (item.localName != "page-thumbnail") out.add(shape(item))
+        }
+    }
+    fun read(): PptxPresentation {
+        val doc = Xml.parse(pkg.content).root
+        val body = doc.child("body").child("presentation")
+        if (pkg.kind != "presentation" || body.namespaceUri != Some(od + "office:1.0"))
+            throw IllegalArgumentException(Some("not an OpenDocument presentation"))
+        if (pkg.styles != "") styles.collect(Xml.parse(pkg.styles).root)
+        styles.collect(doc)
+        val slides = ArrayList<PptxSlide>()
+        var width = 720.0
+        var height = 540.0
+        for (page in body.elements())
+            if (page.localName == "page" && page.namespaceUri == Some(od + "drawing:1.0")) {
+                if (slides.size == 0L) {
+                    val l = styles.layout(page)
+                    width = length(l.attr("xsl-fo-compatible", "page-width"), width)
+                    height = length(l.attr("xsl-fo-compatible", "page-height"), height)
+                    if (width <= 0.0 || height <= 0.0)
+                        throw IllegalArgumentException(Some("invalid ODP slide size"))
+                }
+                val pageStyle = page.attr("drawing", "style-name")
+                val masterStyle = styles.master(page).attr("drawing", "style-name")
+                val bg = styles
+                    .prop(
+                        pageStyle,
+                        "drawing-page",
+                        "drawing",
+                        "fill-color",
+                        styles.prop(masterStyle, "drawing-page", "drawing", "fill-color")
+                    )
+                val all = ArrayList<PptxShape>()
+                collect(page, all)
+                val notes = ArrayList<PptxShape>()
+                collect(page.child("notes"), notes)
+                val speaker = StringBuilder()
+                var first = true
+                for (n in notes)
+                    if (n.text != "") {
+                        if (!first) speaker.append("\n")
+                        first = false
+                        speaker.append(n.text)
+                    }
+                slides
+                    .add(
+                        PptxSlide(
+                            all.toArray(),
+                            page.attr("drawing", "name"),
+                            color(bg, "FFFFFF"),
+                            speaker.toString(),
+                            page.attr("presentation", "visibility") == "hidden"
+                        )
+                    )
+            }
+        return PptxPresentation(slides.toArray(), width, height)
+    }
+}
+
+public fun readOdp(bytes: Array<Byte>): PptxPresentation = Reader(readOdf(bytes)).read()

@@ -1,0 +1,296 @@
+package scoop.office.doc
+
+import scoop.charset.*
+import scoop.office.cfb.*
+import scoop.office.docx.*
+import scoop.office.objects.*
+import scoop.text.*
+
+private fun inlinePicture(data: Array<Byte>, at: Long): DocxPicture? {
+    if (at < 0L || at + 68L > data.size || data.u16(at + 4L) != 68L) return None
+    val end = at + data.u32(at)
+    if (end > data.size || end <= at + 68L) return None
+    // PICF followed by OfficeArtSpContainer and OfficeArtBStoreContainer
+    // entries. Scan only complete records, never search for a magic byte
+    // sequence past the enclosing PICFAndOfficeArtData boundary.
+    var p = at + 68L
+    if (data.u16(at + 6L) == 102L) p += 1L + data.u8(p)
+    while (p + 8L <= end) {
+        val kind = data.u16(p + 2L)
+        val limit = p + 8L + data.u32(p + 4L)
+        if (limit > end) return None
+        if (kind == 0xf007L && p + 44L <= limit) {
+            p += 44L + data.u8(p + 41L)
+            continue
+        }
+        val ext = when (kind) {
+            case 0xf01dL -> "jpg"
+            case 0xf02aL -> "jpg"
+            case 0xf01eL -> "png"
+            else -> ""
+        }
+        if (ext != "") {
+            val first = p + 25L + (if ((data.u16(p) and 16L) != 0L) 16L else 0L)
+            if (first >= limit) return None
+            val width = data.u16(at + 28L).toDouble() * data.u16(at + 32L).toDouble() / 20000.0
+            val height = data.u16(at + 30L).toDouble() * data.u16(at + 34L).toDouble() / 20000.0
+            return Some(
+                DocxPicture(
+                    "image" + at.toString() + "." + ext,
+                    data.part(first, limit - first),
+                    width,
+                    height,
+                    "",
+                    false,
+                    "wrapNone",
+                    false,
+                    "column",
+                    "paragraph",
+                    0.0,
+                    0.0,
+                    "",
+                    ""
+                )
+            )
+        }
+        p = limit
+    }
+    return None
+}
+
+private class MainStory(val file: BinaryFile, val streams: Array<CfbStream>) {
+    private val names = file.fonts()
+    private val dataStream = cfbStream(streams, "Data") ?: []
+    private val blocks = ArrayList<DocxBlock>()
+    private val runs = ArrayList<DocxRun>()
+    private val paragraphs = ArrayList<DocxParagraph>()
+    private val cells = ArrayList<DocxCell>()
+    private val rows = ArrayList<DocxRow>()
+    private var columns: Array<Double> = []
+    private val fields = ArrayList<Boolean>()
+    private var hidden = 0L
+    private var total = 0L
+    private var embeddedBytes = 0L
+    private fun count() {
+        total += 1L
+        valid(total <= file.limits.records, "story complexity")
+    }
+    private fun append(run: DocxRun) {
+        count()
+        runs.add(run)
+    }
+    private fun cell() {
+        cells.add(DocxCell(paragraphs.toArray(), 1L, 0.0, "", "top", "", 5.4, 5.4, 0.0, 0.0))
+        paragraphs.clear()
+    }
+    private fun endRow(style: Properties) {
+        if (paragraphs.size > 0L) cell()
+        if (cells.size == 0L) return
+        val widths = style.grid
+        if (widths.size > columns.size) columns = widths
+        val row = Array<DocxCell>(cells.size) { i ->
+            if (i < widths.size) cells[i].{width: widths[i]} else cells[i]
+        }
+        rows.add(DocxRow(row, style.header, true, 0.0, false))
+        cells.clear()
+    }
+    private fun flushTable() {
+        if (paragraphs.size + cells.size > 0L) endRow(Properties(names))
+        if (rows.size == 0L) return
+        var width = 0.0
+        for (v in columns)
+            width += v
+        blocks
+            .add(
+                DocxBlock.Table(DocxTable(rows.toArray(), columns, width, 0.0, "start", 0.0, true))
+            )
+        rows.clear()
+        columns = []
+    }
+    private fun paragraph(style: Properties, mark: Boolean) {
+        count()
+        val p = DocxParagraph(style.para, runs.toArray())
+        runs.clear()
+        if (style.rowEnd) {
+            endRow(style)
+        } else if (mark || style.inside) {
+            paragraphs.add(p)
+            if (mark) cell()
+        } else {
+            flushTable()
+            blocks.add(DocxBlock.Paragraph(p))
+        }
+    }
+    private fun picture(ch: Properties) {
+        if (ch.objectFlag) {
+            val storage = "ObjectPool/_" + ch.pic.toString() + "/"
+            val parts = ArrayList<CfbStream>()
+            for (part in streams)
+                if (part.name.startsWith(storage))
+                    parts.add(CfbStream(part.name.substring(storage.charLength), part.data))
+            val bytes = if (parts.size == 0L) [] else writeCfb(parts.toArray())
+            embeddedBytes += bytes.size
+            valid(embeddedBytes <= file.limits.compound.bytes, "embedded objects")
+            append(
+                DocxRun(
+                    "[OLE]",
+                    ch.font,
+                    embedded = Some(
+                        OfficeObject("ole", storage, bytes, "application/x-ole-storage")
+                    )
+                )
+            )
+            return
+        }
+        val image = inlinePicture(dataStream, ch.pic)
+        if (image?.part != None) {
+            embeddedBytes += image!!.data.size
+            valid(embeddedBytes <= file.limits.compound.bytes, "dataStream")
+            append(DocxRun("", ch.font, picture = image))
+        } else
+            append(DocxRun("[图片]", ch.font, embedded = Some(OfficeObject("drawing"))))
+    }
+    private var text = StringBuilder()
+    private fun content(s: String, ch: Properties, p: Properties) {
+        fun flush() {
+            val str = text.toString()
+            if (str != "") append(DocxRun(str, ch.font))
+            text = StringBuilder()
+        }
+        for (letter in s) {
+            val c = letter.code
+            if (c == 19) {
+                valid(fields.size < 256L, "field nesting")
+                fields.add(true)
+                hidden += 1L
+                continue
+            }
+            if (c == 20 || c == 21) {
+                val last = fields.size - 1L
+                if (last >= 0L) {
+                    if (fields[last]) hidden -= 1L
+                    if (c == 21) fields.removeAt(last) else fields[last] = false
+                }
+                continue
+            }
+            if (hidden > 0L) continue
+            when (c) {
+                case 7 -> {
+                    flush();
+                    paragraph(p, true)
+                }
+
+                case 13 -> {
+                    flush();
+                    paragraph(p, false)
+                }
+
+                case 1 -> {
+                    flush();
+                    picture(ch)
+                }
+
+                case 8 -> {
+                    flush();
+                    append(DocxRun("[图形]", ch.font, embedded = Some(OfficeObject("drawing"))))
+                }
+
+                case 9 -> text.append("\t")
+                case 11 -> text.append("\n")
+
+                case 12 -> {
+                    flush();
+                    append(DocxRun("\n", ch.font, breakType = "page"))
+                }
+
+                case 14 -> {
+                    flush();
+                    append(DocxRun("\n", ch.font, breakType = "column"))
+                }
+
+                case 30 -> text.append("‑")
+                case 31 -> text.append("­")
+                else -> if (c >= 32) text.append(letter.toString())
+            }
+        }
+        flush()
+    }
+    fun read(): DocxDocument {
+        val chpx = file.formats(false)
+        val papx = file.formats(true)
+        var prior: Format? = None
+        var p = Properties(names)
+        for (piece in file.pieces()) {
+            var fc = piece.start
+            while (fc < piece.end) {
+                count()
+                val paragraph = papx.at(fc)
+                if (prior != paragraph) {
+                    p = Properties(names)
+                    prior = paragraph
+                    if ((paragraph?.count ?: 0L) >= 2L) {
+                        val format = paragraph!!
+                        val style = file.word.u16(format.offset)
+                        p.para = DocxParagraphStyle(
+                            id = style.toString(),
+                            heading = if (style >= 1L && style <= 9L) style else 0L
+                        )
+                        p.apply(file.word, format.offset + 2L, format.count - 2L)
+                        // sprmPHugePapx redirects the complete paragraph properties
+                        // (including the row-end flag) into a PrcData in Data.
+                        if (p.huge >= 0L) {
+                            val location = p.huge
+                            valid(location + 2L <= dataStream.size, "PrcData offset")
+                            val size = dataStream.u16(location)
+                            valid(location + 2L + size <= dataStream.size, "PrcData size")
+                            p.apply(dataStream, location + 2L, size)
+                        }
+                    }
+                }
+                val property = chpx.at(fc)
+                val ch = Properties(names)
+                if (property?.offset != None)
+                    ch.apply(file.word, property!!.offset, property!!.count)
+                val end = least(
+                    piece.end,
+                    least(property?.end ?: piece.end, paragraph?.end ?: piece.end)
+                )
+                valid(end > fc && (end - fc) % piece.width == 0L, "text run")
+                val charset = if (piece.width == 2L) Charset.Utf16LE else Charset.Windows1252
+                content(charset.decodeLossy(file.word.part(fc, end - fc)), ch, p)
+                fc = end
+            }
+        }
+        if (runs.size > 0L) paragraph(p, false)
+        flushTable()
+        return DocxDocument(blocks.toArray(), [file.firstSection()], compatibilityMode = Some(11L))
+    }
+}
+
+public fun readDoc(data: Array<Byte>, limits: DocLimits = DocLimits()): DocxDocument {
+    val streams = readCfb(data, limits.compound)
+    val word = cfbStream(streams, "WordDocument") ?:
+        throw IllegalArgumentException(Some("Missing WordDocument stream"))
+    valid(word.size >= 32L, "FibBase")
+    val flags = word.u16(10L)
+    valid((flags and 0x8100L) == 0L, "encrypted DOC is not supported")
+    if (word.u16(0L) == 0xa5dcL && word.u16(2L) < 0xc1L && (flags and 4L) == 0L) {
+        // Earlier uncompressed single-piece Word documents have no CLX.
+        val from = word.u32(24L)
+        val count = word.u32(28L) - from
+        valid(count > 0L && count <= limits.textUnits, "legacy text")
+        val paragraphs = ArrayList<DocxBlock>()
+        for (line in Charset.Windows1252.decodeLossy(word.part(from, count)).split('\r')) {
+            valid(paragraphs.size < limits.records, "legacy paragraphs")
+            if (line != "")
+                paragraphs
+                    .add(DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), [DocxRun(line)])))
+        }
+        return DocxDocument(paragraphs.toArray())
+    }
+    valid(word.u16(0L) == 0xa5ecL && word.u16(2L) >= 0xc1L, "unsupported FIB version")
+    val name = if ((flags and 0x200L) != 0L) "1Table" else "0Table"
+    val table = cfbStream(streams, name) ?:
+        throw IllegalArgumentException(Some("Missing " + name + " stream"))
+    return MainStory(BinaryFile(word, table, limits), streams).read()
+}

@@ -1,0 +1,35 @@
+package scoop.office.wps
+
+import scoop.office.docx.*
+import scoop.office.xlsx.*
+import scoop.office.pptx.*
+import scoop.test.*
+
+@Test
+private class Profiles {
+    @Test
+    fun word() {
+        val doc = DocxDocument(
+            [DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), [DocxRun("中文 WPS")]))]
+        )
+        val data = writeWps(doc)
+        assertEquals(28L, readWpsExtras(data).writer.size)
+        assertTrue(readWps(data).blocks.size > 0L)
+        assertEquals(1L, readWps(writeDocx(doc)).blocks.size)
+        assertFailsWith<IllegalArgumentException> { readWps([1.toByte()]) }
+    }
+    @Test
+    fun table() {
+        val book = XlsxWorkbook([XlsxSheet("工作表", [XlsxCell(5L, 1L, "测试")])])
+        val data = writeEt(book, WpsExtras(spreadsheet = [5.toByte()]))
+        assertEquals("测试", readEt(data).sheets[0L].cells[0L].value)
+        assertEquals(5.toByte(), readWpsExtras(data).spreadsheet[0L])
+        assertEquals("工作表", readEt(writeXlsx(book)).sheets[0L].name)
+    }
+    @Test
+    fun slides() {
+        val deck = PptxPresentation([PptxSlide([PptxShape("文字")])])
+        assertEquals(1L, readDps(writeDps(deck)).slides.size)
+        assertEquals(1L, readDps(writePptx(deck)).slides.size)
+    }
+}

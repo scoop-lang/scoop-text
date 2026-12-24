@@ -19,7 +19,7 @@ python examples/word-lite/run.py --docx-regression /tmp/word-lite-check
 python examples/word-lite/run.py --docx-regression ~/tmp/word-lite-live --refresh-word --check-export
 ```
 
-首次运行可能需要允许自动化控制 Word。脚本把交给 Word 的只读副本和临时 PDF 都放在 `~/tmp` 的独立子目录中，仅关闭该副本，再将结果移入指定的报告目录。已留存一套参照 PDF 时，可复用其中的原件 PDF 和 `version.txt`，并用已构建的程序独立复测。以下命令中的 `--check-export` 仍会调用 Word，并在指定 PDF 目录更新 `export-*` 文件。只复测应用时，将该选项改成 `--check-reimport`，即可用 Word Lite 再导入新 DOCX。
+首次运行可能需要允许自动化控制 Word，并授权 Word 访问 `~/tmp`。脚本把只读 DOCX 副本和临时 PDF 直接放在 `~/tmp`，两者使用相同的唯一文件名前缀。避免为每份文档新建子目录，以便 Word 复用同一文件夹的授权。脚本只关闭该副本，移出 PDF 后清理临时文件。已留存一套参照 PDF 时，可复用其中的原件 PDF 和 `version.txt`，并用已构建的程序独立复测。以下命令中的 `--check-export` 仍会调用 Word，并在指定 PDF 目录更新 `export-*` 文件。只复测应用时，将该选项改成 `--check-reimport`，即可用 Word Lite 再导入新 DOCX。
 
 ```sh
 python examples/word-lite/regression/compare.py /path/to/word-lite ~/tmp/word-lite-compare \

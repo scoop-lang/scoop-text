@@ -33,16 +33,27 @@ def refresh(directory, generated=None):
     prefix = "" if generated is None else "export-"
     for reference in sorted(files.values()):
         path = reference if generated is None else generated / reference.name
-        with tempfile.TemporaryDirectory(dir=home_tmp, prefix="scoop-word-") as scratch:
-            source = Path(scratch) / (Path(scratch).name + "-" + path.name)
-            shutil.copyfile(path, source)
+        # Keep one stable parent. A new directory for each document can
+        # trigger a new "Grant File Access" dialog for every PDF export.
+        with tempfile.NamedTemporaryFile(
+            dir=home_tmp, prefix="scoop-word-", suffix="-" + path.name
+        ) as handle:
+            source = Path(handle.name)
+            with path.open("rb") as doc:
+                shutil.copyfileobj(doc, handle)
+            handle.flush()
             pdf = source.with_suffix(".pdf")
-            version = subprocess.check_output(
-                ["osascript", HERE / "word.applescript", source, pdf, source.name],
-                text=True,
-                timeout=920,
-            ).strip()
-            shutil.move(pdf, directory / (prefix + path.stem + ".pdf"))
+            if pdf.exists() or pdf.is_symlink():
+                raise FileExistsError(pdf)
+            try:
+                version = subprocess.check_output(
+                    ["osascript", HERE / "word.applescript", source, pdf, source.name],
+                    text=True,
+                    timeout=920,
+                ).strip()
+                shutil.move(pdf, directory / (prefix + path.stem + ".pdf"))
+            finally:
+                pdf.unlink(missing_ok=True)
             print(path.name, version, flush=True)
     (directory / (prefix + "version.txt")).write_text(version + "\n", encoding="utf-8")
 

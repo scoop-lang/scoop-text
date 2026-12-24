@@ -32,7 +32,9 @@ private fun repeatText(s: String, times: Long): String {
 }
 
 private fun withLayout(run: (LayoutEngine) -> Unit) {
-    val pack = platformFontPack(face, "abc123XYZ漢字。مرحبا")
+    // These pagination fixtures use Latin text. Keep strict glyph checks without
+    // requiring unrelated system fallback fonts on every test host.
+    val pack = platformFontPack(face, "abc123XYZ")
     skiaEngine(pack, EngineOptions(fontMode = FontMode.Platform)).use { engine -> run(engine) }
 }
 

@@ -108,7 +108,7 @@ fun main(args: Array<String>) {
                 if (Path.fromString(prefix + ext) == source)
                     throw IllegalArgumentException(Some("preview must not replace the input file"))
         }
-        Studio(documentFonts(doc))
+        Studio(platform = Some(documentFonts(doc)))
             .use { studio ->
                 val book = Typesetter(studio.layout, doc).layout()
                 Path.fromString(prefix + ".layout.json").writeText(layoutReport(book))

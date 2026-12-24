@@ -80,7 +80,7 @@ private class WindowStart(doc: Story) : Closeable {
         opening: OpenProbe?,
         mount: (Desktop, ActiveApplication) -> Unit
     ) {
-        val view = Studio(fonts!!)
+        val view = Studio(platform = Some(fonts!!))
         studio = Some(view)
         fonts = None
         opening?.mark("studio")

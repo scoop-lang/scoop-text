@@ -21,6 +21,8 @@
 
 ## 试用 Word Lite
 
+[直接打开网页版](https://registry.scoop-lang.org/artifacts/word-lite/index.html)，在浏览器本地编辑、查找和下载 DOCX。详见[网页构建及验收说明](examples/web-word-lite/README.md)。
+
 运行 `python3.13 examples/word-lite/run.py --open demo.docx` 直接打开文档。用[自动化排版回归](examples/word-lite/regression/README.md)复测 10 份原件，并在安装了 Word 的 Mac 上核对重新生成的 DOCX。
 
 [远页跳转和高速滚动](examples/word-lite/NAVIGATION.md)适用于编辑和只读窗口。点击左下角页码或按 Cmd/Ctrl + J，输入页码并按回车。顺排尚未到达时，窗口先显示目标附近的快速预览。正式页码可能变化，窗口会按原文行校正阅读位置。[不规则行高与跨缓存滚动验收](examples/word-lite/CONTINUITY.md)

@@ -53,10 +53,26 @@ private class Inks : Palette {
     }
 }
 
-internal class Studio(val faces: SkiaFonts = openFonts(), private val ownsFaces: Boolean = true) :
-    Closeable {
-    val layout = engine(faces)
-    val renderer = faces.renderer()
+/** Desktop studios share decoded platform faces. A browser worker owns an
+ * explicit font pack and never attempts to discover system fonts. */
+internal class Studio(
+    pinned: FontPack? = None,
+    private val platform: SkiaFonts? = when (pinned) {
+        case None -> Some(openFonts());
+        case Some(_) -> None
+    },
+    private val ownsFaces: Boolean = true
+) : Closeable {
+    val faces: SkiaFonts get() = platform!!
+    val layout = when (pinned) {
+        case Some(val pack) ->
+            skiaEngine(pack, EngineOptions(missingGlyph = MissingGlyphPolicy.Placeholder))
+        case None -> engine(faces)
+    }
+    val renderer = when (pinned) {
+        case Some(val pack) -> skiaRenderer(pack)
+        case None -> faces.renderer()
+    }
     val art = ArtCache(layout)
     private val inks = Inks()
     private val labels = LinkedHashMap<String, ParagraphFragment>()
@@ -73,7 +89,7 @@ internal class Studio(val faces: SkiaFonts = openFonts(), private val ownsFaces:
             try {
                 layout.close()
             } finally {
-                if (ownsFaces) faces.close()
+                if (ownsFaces) platform?.close()
             }
         }
     }

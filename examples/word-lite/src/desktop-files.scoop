@@ -1,0 +1,19 @@
+package scoop.examples.wordlite
+
+import scoop.office.docx.*
+import scoop.platform.fs.*
+import scoop.text.*
+
+internal fun readDocument(path: Path): Story = if (path
+    .decodeUtf8Lossy()
+    .lowercaseAscii()
+    .endsWith(".docx")
+)
+    importDocument(readDocx(path.readAllBytes()))
+else
+    readStory(path.readText())
+
+internal fun loadDictionary(vocabulary: Vocabulary) {
+    val file = Path.fromString("/usr/share/dict/words")
+    if (file.exists()) vocabulary.addList(file.readText())
+}

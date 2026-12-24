@@ -4,19 +4,9 @@ import scoop.collections.HashMap
 import scoop.document.layout.*
 import scoop.io.encoding.Base64
 import scoop.office.docx.*
-import scoop.platform.fs.*
 import scoop.text.*
 import scoop.text.layout.*
 import scoop.text.layout.host.*
-
-internal fun readDocument(path: Path): Story = if (path
-    .decodeUtf8Lossy()
-    .lowercaseAscii()
-    .endsWith(".docx")
-)
-    importDocument(readDocx(path.readAllBytes()))
-else
-    readStory(path.readText())
 
 // The nominal margins stay on Paper so that exporting never writes the measured header extent.
 internal fun Paper.sheet(): PageFormat = PageFormat(

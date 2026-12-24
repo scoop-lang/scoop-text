@@ -24,6 +24,11 @@ internal struct Revision(
 internal class Editor(initial: Story) {
     private val history = EditHistory(Revision(initial, collapsed(0L)))
     private val state: Revision get() = history.current
+    // Selection, navigation and typing-style changes do not invalidate raster pages.
+    private var changes = 0L
+    val documentVersion: Long get() = changes
+    val canUndo: Boolean get() = history.canUndo
+    val canRedo: Boolean get() = history.canRedo
     val review = ReviewSession()
     private var serial = initial.input.stamp.revision
     private var occurrence = 0L
@@ -41,6 +46,7 @@ internal class Editor(initial: Story) {
     }
     private fun publish(next: Revision) {
         history.commit(next)
+        changes += 1L
     }
 
     private fun publishStyle(next: Revision, paragraph: Boolean) {
@@ -70,11 +76,11 @@ internal class Editor(initial: Story) {
             cancelPreedit();
             return
         }
-        val _ = history.undo()
+        if (history.undo()) changes += 1L
     }
     fun redo() {
         cancelPreedit()
-        val _ = history.redo()
+        if (history.redo()) changes += 1L
     }
     fun track() {
         review.tracking = true
@@ -112,6 +118,7 @@ internal class Editor(initial: Story) {
             Some(source.index)
         )
         history.reset(Revision(next.{input: fresh}, collapsed(0L)))
+        changes += 1L
     }
     fun setPaper(paper: Paper) {
         publish(state.{doc: doc.{paper: paper}})

@@ -58,6 +58,12 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
     val result = HashMap<Long, XlsxHighlight>()
     if (sheet.rules.size == 0L) return result
     val cells = xlsxCells(sheet)
+    var evaluator: ((String, Long) -> Boolean)? = None
+    for (rule in sheet.rules)
+        if (rule.kind == "expression") {
+            evaluator = Some(conditionEvaluator(sheet));
+            break
+        }
     var visits = 0L
     for (rule in sheet.rules) {
         val m = rule.range
@@ -68,6 +74,8 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
         var sum = 0.0;
         var n = 0L
         val kind = rule.kind
+        val ranked = kind == "top10" || kind == "bottom10"
+        val values = ArrayList<Double>()
         var left = 0L;
         var right = cells.size
         while (left < right) {
@@ -89,17 +97,44 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
             val v = c.value.toDoubleOrNone() ?: continue
             lo = if (n == 0L) v else min(lo, v)
             hi = if (n == 0L) v else max(hi, v)
+            if (ranked) values.add(v)
             sum += v;
             n += 1L
         }
         val a = rule.value.toDoubleOrNone()
         val b = rule.second.toDoubleOrNone()
+        var cutoff = 0.0
+        if (ranked && n > 0L) {
+            val sorted = values.toArray().sortedBy { x -> x }
+            val raw = max(1L, min(1000L, rule.value.toLongOrNone() ?: 10L))
+            val count = min(n, if (rule.second == "percent") (raw * n + 99L) / 100L else raw)
+            cutoff = sorted[if (kind == "top10") n - count else count - 1L]
+        }
+        val formula = if (rule.value.startsWith("=")) rule.value.substring(1L) else rule.value
         for (c in items) {
             val key = c.row * 16384L + c.column
             val old = result[key] ?: XlsxHighlight()
             val v = if (c.kind == "number") c.value.toDoubleOrNone() else None
             val scaled = kind == "dataBar" || kind == "colorScale"
             val matched = when (kind) {
+                case "expression" -> {
+                    val check = evaluator ?: continue
+                    formula.byteLength <=
+                        8192L &&
+                        check(shiftXlsxFormula(formula, c.row - m.row, c.column - m.column), key)
+                }
+
+                case "top10" -> v != None && v!! >= cutoff
+                case "bottom10" -> v != None && v!! <= cutoff
+                case "containsText" ->
+                    c.value.uppercaseAscii().contains(rule.value.uppercaseAscii())
+                case "notContainsText" ->
+                    !c.value.uppercaseAscii().contains(rule.value.uppercaseAscii())
+                case "beginsWith" ->
+                    c.value.uppercaseAscii().startsWith(rule.value.uppercaseAscii())
+                case "endsWith" -> c.value.uppercaseAscii().endsWith(rule.value.uppercaseAscii())
+                case "containsErrors" -> c.kind == "error"
+                case "notContainsErrors" -> c.kind != "error"
                 case "duplicateValues" -> (counts[c.kind + c.value.uppercaseAscii()] ?: 0L) > 1L
                 case "uniqueValues" -> counts[c.kind + c.value.uppercaseAscii()] == Some(1L)
                 case "aboveAverage" -> v != None && v!! > sum / n.toDouble()
@@ -166,13 +201,35 @@ internal fun writeConditions(xml: XmlWriter, rules: Array<XlsxRule>, offset: Lon
         val k = r.kind
         val scale = k == "colorScale" || k == "dataBar"
         val avg = k == "aboveAverage" || k == "belowAverage"
-        val type = if (scale || k == "duplicateValues" || k == "uniqueValues" || k == "expression")
+        val textTest = "|containsText|notContainsText|beginsWith|endsWith|".contains("|" + k + "|")
+        val errorTest = k == "containsErrors" || k == "notContainsErrors"
+        val type = if (k == "top10" || k == "bottom10")
+            "top10"
+        else if (textTest ||
+            errorTest ||
+            scale ||
+            k ==
+            "duplicateValues" ||
+            k ==
+            "uniqueValues" ||
+            k ==
+            "expression"
+        )
             k
         else if (avg) "aboveAverage" else "cellIs"
         xml.startElement("conditionalFormatting", [a("sqref", boxName(r.range))])
         val attrs = ArrayList<XmlAttribute>()
         attrs.add(a("type", type));
         attrs.add(a("priority", (i + 1L).toString()))
+        if (type == "top10") {
+            attrs.add(a("rank", max(1L, min(1000L, r.value.toLongOrNone() ?: 10L)).toString()))
+            if (k == "bottom10") attrs.add(a("bottom", "1"))
+            if (r.second == "percent") attrs.add(a("percent", "1"))
+        }
+        if (textTest) {
+            attrs.add(a("text", r.value));
+            attrs.add(a("operator", if (k == "notContainsText") "notContains" else k))
+        }
         if (type == "cellIs") attrs.add(a("operator", k))
         if (!scale) attrs.add(a("dxfId", (offset + i).toString()))
         if (k == "belowAverage") attrs.add(a("aboveAverage", "0"))
@@ -184,11 +241,25 @@ internal fun writeConditions(xml: XmlWriter, rules: Array<XlsxRule>, offset: Lon
             if (k == "colorScale") xml.emptyElement("color", [a("rgb", "FF" + r.low)])
             xml.emptyElement("color", [a("rgb", "FF" + r.color)])
             xml.endElement()
+        } else if (textTest || errorTest) {
+            val ref = xlsxAddress(r.range.row, r.range.column)
+            val value = "\"" + r.value.replace("\"", "\"\"") + "\""
+            val formula = when (k) {
+                case "containsErrors" -> "ISERROR(" + ref + ")"
+                case "notContainsErrors" -> "NOT(ISERROR(" + ref + "))"
+                case "beginsWith" -> "LEFT(" + ref + ",LEN(" + value + "))=" + value
+                case "endsWith" -> "RIGHT(" + ref + ",LEN(" + value + "))=" + value
+                case "notContainsText" -> "ISERROR(SEARCH(" + value + "," + ref + "))"
+                else -> "NOT(ISERROR(SEARCH(" + value + "," + ref + ")))"
+            }
+            xml.startElement("formula");
+            xml.text(formula);
+            xml.endElement()
         } else if (type == "cellIs" || type == "expression") {
             for (s in [r.value, r.second])
                 if (s != "") {
                     xml.startElement("formula");
-                    xml.text(s);
+                    xml.text(if (s.startsWith("=")) s.substring(1L) else s);
                     xml.endElement()
                 }
         }
@@ -211,13 +282,15 @@ internal fun readConditions(sheet: XmlElement, styles: Array<XmlElement>): Array
             val id = entry.number("dxfId", -1L)
             val dxf = if (id >= 0L && id < styles.size) styles[id] else missing
             val type = entry.attr("type")
-            val kind = if (type == "cellIs")
+            val kind = if (type == "top10" && entry.attr("bottom") == "1")
+                "bottom10"
+            else if (type == "cellIs")
                 entry.attr("operator")
             else if (type == "aboveAverage" && entry.attr("aboveAverage") == "0")
                 "belowAverage"
             else
                 type
-            if (!"|expression|duplicateValues|uniqueValues|colorScale|dataBar|aboveAverage|belowAverage|greaterThan|greaterThanOrEqual|lessThan|lessThanOrEqual|equal|notEqual|between|notBetween|"
+            if (!"|top10|bottom10|containsText|notContainsText|beginsWith|endsWith|containsErrors|notContainsErrors|expression|duplicateValues|uniqueValues|colorScale|dataBar|aboveAverage|belowAverage|greaterThan|greaterThanOrEqual|lessThan|lessThanOrEqual|equal|notEqual|between|notBetween|"
                 .contains("|" + kind + "|")
             )
                 continue
@@ -230,6 +303,14 @@ internal fun readConditions(sheet: XmlElement, styles: Array<XmlElement>): Array
                 if (f.ss("formula")) {
                     if (first == "") first = f.textContent else second = f.textContent
                 }
+            if (type == "top10") {
+                first = entry.attr("rank");
+                second = if (entry.attr("percent") == "1") "percent" else ""
+            }
+            if ("|containsText|notContainsText|beginsWith|endsWith|".contains("|" + type + "|")) {
+                first = entry.attr("text");
+                second = ""
+            }
             for (node in entry.child(type).elements())
                 if (node.ss("color")) {
                     if (low == "") low = rgb(node)

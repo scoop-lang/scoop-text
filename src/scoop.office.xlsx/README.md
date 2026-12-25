@@ -30,8 +30,10 @@ fun open(data: Array<Byte>): XlsxWorkbook = readXlsx(data)
 ## 计算与图表
 
 - 调用 `calculateXlsx(book)` 计算新快照，或传入 `XlsxGrid` 到 `recalculateXlsx`，直接更新编辑器稀疏索引中的公式缓存。涵盖跨表 A1、混合引用、整行整列、运算符、常用聚合、条件统计、查找、文本、日期、数学和逻辑。IF 只求值被选分支。未知函数、外部引用和超过计算预算的表达式保留已有缓存，缓存可能过时。可向计算入口传递本地墙钟的毫秒数 `localMillis`，用于 TODAY、NOW 及可复现的随机系列。未传时保留这些函数的缓存。
-- 动态数组支持 A1#、数组常量、逐元素运算、LET、SEQUENCE、UNIQUE、SORT、SORTBY、FILTER、TRANSPOSE、TAKE、DROP、CHOOSECOLS、CHOOSEROWS、VSTACK、HSTACK、TOCOL、TOROW、EXPAND、WRAPROWS、WRAPCOLS、TEXTSPLIT 和 MMULT 等。锚点的 `arrayRef` 描述整个输出范围，子格的 `spill` 标记其归属，覆盖其他数据会返回 #SPILL!。使用编辑器端口时应传入 spill 写回调和合并区域。计算限制为一百万个溢出位置。不支持迭代求解、任意 LAMBDA、外部数据和完整 Excel 函数集。
-- `xlsxHighlights(sheet)` 根据规则返回稀疏的条件样式和数据条比例，不改写基础样式。支持数字比较、区间、重复或唯一值、平均值、双色刻度与数据条。表达式规则保留公式。图标集、复杂阈值及主题色存在简化。
+- 动态数组支持 A1#、数组常量、逐元素运算、LET、LAMBDA、MAP、BYROW、BYCOL、REDUCE、SCAN、MAKEARRAY、SEQUENCE、UNIQUE、SORT、SORTBY、FILTER、TRANSPOSE、TAKE、DROP、CHOOSECOLS、CHOOSEROWS、VSTACK、HSTACK、TOCOL、TOROW、EXPAND、WRAPROWS、WRAPCOLS、TEXTSPLIT 和 MMULT 等。锚点的 `arrayRef` 描述整个输出范围，子格的 `spill` 标记其归属，覆盖其他数据会返回 #SPILL!。使用编辑器端口时应传入 spill 写回调和合并区域。计算限制为一百万个溢出位置。LAMBDA 可直接调用，也能绑定到 LET 变量。尚未覆盖工作簿级命名函数、迭代求解、外部数据和 Excel 的全部函数。
+- 统计与财务计算包括常用的正态、二项、泊松分布、折旧、分期偿还、IRR、XIRR、MIRR 和 XNPV。另有数据库条件统计、二进制至十六进制转换、工作日与假日表。统计尾部、非唯一收益率、自定义区域设置及异常输入可能与 Excel 有差异。
+- `editXlsxSheet(book, operation, area, title)` 变换当前工作表。操作包括 rename、duplicate、moveLeft、moveRight、remove、insertRows、deleteRows、insertColumns、deleteColumns。行列操作使用从零开始且包含两端的区域，跟随移动普通 A1 引用、合并区域、图表、透视表源和条件规则。返回新快照，调用方在事务结束后重算一次。删除仍被透视表依赖的字段会报错。三维引用、结构化引用和外部工作簿链接不在变换范围。
+- `xlsxHighlights(sheet)` 根据规则返回稀疏的条件样式和数据条比例，不改写基础样式。支持数字比较、区间、重复或唯一值、平均值、前后 N 项、文本、错误、双色刻度与数据条。表达式规则根据选区左上角做相对平移，在当前表的已计算非空单元格上求值。图标集、复杂阈值及主题色存在简化。
 - `xlsxPivotSheet(source, spec, title)` 从带标题的连续选区生成独立工作表和可刷新定义。行、列、值字段使用相对列号，支持 sum、count、countNums、average、min、max、product。刷新时再次调用该方法。写出 Excel 原生透视表、缓存定义和记录。多层字段、多个值、切片器、数据模型及外部连接暂不支持。
 - 用 `xlsxDisplay(cell, style, book.date1904)` 显示单元格，或用 `xlsxFormatNumber` 单独格式化。支持常用小数、百分比、千分位、货币、科学记数法、日期和时间。`xlsxDateSerial` 识别有效的 `yyyy-mm-dd` 日期，按工作簿纪元返回序号。自定义格式只解释常用子集。原始格式码随工作簿保留。
 - `xlsxChartDrawing(sheet.name, XlsxMerge(0L,0L,4L,2L), "column", "月度预算")` 绑定区域，默认使用首行标题和首列分类。系列分别保留名称、分类、数值的引用与缓存，预览用 `resolveXlsxChart`，写出时从当前单元格刷新缓存。支持 column、bar、line、area、pie、doughnut、scatter、radar、combo（最后一个系列为折线）、堆叠、数据标签、图例位置和坐标轴标题。精确双锚点尺寸、外部数据、复杂轴、趋势线和高级主题效果不保证还原。

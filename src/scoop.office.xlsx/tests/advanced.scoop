@@ -4,6 +4,199 @@ import scoop.test.*
 import scoop.collections.*
 
 @Test private class AdvancedSheetTest {
+    @Test fun closures() {
+        val formulas = [
+            "LAMBDA(a,b,a*b)(3,5)",
+            "LET(rate,4,times,LAMBDA(x,x*rate),times(5))",
+            "SUM(MAP(SEQUENCE(3),LAMBDA(v,v*v)))",
+            "REDUCE(1,{2,3,4},LAMBDA(a,b,a*b))",
+            "SUM(SCAN(0,SEQUENCE(3),LAMBDA(a,b,a+b)))",
+            "SUM(BYROW({1,2;4,5},LAMBDA(row,MAX(row))))",
+            "SUM(BYCOL({1,2;4,5},LAMBDA(col,MIN(col))))",
+            "SUM(MAKEARRAY(2,3,LAMBDA(y,x,y*x)))",
+            "SUM(MAP({2,3},{3,4},LAMBDA(x,y,x*y)))",
+            "LAMBDA(x,x)",
+            "LAMBDA(x,x)(1,2)",
+            "SUM(_xlfn.MAP({1;3},_xlfn.LAMBDA(_xlpm.val,_xlpm.val+1)))"
+        ]
+        val cells = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val book = calculateXlsx(XlsxWorkbook([XlsxSheet("F", cells)]))
+        val expected = [
+            "15",
+            "20",
+            "14",
+            "24",
+            "10",
+            "7",
+            "3",
+            "18",
+            "18",
+            "#CALC!",
+            "#VALUE!",
+            "6"
+        ]
+        for (c in book.sheets[0L].cells)
+            assertEquals(expected[c.row], c.value)
+    }
+    @Test fun formulasAsConditions() {
+        val c = [
+            XlsxCell(0L, 0L, "10", "number"),
+            XlsxCell(1L, 0L, "20", "number"),
+            XlsxCell(2L, 0L, "30", "number"),
+            XlsxCell(0L, 1L, "tea"),
+            XlsxCell(1L, 1L, "TEA TIME"),
+            XlsxCell(2L, 1L, "coffee")
+        ]
+        val r = XlsxMerge(0L, 0L, 2L, 0L)
+        val rules = [
+            XlsxRule(r, "expression", "\$A1>\$A\$2", color = "ABCDEF"),
+            XlsxRule(r, "bottom10", "1", color = "FF00FF"),
+            XlsxRule(XlsxMerge(0L, 1L, 2L, 1L), "containsText", "tea")
+        ]
+        val page = readXlsx(writeXlsx(XlsxWorkbook([XlsxSheet("Formula", c, rules = rules)])))
+            .sheets[0L]
+        val result = xlsxHighlights(page)
+        assertEquals("ABCDEF", result[32768L]!!.background)
+        assertEquals("FF00FF", result[0L]!!.background)
+        assertEquals(4L, result.size)
+    }
+    @Test fun numeric() {
+        val formulas = [
+            "DEC2HEX(255,4)",
+            "BIN2DEC(1111111111)",
+            "OCT2HEX(77)",
+            "HEX2OCT(\"F\")",
+            "DECIMAL(\"ZZ\",36)",
+            "BASE(12,2,8)",
+            "BITAND(19,5)",
+            "BITLSHIFT(8,-2)",
+            "COMBINA(3,4)",
+            "NORM.S.DIST(0,TRUE)",
+            "ROUND(NORM.S.INV(0.975),5)",
+            "ROUND(POISSON.DIST(1,1,TRUE),5)",
+            "ROUND(BINOM.DIST(4,6,0.5,FALSE),6)",
+            "ROUND(ERF(1),6)",
+            "DEC2BIN(-513)"
+        ]
+        val cells = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val book = calculateXlsx(XlsxWorkbook([XlsxSheet("F", cells)]))
+        val expected = [
+            "00FF",
+            "-1",
+            "3F",
+            "17",
+            "1295",
+            "00001100",
+            "1",
+            "2",
+            "15",
+            "0.5",
+            "1.95996",
+            "0.73576",
+            "0.234375",
+            "0.842701",
+            "#NUM!"
+        ]
+        for (c in book.sheets[0L].cells)
+            assertEquals(expected[c.row], c.value)
+    }
+    @Test fun cashFlow() {
+        val formulas = [
+            "ROUND(IRR({-100,110}),3)",
+            "ROUND(XIRR({-100;121},{10;740}),4)",
+            "ROUND(XNPV(0.1,{-100;121},{10;375}),3)",
+            "ROUND(MIRR({-100;90;90},0.1,0.1),5)",
+            "ROUND(RATE(2,0,-100,121),4)",
+            "ROUND(PPMT(0.1,1,2,210),3)",
+            "ROUND(IPMT(0.1,2,2,210),3)",
+            "ROUND(CUMIPMT(0.1,2,210,1,2,0),4)",
+            "ROUND(CUMPRINC(0.1,2,210,1,2,0),4)",
+            "ROUND(DOLLARDE(1.02,16),3)",
+            "DDB(100,0,4,2)",
+            "ROUND(EFFECT(0.1,2),5)",
+            "ROUND(FVSCHEDULE(100,{0.1,0.2}),2)",
+            "SUBTOTAL(9,{1;2;3})"
+        ]
+        val cells = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val book = calculateXlsx(XlsxWorkbook([XlsxSheet("F", cells)]))
+        val expected = [
+            "0.1",
+            "0.1",
+            "10",
+            "0.37477",
+            "0.1",
+            "-100",
+            "-11",
+            "-32",
+            "-210",
+            "1.125",
+            "25",
+            "0.1025",
+            "132",
+            "6"
+        ]
+        for (c in book.sheets[0L].cells)
+            assertEquals(expected[c.row], c.value)
+    }
+    @Test fun moreDates() {
+        val formulas = [
+            "TIMEVALUE(\"12:00 PM\")",
+            "ISOWEEKNUM(DATE(2021,1,1))",
+            "DATEDIF(DATE(2020,5,6),DATE(2024,5,5),\"Y\")",
+            "DAYS360(DATE(2020,1,1),DATE(2020,7,1))",
+            "YEARFRAC(DATE(2024,1,1),DATE(2024,7,1))",
+            "NETWORKDAYS(DATE(2024,1,1),DATE(2024,1,7),DATE(2024,1,3))",
+            "NETWORKDAYS.INTL(DATE(2024,1,1),DATE(2024,1,7),11)",
+            "DAY(WORKDAY(DATE(2024,1,1),5,DATE(2024,1,4)))",
+            "DAY(WORKDAY.INTL(DATE(2024,1,8),-1,\"0000011\"))",
+            "UNICODE(UNICHAR(19968))",
+            "FIXED(1234.567,2)",
+            "CHAR(65)",
+            "ERROR.TYPE(NA())"
+        ]
+        val cells = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val book = calculateXlsx(XlsxWorkbook([XlsxSheet("F", cells)]))
+        val expected = [
+            "0.5",
+            "53",
+            "3",
+            "180",
+            "0.5",
+            "4",
+            "6",
+            "9",
+            "5",
+            "19968",
+            "1,234.57",
+            "A",
+            "7"
+        ]
+        for (c in book.sheets[0L].cells)
+            assertEquals(expected[c.row], c.value)
+    }
+    @Test fun database() {
+        val formulas = [
+            "DSUM({\"Type\",\"Qty\";\"A\",5;\"B\",2;\"A\",9},\"Qty\",{\"Type\";\"A\"})",
+            "DGET({\"Type\",\"Qty\";\"A\",5;\"B\",2},2,{\"Type\";\"B\"})",
+            "DCOUNT({\"n\";1;2;3;4},1,{\"n\",\"n\";\">1\",\"<4\"})",
+            "SUM(MUNIT(3))"
+        ]
+        val cells = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val book = calculateXlsx(XlsxWorkbook([XlsxSheet("F", cells)]))
+        val expected = ["14", "2", "2", "3"]
+        for (c in book.sheets[0L].cells)
+            assertEquals(expected[c.row], c.value)
+    }
     @Test fun clock() {
         val formulas = [
             "TODAY()",

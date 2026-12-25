@@ -13,6 +13,11 @@
 #include "include/ports/SkFontMgr_mac_ct.h"
 #elif defined(_WIN32)
 #include "include/ports/SkTypeface_win.h"
+#elif defined(__ANDROID__)
+#include "include/core/SkFontScanner.h"
+#include "include/ports/SkFontMgr_android.h"
+#include "include/ports/SkFontMgr_android_ndk.h"
+#include "include/ports/SkFontScanner_FreeType.h"
 #elif defined(__OHOS__)
 #include "include/ports/SkFontMgr_directory.h"
 #include <native_drawing/drawing_text_typography.h>
@@ -37,6 +42,12 @@ std::vector<Manager> systemManagers() {
   out.push_back(SkFontMgr_New_CoreText(nullptr));
 #elif defined(_WIN32)
   out.push_back(SkFontMgr_New_DirectWrite());
+#elif defined(__ANDROID__)
+  auto fonts = SkFontMgr_New_AndroidNDK(false, SkFontScanner_Make_FreeType());
+  // Shell processes may not have access to the application font service.
+  if (!fonts || fonts->countFamilies() == 0)
+    fonts = SkFontMgr_New_Android(nullptr, SkFontScanner_Make_FreeType());
+  out.push_back(std::move(fonts));
 #elif defined(__OHOS__)
   OH_Drawing_FontConfigInfoErrorCode error;
   std::unique_ptr<OH_Drawing_FontConfigInfo,

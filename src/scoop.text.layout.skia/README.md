@@ -53,4 +53,4 @@ skiaRenderer(pack).use { renderer ->
 
 由 `scoop.text` 提供字素边界、段落方向、双向级别、书写系统与断行候选。内核逐行重排。Unicode 数据版本与字面来源分别记录在引擎环境里。见[方向处理审查](../../docs/review-direction.md)和[运行时审查](../../docs/review-runtime.md)。
 
-开发者从源码编译时需要匹配 `scoop.graphics 0.1.8` 的 `include/skia` 头文件，包含其 HarfBuzz 目录。CI 读取图形库发布归档，最终应用从 registry 使用目标包。工作区执行 `scoop test src/scoop.text.layout.skia --release`。测试字体及许可见 [tests/data](tests/data/README.md)。
+开发者从源码编译时需要匹配 `scoop.graphics 0.1.11` 的 `include/skia` 头文件，包含其 HarfBuzz 目录。CI 读取图形库发布归档，最终应用从 registry 使用目标包。工作区执行 `scoop test src/scoop.text.layout.skia --release`。测试字体及许可见 [tests/data](tests/data/README.md)。

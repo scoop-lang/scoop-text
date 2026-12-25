@@ -3,12 +3,12 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+from pathlib import Path
 
 
 def members():
@@ -24,6 +24,7 @@ def prepare_graphics(ui, target, sdk, work, version):
     from graphics_headers import download, stage
 
     facts = {
+        "aarch64-linux-android": {"os": "android", "arch": "aarch64", "env": "bionic"},
         "x86_64-unknown-linux-gnu": {"os": "linux", "arch": "x86_64", "env": "gnu"},
         "x86_64-pc-windows-msvc-ucrt": {
             "os": "windows",
@@ -70,6 +71,19 @@ def test(projects, args, work):
             for path, data in projects.items():
                 c = data["cone"]
                 print(f'"{c["group"]}:{c["name"]}" = {{ path = "{path}" }}', file=out)
+        if args.target == "aarch64-linux-android":
+            # This adapter has no dependency on the desktop editors or UI packages.
+            flags = [
+                "-p",
+                "scoop:scoop.text.layout.skia",
+                "--release",
+                "--target",
+                args.target,
+                *sdk_args,
+            ]
+            subprocess.run([driver, "check", *flags], check=True)
+            subprocess.run([driver, "test", "--no-run", *flags], check=True)
+            return
         for command in ("check", "test"):
             subprocess.run(
                 [driver, command, "--workspace", "--release", *sdk_args], check=True

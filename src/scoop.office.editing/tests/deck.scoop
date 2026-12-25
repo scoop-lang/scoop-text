@@ -16,6 +16,17 @@ private class PresentationCollaboration {
         start,
         start.{slides: [page, b]}
     )
+    @Test fun notesDependOnBodyButNotGeometry() {
+        val notes = edit(a.{notes: "Based on A"})
+        val moved = a.{shapes: [a.shapes[0L].{x: 70.0}, a.shapes[1L]]}
+        val changed = a.{shapes: [a.shapes[0L].{text: "New"}, a.shapes[1L]]}
+        val model = PresentationEdits()
+        assertEquals(None, model.validate(start.{slides: [moved, b]}, notes))
+        assertEquals(
+            Some(EditCode.PreconditionFailed),
+            model.validate(start.{slides: [changed, b]}, notes)
+        )
+    }
     @Test fun concurrentReorderContentAndUndo() {
         val session = EditSession<PptxPresentation, PresentationPatch>(
             "slides",

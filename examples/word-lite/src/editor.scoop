@@ -22,6 +22,7 @@ internal struct Revision(
 
 /** Snapshots own text and styles. A selection change never creates a document undo step. */
 internal class Editor(initial: Story) {
+    var journal = StoryJournal()
     private val history = EditHistory(Revision(initial, collapsed(0L)))
     private val state: Revision get() = history.current
     // Selection, navigation and typing-style changes do not invalidate raster pages.
@@ -45,9 +46,49 @@ internal class Editor(initial: Story) {
         serial += 1L
         return serial
     }
-    private fun publish(next: Revision) {
-        history.commit(next)
+    private fun notifyCommit(
+        before: Revision,
+        kind: String,
+        actor: String = "local",
+        author: String = "local",
+        splices: Array<TextSplice>? = None,
+        span: ByteRange? = None
+    ) {
+        val edits = splices ?: storyDelta(before.doc, doc)
+        val area = span ?:
+            if (edits.size > 0L) edits[edits.size - 1L].result else before.selection.range
         changes += 1L
+        journal.record(actor, kind, edits, area, author)
+    }
+    private fun publish(next: Revision, kind: String = "edit", span: ByteRange? = None) {
+        val before = state
+        history.commit(next, kind)
+        notifyCommit(before, kind, span = span)
+    }
+    fun preview(patches: Array<StoryReplacement>, author: String): StoryCandidate = reviseStory(
+        state,
+        patches,
+        author,
+        tracking,
+        serial
+    )
+    fun commitStory(candidate: StoryCandidate, author: String, accepted: Boolean) {
+        val before = state
+        val next = candidate.revision
+        if (accepted)
+            history.commit(next, "接受建议")
+        else {
+            val projection = StoryProjection(before, candidate.patches, author, tracking, serial)
+            history.integrate(next) { from, to, _ -> projection.apply(from, to) }
+        }
+        serial += candidate.patches.size
+        notifyCommit(
+            before,
+            if (accepted) "accept" else "direct",
+            if (accepted) "local" else author,
+            author,
+            Some(candidate.splices)
+        )
     }
 
     private fun publishStyle(next: Revision, paragraph: Boolean) {
@@ -58,7 +99,7 @@ internal class Editor(initial: Story) {
             val end = if (last + 1L < rows.size) rows[last + 1L].start else doc.length
             span = ByteRange(rows[blockAt(rows, range.start)].start, end)
         }
-        publish(next.{doc: review.changed(doc, next.doc, span, true, false)})
+        publish(next.{doc: review.changed(doc, next.doc, span, true, false)}, "format", Some(span))
     }
     fun select(anchor: Position, cursor: Position) {
         val i = doc.input.index
@@ -77,11 +118,13 @@ internal class Editor(initial: Story) {
             cancelPreedit();
             return
         }
-        if (history.undo()) changes += 1L
+        val before = state
+        if (history.undo()) notifyCommit(before, "undo")
     }
     fun redo() {
         cancelPreedit()
-        if (history.redo()) changes += 1L
+        val before = state
+        if (history.redo()) notifyCommit(before, "redo")
     }
     fun track() {
         review.tracking = true
@@ -126,6 +169,9 @@ internal class Editor(initial: Story) {
             source.combined,
             Some(source.index)
         )
+        journal.revoke()
+        journal.active = false
+        journal = StoryJournal()
         history.reset(Revision(next.{input: fresh}, collapsed(0L)))
         changes += 1L
     }
@@ -182,7 +228,10 @@ internal class Editor(initial: Story) {
         val next = doc
             .replace(cut, p, version(), clip, removeAnchors = attached, recorder = Some(review))
         val caret = next.input.index.snap(Position(cut.start + p.text.byteLength))
-        publish(Revision(next, EditorSelection(caret, caret), state.typing))
+        publish(
+            Revision(next, EditorSelection(caret, caret), state.typing),
+            if (clip?.input?.text != None) "paste" else "input"
+        )
     }
     fun type(text: String) {
         if (text == "" && range.start == range.end) return
@@ -416,7 +465,10 @@ internal class Editor(initial: Story) {
         } else {
             composition = None
             history.amend(original)
-            if (next.input === original.doc.input) history.amend(result) else publish(result)
+            if (next.input === original.doc.input)
+                history.amend(result)
+            else
+                publish(result, "input")
         }
     }
 }

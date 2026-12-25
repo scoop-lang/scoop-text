@@ -1,0 +1,51 @@
+package scoop.office.editing
+
+import scoop.test.*
+import scoop.document.editing.*
+import scoop.office.xlsx.*
+
+@Test private class WorkbookCollaboration {
+    @Test fun dependenciesAndNumberFormat() {
+        val base = WorkbookFrame(
+            XlsxWorkbook(
+                [XlsxSheet("S", [XlsxCell(0L, 0L, "10", "number")], id = 9L)],
+                styles = [XlsxStyle(), XlsxStyle(bold = true)]
+            )
+        )
+        val session = EditSession<WorkbookFrame, WorkbookPatch>("book", base, WorkbookEdits())
+        val user = session
+            .connect(
+                EditSource("me", "one", ActorKind.Human, "app"),
+                EditAccess(write = true, review = true)
+            )
+        val bot = session
+            .connect(EditSource("ai", "two", ActorKind.Agent, "job"), EditAccess(suggest = true))
+        val patch = WorkbookPatch(
+            base,
+            [
+                WorkbookWrite(9L, 0L, 1L, "formula", "SUM(A1:A3)", 1L),
+                WorkbookWrite(9L, 0L, 2L, "text", "budget")
+            ]
+        )
+        val p = bot.suggest(0L, patch).proposal!!
+        val _ = user
+            .submit(1L, 0L, WorkbookPatch(base, [WorkbookWrite(9L, 0L, 0L, "number", "12")]))
+        assertEquals(EditCode.Overlap, user.accept(2L, p).code)
+        assertEquals(
+            Some(EditCode.PreconditionFailed),
+            WorkbookEdits().validate(session.current, patch)
+        )
+        val fresh = WorkbookPatch(session.current, patch.writes)
+        val q = bot.suggest(1L, fresh).proposal!!
+        assertTrue(user.accept(2L, q).applied)
+        val cells = session.current.book.sheets[0L].cells
+        assertEquals(1L, cells[1L].style)
+        assertEquals("12", cells[1L].value)
+        assertTrue(user.undo(3L).applied)
+        assertEquals(1L, session.current.book.sheets[0L].cells.size)
+        assertEquals(
+            Some(EditCode.HistoryExpired),
+            WorkbookEdits().validate(base.{structure: 1L}, patch)
+        )
+    }
+}

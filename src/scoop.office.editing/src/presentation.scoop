@@ -420,6 +420,27 @@ public class PresentationEdits public constructor() :
         operation: PresentationPatch
     ): EditCode? {
         if (operation.targets.size == 0L) return Some(EditCode.NoChange)
+        // Notes proposed from slide content depend on each source text, not
+        // on the position, rotation or colour of unrelated objects.
+        for (s in operation.before.slides)
+            if (operation.has("slide/" + s.id.toString() + "/notes")) {
+                var found = false
+                for (p in document.slides)
+                    if (s.id == p.id) {
+                        found = true
+                        val text = HashMap<Long, String>()
+                        for (item in p.shapes)
+                            if (item.text != "") text[item.id] = item.text
+                        for (item in s.shapes)
+                            if (item.text != "") {
+                                if (text[item.id] != Some(item.text))
+                                    return Some(EditCode.PreconditionFailed)
+                                val _ = text.remove(item.id)
+                            }
+                        if (text.size > 0L) return Some(EditCode.PreconditionFailed)
+                    }
+                if (!found) return Some(EditCode.MissingTarget)
+            }
         if (operation.overlaps(changes(operation.before, document)))
             return Some(EditCode.PreconditionFailed)
         val result = operation.merged(document)

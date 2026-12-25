@@ -34,12 +34,23 @@ private fun relocated(raw: String, cell: XlsxAddress, axis: Boolean): String {
     return prefix + col + (if (raw.substring(prefix.charLength).contains("$")) "$" else "") + row
 }
 
+/** A formula's ordinary A1 read set. Dynamic selectors conservatively read
+ * the whole workbook. Bounds are inclusive and use the worksheet's name. */
+public struct XlsxReadRange(val sheet: String, val range: XlsxMerge)
+
+public fun xlsxFormulaReads(formula: String, home: String): Array<XlsxReadRange> {
+    val scanner = SheetEdit(home, home, "scan", XlsxMerge(0L, 0L, 0L, 0L))
+    val _ = scanner.rewrite(formula, true)
+    return scanner.references.toArray()
+}
+
 private class SheetEdit(
     private val old: String,
     private val name: String,
     private val command: String,
     area: XlsxMerge
 ) {
+    val references = ArrayList<XlsxReadRange>()
     val rows = command.endsWith("Rows")
     val insert = command.startsWith("insert")
     val structural = rows || command.endsWith("Columns")
@@ -128,11 +139,13 @@ private class SheetEdit(
             }
             val qualified = i < data.size && data[i] == '!'
             var affected = local
+            var source = old
             if (qualified) {
                 val label = if (ch == '\'' && i - start >= 2L)
                     raw.substring(start + 1L, i - 1L).replace("''", "'")
                 else
                     raw.substring(start, i)
+                source = label
                 affected = same(label)
                 i += 1L
             }
@@ -148,6 +161,29 @@ private class SheetEdit(
                 while (i < data.size && identifierChar(data[i]))
                     i += 1L
                 tail = raw.substring(at, i)
+            }
+            if (command == "scan") {
+                if (i < data.size && data[i] == '(') {
+                    if (ref.uppercaseAscii().endsWith("INDIRECT") ||
+                        ref.uppercaseAscii().endsWith("OFFSET")
+                    )
+                        references.add(XlsxReadRange("", XlsxMerge(0L, 0L, 1048575L, 16383L)))
+                } else {
+                    val axis = tail != "" && parseXlsxAddress(ref) == None
+                    val a = addressLike(ref, axis)
+                    val b = if (tail == "") a else addressLike(tail, axis)
+                    if (a != None && b != None) {
+                        val horizontal = axis && ref.replace("$", "").toLongOrNone() != None
+                        val region = XlsxMerge(
+                            min(a!!.row, b!!.row),
+                            min(a!!.column, b!!.column),
+                            if (axis && !horizontal) 1048575L else max(a!!.row, b!!.row),
+                            if (horizontal) 16383L else max(a!!.column, b!!.column)
+                        )
+                        references.add(XlsxReadRange(source, region))
+                    }
+                }
+                continue
             }
             if (!affected || (i < data.size && data[i] == '(')) {
                 out.append(raw.substring(start, i));

@@ -2,6 +2,8 @@ package scoop.examples.wordlite
 
 import scoop.json.*
 import scoop.text.*
+import scoop.text.layout.*
+import scoop.collections.*
 
 /** Logical page geometry before device scaling. The diagnostic is never a document input. */
 internal fun layoutReport(book: Book): String {
@@ -78,4 +80,146 @@ internal fun layoutReport(book: Book): String {
                 )
             }
         )
+}
+
+/** Page numbers are zero based and rectangles use device-independent page
+ * coordinates. Reports omit full page text, image bytes and edit history. */
+internal struct StoryBox(val page: Long, val bounds: LayoutRect, val role: String)
+
+internal class StoryGeometry(
+    val version: Long,
+    val pages: Long,
+    val complete: Boolean,
+    val preview: Boolean,
+    val boxes: Array<StoryBox>,
+    val warnings: Array<String>
+)
+
+internal fun storyGeometry(book: Book, scope: ByteRange, version: Long): StoryGeometry {
+    val doc = book.story
+    doc.input.index.check(scope)
+    val paper = doc.paper
+    val boxes = ArrayList<StoryBox>()
+    val flags = ArrayList<String>()
+    fun warn(message: String) {
+        if (!flags.contains(message)) flags.add(message)
+    }
+    fun add(page: Long, b: LayoutRect, role: String) {
+        if (b.x <
+            -0.5 ||
+            b.y <
+            -0.5 ||
+            b.x +
+            b.width >
+            paper.width +
+            0.5 ||
+            b.y +
+            b.height >
+            paper.height +
+            0.5
+        )
+            warn("OutsidePage")
+        if (b.width <= 0.0 || b.height < 0.0) warn("Clipped")
+        if (role == "float")
+            for (other in boxes) {
+                val a = other.bounds
+                if (other.page ==
+                    page &&
+                    a.x +
+                    1.0 <
+                    b.x +
+                    b.width &&
+                    b.x +
+                    1.0 <
+                    a.x +
+                    a.width &&
+                    a.y +
+                    1.0 <
+                    b.y +
+                    b.height &&
+                    b.y +
+                    1.0 <
+                    a.y +
+                    a.height
+                )
+                    warn("PossibleOverlap")
+            }
+        boxes.add(StoryBox(page, b, role))
+    }
+    val blocks = paragraphs(doc.input)
+    for (i in 0L..<book.pieces.size) {
+        val p = book.pieces[i]
+        if (p.repeated) continue
+        val hit = intersect(p.range, scope) ?: continue
+        for (part in p.boxes(hit)) {
+            val rect = p.rect(part.rect)
+            add(p.page, rect, if (p.cell) "cell" else "text")
+            if (p.cell && rect.x + rect.width > p.box.x + p.box.width + 0.5) warn("Clipped")
+        }
+        if (i +
+            1L <
+            book.pieces.size &&
+            book.pieces[i + 1L].page >
+            p.page &&
+            doc.formats[blockAt(blocks, p.range.start)].heading >
+            0L
+        )
+            warn("OrphanHeading")
+        for (o in doc.input.objects)
+            if (o.range.start >= hit.start && o.range.end <= hit.end) {
+                for (part in p.boxes(o.range))
+                    add(p.page, p.rect(part.rect), "inline")
+            }
+    }
+    for (item in book.layout.objects) {
+        if (item.index < 0L || item.index >= paper.objects.size) continue
+        val anchor = paper.objects[item.index].anchor
+        if ((anchor == None && scope.start == 0L && scope.end == doc.length) ||
+            (anchor != None && anchor!! >= scope.start && anchor!! < scope.end)
+        )
+            add(item.page, item.box, "float")
+    }
+    return StoryGeometry(
+        version,
+        book.count,
+        book.complete,
+        book.preview,
+        boxes.toArray(),
+        flags.toArray()
+    )
+}
+
+internal class LayoutImpact(
+    val original: StoryGeometry,
+    val candidate: StoryGeometry,
+    val addedPages: Long,
+    val affectedPages: Array<Long>
+)
+
+internal fun compareLayout(
+    before: Book,
+    after: Book,
+    original: ByteRange,
+    result: ByteRange,
+    version: Long
+): LayoutImpact {
+    val left = storyGeometry(before, original, version)
+    val right = storyGeometry(after, result, version)
+    val pages = ArrayList<Long>()
+    val seen = HashMap<Long, Boolean>()
+    for (report in [left, right])
+        for (item in report.boxes)
+            for (delta in [-1L, 0L, 1L]) {
+                val p = item.page + delta
+                if (p >= 0L && p < maxSize(left.pages, right.pages) && seen[p] != Some(true)) {
+                    pages.add(p);
+                    seen[p] = true
+                }
+            }
+    return LayoutImpact(
+        left,
+        right,
+        if (left.complete && right.complete) maxSize(0L, right.pages - left.pages) else 0L,
+        pages.toArray()
+    )
 }

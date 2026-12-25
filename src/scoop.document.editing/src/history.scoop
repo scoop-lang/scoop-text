@@ -89,6 +89,48 @@ public class EditHistory<T> public constructor(initial: T, private val limit: Lo
         entry = Entry(next, HistoryPoint(epoch, revision))
     }
 
+    /** Atomically integrate a change by another source. Rebase both local
+     * branches from the current entry outwards. None is a conflict barrier.
+     * No local undo step is created, and in-flight saves keep their old point. */
+    public fun integrate(next: T, project: (T, T, T) -> T?) {
+        stable()
+        var serial = revision
+        fun branch(source: ArrayList<Step<T>>): ArrayList<Step<T>> {
+            val out = ArrayList<Step<T>>()
+            var old = entry.value
+            var fresh = next
+            var i = source.size
+            while (i > 0L) {
+                i -= 1L
+                val step = source[i]
+                val mapped = project(old, step.before.value, fresh) ?: break
+                old = step.before.value
+                fresh = mapped
+                out.add(Step(Entry(mapped, step.before.point), step.label))
+            }
+            return out
+        }
+        val undo = branch(back)
+        val redo = branch(forward)
+        if (serial > Long.MAX_VALUE - undo.size - redo.size - 1L)
+            throw IllegalStateException(Some("history revision exhausted"))
+        invalidateSavePoint()
+        back.clear()
+        forward.clear()
+        for (i in 0L..<undo.size) {
+            val step = undo[undo.size - i - 1L]
+            serial += 1L
+            back.add(Step(Entry(step.before.value, HistoryPoint(epoch, serial)), step.label))
+        }
+        for (i in 0L..<redo.size) {
+            val step = redo[redo.size - i - 1L]
+            serial += 1L
+            forward.add(Step(Entry(step.before.value, HistoryPoint(epoch, serial)), step.label))
+        }
+        revision = serial + 1L
+        entry = Entry(next, HistoryPoint(epoch, revision))
+    }
+
     public fun undo(): Boolean {
         if (!canUndo) return false
         val step = back.removeAt(back.size - 1L)

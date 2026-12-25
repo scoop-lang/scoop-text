@@ -19,7 +19,7 @@ readme = "README.md"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
 "scoop:scoop.text" = { path = "../scoop.text", version = "0.1.2" }
-"scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.1.1" }
+"scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.1.2" }
 "scoop:scoop.office" = { path = "../scoop.office", version = "0.1.1" }
 "scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.2" }
 "scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.1" }

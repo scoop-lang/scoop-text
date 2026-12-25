@@ -13,6 +13,45 @@ private fun session(s: String): EditSession<String, TextPatch> = EditSession("fi
 
 @Test
 private class CollaborationTest {
+    @Test fun readSetAndReviewJournal() {
+        val doc = session("10 ...")
+        val user = doc.connect(human("desk"), EditAccess(write = true, review = true))
+        val bot = doc.connect(agent(), EditAccess(write = true, suggest = true))
+        val read = TextPatch(ByteRange(0L, 2L), "10", Some("10"))
+        val p = bot.suggestReading(0L, insert(6L, "10"), [read]).proposal!!
+        assertTrue(user.submit(1L, 0L, TextPatch(ByteRange(0L, 2L), "12")).applied)
+        assertEquals(EditCode.PreconditionFailed, user.accept(2L, p).code)
+        assertEquals(ReviewState.Refresh, p.state)
+        assertEquals(
+            EditCode.PreconditionFailed,
+            bot.submitReading(1L, 1L, insert(6L, "10"), [read]).code
+        )
+        assertEquals(0L, doc.proposals.size)
+        assertEquals(1L, bot.reviewsSince(0L)!!.size)
+        val p2 = bot.suggest(1L, insert(6L, "12")).proposal!!
+        assertEquals(EditCode.Rejected, user.reject(p2).code)
+        assertEquals(2L, bot.reviewVersion)
+        assertEquals(EditCode.Rejected, bot.suggestion(2L)!!.code)
+        assertEquals(1L, doc.revision)
+    }
+    @Test fun reviewWindow() {
+        val doc = session("base")
+        val user = doc.connect(human("desk"), EditAccess(write = true, review = true))
+        val bot = doc.connect(agent(), EditAccess(suggest = true))
+        val p = bot.suggest(0L, insert(0L, "test")).proposal!!
+        for (i in 1L..<258L) {
+            if (i == 257L) assertEquals(ReviewState.Pending, p.state)
+            assertTrue(user.submit(i, doc.revision, insert(doc.current.byteLength, ".")).applied)
+        }
+        assertEquals(ReviewState.Refresh, p.state)
+        assertEquals(0L, doc.proposals.size)
+        assertEquals(EditCode.HistoryExpired, bot.suggestion(1L)!!.code)
+        val q = bot.suggest(doc.revision, insert(0L, "updated")).proposal!!
+        bot.close()
+        assertEquals(ReviewState.Cancelled, q.state)
+        assertEquals(EditCode.UnknownProposal, user.accept(user.nextSequence, q).code)
+    }
+
     @Test
     fun concurrentProducersAndUndo() {
         val doc = session("ab")

@@ -35,8 +35,10 @@ def validate(site, assets=ASSETS):
     prefix = f"releases/{release.name}/"
     # Office 0.2.0 predates the separate presentation module. Require it
     # exactly when the browser entry imports it, and hash it with the release.
-    if assets == OFFICE_ASSETS and '"./presentation.mjs"' in (release / "slides.mjs").read_text():
-        assets = assets | {"presentation.mjs"}
+    if assets == OFFICE_ASSETS:
+        for entrypoint, module in (("slides.mjs", "presentation.mjs"), ("sheet.mjs", "charts.mjs")):
+            if f'"./{module}"' in (release / entrypoint).read_text():
+                assets = assets | {module}
     expected = {prefix + name for name in assets}
     actual = set()
     for path in site.rglob("*"):

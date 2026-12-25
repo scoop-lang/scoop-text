@@ -29,3 +29,7 @@ fun example(): Array<Byte> {
 - 标准演示时间线和常见过渡可写回 PPTX。未识别的预设会简化，交互触发器、按段落的子时间线、声音、视频和自定义运动路径无法完整还原。PPT、ODP 和旧版 DPS 适配器尚未映射这些新字段。
 
 结构参考 [Microsoft PresentationML](https://learn.microsoft.com/en-us/office/open-xml/presentation/working-with-presentation-slides)。运行 `scoop test src/scoop.office.pptx --release`。
+
+## 编辑几何
+
+`pptxArrange` 通过稳定的形状 ID 对齐、等距分布、统一宽高、旋转或翻转。默认参照所选对象外框，传入页面宽高可改为按页对齐。`pptxResizeTable` 在保留形状 ID 和既有单元格文字的前提下调整行列。调用方通过 `PresentationPatch` 提交新快照，协作、撤销和只读检查沿用同一入口。

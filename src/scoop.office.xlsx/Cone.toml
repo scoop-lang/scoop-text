@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.xlsx"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "SpreadsheetML 工作簿读写、样式与公式交换"
 categories = ["text"]

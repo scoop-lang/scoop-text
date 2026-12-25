@@ -5,6 +5,26 @@ import scoop.test.*
 
 @Test
 private class ChartTest {
+    @Test fun scatter() {
+        val chart = XlsxChart(
+            "scatter",
+            "XY",
+            [XlsxSeries("p", ["3", "5"], ["1", "2"])],
+            true,
+            "standard",
+            true,
+            "r",
+            "时间",
+            "数量"
+        )
+        val saved = readChart(writeChart(chart))!!
+        assertEquals("scatter", saved.kind)
+        assertEquals("时间", saved.xTitle)
+        assertEquals("数量", saved.yTitle)
+        assertEquals(true, saved.dataLabels)
+        assertEquals("r", saved.legendPosition)
+        assertEquals("2", saved.series[0L].labels[1L])
+    }
     @Test fun referencesAndValues() {
         val name = "Bob's 季度"
         val data = [
@@ -17,13 +37,13 @@ private class ChartTest {
             XlsxCell(2L, 0L, "乙"),
             XlsxCell(2L, 1L, "72", "number", "B2*1.2")
         ]
-        val kinds = ["column", "line", "pie", "area", "bar", "doughnut"]
+        val kinds = ["column", "line", "pie", "area", "bar", "doughnut", "combo", "radar"]
         val drawings = Array<XlsxDrawing>(kinds.size) { i ->
             xlsxChartDrawing(name, XlsxMerge(0L, 0L, 2L, 2L), kinds[i], "销售 & 成本").{row: i * 18L}
         }
         val file = writeXlsx(XlsxWorkbook([XlsxSheet(name, data, drawings = drawings)]))
         val sheet = readXlsx(file).sheets[0L]
-        assertEquals(6L, sheet.drawings.size)
+        assertEquals(kinds.size, sheet.drawings.size)
         for (i in 0L..<kinds.size) {
             val chart = sheet.drawings[i].chart!!
             assertEquals(kinds[i], chart.kind)

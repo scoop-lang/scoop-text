@@ -167,6 +167,87 @@ private class Writer(val doc: DocxDocument) {
     private val pkg = OpcBuilder()
     private val numbers = ArrayList<DocxNumbering>()
     private val ids = HashMap<String, String>()
+    private val comments = ArrayList<DocxMarker>()
+    private var paraSerial = 10000000L
+    private fun attributes(m: DocxMarker, id: String): Array<XmlAttribute> {
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(w("id", id));
+        attrs.add(w("author", if (m.author == "") "Scoop Office" else m.author))
+        if (m.date != "") attrs.add(w("date", m.date))
+        return attrs.toArray()
+    }
+    private fun writeComments() {
+        if (comments.size == 0L) return
+        val ext = StringBuilder()
+        val meta = XmlWriter { s -> ext.append(s) }
+        meta.declaration()
+        meta
+            .startElement(
+                "w15:commentsEx",
+                [a("xmlns:w15", "http://schemas.microsoft.com/office/word/2012/wordml")]
+            )
+        val data = xmlPart("comments") { x ->
+            var last = 0L
+            for (m in comments) {
+                val n = m.id.toLongOrNone() ?: 0L;
+                if (n > last) last = n
+            }
+            fun entry(m: DocxMarker, id: String, text: String, parent: String): String {
+                x.startElement("w:comment", attributes(m, id))
+                var para = ""
+                for (line in text.split('\n')) {
+                    paraSerial += 1L;
+                    para = paraSerial.toString()
+                    x
+                        .startElement(
+                            "w:p",
+                            [
+                                a(
+                                    "xmlns:w14",
+                                    "http://schemas.microsoft.com/office/word/2010/wordml"
+                                ),
+                                a("w14:paraId", para)
+                            ]
+                        )
+                    x.begin("r");
+                    x.startElement("w:t", [a("xml:space", "preserve")]);
+                    x.text(line);
+                    x.endElement();
+                    x.endElement();
+                    x.endElement()
+                }
+                x.endElement()
+                val attrs = ArrayList<XmlAttribute>()
+                attrs.add(a("w15:paraId", para));
+                attrs.add(a("w15:done", if (m.resolved) "1" else "0"))
+                if (parent != "") attrs.add(a("w15:paraIdParent", parent))
+                meta.emptyElement("w15:commentEx", attrs.toArray())
+                return para
+            }
+            for (m in comments) {
+                val root = entry(m, m.id, m.text, "")
+                if (m.replies != "")
+                    for (reply in m.replies.split('\n')) {
+                        last += 1L
+                        val _ = entry(m, last.toString(), reply, root)
+                    }
+            }
+        }
+        meta.endElement();
+        meta.finish()
+        val _ = extra("comments", data)
+        val path = "word/commentsExtended.xml"
+        pkg.add(path, "application/vnd.ms-word.commentsExtended+xml", ext.toString().toByteArray())
+        pkg
+            .relate(
+                mainPath,
+                OpcRelationship(
+                    "extendedComments",
+                    "http://schemas.microsoft.com/office/2011/relationships/commentsExtended",
+                    path
+                )
+            )
+    }
     private val foot = ArrayList<DocxRun>()
     private val end = ArrayList<DocxRun>()
     private var serial = 0L
@@ -203,6 +284,43 @@ private class Writer(val doc: DocxDocument) {
     }
 
     private fun run(x: XmlWriter, source: String, r: DocxRun) {
+        if (r.marker?.kind != None) {
+            val m = r.marker!!
+            val id = [w("id", m.id)]
+            when (m.kind) {
+                case "commentStart" -> {
+                    comments.add(m);
+                    x.emptyElement("w:commentRangeStart", id)
+                }
+
+                case "commentEnd" -> {
+                    x.emptyElement("w:commentRangeEnd", id);
+                    x.begin("r");
+                    x.emptyElement("w:commentReference", id);
+                    x.endElement()
+                }
+
+                case "bookmarkStart" ->
+                    x.emptyElement("w:bookmarkStart", [w("id", m.id), w("name", m.text)])
+                case "bookmarkEnd" -> x.emptyElement("w:bookmarkEnd", id)
+                case "insertStart" -> x.startElement("w:ins", attributes(m, m.id))
+                case "insertEnd" -> x.endElement()
+
+                case "delete" -> {
+                    x.startElement("w:del", attributes(m, m.id));
+                    x.begin("r");
+                    x.font(r.font)
+                    x.startElement("w:delText", [a("xml:space", "preserve")]);
+                    x.text(m.text)
+                    x.endElement();
+                    x.endElement();
+                    x.endElement()
+                }
+
+                else -> Unit
+            }
+            return
+        }
         if (r.embedded?.kind != None) {
             serial += 1L
             val label = writePassive(r.embedded!!, pkg, source, serial.toString())
@@ -613,6 +731,7 @@ private class Writer(val doc: DocxDocument) {
             }
             val _ = extra("settings", settings)
         }
+        writeComments()
         numbering()
         notes("footnote", foot)
         notes("endnote", end)

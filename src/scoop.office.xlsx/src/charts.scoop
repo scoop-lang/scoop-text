@@ -22,7 +22,11 @@ public struct XlsxChart(
     val title: String,
     val series: Array<XlsxSeries>,
     val legend: Boolean = true,
-    val grouping: String = "standard"
+    val grouping: String = "standard",
+    val dataLabels: Boolean = false,
+    val legendPosition: String = "b",
+    val xTitle: String = "",
+    val yTitle: String = ""
 )
 
 private fun absolute(row: Long, col: Long): String {
@@ -199,13 +203,29 @@ private class ChartReader {
         val chart = root.child("chart")
         val plot = chart.child("plotArea")
         var data = missing
+        var line = missing
         for (child in plot.elements()) {
             if (!child.localName.endsWith("Chart")) continue
-            if (data !== missing) return None
-            data = child
+            if (data === missing)
+                data = child
+            else if (data.localName ==
+                "barChart" &&
+                child.localName ==
+                "lineChart" &&
+                line ===
+                missing
+            )
+                line = child
+            else
+                return None
         }
         val kind = when (data.localName) {
-            case "barChart" -> if (data.child("barDir").attr("val") == "bar") "bar" else "column"
+            case "scatterChart" -> "scatter"
+            case "radarChart" -> "radar"
+            case "barChart" ->
+                if (line !== missing)
+                    "combo"
+                else if (data.child("barDir").attr("val") == "bar") "bar" else "column"
             case "lineChart" -> "line"
             case "areaChart" -> "area"
             case "pieChart" -> "pie"
@@ -218,27 +238,35 @@ private class ChartReader {
         else
             title.first("v").textContent
         val series = ArrayList<XlsxSeries>()
-        for (s in data.elements()) {
-            if (s.localName != "ser") continue
-            if (series.size >= 255L) return None
-            val label = s.child("cat")
-            val values = s.child("val")
-            val name = s.child("tx")
-            val color = s.child("spPr").first("srgbClr").attr("val")
-            series
-                .add(
-                    XlsxSeries(
-                        name.first("v").textContent,
-                        cache(values),
-                        cache(label),
-                        name.first("f").textContent,
-                        values.first("f").textContent,
-                        label.first("f").textContent,
-                        color
+        for (group in [data, line])
+            for (s in group.elements()) {
+                if (s.localName != "ser") continue
+                if (series.size >= 255L) return None
+                val label = s.child(if (kind == "scatter") "xVal" else "cat")
+                val values = s.child(if (kind == "scatter") "yVal" else "val")
+                val name = s.child("tx")
+                val color = s.child("spPr").first("srgbClr").attr("val")
+                series
+                    .add(
+                        XlsxSeries(
+                            name.first("v").textContent,
+                            cache(values),
+                            cache(label),
+                            name.first("f").textContent,
+                            values.first("f").textContent,
+                            label.first("f").textContent,
+                            color
+                        )
                     )
-                )
-        }
+            }
         if (series.size == 0L) return None
+        var xt = "";
+        var yt = ""
+        for (axis in plot.elements())
+            if (axis.localName == "catAx" || axis.localName == "valAx") {
+                val title = axis.child("title").child("tx").textContent.trim()
+                if (axis.child("axPos").attr("val") == "b") xt = title else yt = title
+            }
         val g = data.child("grouping").attr("val", "standard")
         return Some(
             XlsxChart(
@@ -246,7 +274,10 @@ private class ChartReader {
                 titleText,
                 series.toArray(),
                 chart.child("legend") !== missing,
-                if (g == "clustered") "standard" else g
+                if (g == "clustered") "standard" else g, data
+                    .child("dLbls")
+                    .child("showVal")
+                    .has("val"), chart.child("legend").child("legendPos").attr("val", "b"), xt, yt
             )
         )
     }

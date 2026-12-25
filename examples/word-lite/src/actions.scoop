@@ -9,12 +9,44 @@ import scoop.window.TextDeletion
 private val defaultTabs = ["开始", "样式", "段落", "插入", "布局", "审阅", "文件"]
 
 private val defaultTools = [
-    ["撤销", "重做", "标题", "正文", "加粗", "斜体", "下划线", "高亮", "字号+", "字号−", "字色", "删除线"],
+    [
+        "撤销",
+        "重做",
+        "标题",
+        "正文",
+        "加粗",
+        "斜体",
+        "下划线",
+        "高亮",
+        "字号+",
+        "字号−",
+        "字色",
+        "删除线",
+        "格式刷",
+        "应用格式",
+        "清除格式"
+    ],
     ["正文样式", "标题 1", "标题 2", "引用", "多级编号", "升级", "降级", "重新编号", "继续编号", "自定编号"],
-    ["居左", "居中", "居右", "两端", "分散", "项目符号", "编号", "缩进+", "缩进−", "行距", "段距"],
+    [
+        "居左",
+        "居中",
+        "居右",
+        "两端",
+        "分散",
+        "项目符号",
+        "编号",
+        "缩进+",
+        "缩进−",
+        "行距",
+        "段距",
+        "单倍行距",
+        "1.5 倍行距",
+        "双倍行距",
+        "段前距"
+    ],
     ["组件", "图片", "表格", "表头", "文本框", "锚定框", "目录", "分页符", "分栏符", "制表符", "软回车", "上标", "下标", "特殊符号"],
     ["单栏", "双栏", "横向", "纵向", "竖排", "横排", "窄边距", "常规", "段中不分", "与下段同页"],
-    ["批注", "下一批注", "回复批注", "解决批注", "删除批注", "书签", "链接", "脚注", "尾注", "全选"],
+    ["批注", "下一批注", "回复批注", "解决批注", "删除批注", "书签", "链接", "脚注", "尾注", "全选", "移除链接", "字数统计"],
     ["新建", "打开", "另存为", "导出 RTF", "导出本页", "页眉", "页脚", "移除图片"]
 ]
 
@@ -43,6 +75,7 @@ else
 internal class Actions(val editor: Editor, val engine: LayoutEngine? = None) {
     val proof = ProofSession()
     var pad: FormulaPad? = None
+    private var copiedStyle: RunStyle? = None
     var exactCase = true
     var whole = false
     fun marks(): Array<SourceMark> = if (editor.marked != None)
@@ -97,6 +130,73 @@ internal class Actions(val editor: Editor, val engine: LayoutEngine? = None) {
             case "撤销" -> e.undo()
             case "重做" -> e.redo()
             case "全选" -> e.select(ByteRange(0L, e.doc.length))
+
+            case "格式刷" -> {
+                copiedStyle = Some(e.current);
+                message = "已复制格式，选择目标文字并点“应用格式”"
+            }
+
+            case "应用格式" -> {
+                val style = copiedStyle;
+                if (style?.language == None) message = "请先用格式刷复制格式" else e.format { _ -> style!! }
+            }
+
+            case "清除格式" -> e.format { _ -> body }
+            case "单倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(1.0)} }
+            case "1.5 倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(1.5)} }
+            case "双倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(2.0)} }
+            case "段前距" -> e.formatParagraph { f -> f.{before: if (f.before > 0.0) 0.0 else 12.0} }
+
+            case "移除链接" -> {
+                val all = ArrayList<Note>()
+                for (n in e.doc.notes)
+                    if (n.kind !=
+                        NoteKind.Link ||
+                        n.range.end <=
+                        e.range.start ||
+                        n.range.start >
+                        e.range.end ||
+                        (e.range.start != e.range.end && n.range.start == e.range.end)
+                    )
+                        all.add(n)
+                if (all.size == e.doc.notes.size)
+                    message = "当前位置没有链接"
+                else
+                    e.updateNotes(all.toArray())
+            }
+
+            case "字数统计" -> {
+                val selected = e.range.start != e.range.end
+                val text = if (selected) e.doc.text(e.range) else e.doc.text()
+                var letters = 0L;
+                var words = 0L;
+                var inside = false;
+                var lines = 1L
+                for (ch in text.toMutableCharArray()) {
+                    if (ch == '\n') lines += 1L
+                    val c = ch.code
+                    val space = c <= 32 || c == 160 || c == 12288
+                    if (!space) letters += 1L
+                    val ideograph = (c >= 13312 && c <= 40959) ||
+                        (c >= 12352 && c <= 12543) ||
+                        (c >= 44032 && c <= 55203)
+                    val word = (c >= 48 && c <= 57) ||
+                        (c >= 65 && c <= 90) ||
+                        (c >= 97 && c <= 122) ||
+                        (c >= 192 && c <= 8191)
+                    if (ideograph || (word && !inside)) words += 1L
+                    inside = word
+                }
+                message = (if (selected) "选区" else "全文") +
+                    " · " +
+                    words.toString() +
+                    " 字词 · " +
+                    letters.toString() +
+                    " 字符（不含空格） · " +
+                    lines.toString() +
+                    " 段"
+            }
+
             case "标题" -> e.format { _ -> subhead }
             case "正文" -> e.format { _ -> body }
             case "正文样式" -> e.applyStyle("正文")

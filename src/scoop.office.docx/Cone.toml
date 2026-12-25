@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.docx"
-version = "0.1.1"
+version = "0.1.2"
 kind = "library"
 description = "DOCX 读写、样式解析与文档结构"
 categories = ["text"]

@@ -1,0 +1,257 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+import scoop.xml.*
+
+/** Conditions are ordered from high to low priority. Values are independent of
+ * the base style. Colors use RRGGBB, never palette indexes. */
+public struct XlsxRule(
+    val range: XlsxMerge,
+    val kind: String,
+    val value: String = "",
+    val second: String = "",
+    val color: String = "FFC7CE",
+    val low: String = "FFF2CC",
+    val font: String = ""
+)
+
+public struct XlsxHighlight(
+    val background: String = "",
+    val font: String = "",
+    val fraction: Double = 0.0,
+    val bar: String = ""
+)
+
+internal fun boxName(m: XlsxMerge): String = xlsxAddress(m.row, m.column) +
+    ":" +
+    xlsxAddress(m.lastRow, m.lastColumn)
+
+internal fun cellRange(ref: String): XlsxMerge? {
+    val a = parseXlsxAddress(ref.substringBefore(':')) ?: return None
+    val b = parseXlsxAddress(ref.substringAfter(':')) ?: return None
+    if (a.row > b.row || a.column > b.column) return None
+    return Some(XlsxMerge(a.row, a.column, b.row, b.column))
+}
+
+private fun blend(a: String, b: String, t: Double): String {
+    if (a.byteLength != 6L || b.byteLength != 6L) return b
+    val digits = "0123456789ABCDEF"
+    fun channel(v: String, i: Long): Long = digits
+        .indexOf(v.substring(i, i + 1L).uppercaseAscii()) *
+        16L +
+        digits.indexOf(v.substring(i + 1L, i + 2L).uppercaseAscii())
+    var out = ""
+    for (i in [0L, 2L, 4L]) {
+        val c = max(
+            0L,
+            min(255L, round(channel(a, i).toDouble() * (1.0 - t) + channel(b, i).toDouble() * t))
+        )
+        out += digits.substring(c / 16L, c / 16L + 1L) + digits.substring(c % 16L, c % 16L + 1L)
+    }
+    return out
+}
+
+/** Sparse result indexed by row*16384+column. Compute once per revision. */
+public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
+    val result = HashMap<Long, XlsxHighlight>()
+    if (sheet.rules.size == 0L) return result
+    val cells = xlsxCells(sheet)
+    var visits = 0L
+    for (rule in sheet.rules) {
+        val m = rule.range
+        val items = ArrayList<XlsxCell>()
+        val counts = HashMap<String, Long>()
+        var lo = 0.0;
+        var hi = 0.0;
+        var sum = 0.0;
+        var n = 0L
+        val kind = rule.kind
+        var left = 0L;
+        var right = cells.size
+        while (left < right) {
+            val mid = (left + right) / 2L;
+            if (cells[mid].row < m.row) left = mid + 1L else right = mid
+        }
+        for (i in left..<cells.size) {
+            val c = cells[i]
+            if (c.row > m.lastRow) break
+            visits += 1L
+            if (visits > 10000000L) return result
+            if (c.column < m.column || c.column > m.lastColumn || c.kind == "blank") continue
+            items.add(c)
+            if (kind == "duplicateValues" || kind == "uniqueValues") {
+                val key = c.kind + c.value.uppercaseAscii()
+                counts[key] = (counts[key] ?: 0L) + 1L
+            }
+            if (c.kind != "number") continue
+            val v = c.value.toDoubleOrNone() ?: continue
+            lo = if (n == 0L) v else min(lo, v)
+            hi = if (n == 0L) v else max(hi, v)
+            sum += v;
+            n += 1L
+        }
+        val a = rule.value.toDoubleOrNone()
+        val b = rule.second.toDoubleOrNone()
+        for (c in items) {
+            val key = c.row * 16384L + c.column
+            val old = result[key] ?: XlsxHighlight()
+            val v = if (c.kind == "number") c.value.toDoubleOrNone() else None
+            val scaled = kind == "dataBar" || kind == "colorScale"
+            val matched = when (kind) {
+                case "duplicateValues" -> (counts[c.kind + c.value.uppercaseAscii()] ?: 0L) > 1L
+                case "uniqueValues" -> counts[c.kind + c.value.uppercaseAscii()] == Some(1L)
+                case "aboveAverage" -> v != None && v!! > sum / n.toDouble()
+                case "belowAverage" -> v != None && v!! < sum / n.toDouble()
+                case "greaterThan" -> v != None && a != None && v!! > a!!
+                case "greaterThanOrEqual" -> v != None && a != None && v!! >= a!!
+                case "lessThan" -> v != None && a != None && v!! < a!!
+                case "lessThanOrEqual" -> v != None && a != None && v!! <= a!!
+                case "equal" ->
+                    if (v != None && a != None)
+                        v!! == a!!
+                    else
+                        c.value == rule.value.replace("\"", "")
+                case "notEqual" ->
+                    if (v != None && a != None)
+                        v!! != a!!
+                    else
+                        c.value != rule.value.replace("\"", "")
+                case "between" -> v != None && a != None && b != None && v!! >= a!! && v!! <= b!!
+                case "notBetween" -> v != None && a != None && b != None && (v!! < a!! || v!! > b!!)
+                else -> scaled && v != None
+            }
+            if (!matched) continue
+            val t = if (hi == lo || v == None) 1.0 else max(0.0, min(1.0, (v!! - lo) / (hi - lo)))
+            if (kind == "dataBar") {
+                if (old.bar == "") result[key] = old.{fraction: 0.08 + 0.92 * t, bar: rule.color}
+            } else
+                result[key] = old.{
+                    background: if (old.background != "")
+                        old.background
+                    else if (scaled) blend(rule.low, rule.color, t) else rule.color,
+                    font: if (old.font != "") old.font else rule.font
+                }
+        }
+    }
+    return result
+}
+
+internal fun writeRuleStyles(xml: XmlWriter, rules: Array<XlsxRule>) {
+    if (rules.size == 0L) return
+    xml.startElement("dxfs", [a("count", rules.size.toString())])
+    for (rule in rules) {
+        xml.startElement("dxf")
+        if (rule.font != "") {
+            xml.startElement("font");
+            xml.emptyElement("color", [a("rgb", "FF" + rule.font)]);
+            xml.endElement()
+        }
+        if (rule.color != "") {
+            xml.startElement("fill");
+            xml.startElement("patternFill")
+            xml.emptyElement("bgColor", [a("rgb", "FF" + rule.color)])
+            xml.endElement();
+            xml.endElement()
+        }
+        xml.endElement()
+    }
+    xml.endElement()
+}
+
+internal fun writeConditions(xml: XmlWriter, rules: Array<XlsxRule>, offset: Long) {
+    for (i in 0L..<rules.size) {
+        val r = rules[i]
+        val k = r.kind
+        val scale = k == "colorScale" || k == "dataBar"
+        val avg = k == "aboveAverage" || k == "belowAverage"
+        val type = if (scale || k == "duplicateValues" || k == "uniqueValues" || k == "expression")
+            k
+        else if (avg) "aboveAverage" else "cellIs"
+        xml.startElement("conditionalFormatting", [a("sqref", boxName(r.range))])
+        val attrs = ArrayList<XmlAttribute>()
+        attrs.add(a("type", type));
+        attrs.add(a("priority", (i + 1L).toString()))
+        if (type == "cellIs") attrs.add(a("operator", k))
+        if (!scale) attrs.add(a("dxfId", (offset + i).toString()))
+        if (k == "belowAverage") attrs.add(a("aboveAverage", "0"))
+        xml.startElement("cfRule", attrs.toArray())
+        if (scale) {
+            xml.startElement(k)
+            xml.emptyElement("cfvo", [a("type", "min")]);
+            xml.emptyElement("cfvo", [a("type", "max")])
+            if (k == "colorScale") xml.emptyElement("color", [a("rgb", "FF" + r.low)])
+            xml.emptyElement("color", [a("rgb", "FF" + r.color)])
+            xml.endElement()
+        } else if (type == "cellIs" || type == "expression") {
+            for (s in [r.value, r.second])
+                if (s != "") {
+                    xml.startElement("formula");
+                    xml.text(s);
+                    xml.endElement()
+                }
+        }
+        xml.endElement();
+        xml.endElement()
+    }
+}
+
+private fun rgb(e: XmlElement): String {
+    val s = e.attr("rgb")
+    return if (s.charLength == 8L) s.substring(2L) else if (s.charLength == 6L) s else ""
+}
+
+internal fun readConditions(sheet: XmlElement, styles: Array<XmlElement>): Array<XlsxRule> {
+    val rules = ArrayList<XlsxRule>()
+    for (block in sheet.elements()) {
+        if (!block.ss("conditionalFormatting")) continue
+        for (entry in block.elements()) {
+            if (!entry.ss("cfRule")) continue
+            val id = entry.number("dxfId", -1L)
+            val dxf = if (id >= 0L && id < styles.size) styles[id] else missing
+            val type = entry.attr("type")
+            val kind = if (type == "cellIs")
+                entry.attr("operator")
+            else if (type == "aboveAverage" && entry.attr("aboveAverage") == "0")
+                "belowAverage"
+            else
+                type
+            if (!"|expression|duplicateValues|uniqueValues|colorScale|dataBar|aboveAverage|belowAverage|greaterThan|greaterThanOrEqual|lessThan|lessThanOrEqual|equal|notEqual|between|notBetween|"
+                .contains("|" + kind + "|")
+            )
+                continue
+            var color = rgb(dxf.first("bgColor"))
+            if (color == "") color = rgb(dxf.first("fgColor"))
+            var low = "";
+            var first = "";
+            var second = ""
+            for (f in entry.elements())
+                if (f.ss("formula")) {
+                    if (first == "") first = f.textContent else second = f.textContent
+                }
+            for (node in entry.child(type).elements())
+                if (node.ss("color")) {
+                    if (low == "") low = rgb(node)
+                    color = rgb(node)
+                }
+            for (ref in block.attr("sqref").split(' ')) {
+                val box = cellRange(ref) ?: continue
+                requireSheet(rules.size < 65536L, "Too many conditional formats")
+                rules
+                    .add(
+                        XlsxRule(
+                            box,
+                            kind,
+                            first,
+                            second,
+                            color,
+                            low,
+                            rgb(dxf.child("font").child("color"))
+                        )
+                    )
+            }
+        }
+    }
+    return rules.toArray()
+}

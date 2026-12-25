@@ -42,7 +42,10 @@ public struct XlsxCell(
     val style: Long = 0L,
     val hyperlink: String = "",
     /** Unrecognized BIFF expression tokens can be inspected by the caller. */
-    val tokens: Array<Byte> = []
+    val tokens: Array<Byte> = [],
+    /** A1 rectangle on a spill anchor, owner address on its derived children. */
+    val arrayRef: String = "",
+    val spill: String = ""
 )
 
 public struct XlsxMerge(val row: Long, val column: Long, val lastRow: Long, val lastColumn: Long)
@@ -79,7 +82,9 @@ public struct XlsxSheet(
     val frozenRows: Long = 0L,
     val frozenColumns: Long = 0L,
     val autoFilter: String = "",
-    val id: Long = 0L
+    val id: Long = 0L,
+    val rules: Array<XlsxRule> = [],
+    val pivots: Array<XlsxPivot> = []
 )
 
 public struct XlsxWorkbook(

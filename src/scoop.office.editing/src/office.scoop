@@ -58,6 +58,8 @@ private fun leaf(file: OfficeFile, target: OfficeTarget): Field? {
                             val run = p.runs[r]
                             if (run.picture?.width !=
                                 None ||
+                                run.marker?.kind !=
+                                None ||
                                 run.embedded?.kind !=
                                 None ||
                                 run.field !=
@@ -92,7 +94,15 @@ private fun leaf(file: OfficeFile, target: OfficeTarget): Field? {
                     for (i in 0L..<sheet.cells.size) {
                         val cell = sheet.cells[i]
                         if (cell.row != r || cell.column != c) continue
-                        if (cell.kind != "text" || cell.formula != "" || cell.tokens.size != 0L)
+                        if (cell.spill !=
+                            "" ||
+                            cell.kind !=
+                            "text" ||
+                            cell.formula !=
+                            "" ||
+                            cell.tokens.size !=
+                            0L
+                        )
                             return Some(Field(cell.value, false) { _ -> file })
                         val at = i
                         return Some(
@@ -100,7 +110,10 @@ private fun leaf(file: OfficeFile, target: OfficeTarget): Field? {
                                 val next = sheet.{
                                     cells: updated(sheet.cells, at, cell.{value: text})
                                 }
-                                OfficeFile.Workbook(book.{sheets: updated(book.sheets, s, next)})
+                                OfficeFile
+                                    .Workbook(
+                                        calculateXlsx(book.{sheets: updated(book.sheets, s, next)})
+                                    )
                             }
                         )
                     }

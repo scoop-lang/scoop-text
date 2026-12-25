@@ -93,7 +93,8 @@ internal struct Note(
     val text: String,
     val replies: String = "",
     val resolved: Boolean = false,
-    val face: RunStyle? = None
+    val face: RunStyle? = None,
+    val author: String = ""
 )
 
 internal struct Embed(val key: ObjectKey, val kind: String)

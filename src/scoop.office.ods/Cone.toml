@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.ods"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "OpenDocument 电子表格读写"
 categories = ["text"]
@@ -18,7 +18,7 @@ readme = "README.md"
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.0" }
+"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.1" }
 "scoop:scoop.office.odf" = { path = "../scoop.office.odf", version = "0.1.0" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
 "scoop:scoop.xml" = "0.1.0"

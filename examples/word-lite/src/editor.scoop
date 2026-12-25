@@ -100,7 +100,15 @@ internal class Editor(initial: Story) {
         val all = ArrayList<Note>()
         for (note in doc.notes)
             all.add(note)
-        all.add(Note(range, kind, text))
+        all
+            .add(
+                Note(
+                    range,
+                    kind,
+                    text,
+                    author = if (kind == NoteKind.Comment) review.author else ""
+                )
+            )
         publish(state.{doc: doc.{notes: all.toArray()}})
     }
     fun load(next: Story) {

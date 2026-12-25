@@ -37,6 +37,19 @@ public struct DocxPicture(
     val alignY: String
 )
 
+/** Zero-width boundary in document order. Range markers keep their original
+ * identifiers across paragraphs and may overlap. Deleted text is stored on
+ * the deletion, outside the visible text stream. */
+public struct DocxMarker(
+    val kind: String,
+    val id: String,
+    val text: String = "",
+    val author: String = "",
+    val date: String = "",
+    val replies: String = "",
+    val resolved: Boolean = false
+)
+
 public struct DocxRun(
     val text: String,
     val font: DocxFont = DocxFont(),
@@ -49,7 +62,8 @@ public struct DocxRun(
     val breakType: String = "",
     val noteFont: DocxFont? = None,
     /** Passive payload. text is the visible fallback. */
-    val embedded: OfficeObject? = None
+    val embedded: OfficeObject? = None,
+    val marker: DocxMarker? = None
 )
 
 public struct DocxLevel(

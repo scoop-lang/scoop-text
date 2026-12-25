@@ -1,0 +1,148 @@
+package scoop.office.xlsx
+
+import scoop.test.*
+import scoop.collections.*
+
+@Test private class AdvancedSheetTest {
+    @Test fun clock() {
+        val formulas = [
+            "TODAY()",
+            "NOW()",
+            "SUM(RANDARRAY(2,2,3,3,TRUE))",
+            "FORECAST.LINEAR(4,{2;4;6},{1;2;3})",
+            "SLOPE({2;4;6},{1;2;3})"
+        ]
+        val cells = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val data = calculateXlsx(XlsxWorkbook([XlsxSheet("F", cells)]), Some(43200000L))
+        val expected = ["25569", "25569.5", "12", "8", "2"]
+        for (c in data.sheets[0L].cells)
+            assertEquals(expected[c.row], c.value)
+    }
+    @Test fun functions() {
+        val input = [
+            "LET(k,SEQUENCE(3),SUM(k*k))",
+            "SUM(IF({1,2,3}>1,{1,2,3},0))",
+            "SUM(ROW(A1:A3))",
+            "XMATCH(2,{2,3,2},0,-1)",
+            "XLOOKUP(3,{1,2,4},{10,20,40},0,-1)",
+            "WEEKDAY(DATE(2024,1,1),2)",
+            "DAY(EOMONTH(DATE(2024,1,2),1))",
+            "ROUND(PMT(0,12,120),1)",
+            "SUMSQ({1;2;3})",
+            "VAR.P({1,3})",
+            "TEXTAFTER(\"甲:乙\",\":\")",
+            "MAXIFS({1;4;6},{2;3;1},\">1\")",
+            "SUM(MMULT({1,2},{2;3}))",
+            "TEXTJOIN(\"/\",TRUE,SORT(UNIQUE({2;3;1;2})))",
+            "GCD(36,24)",
+            "COUNT(CHOOSECOLS(SEQUENCE(4,3),2,1))",
+            "SUM(TAKE(DROP(SEQUENCE(4),1),2))",
+            "PRODUCT(ABS({-1,-2,-3}))",
+            "ROUND(AVERAGE({1,2,3}),2)",
+            "TEXTJOIN(\" \",TRUE,TEXTSPLIT(\"a,b\",\",\"))",
+            "QUARTILE.INC({1,3,5},1)",
+            "RANK.EQ(2,{1,2,3})"
+        ]
+        val expected = [
+            "14",
+            "5",
+            "6",
+            "3",
+            "20",
+            "1",
+            "29",
+            "-10",
+            "14",
+            "1",
+            "乙",
+            "4",
+            "8",
+            "1/2/3",
+            "12",
+            "8",
+            "5",
+            "6",
+            "2",
+            "a b",
+            "2",
+            "2"
+        ]
+        val cells = Array<XlsxCell>(input.size) { i -> XlsxCell(i, 0L, "", "number", input[i]) }
+        val data = calculateXlsx(XlsxWorkbook([XlsxSheet("F", cells)]))
+        for (c in data.sheets[0L].cells)
+            assertEquals(c.formula + "=" + expected[c.row], c.formula + "=" + c.value)
+    }
+    @Test fun analysis() {
+        val cells = ArrayList<XlsxCell>()
+        val labels = [
+            "类别",
+            "季度",
+            "销售额",
+            "甲",
+            "Q1",
+            "12",
+            "乙",
+            "Q2",
+            "24",
+            "甲",
+            "Q1",
+            "6",
+            "甲",
+            "Q2",
+            "18"
+        ]
+        for (i in 0L..<labels.size)
+            cells
+                .add(
+                    XlsxCell(
+                        i / 3L,
+                        i % 3L,
+                        labels[i],
+                        if (i > 2L && i % 3L == 2L) "number" else "text"
+                    )
+                )
+        val box = XlsxMerge(1L, 2L, 4L, 2L)
+        val s = XlsxSheet("源", cells.toArray()).{
+            rules: [
+                XlsxRule(box, "greaterThan", "15"),
+                XlsxRule(box, "dataBar", "", "", "2266CC"),
+                XlsxRule(XlsxMerge(1L, 0L, 4L, 0L), "duplicateValues")
+            ]
+        }
+        val p = XlsxPivot("PivotTable1", s.name, XlsxMerge(0L, 0L, 4L, 2L), 0L, 2L, 1L, "average")
+        val report = xlsxPivotSheet(s, p, "报表")
+        val reopened = readXlsx(writeXlsx(XlsxWorkbook([s, report])))
+        val table = reopened.sheets[1L]
+        assertEquals("average", table.pivots[0L].operation)
+        assertEquals("15", table.cells[table.cells.size - 1L].value)
+        assertEquals("9", table.cells[7L].value)
+        val styles = xlsxHighlights(reopened.sheets[0L])
+        assertEquals("FFC7CE", styles[32770L]!!.background)
+        assertEquals("2266CC", styles[32770L]!!.bar)
+        assertEquals("", styles[16386L]!!.background)
+        assertEquals("FFC7CE", styles[16384L]!!.background)
+    }
+    @Test fun arrays() {
+        val cells = [
+            XlsxCell(0L, 0L, "", "number", "SEQUENCE(3,2,2,2)"),
+            XlsxCell(0L, 3L, "", "number", "SORT(FILTER(A1#,A1:A3>3),2,-1)"),
+            XlsxCell(0L, 6L, "", "number", "SUM(D1#)"),
+            XlsxCell(0L, 8L, "", "number", "SEQUENCE(1,2)"),
+            XlsxCell(0L, 9L, "x")
+        ]
+        val original = XlsxWorkbook([XlsxSheet("Sheet1", cells)])
+        val book = calculateXlsx(readXlsx(writeXlsx(calculateXlsx(original))))
+        val byId = HashMap<String, XlsxCell>()
+        for (c in book.sheets[0L].cells)
+            byId[xlsxAddress(c.row, c.column)] = c
+        assertEquals("A1:B3", byId["A1"]!!.arrayRef)
+        assertEquals("A1", byId["B3"]!!.spill)
+        assertEquals("12", byId["B3"]!!.value)
+        assertEquals("10", byId["D1"]!!.value)
+        assertEquals("36", byId["G1"]!!.value)
+        assertEquals("#SPILL!", byId["I1"]!!.value)
+        assertEquals("x", byId["J1"]!!.value)
+    }
+}

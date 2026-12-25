@@ -197,7 +197,7 @@ private fun XmlWriter.font(s: XlsxStyle) {
     endElement()
 }
 
-internal fun writeStyles(styles: Array<XlsxStyle>): Array<Byte> = xmlPart(
+internal fun writeStyles(styles: Array<XlsxStyle>, rules: Array<XlsxRule>): Array<Byte> = xmlPart(
     "styleSheet",
     [a("xmlns", spreadsheetNS)]
 ) { xml ->
@@ -291,4 +291,5 @@ internal fun writeStyles(styles: Array<XlsxStyle>): Array<Byte> = xmlPart(
     xml.startElement("cellStyles", [a("count", "1")])
     xml.emptyElement("cellStyle", [a("name", "Normal"), a("xfId", "0"), a("builtinId", "0")])
     xml.endElement()
+    writeRuleStyles(xml, rules)
 }

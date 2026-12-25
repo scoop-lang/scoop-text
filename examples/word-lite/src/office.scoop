@@ -318,6 +318,69 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     val floats = ArrayList<FloatBox>()
     val notes = ArrayList<Note>()
     val embeds = ArrayList<Embed>()
+    private val openMarks = HashMap<String, DocxMarker>()
+    private val positions = HashMap<String, Long>()
+    private val changes = ArrayList<TrackedEdit>()
+    private fun mark(m: DocxMarker, face: RunStyle) {
+        val k = m.kind.substringBefore("Start").substringBefore("End") + ":" + m.id
+        if (m.kind.endsWith("Start")) {
+            openMarks[k] = m;
+            positions[k] = offset
+        } else if (m.kind == "delete") {
+            if (m.text != "")
+                changes
+                    .add(
+                        TrackedEdit(
+                            ByteRange(offset, offset),
+                            story(plainParagraph(SourceStamp(1L, 1L), m.text, face)),
+                            m.author,
+                            false,
+                            true
+                        )
+                    )
+        } else {
+            val previous = openMarks[k] ?: return
+            val at = positions[k] ?: return
+            val range = ByteRange(at, offset)
+            if (m.kind == "insertEnd" && at < offset) {
+                val prior = if (changes.size == 0L) None else Some(changes[changes.size - 1L])
+                if (prior?.author ==
+                    Some(previous.author) &&
+                    prior!!.range.start ==
+                    at &&
+                    prior!!.range.end ==
+                    at
+                ) {
+                    changes[changes.size - 1L] = prior!!.{range: range}
+                } else
+                    changes
+                        .add(
+                            TrackedEdit(
+                                range,
+                                story(plainParagraph(SourceStamp(1L, 1L), "", face)),
+                                previous.author,
+                                false,
+                                false
+                            )
+                        )
+            }
+            if (m.kind == "commentEnd")
+                notes
+                    .add(
+                        Note(
+                            range,
+                            NoteKind.Comment,
+                            previous.text,
+                            previous.replies,
+                            previous.resolved,
+                            author = previous.author
+                        )
+                    )
+            if (m.kind == "bookmarkEnd") notes.add(Note(range, NoteKind.Bookmark, previous.text))
+            val _ = openMarks.remove(k);
+            val _ = positions.remove(k)
+        }
+    }
     val cellTabs = ArrayList<Long>()
     var offset = 0L
     var section = 0L
@@ -433,6 +496,10 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
         for (r in p.runs)
             if (r.text.trim() != "" || r.picture?.part != None || r.field != "") blank = false
         for (r in p.runs) {
+            if (r.marker?.kind != None) {
+                mark(r.marker!!, fontStyle(r.font));
+                continue
+            }
             if (!table && (r.breakType == "page" || r.breakType == "column")) {
                 next = if (r.breakType == "page") Start.Page else Start.Column
                 continue
@@ -610,7 +677,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             formats.toArray(),
             paper,
             notes.toArray(),
-            embeds.toArray(),
+            embeds.toArray(), changes.toArray(),
             cellTabs = cellTabs.toArray()
         )
     }

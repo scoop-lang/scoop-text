@@ -1,0 +1,193 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+/** Zero based field indexes are relative to a range including its header.
+ * A negative column field produces one value column. */
+public struct XlsxPivot(
+    val name: String,
+    val source: String,
+    val range: XlsxMerge,
+    val rowField: Long,
+    val valueField: Long,
+    val columnField: Long = -1L,
+    val operation: String = "sum",
+    val row: Long = 0L,
+    val column: Long = 0L
+)
+
+internal class PivotSource(val sheet: XlsxSheet, val spec: XlsxPivot) {
+    val range = spec.range
+    val width = range.lastColumn - range.column + 1L
+    val height = range.lastRow - range.row
+    private val values = HashMap<Long, XlsxCell>()
+    init {
+        requireSheet(
+            width >
+                0L &&
+                width <=
+                16384L &&
+                height >
+                0L &&
+                height <
+                1048576L &&
+                height *
+                width <=
+                1000000L &&
+                spec.rowField >=
+                0L &&
+                spec.rowField <
+                width &&
+                spec.valueField >=
+                0L &&
+                spec.valueField <
+                width &&
+                spec.columnField <
+                width &&
+                spec.columnField !=
+                spec.rowField,
+            "Invalid pivot fields"
+        )
+        requireSheet(
+            "|sum|count|countNums|average|min|max|product|".contains("|" + spec.operation + "|"),
+            "Invalid pivot operation"
+        )
+        for (c in sheet.cells)
+            if (c.row >=
+                range.row &&
+                c.row <=
+                range.lastRow &&
+                c.column >=
+                range.column &&
+                c.column <=
+                range.lastColumn
+            )
+                values[(c.row - range.row) * width + c.column - range.column] = c
+    }
+    fun cell(i: Long, j: Long): XlsxCell = values[i * width + j] ?:
+        XlsxCell(range.row + i, range.column + j, "", "blank")
+    fun caption(i: Long): String {
+        val name = cell(0L, i).value
+        return if (name == "") "Field" + (i + 1L).toString() else name
+    }
+    fun label(i: Long, j: Long): String {
+        if (j < 0L) return ""
+        val name = cell(i, j).value
+        return if (name == "") "(blank)" else name
+    }
+}
+
+private class Bucket {
+    var n = 0L;
+    var count = 0L;
+    var sum = 0.0;
+    var low = 0.0;
+    var high = 0.0;
+    var product = 1.0
+    fun add(c: XlsxCell) {
+        if (c.kind != "blank") count += 1L
+        if (c.kind != "number") return
+        val x = c.value.toDoubleOrNone() ?: return
+        low = if (n == 0L) x else min(low, x);
+        high = if (n == 0L) x else max(high, x)
+        sum += x;
+        product *= x;
+        n += 1L
+    }
+    fun result(op: String): String {
+        if (op == "count") return count.toString()
+        if (op == "countNums") return n.toString()
+        if (n == 0L) return ""
+        return sheetDecimal(
+            when (op) {
+                case "average" -> sum / n.toDouble()
+                case "min" -> low
+                case "max" -> high
+                case "product" -> product
+                else -> sum
+            }
+        )
+    }
+}
+
+/** Builds a refreshable report on a separate sheet. Totals aggregate source
+ * records directly, including for non-additive measures like averages. */
+public fun xlsxPivotSheet(source: XlsxSheet, p: XlsxPivot, title: String): XlsxSheet {
+    val data = PivotSource(source, p)
+    val rows = HashMap<String, Long>();
+    val cols = HashMap<String, Long>()
+    val rowNames = ArrayList<String>();
+    val colNames = ArrayList<String>()
+    val values = HashMap<Long, Bucket>()
+    fun group(map: HashMap<String, Long>, names: ArrayList<String>, s: String): Long {
+        val key = s.uppercaseAscii()
+        val id = map[key]
+        if (id != None) return id!!
+        names.add(s);
+        map[key] = names.size
+        return names.size
+    }
+    fun add(r: Long, c: Long, item: XlsxCell) {
+        val k = r * 1048576L + c
+        val v = values[k] ?: Bucket()
+        v.add(item);
+        values[k] = v
+    }
+    for (i in 1L..data.height) {
+        val r = group(rows, rowNames, data.label(i, p.rowField))
+        val c = group(cols, colNames, data.label(i, p.columnField))
+        val item = data.cell(i, p.valueField)
+        add(r, c, item);
+        add(0L, c, item);
+        add(r, 0L, item);
+        add(0L, 0L, item)
+    }
+    val result = ArrayList<XlsxCell>()
+    val two = p.columnField >= 0L
+    val last = if (two) colNames.size + 1L else 1L
+    val top = p.row + (if (two) 1L else 0L)
+    requireSheet(
+        p.column >=
+            0L &&
+            last +
+            p.column <
+            16384L &&
+            p.row >=
+            0L &&
+            top +
+            rowNames.size +
+            1L <
+            1048576L &&
+            (last + 1L) *
+            (rowNames.size + 2L) <=
+            1000000L,
+        "Pivot exceeds worksheet bounds"
+    )
+    val field = p.operation + " · " + data.caption(p.valueField)
+    if (two) {
+        result.add(XlsxCell(p.row, p.column, field))
+        result.add(XlsxCell(p.row, p.column + 1L, data.caption(p.columnField)))
+    }
+    result.add(XlsxCell(top, p.column, data.caption(p.rowField)))
+    for (j in 1L..last)
+        result
+            .add(
+                XlsxCell(
+                    top,
+                    p.column + j,
+                    if (!two) field else if (j == last) "总计" else colNames[j - 1L]
+                )
+            )
+    for (i in 1L..rowNames.size + 1L) {
+        val total = i > rowNames.size
+        result.add(XlsxCell(top + i, p.column, if (total) "总计" else rowNames[i - 1L]))
+        for (j in 1L..last) {
+            val k = (if (total) 0L else i) * 1048576L + (if (two && j == last) 0L else j)
+            val text = values[k]?.result(p.operation) ?: ""
+            if (text != "") result.add(XlsxCell(top + i, p.column + j, text, "number"))
+        }
+    }
+    return XlsxSheet(title, result.toArray()).{pivots: [p.{source: source.name}]}
+}

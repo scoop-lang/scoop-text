@@ -126,8 +126,12 @@ private class PlatformFontTest {
 
     @Test
     fun explicitFamilyAndLanguageFallback() {
-        if (operatingSystem != OperatingSystem.Darwin) return
-        val font = FontRequest(["Helvetica"], 18.0)
+        val family = when (operatingSystem) {
+            case OperatingSystem.Darwin -> "Helvetica"
+            case OperatingSystem.Android -> "sans-serif"
+            else -> return
+        }
+        val font = FontRequest([family], 18.0)
         val text = "ABC中文"
         val pack = platformFontPack(font, text, "zh-Hans")
         assertTrue(pack.entries.size >= 2L)
@@ -141,8 +145,12 @@ private class PlatformFontTest {
 
     @Test
     fun missingGlyphPolicyDoesNotInventCoverage() {
-        if (operatingSystem != OperatingSystem.Darwin) return
-        val request = FontRequest(["Helvetica"], 18.0)
+        val family = when (operatingSystem) {
+            case OperatingSystem.Darwin -> "Helvetica"
+            case OperatingSystem.Android -> "sans-serif"
+            else -> return
+        }
+        val request = FontRequest([family], 18.0)
         val text = "A\u{10ffff}"
         val error = assertFailsWith<LayoutException> { platformFontPack(request, text) }
         assertEquals(LayoutError.MissingGlyph, error.kind)

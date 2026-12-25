@@ -61,9 +61,9 @@ python3.13 examples/word-lite/run.py --convert report.doc report.odt
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.graphics" = "0.1.8"
+"scoop:scoop.graphics" = "0.1.11"
 "scoop:scoop.text.layout" = "0.1.2"
-"scoop:scoop.text.layout.skia" = "0.1.1"
+"scoop:scoop.text.layout.skia" = "0.1.2"
 ```
 
 ```scoop
@@ -88,6 +88,8 @@ skiaRenderer(pack).use { renderer ->
 ## 构建与运行
 
 普通消费者从 [Scoop Registry](https://registry.scoop-lang.org/) 拉取目标包，Skia 沿用 `scoop.graphics` 的发布制品，无需重新构建。GNU/Linux 上使用 UI 图形栈的开发包，包含 `libgtk-4-dev`、`libfontconfig-dev`、`libfreetype-dev`、`libharfbuzz-dev`。
+
+Android ARM64（API 30+）可用 `scoop.text.layout.skia` 处理自带字体和系统字体。安装 `aarch64-linux-android` 目标并设置 `ANDROID_NDK_HOME` 后，文末的工作区验证命令传入该目标可交叉编译并链接排版适配器的测试程序。
 
 CI 与发布使用 [Scoop 0.1.12](.github/scoop-version)。在 GNU/Linux 上同时使用静态 Skia 与 GTK 时，建议使用该版本或更高版本，以便链接器分别解析两者的 HarfBuzz 符号。
 

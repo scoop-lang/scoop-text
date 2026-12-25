@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.text.layout.skia"
-version = "0.1.1"
+version = "0.1.2"
 kind = "library"
 description = "HarfBuzz 文字塑形与 Skia 段落绘制"
 categories = ["text"]
@@ -18,6 +18,7 @@ supported-targets = [
     "aarch64-apple-darwin",
     "aarch64-apple-ios",
     "aarch64-apple-ios-sim",
+    "aarch64-linux-android",
     "aarch64-unknown-linux-gnu",
     "aarch64-unknown-linux-ohos",
     "wasm32-unknown-wasmgc",
@@ -34,8 +35,8 @@ supported-targets = [
 "scoop:scoop.charset" = "0.1.4"
 "scoop:scoop.text" = { path = "../scoop.text", version = "0.1.2" }
 "scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.1.2" }
-"scoop:scoop.graphics" = "0.1.8"
-"scoop:scoop.platform" = "0.1.0"
+"scoop:scoop.graphics" = "0.1.11"
+"scoop:scoop.platform" = "0.1.7"
 
 [test-dependencies]
 "scoop:scoop.test" = "0.1.0"

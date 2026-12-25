@@ -193,7 +193,7 @@ private class WorkbookReader(
                 decodeString(s.attr("name")),
                 s.attr("state", "visible") != "visible"
             )
-            sheets.add(entry)
+            sheets.add(entry.{id: s.number("sheetId")})
         }
         requireSheet(sheets.size > 0L, "No worksheets")
         val active = workbook.child("bookViews").child("workbookView").number("activeTab")

@@ -135,9 +135,13 @@ private fun XmlWriter.view(sheet: XlsxSheet) {
     }
 }
 
-private fun worksheet(builder: OpcBuilder, path: String, id: String, sheet: XlsxSheet): Array<
-    Byte
-> {
+private fun worksheet(
+    builder: OpcBuilder,
+    path: String,
+    id: String,
+    sheet: XlsxSheet,
+    data: ChartCells
+): Array<Byte> {
     val cells = xlsxCells(sheet)
     return xmlPart("worksheet", namespaces) { xml ->
         xml.view(sheet)
@@ -162,7 +166,7 @@ private fun worksheet(builder: OpcBuilder, path: String, id: String, sheet: Xlsx
         }
         xml.urls(cells, builder, path)
         if (sheet.drawings.size > 0L) {
-            writeDrawings(builder, path, id, sheet)
+            writeDrawings(builder, path, id, sheet, data)
             xml.emptyElement("drawing", [a("r:id", "drawing1")])
         }
     }
@@ -171,6 +175,8 @@ private fun worksheet(builder: OpcBuilder, path: String, id: String, sheet: Xlsx
 public fun writeXlsx(book: XlsxWorkbook): Array<Byte> {
     validateXlsx(book)
     val builder = OpcBuilder()
+    val chartCells = ChartCells(book)
+    val ids = xlsxSheetIds(book.sheets)
     builder.add("xl/styles.xml", typePrefix + "styles+xml", writeStyles(book.styles))
     builder.relate(bookPath, OpcRelationship("styles", relNS + "/styles", "xl/styles.xml"))
     val data = xmlPart("workbook", namespaces) { xml ->
@@ -183,14 +189,19 @@ public fun writeXlsx(book: XlsxWorkbook): Array<Byte> {
             val sheet = book.sheets[i]
             val id = (i + 1L).toString()
             val path = "xl/worksheets/sheet" + id + ".xml"
-            builder.add(path, typePrefix + "worksheet+xml", worksheet(builder, path, id, sheet))
+            builder
+                .add(
+                    path,
+                    typePrefix + "worksheet+xml",
+                    worksheet(builder, path, id, sheet, chartCells)
+                )
             builder.relate(bookPath, OpcRelationship("sheet" + id, relNS + "/worksheet", path))
             xml
                 .emptyElement(
                     "sheet",
                     [
                         a("name", encodeString(sheet.name)),
-                        a("sheetId", id),
+                        a("sheetId", ids[i].toString()),
                         a("state", if (sheet.hidden) "hidden" else "visible"),
                         a("r:id", "sheet" + id)
                     ]

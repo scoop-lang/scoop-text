@@ -22,10 +22,18 @@ fun open(data: Array<Byte>): XlsxWorkbook = readXlsx(data)
 
 - 工作表、行列、样式和活动表均从零开始计数。单元格稀疏存储，`xlsxCells(sheet)` 按行列返回副本，重复坐标会报错。`xlsxAddress` 和 `parseXlsxAddress` 支持 A1 与绝对引用，范围为 A1 至 XFD1048576。`XlsxMerge` 与 `XlsxColumn` 均含起止位置。行高及图形尺寸使用磅，列宽采用标准字符数。
 - `XlsxCell.kind` 取 `text`、`number`、`boolean`、`error`、`date`、`time` 或 `blank`。数值按原始十进制字符串传递，布尔为 `1` 或 `0`。Excel 日期序号通常仍为 `number`，需结合样式的 `numberFormat` 和工作簿的 `date1904` 解释。显式日期可用 ISO 文本，ODF 时长写入 XLSX 时降为文本。
-- `formula` 是不带起始等号的 A1 公式，`value` 保存缓存结果。文本以等号开头也保持为文本。读取共享公式时按相对坐标展开，保留带 `$` 的轴、字符串、引号中的表名。库只交换公式，重算由应用负责。
-- `XlsxStyle` 记录字体、字号、粗斜体、下划线、删除线、对齐、换行、数字格式、四边样式及 RRGGBB 颜色。工作表还保留冻结行列数、筛选区域、列宽、行高、隐藏状态、合并与单元格链接。外链只作为元数据读取。
-- `XlsxSheet.drawings` 按单元格定位。图像、图表、控件和嵌入对象经 [OfficeObject](../scoop.office.objects/README.md) 交给应用。可通过 `ObjectPresenter.register` 绑定自定义表示，读取时不加载外部内容、不运行控件或宏。支持的内嵌图像可重新打包，其他对象输出静态命名占位符。
+- `formula` 是不带起始等号的 A1 公式，`value` 保存缓存结果。文本以等号开头也保持为文本。读取共享公式时按相对坐标展开，保留带 `$` 的轴、字符串、引号中的表名。默认读写只交换公式。重算由调用方显式触发。
+- `XlsxStyle` 记录字体、字号、粗斜体、下划线、删除线、对齐、换行、数字格式、四边线型和颜色、缩进、缩小适应及旋转角度。工作表还保留冻结行列数、筛选区域、列宽、行高、隐藏状态、合并与单元格链接。外链只作为元数据读取。
+- `XlsxSheet.drawings` 按单元格定位。图像、图表、控件和嵌入对象经 [OfficeObject](../scoop.office.objects/README.md) 交给应用。可通过 `ObjectPresenter.register` 绑定自定义表示，读取时不加载外部内容、不运行控件或宏。支持的内嵌图像可重新打包，常用图表按 DrawingML 写出，控件等其他对象输出静态命名占位符。
 - `readXlsx(bytes, limits, workbookLimits)` 的 `OpcLimits` 管理压缩包资源，`XlsxLimits` 限制工作表、实际单元格、字符串、样式和图形数量。
+
+## 计算与图表
+
+- 调用 `calculateXlsx(book)` 计算新快照，或传入 `XlsxGrid` 到 `recalculateXlsx`，直接更新编辑器稀疏索引中的公式缓存。涵盖跨表 A1、混合引用、运算符、常用聚合、条件统计、查找、文本、日期、数学和逻辑。IF 只求值被选分支。未知函数、外部引用和超过计算预算的表达式保留已有缓存，缓存可能过时。暂不提供动态数组、迭代求解及完整 Excel 函数库。
+- 用 `xlsxDisplay(cell, style, book.date1904)` 显示单元格，或用 `xlsxFormatNumber` 单独格式化。支持常用小数、百分比、千分位、货币、科学记数法、日期和时间。自定义格式只解释常用子集。原始格式码随工作簿保留。
+- `xlsxChartDrawing(sheet.name, XlsxMerge(0L,0L,4L,2L), "column", "月度预算")` 绑定区域，默认使用首行标题和首列分类。系列分别保留名称、分类、数值的引用与缓存，预览用 `resolveXlsxChart`，写出时从当前单元格刷新缓存。支持 column、bar、line、area、pie、doughnut。组合图、精确双锚点尺寸、外部数据、复杂轴、趋势线和高级主题效果不保证还原。
+
+参考 Microsoft 的 [图表结构](https://learn.microsoft.com/en-us/office/open-xml/spreadsheet/how-to-insert-a-chart-into-a-spreadsheet)、[日期系统](https://support.microsoft.com/en-us/excel/date-systems-in-excel)和[运算优先级](https://support.microsoft.com/en-us/excel/the-order-in-which-excel-performs-operations-in-formulas)。
 
 ## 交换范围
 

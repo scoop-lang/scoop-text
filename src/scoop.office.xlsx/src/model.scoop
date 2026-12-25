@@ -21,7 +21,14 @@ public struct XlsxStyle(
     val left: String = "",
     val right: String = "",
     val top: String = "",
-    val bottom: String = ""
+    val bottom: String = "",
+    val leftColor: String = "",
+    val rightColor: String = "",
+    val topColor: String = "",
+    val bottomColor: String = "",
+    val indent: Long = 0L,
+    val shrink: Boolean = false,
+    val rotation: Long = 0L
 )
 
 /** Sparse, zero-based coordinates. Formula is A1 text without '='. Value is
@@ -55,7 +62,10 @@ public struct XlsxDrawing(
     val column: Long,
     val item: OfficeObject,
     val width: Double = 96.0,
-    val height: Double = 60.0
+    val height: Double = 60.0,
+    val chart: XlsxChart? = None,
+    val offsetX: Double = 0.0,
+    val offsetY: Double = 0.0
 )
 
 public struct XlsxSheet(
@@ -68,7 +78,8 @@ public struct XlsxSheet(
     val drawings: Array<XlsxDrawing> = [],
     val frozenRows: Long = 0L,
     val frozenColumns: Long = 0L,
-    val autoFilter: String = ""
+    val autoFilter: String = "",
+    val id: Long = 0L
 )
 
 public struct XlsxWorkbook(
@@ -200,4 +211,26 @@ public fun validateXlsx(book: XlsxWorkbook) {
             )
     }
     requireSheet(visible, "A workbook must include one visible sheet")
+}
+
+/** Preserve stable sheetId on tab moves. Reserve every original before allocating. */
+public fun xlsxSheetIds(sheets: Array<XlsxSheet>): Array<Long> {
+    val reserved = HashMap<Long, Boolean>()
+    for (s in sheets)
+        if (s.id > 0L && s.id <= 4294967295L) reserved[s.id] = true
+    val used = HashMap<Long, Boolean>()
+    val result = ArrayList<Long>()
+    var next = 1L
+    for (s in sheets) {
+        var id = s.id
+        if (reserved[id] != Some(true) || used[id] == Some(true)) {
+            while (reserved[next] == Some(true))
+                next += 1L
+            id = next
+            next += 1L
+        }
+        used[id] = true
+        result.add(id)
+    }
+    return result.toArray()
 }

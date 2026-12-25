@@ -1,0 +1,842 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+/** A formula only reads native workbook cells. Unsupported syntax (including
+ * external links) leaves the imported formula, tokens and cached result intact. */
+private fun unsupportedFormula(): Nothing = throw IllegalArgumentException(None)
+
+private fun formulaError(code: String): Nothing = throw IllegalArgumentException(Some(code))
+
+/** Sparse calculation port. Keys are sorted row*16384+column. Write only
+ * updates formula caches, and must not mutate the set of coordinates. */
+public class XlsxGrid public constructor(
+    public val name: String,
+    public val keys: () -> Array<Long>,
+    public val formulas: () -> Set<Long>,
+    public val get: (Long) -> XlsxCell?,
+    public val calculated: (Long, XlsxCell) -> Unit
+)
+
+public fun recalculateXlsx(grids: Array<XlsxGrid>, date1904: Boolean = false) {
+    SheetCalculation(grids, date1904).run()
+}
+
+private fun sheetKey(r: Long, c: Long): Long = r * 16384L + c
+
+private fun sheetBox(r: Long, c: Long, d: Long, e: Long): XlsxMerge = XlsxMerge(
+    min(r, d),
+    min(c, e),
+    max(r, d),
+    max(c, e)
+)
+
+private class SheetBuffer(val sheet: XlsxSheet) {
+    private val store = HashMap<Long, XlsxCell>()
+    private val formulas = HashMap<Long, Boolean>()
+    private val keys = ArrayList<Long>()
+    init {
+        for (c in xlsxCells(sheet)) {
+            val k = sheetKey(c.row, c.column)
+            store[k] = c
+            keys.add(k)
+            if (c.formula != "") formulas[k] = true
+        }
+    }
+    private val sorted = keys.toArray()
+    fun grid(): XlsxGrid = XlsxGrid(
+        sheet.name,
+        { sorted },
+        { formulas.keys },
+        { k -> store[k] },
+        { k, c -> store[k] = c }
+    )
+    fun snapshot(): XlsxSheet {
+        val result = ArrayList<XlsxCell>()
+        for (k in sorted)
+            result.add(store[k]!!)
+        return sheet.{cells: result.toArray()}
+    }
+}
+
+/** Explicit recalculation preserves original snapshots and unsupported caches. */
+public fun calculateXlsx(book: XlsxWorkbook): XlsxWorkbook {
+    val data = ArrayList<SheetBuffer>()
+    val grids = ArrayList<XlsxGrid>()
+    val pages = ArrayList<XlsxSheet>()
+    for (s in book.sheets) {
+        val sheet = SheetBuffer(s)
+        data.add(sheet)
+        grids.add(sheet.grid())
+    }
+    recalculateXlsx(grids.toArray(), book.date1904)
+    for (sheet in data)
+        pages.add(sheet.snapshot())
+    return book.{sheets: pages.toArray()}
+}
+
+private struct SheetValue(
+    val kind: String,
+    val text: String,
+    val span: XlsxMerge? = None,
+    val page: XlsxGrid? = None
+) {
+    fun stringValue(): String {
+        if (kind == "error") formulaError(text)
+        if (kind == "range") formulaError("#VALUE!")
+        if (kind == "boolean") return if (text == "1") "TRUE" else "FALSE"
+        return text
+    }
+    fun truth(): Boolean {
+        if (kind == "text") {
+            if (text.uppercaseAscii() == "TRUE") return true
+            if (text.uppercaseAscii() == "FALSE") return false
+        }
+        return number() != 0.0
+    }
+    fun number(): Double {
+        when (kind) {
+            case "blank" -> return 0.0
+            case "error" -> formulaError(text)
+            case "text" -> Unit
+            case "number" -> Unit
+            case "boolean" -> Unit
+            case _ -> unsupportedFormula()
+        }
+        val n = text.trim().toDoubleOrNone() ?: formulaError("#VALUE!")
+        if (!n.isFinite()) formulaError("#VALUE!")
+        return n
+    }
+}
+
+private fun sheetNumber(value: Double): SheetValue {
+    if (!value.isFinite()) formulaError("#NUM!")
+    return SheetValue("number", sheetDecimal(value))
+}
+
+private fun truth(value: Boolean): SheetValue = SheetValue("boolean", if (value) "1" else "0")
+
+private fun compareValues(x: SheetValue, y: SheetValue): Int {
+    if (x.kind == "error") formulaError(x.text)
+    if (y.kind == "error") formulaError(y.text)
+    if (x.kind == "text" || y.kind == "text") {
+        if (x.kind != "text" && x.kind != "blank") return -1
+        if (y.kind != "text" && y.kind != "blank") return 1
+        val a = x.stringValue().uppercaseAscii()
+        val b = y.stringValue().uppercaseAscii()
+        return if (a == b) 0 else if (a < b) -1 else 1
+    }
+    val a = x.number()
+    val b = y.number()
+    return if (a == b) 0 else if (a < b) -1 else 1
+}
+
+private fun satisfies(cmp: Int, op: String): Boolean = when (op) {
+    case "=" -> cmp == 0
+    case "<>" -> cmp != 0
+    case ">" -> cmp > 0
+    case ">=" -> cmp >= 0
+    case "<" -> cmp < 0
+    else -> cmp <= 0
+}
+
+private class Criterion(value: SheetValue) {
+    private var op = "="
+    private var needle = value
+    init {
+        if (value.kind == "text") {
+            var text = value.text
+            for (sign in ["<>", ">=", "<=", ">", "<", "="])
+                if (text.startsWith(sign)) {
+                    op = sign
+                    text = text.substring(sign.charLength)
+                    break
+                }
+            val numeric = text.toDoubleOrNone()
+            needle = if (numeric != None) sheetNumber(numeric!!) else SheetValue("text", text)
+        }
+    }
+    fun matches(value: SheetValue): Boolean {
+        if (value.kind == "error") return value.text == needle.text
+        if (needle.kind ==
+            "text" &&
+            (needle.text.contains("*") || needle.text.contains("?")) &&
+            (op == "=" || op == "<>")
+        ) {
+            val candidate = value.stringValue().uppercaseAscii().toMutableCharArray()
+            val pattern = needle.text.uppercaseAscii().toMutableCharArray()
+            var i = 0L
+            var j = 0L
+            var star = -1L
+            var last = 0L
+            while (i < candidate.size) {
+                if (j < pattern.size && pattern[j] == '*') {
+                    star = j;
+                    last = i;
+                    j += 1L
+                } else if (j < pattern.size && (pattern[j] == '?' || candidate[i] == pattern[j])) {
+                    i += 1L;
+                    j += 1L
+                } else if (star >= 0L) {
+                    last += 1L;
+                    i = last;
+                    j = star + 1L
+                } else
+                    return op == "<>"
+            }
+            while (j < pattern.size && pattern[j] == '*')
+                j += 1L
+            return (value.kind == "text" && j == pattern.size) == (op == "=")
+        }
+        if (needle.kind == "number" && value.kind == "text" && op != "<>" && op != "=") return false
+        return satisfies(compareValues(value, needle), op)
+    }
+}
+
+private fun scalar(name: String, args: Array<SheetValue>, system: Boolean): SheetValue {
+    val count = args.size
+    fun arg(i: Long): SheetValue = if (i < count) args[i] else formulaError("#VALUE!")
+    fun num(i: Long): Double = arg(i).number()
+    fun str(i: Long): String = arg(i).stringValue()
+    fun text(v: String): SheetValue = SheetValue("text", v)
+    when (name) {
+        case "TRUE" -> return truth(true)
+        case "FALSE" -> return truth(false)
+        case "PI" -> return sheetNumber(3.141592653589793)
+        case "NOT" -> return truth(!arg(0L).truth())
+        case "ISNUMBER" -> return truth(arg(0L).kind == "number")
+        case "ISTEXT" -> return truth(arg(0L).kind == "text")
+        case "ISBLANK" -> return truth(arg(0L).kind == "blank")
+        case "ISERROR" -> return truth(arg(0L).kind == "error")
+        case "LEN" -> return sheetNumber(str(0L).charLength.toDouble())
+        case "LOWER" -> return text(str(0L).lowercaseAscii())
+        case "UPPER" -> return text(str(0L).uppercaseAscii())
+
+        case "TRIM" -> {
+            var raw = str(0L).trim()
+            while (raw.contains("  "))
+                raw = raw.replace("  ", " ")
+            return text(raw)
+        }
+
+        case "ABS" -> return sheetNumber(abs(num(0L)))
+        case "INT" -> return sheetNumber(floor(num(0L)))
+        case "SQRT" -> return sheetNumber(sqrt(num(0L)))
+        case "POWER" -> return sheetNumber(pow(num(0L), num(1L)))
+
+        case "MOD" -> {
+            val d = num(1L)
+            if (d == 0.0) formulaError("#DIV/0!")
+            return sheetNumber(num(0L) - d * floor(num(0L) / d))
+        }
+
+        case "DATE" -> {
+            if (num(0L) <
+                0.0 ||
+                num(0L) >
+                9999.0 ||
+                abs(num(1L)) >
+                120000.0 ||
+                abs(num(2L)) >
+                3000000.0
+            )
+                formulaError("#NUM!")
+            val serial = excelDate(num(0L).toLong(), num(1L).toLong(), num(2L).toLong(), system)
+            if (serial < 0L || serial > 2958465L - (if (system) 1462L else 0L))
+                formulaError("#NUM!")
+            return sheetNumber(serial.toDouble())
+        }
+
+        case "TIME" -> {
+            val n = num(0L).toLong() * 3600L + num(1L).toLong() * 60L + num(2L).toLong()
+            if (n < 0L) formulaError("#NUM!")
+            return sheetNumber((n % 86400L).toDouble() / 86400.0)
+        }
+
+        case "TEXT" -> return text(xlsxFormatNumber(sheetDecimal(num(0L)), str(1L), system))
+        case "VALUE" -> return sheetNumber(num(0L))
+        else -> Unit
+    }
+    if (name == "AND" || name == "OR") {
+        if (count == 0L) formulaError("#VALUE!")
+        var result = name == "AND"
+        for (v in args) {
+            val b = v.truth();
+            result = if (name == "AND") result && b else result || b
+        }
+        return truth(result)
+    }
+    if (name == "CONCATENATE" || name == "CONCAT") {
+        val out = StringBuilder()
+        for (v in args)
+            out.append(v.stringValue())
+        return text(out.toString())
+    }
+    if (name == "YEAR" || name == "MONTH" || name == "DAY") {
+        val n = num(0L)
+        if (n < 0.0 || n >= 2958466.0) formulaError("#NUM!")
+        val date = excelDay(n.toLong(), system)
+        return sheetNumber(
+            (if (name == "YEAR") date.year else if (name == "MONTH") date.month else date.day)
+                .toDouble()
+        )
+    }
+    if (name == "ROUND" || name == "ROUNDUP" || name == "ROUNDDOWN")
+        return sheetNumber(excelRound(num(0L), num(1L).toLong(), name))
+    if (name == "LEFT" || name == "RIGHT" || name == "MID") {
+        val s = str(0L)
+        val n = if (name == "MID") num(2L).toLong() else if (count > 1L) num(1L).toLong() else 1L
+        if (n < 0L) formulaError("#VALUE!")
+        val i = if (name == "MID")
+            num(1L).toLong() - 1L
+        else if (name == "LEFT") 0L else max(0L, s.charLength - n)
+        if (i < 0L) formulaError("#VALUE!")
+        if (i >= s.charLength) return text("")
+        return text(s.substring(i, i + min(n, s.charLength - i)))
+    }
+    unsupportedFormula()
+}
+
+private class SheetTotals(private val name: String) {
+    private var total = 0.0
+    private var product = 1.0
+    private var nonempty = 0L
+    private var slots = 0L
+    private var filled = 0L
+    fun span(n: Long) {
+        slots += n
+    }
+    private var count = 0L
+    private var low = 0.0
+    private var high = 0.0
+
+    fun add(item: SheetValue) {
+        if (item.kind != "blank") {
+            nonempty += 1L
+            if (item.kind != "text" || item.text != "") filled += 1L
+        }
+        if (item.kind ==
+            "error" &&
+            ((name != "COUNT" && name != "COUNTA" && name != "COUNTBLANK") || item.text == "#CIRC!")
+        )
+            formulaError(item.text)
+        if (item.kind != "number") return
+        val v = item.number()
+        if (count == 0L || v < low) low = v
+        if (count == 0L || v > high) high = v
+        count += 1L
+        total += v
+        product *= v
+    }
+
+    fun result(): SheetValue = sheetNumber(
+        when (name) {
+            case "COUNTA" -> nonempty.toDouble()
+            case "COUNTBLANK" -> (slots - filled).toDouble()
+            case "PRODUCT" -> if (count == 0L) 0.0 else product
+            case "MIN" -> low
+            case "MAX" -> high
+            case "COUNT" -> count.toDouble()
+            case "AVERAGE" -> if (count == 0L) formulaError("#DIV/0!") else total / count.toDouble()
+            case _ -> total
+        }
+    )
+}
+
+/** One evaluation pass per batch, memoized by worksheet and sparse coordinate.
+ * A range skips empty rows by binary searching the ordered keys. */
+private class SheetCalculation(private val pages: Array<XlsxGrid>, val date1904: Boolean) {
+    private val names = HashMap<String, Long>()
+    private val status = Array<HashMap<Long, Int>>(pages.size) { _ -> HashMap<Long, Int>() }
+    private var depth = 0L
+    private var visits = 0L
+
+    fun run() {
+        for (i in 0L..<pages.size)
+            names[pages[i].name.lowercaseAscii()] = i
+        for (p in pages)
+            for (key in p.formulas()) {
+                val _ = resolve(p, key)
+            }
+    }
+
+    fun page(name: String): XlsxGrid = pages[names[name.lowercaseAscii()] ?: formulaError("#REF!")]
+
+    private fun resolve(p: XlsxGrid, key: Long): SheetValue {
+        val cell = p.get(key) ?: return SheetValue("blank", "")
+        if (cell.formula == "") return SheetValue(cell.kind, cell.value)
+        val memo = status[names[p.name.lowercaseAscii()]!!]
+        when (memo[key] ?: 0) {
+            case 1 -> formulaError("#CIRC!")
+            case 2 -> return SheetValue(cell.kind, cell.value)
+            case _ -> Unit
+        }
+        if (depth >= 96L || cell.formula.byteLength > 32768L)
+            return SheetValue(cell.kind, cell.value)
+        memo[key] = 1
+        depth += 1L
+        val result = try {
+            SheetFormula(cell.formula.trim(), p, this).parse()
+        } catch (error: IllegalArgumentException) {
+            when (error.message) {
+                case Some(val reason) -> SheetValue("error", reason)
+                case None -> SheetValue(cell.kind, cell.value)
+            }
+        } finally {
+            depth -= 1L
+        }
+        memo[key] = 2
+        if (result.kind != cell.kind || result.text != cell.value)
+            p.calculated(key, cell.{kind: result.kind, value: result.text})
+        return result
+    }
+
+    private fun include(totals: SheetTotals, range: XlsxMerge, p: XlsxGrid) {
+        val keys = p.keys()
+        val start = sheetKey(range.row, range.column)
+        val end = sheetKey(range.lastRow, range.lastColumn)
+        var left = 0L
+        var right = keys.size
+        while (left < right) {
+            val mid = (left + right) / 2L
+            if (keys[mid] < start) left = mid + 1L else right = mid
+        }
+        while (left < keys.size && keys[left] <= end) {
+            visits += 1L
+            if (visits > 3000000L) unsupportedFormula()
+            val c = keys[left] % 16384L
+            if (c >= range.column && c <= range.lastColumn) totals.add(resolve(p, keys[left]))
+            left += 1L
+        }
+    }
+
+    private class SheetFormula(
+        private val raw: String,
+        private val here: XlsxGrid,
+        private val calc: SheetCalculation
+    ) {
+        private val chars = raw.toMutableCharArray()
+        private var at = 0L
+        private var token = ""
+        private var tokenStart = 0L
+
+        private fun digit(c: Char): Boolean = c >= '0' && c <= '9'
+        private fun symbol(c: Char): Boolean = (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') ||
+            c ==
+            '_' ||
+            c ==
+            '$' ||
+            c.code >
+            127
+        private fun next() {
+            while (
+                at <
+                    chars.size &&
+                    (
+                        chars[at] ==
+                            ' ' ||
+                            chars[at] ==
+                            '\t' ||
+                            chars[at] ==
+                            '\n' ||
+                            chars[at] ==
+                            '\r'
+                    )
+            )
+                at += 1L
+            if (at == chars.size) {
+                token = ""
+                return
+            }
+            tokenStart = at
+            val start = at
+            val ch = chars[at]
+            at += 1L
+            if (ch == '"') {
+                while (at < chars.size) {
+                    val v = chars[at]
+                    at += 1L
+                    if (v != '"') continue
+                    if (at < chars.size && chars[at] == '"') at += 1L else break
+                }
+            } else if ((ch == '>' || ch == '<') &&
+                at <
+                chars.size &&
+                (chars[at] == '=' || (ch == '<' && chars[at] == '>'))
+            ) {
+                at += 1L
+            } else if (ch == '#') {
+                while (
+                    at <
+                        chars.size &&
+                        (
+                            symbol(chars[at]) ||
+                                digit(chars[at]) ||
+                                chars[at] ==
+                                '!' ||
+                                chars[at] ==
+                                '/' ||
+                                chars[at] ==
+                                '?'
+                        )
+                )
+                    at += 1L
+            } else if (digit(ch) || ch == '.') {
+                while (at < chars.size && digit(chars[at]))
+                    at += 1L
+                if (ch != '.' && at < chars.size && chars[at] == '.') {
+                    at += 1L
+                    while (at < chars.size && digit(chars[at]))
+                        at += 1L
+                }
+                if (at < chars.size && (chars[at] == 'e' || chars[at] == 'E')) {
+                    at += 1L
+                    if (at < chars.size && (chars[at] == '+' || chars[at] == '-')) at += 1L
+                    while (at < chars.size && digit(chars[at]))
+                        at += 1L
+                }
+            } else if (ch == '\'') {
+                while (at < chars.size) {
+                    val v = chars[at]
+                    at += 1L
+                    if (v != '\'') continue
+                    if (at < chars.size && chars[at] == '\'') at += 1L else break
+                }
+                if (at == chars.size || chars[at] != '!') unsupportedFormula()
+                at += 1L
+            } else if (symbol(ch)) {
+                while (
+                    at < chars.size && (symbol(chars[at]) || digit(chars[at]) || chars[at] == '.')
+                )
+                    at += 1L
+                if (at < chars.size && chars[at] == '!') at += 1L
+            }
+            token = raw.substring(start, at)
+        }
+        private fun take(value: String): Boolean {
+            if (token != value) return false
+            next()
+            return true
+        }
+        private fun address(): XlsxAddress {
+            val a = parseXlsxAddress(token) ?: unsupportedFormula()
+            next()
+            return a
+        }
+        // Parse the branches without resolving unchosen references or errors.
+        private fun conditional(name: String, depth: Long): SheetValue {
+            val parts = ArrayList<String>()
+            var start = tokenStart
+            var parens = 0L
+            while (token != "") {
+                if (parens == 0L && (token == "," || token == ";" || token == ")")) {
+                    parts.add(raw.substring(start, tokenStart).trim())
+                    if (take(")")) break
+                    next()
+                    start = tokenStart
+                    continue
+                }
+                if (token == "(") parens += 1L
+                if (token == ")") parens -= 1L
+                next()
+                if (token == "") unsupportedFormula()
+            }
+            if (parts.size < 2L || parts.size > (if (name == "IF") 3L else 2L))
+                formulaError("#VALUE!")
+            fun read(i: Long): SheetValue {
+                if (i >= parts.size) return truth(false)
+                if (parts[i] == "") return sheetNumber(0.0)
+                return SheetFormula(parts[i], here, calc).single(depth)
+            }
+            if (name == "IF") return read(if (read(0L).truth()) 1L else 2L)
+            val v = try {
+                read(0L)
+            } catch (err: IllegalArgumentException) {
+                val message = err.message ?: unsupportedFormula()
+                SheetValue("error", message)
+            }
+            if (v.kind != "error" || v.text == "#CIRC!" || (name == "IFNA" && v.text != "#N/A"))
+                return v
+            return read(1L)
+        }
+        private fun single(depth: Long): SheetValue {
+            next()
+            val v = expression(1, depth)
+            if (token != "") unsupportedFormula()
+            return v
+        }
+        private fun atOffset(source: SheetValue, r: Long, c: Long): SheetValue {
+            val range = source.span ?: formulaError("#VALUE!")
+            if (r <
+                0L ||
+                c <
+                0L ||
+                r >
+                range.lastRow -
+                range.row ||
+                c >
+                range.lastColumn -
+                range.column
+            )
+                formulaError("#REF!")
+            calc.visits += 1L
+            if (calc.visits > 3000000L) unsupportedFormula()
+            return calc.resolve(source.page!!, sheetKey(range.row + r, range.column + c))
+        }
+        private fun aggregate(name: String, args: Array<SheetValue>): SheetValue {
+            val totals = SheetTotals(name)
+            for (arg in args) {
+                when (arg.span) {
+                    case Some(val r) -> {
+                        totals.span((r.lastRow - r.row + 1L) * (r.lastColumn - r.column + 1L))
+                        calc.include(totals, r, arg.page!!)
+                    }
+
+                    case None -> {
+                        totals.span(1L);
+                        totals.add(arg)
+                    }
+                }
+            }
+            return totals.result()
+        }
+        private fun filtered(name: String, args: Array<SheetValue>): SheetValue {
+            val count = name.startsWith("COUNT")
+            val many = name.endsWith("IFS")
+            val start = if (many && !count) 1L else 0L
+            if (args.size <
+                start +
+                2L ||
+                (many && (args.size - start) % 2L != 0L) ||
+                (!many && args.size > (if (count) 2L else 3L))
+            )
+                formulaError("#VALUE!")
+            val r = args[start].span ?: formulaError("#VALUE!")
+            val rows = r.lastRow - r.row + 1L
+            val cols = r.lastColumn - r.column + 1L
+            if (rows * cols > 1000000L) unsupportedFormula()
+            val checks = if (many) (args.size - start) / 2L else 1L
+            val criteria = ArrayList<Criterion>()
+            for (i in 0L..<checks)
+                criteria.add(Criterion(args[start + 2L * i + 1L]))
+            val targets = if (!many && args.size > 2L) args[2L] else args[0L]
+            for (i in 0L..<checks) {
+                val range = args[start + i * 2L].span ?: formulaError("#VALUE!")
+                if (range.lastRow -
+                    range.row +
+                    1L !=
+                    rows ||
+                    range.lastColumn -
+                    range.column +
+                    1L !=
+                    cols
+                )
+                    formulaError("#VALUE!")
+            }
+            val totals = SheetTotals(if (name.startsWith("AVERAGE")) "AVERAGE" else "SUM")
+            for (row in 0L..<rows)
+                for (col in 0L..<cols) {
+                    var ok = true
+                    for (i in 0L..<checks) {
+                        if (!criteria[i].matches(atOffset(args[start + 2L * i], row, col))) {
+                            ok = false;
+                            break
+                        }
+                    }
+                    if (ok) totals.add(if (count) sheetNumber(1.0) else atOffset(targets, row, col))
+                }
+            return totals.result()
+        }
+        private fun lookup(name: String, args: Array<SheetValue>): SheetValue {
+            if (args.size < 2L) formulaError("#VALUE!")
+            if (name == "INDEX") {
+                if (args.size > 3L) unsupportedFormula()
+                val span = args[0L].span ?: formulaError("#VALUE!")
+                val n = args[1L].number().toLong() - 1L
+                if (args.size == 2L && span.row == span.lastRow) return atOffset(args[0L], 0L, n)
+                return atOffset(
+                    args[0L],
+                    n,
+                    if (args.size == 3L) args[2L].number().toLong() - 1L else 0L
+                )
+            }
+            if (args.size > 4L || (name != "MATCH" && args.size < 3L)) unsupportedFormula()
+            val range = args[1L].span ?: formulaError("#VALUE!")
+            val vector = name == "XLOOKUP" || name == "MATCH"
+            if (vector && range.lastColumn > range.column && range.lastRow > range.row)
+                formulaError("#VALUE!")
+            val horizontal = if (vector) range.lastColumn > range.column else name == "HLOOKUP"
+            val n = if (horizontal)
+                range.lastColumn - range.column + 1L
+            else
+                range.lastRow - range.row + 1L
+            val mode = if (name == "MATCH")
+                (if (args.size == 3L) args[2L].number().toLong() else 1L)
+            else if (name == "XLOOKUP" || (args.size == 4L && !args[3L].truth())) 0L else 1L
+            var found = -1L
+            for (i in 0L..<n) {
+                val item = if (horizontal) atOffset(args[1L], 0L, i) else atOffset(args[1L], i, 0L)
+                val cmp = compareValues(item, args[0L])
+                if (cmp == 0) {
+                    found = i;
+                    break
+                }
+                if ((mode > 0L && cmp < 0) || (mode < 0L && cmp > 0)) found = i
+            }
+            if (found < 0L) {
+                if (name == "XLOOKUP" && args.size == 4L) return args[3L]
+                formulaError("#N/A")
+            }
+            if (name == "MATCH") return sheetNumber((found + 1L).toDouble())
+            val source = if (vector) args[2L] else args[1L]
+            val field = if (vector) 0L else args[2L].number().toLong() - 1L
+            return if (horizontal)
+                atOffset(source, field, found)
+            else
+                atOffset(source, found, field)
+        }
+        private fun function(tokenName: String, depth: Long): SheetValue {
+            if (depth > 96L) unsupportedFormula()
+            val name = if (tokenName.startsWith("_XLFN.")) tokenName.substring(6L) else tokenName
+            if (name == "IF" || name == "IFERROR" || name == "IFNA") return conditional(name, depth)
+            val items = ArrayList<SheetValue>()
+            if (!take(")")) {
+                while (true) {
+                    if (items.size >= 255L) unsupportedFormula()
+                    items.add(expression(1, depth))
+                    if (!take(",") && !take(";")) break
+                }
+                if (!take(")")) unsupportedFormula()
+            }
+            val args = items.toArray()
+            for (op in ["SUM", "COUNT", "MIN", "MAX", "AVERAGE", "COUNTA", "COUNTBLANK", "PRODUCT"])
+                if (name == op) return aggregate(name, args)
+            for (op in ["SUMIF", "COUNTIF", "AVERAGEIF", "SUMIFS", "COUNTIFS", "AVERAGEIFS"])
+                if (name == op) return filtered(name, args)
+            for (op in ["VLOOKUP", "HLOOKUP", "INDEX", "MATCH", "XLOOKUP"])
+                if (name == op) return lookup(name, args)
+            return scalar(name, args, calc.date1904)
+        }
+
+        private fun operand(depth: Long): SheetValue {
+            if (depth > 100L) unsupportedFormula()
+            if (take("-")) return sheetNumber(-operand(depth + 1L).number())
+            if (take("+")) return sheetNumber(operand(depth + 1L).number())
+            if (take("(")) {
+                val v = expression(1, depth + 1L)
+                if (!take(")")) unsupportedFormula()
+                return v
+            }
+            if (token == "") unsupportedFormula()
+            if (token.startsWith("#")) {
+                val problem = token;
+                next();
+                return SheetValue("error", problem)
+            }
+            val n = token.toDoubleOrNone()
+            if (n != None) {
+                next()
+                return sheetNumber(n!!)
+            }
+            val name = token.uppercaseAscii()
+            if (token.startsWith('"')) {
+                if (token.charLength < 2L || !token.endsWith('"')) unsupportedFormula()
+                val value = token.substring(1L, token.charLength - 1L).replace("\"\"", "\"")
+                next()
+                return SheetValue("text", value)
+            }
+            if (!token.endsWith('!') && at < chars.size) {
+                var look = at
+                while (look < chars.size && chars[look] == ' ')
+                    look += 1L
+                if (look < chars.size && chars[look] == '(') {
+                    next()
+                    if (!take("(")) unsupportedFormula()
+                    return function(name, depth + 1L)
+                }
+            }
+            if (name == "TRUE" || name == "FALSE") {
+                next();
+                return truth(name == "TRUE")
+            }
+            var p = here
+            if (token.endsWith('!')) {
+                val title = if (token.startsWith('\''))
+                    token.substring(1L, token.charLength - 2L).replace("''", "'")
+                else
+                    token.substring(0L, token.charLength - 1L)
+                if (title.contains("[") || title.contains("]")) unsupportedFormula()
+                p = calc.page(title)
+                next()
+            }
+            val a = address()
+            if (take(":")) {
+                val b = address()
+                return SheetValue(
+                    "range",
+                    "",
+                    Some(sheetBox(a.row, a.column, b.row, b.column)),
+                    Some(p)
+                )
+            }
+            return calc.resolve(p, sheetKey(a.row, a.column))
+        }
+        private fun expression(priority: Int, depth: Long): SheetValue {
+            var v = operand(depth)
+            while (take("%"))
+                v = sheetNumber(v.number() / 100.0)
+            while (true) {
+                val rank = when (token) {
+                    case "=" -> 1
+                    case "<>" -> 1
+                    case "<" -> 1
+                    case ">" -> 1
+                    case "<=" -> 1
+                    case ">=" -> 1
+                    case "&" -> 2
+                    case "+" -> 3
+                    case "-" -> 3
+                    case "*" -> 4
+                    case "/" -> 4
+                    case "^" -> 5
+                    case _ -> 0
+                }
+                if (rank < priority) break
+                val op = token
+                next()
+                val rhs = expression(rank + 1, depth + 1L)
+                if (rank == 1) {
+                    v = truth(satisfies(compareValues(v, rhs), op));
+                    continue
+                }
+                if (op == "&") {
+                    val text = v.stringValue() + rhs.stringValue()
+                    if (text.byteLength > 131068L) formulaError("#VALUE!")
+                    v = SheetValue("text", text)
+                    continue
+                }
+                val left = v.number()
+                val right = rhs.number()
+                v = sheetNumber(
+                    when (op) {
+                        case "+" -> left + right
+                        case "-" -> left - right
+                        case "*" -> left * right
+                        case "/" -> if (right == 0.0) formulaError("#DIV/0!") else left / right
+                        case _ -> pow(left, right)
+                    }
+                )
+            }
+            return v
+        }
+        fun parse(): SheetValue {
+            next()
+            val value = expression(1, 0L)
+            if (token != "" || value.kind == "range") unsupportedFormula()
+            return if (value.kind == "blank") sheetNumber(0.0) else value
+        }
+    }
+}

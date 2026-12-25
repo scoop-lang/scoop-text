@@ -1,0 +1,173 @@
+package scoop.office.xlsx
+
+import scoop.math.*
+import scoop.text.*
+
+internal fun sheetDecimal(n: Double): String {
+    if (n >= -9007199254740991.0 && n <= 9007199254740991.0 && n.toLong().toDouble() == n)
+        return n.toLong().toString()
+    return n.toString()
+}
+
+internal struct CalendarDay(val year: Long, val month: Long, val day: Long)
+
+private val starts = [0L, 31L, 59L, 90L, 120L, 151L, 181L, 212L, 243L, 273L, 304L, 334L]
+
+private fun startOfYear(year: Long): Long {
+    val y = year - 1L
+    return y * 365L + y / 4L - y / 100L + y / 400L
+}
+
+private fun startOfMonth(year: Long, month: Long): Long = startOfYear(year) +
+    starts[month - 1L] +
+    (if (month > 2L && (startOfYear(year + 1L) - startOfYear(year) == 366L)) 1L else 0L)
+
+internal fun excelDate(y: Long, m: Long, d: Long, date1904: Boolean): Long {
+    var year = if (y >= 0L && y < 1900L) y + 1900L else y
+    year += floor((m - 1L).toDouble() / 12.0).toLong()
+    val month = ((m - 1L) % 12L + 12L) % 12L + 1L
+    val first = startOfMonth(year, month) - startOfYear(1900L) + 1L
+    return first + (if (first >= 60L) 1L else 0L) + d - 1L - (if (date1904) 1462L else 0L)
+}
+
+internal fun excelDay(serial: Long, date1904: Boolean): CalendarDay {
+    val n = serial + (if (date1904) 1462L else 0L)
+    if (n == 60L) return CalendarDay(1900L, 2L, 29L)
+    if (n == 0L) return CalendarDay(1900L, 1L, 0L)
+    val days = startOfYear(1900L) + n - (if (n > 60L) 2L else 1L)
+    var year = 1900L
+    var hi = 10000L
+    while (year + 1L < hi) {
+        val mid = (year + hi) / 2L
+        if (startOfYear(mid) <= days) year = mid else hi = mid
+    }
+    var month = 12L
+    while (month > 1L && startOfMonth(year, month) > days)
+        month -= 1L
+    return CalendarDay(year, month, days - startOfMonth(year, month) + 1L)
+}
+
+private fun calendar(n: Double, f: String, system: Boolean): String {
+    if (n < 0.0 || n >= 2958466.0 - (if (system) 1462.0 else 0.0)) return "########"
+    val c = excelDay(n.toLong(), system)
+    val seconds = (n * 86400.0 + 0.00001).toLong()
+    val hour = seconds / 3600L % 24L
+    val h = if (f.contains("am/pm")) (hour + 11L) % 12L + 1L else hour
+    val hh = h.toString().padStart(if (f.contains("hh")) 2L else 1L, '0')
+    val mm = (seconds / 60L % 60L).toString().padStart(2L, '0')
+    val ss = (seconds % 60L).toString().padStart(2L, '0')
+    var date = f
+        .substringBefore(" h")
+        .replace("yyyy", c.year.toString())
+        .replace("yy", (c.year % 100L).toString().padStart(2L, '0'))
+    val names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    val months = date.contains("mmm")
+    if (months) date = date.replace("mmm", "~")
+    date = date
+        .replace("mm", c.month.toString().padStart(2L, '0'))
+        .replace("m", c.month.toString())
+        .replace("dd", c.day.toString().padStart(2L, '0'))
+        .replace("d", c.day.toString())
+    if (months) date = date.replace("~", names[c.month - 1L])
+    if (!f.contains("h") && !f.contains("ss")) return date
+    val clock = if (f.contains("[h]"))
+        (seconds / 3600L).toString() + ":"
+    else if (f.contains('h')) hh + ":" else ""
+    val suffix = if (f.contains("am/pm")) (if (hour < 12L) " AM" else " PM") else ""
+    return (if (f.contains(" h")) date + " " else "") +
+        clock +
+        mm +
+        (if (f.contains("ss")) ":" + ss else "") +
+        suffix
+}
+
+internal fun excelRound(n: Double, digits: Long, mode: String = "ROUND"): Double {
+    if (digits > 15L) return n
+    if (digits < -308L) return 0.0
+    val scale = pow(10.0, digits.toDouble())
+    val scaled = abs(n) * scale
+    if (scaled > 9007199254740991.0) return n
+    val integral = when (mode) {
+        case "ROUNDUP" -> ceil(scaled)
+        case "ROUNDDOWN" -> floor(scaled)
+        else -> floor(scaled + 0.5 + (if (scaled < 1.0e13) scaled * 1.0e-15 else 0.0))
+    }
+    return (if (n < 0.0) -integral else integral) / scale
+}
+
+/** Format scalar cells without changing their typed values. */
+public fun xlsxDisplay(cell: XlsxCell, style: XlsxStyle, date1904: Boolean = false): String {
+    if (cell.kind == "boolean") return if (cell.value == "1") "TRUE" else "FALSE"
+    if (cell.value == "" && cell.formula != "" && cell.kind == "number") return "=" + cell.formula
+    if (cell.kind != "number") return cell.value
+    return xlsxFormatNumber(cell.value, style.numberFormat, date1904)
+}
+
+public fun xlsxFormatNumber(raw: String, pattern: String, date1904: Boolean = false): String {
+    if (pattern == "General" || pattern == "@" || pattern == "") return raw
+    val n = raw.toDoubleOrNone() ?: return raw
+    if (!n.isFinite()) return raw
+    val sections = pattern.split(';')
+    val section = if (n < 0.0 && sections.size > 1L)
+        1L
+    else if (n == 0.0 && sections.size > 2L) 2L else 0L
+    val fmt = sections[section].replace("\"", "").replace("\\", "").trim()
+    if (fmt == "") return ""
+    val f = fmt.lowercaseAscii().replace("[red]", "")
+    if (f.contains('y') ||
+        f.contains("dd") ||
+        f.contains("d-") ||
+        f.contains("h:") ||
+        f.contains(":ss")
+    )
+        return calendar(n, f, date1904)
+    if (!f.contains("0") && !f.contains("#")) return if (f == "-") "-" else raw
+    val pct = f.contains('%')
+    val group = f.contains("#,##")
+    val sci = f.contains("e+")
+    val fraction = if (f.contains('.')) f.substringAfter('.').substringBefore("e+") else ""
+    var decimals = 0L
+    var minimum = 0L
+    for (ch in fraction.toMutableCharArray()) {
+        if (decimals >= 12L || (ch != '0' && ch != '#')) break
+        decimals += 1L
+        if (ch == '0') minimum = decimals
+    }
+    val magnitude = abs(n) * (if (pct) 100.0 else 1.0)
+    var exponent = if (sci && magnitude > 0.0) floor(log10(magnitude)).toLong() else 0L
+    var v = if (sci) magnitude / pow(10.0, exponent.toDouble()) else magnitude
+    if (sci && excelRound(v, decimals) >= 10.0) {
+        v /= 10.0;
+        exponent += 1L
+    }
+    val scale = pow(10.0, decimals.toDouble())
+    if (!v.isFinite() || v * scale > 9.0e18) return raw
+    val scaled = (excelRound(v, decimals) * scale + 0.5).toLong()
+    var padded = scaled.toString().padStart(decimals + 1L, '0')
+    val length = padded.charLength - decimals
+    var num = padded.substring(0L, length)
+    val head = f.substringBefore(".")
+    if (head.startsWith("00") && !group) num = num.padStart(head.charLength, '0')
+    var frac = padded.substring(length)
+    while (frac.charLength > minimum && frac.endsWith("0"))
+        frac = frac.substring(0L, frac.charLength - 1L)
+    val out = StringBuilder()
+    val parens = n < 0.0 && f.contains('(')
+    if (parens) out.append("(") else if (n < 0.0 && section == 0L && scaled != 0L) out.append("-")
+    for (symbol in ["¥", "￥", "€", "£", "$"]) {
+        if (fmt.contains(symbol)) {
+            out.append(symbol);
+            break
+        }
+    }
+    for (i in 0L..<num.charLength) {
+        if (group && i > 0L && (num.charLength - i) % 3L == 0L) out.append(',')
+        out.append(num.substring(i, i + 1L))
+    }
+    if (frac != "") out.append("." + frac)
+    if (pct) out.append("%")
+    if (sci)
+        out.append((if (exponent < 0L) "E-" else "E+") + abs(exponent).toString().padStart(2L, '0'))
+    if (parens) out.append(")")
+    return out.toString()
+}

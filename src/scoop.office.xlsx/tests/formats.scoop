@@ -1,0 +1,32 @@
+package scoop.office.xlsx
+
+import scoop.test.*
+
+@Test
+private class CellFormats {
+    @Test fun numbersAndDates() {
+        assertEquals("1,234.50", xlsxFormatNumber("1234.5", "#,##0.00"))
+        assertEquals("(¥19.95)", xlsxFormatNumber("-19.945", "¥#,##0.00;[Red](¥#,##0.00)"))
+        assertEquals("12.35%", xlsxFormatNumber("0.12345", "0.00%"))
+        assertEquals("1.23E+04", xlsxFormatNumber("12345", "0.00E+00"))
+        assertEquals("1900-02-29", xlsxFormatNumber("60", "yyyy-mm-dd"))
+        assertEquals("1904-01-01", xlsxFormatNumber("0", "yyyy-mm-dd", true))
+        assertEquals("1904-01-01", xlsxFormatNumber("1462", "yyyy-mm-dd"))
+        assertEquals("2024-01-01 12:00", xlsxFormatNumber("45292.5", "yyyy-mm-dd hh:mm"))
+        assertEquals("36:00:00", xlsxFormatNumber("1.5", "[h]:mm:ss"))
+    }
+    @Test fun styledAndNumberedSheets() {
+        val s = XlsxStyle(
+            wrap = true,
+            bottom = "medium",
+            bottomColor = "1F9747",
+            indent = 1L,
+            rotation = 30L
+        )
+        val first = XlsxSheet("a", [XlsxCell(1L, 2L, "x", style = 1L)], id = 57L)
+        val copy = readXlsx(writeXlsx(XlsxWorkbook([first, XlsxSheet("b")], [XlsxStyle(), s])))
+        assertEquals(57L, copy.sheets[0L].id)
+        assertEquals(1L, copy.sheets[1L].id)
+        assertEquals(s, copy.styles[1L])
+    }
+}

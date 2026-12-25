@@ -43,11 +43,33 @@ internal fun readDrawings(
             if (!anchor.localName.endsWith("Anchor")) continue
             requireSheet(all.size < limit, "Too many drawings")
             val from = anchor.child("from")
-            val ext = anchor.first("ext")
+            val ext = if (anchor.child("ext") !== missing)
+                anchor.child("ext")
+            else
+                anchor.first("xfrm").child("ext")
             val row = from.child("row").textContent.toLongOrNone() ?: 0L
             val column = from.child("col").textContent.toLongOrNone() ?: 0L
-            val width = ext.measure("cx", 1219200.0) / 12700.0
-            val height = ext.measure("cy", 762000.0) / 12700.0
+            val to = anchor.child("to")
+            val dx = from.child("colOff").textContent.toDoubleOrNone() ?: 0.0
+            val dy = from.child("rowOff").textContent.toDoubleOrNone() ?: 0.0
+            val width = anchorExtent(
+                ext.measure("cx", 0.0),
+                column,
+                dx,
+                to,
+                "col",
+                48.0,
+                if (chartAnchor(anchor)) 360.0 else 96.0
+            )
+            val height = anchorExtent(
+                ext.measure("cy", 0.0),
+                row,
+                dy,
+                to,
+                "row",
+                15.0,
+                if (chartAnchor(anchor)) 216.0 else 60.0
+            )
             val title = anchor.first("cNvPr").attr("name")
             val image = anchor.first("blip").id("embed")
             val chart = anchor.first("chart").id()
@@ -64,7 +86,8 @@ internal fun readDrawings(
                     anchor.first("txBody").textContent.toByteArray(),
                     "text/plain"
                 )
-            all.add(XlsxDrawing(row, column, item, width, height))
+            val plot = if (kind == "chart" && path != "") readChart(item.data) else None
+            all.add(XlsxDrawing(row, column, item, width, height, plot, dx / 12700.0, dy / 12700.0))
         }
     }
     return all.toArray()
@@ -126,7 +149,8 @@ internal fun writeDrawings(
     builder: OpcBuilder,
     sheetPath: String,
     index: String,
-    sheet: XlsxSheet
+    sheet: XlsxSheet,
+    cells: ChartCells
 ) {
     val path = "xl/drawings/drawing" + index + ".xml"
     val data = xmlPart("xdr:wsDr", [a("xmlns:xdr", xdr), a("xmlns:a", art), a("xmlns:r", relNS)]) {
@@ -159,12 +183,30 @@ internal fun writeDrawings(
             xml.startElement("xdr:oneCellAnchor")
             xml.startElement("xdr:from")
             xml.coord("col", d.column)
-            xml.coord("colOff", 0L)
+            xml.coord("colOff", (d.offsetX * 12700.0).toLong())
             xml.coord("row", d.row)
-            xml.coord("rowOff", 0L)
+            xml.coord("rowOff", (d.offsetY * 12700.0).toLong())
             xml.endElement()
             xml.emptyElement("xdr:ext", [a("cx", w), a("cy", h)])
-            xml.shape(id, item.name, image, w, h)
+            if (d.chart?.kind !=
+                None ||
+                (item.kind == "chart" && item.data.size > 0L && item.mime.endsWith("chart+xml"))
+            ) {
+                val chartPath = "xl/charts/chart" + index + "-" + id + ".xml"
+                val payload = when (d.chart) {
+                    case Some(val model) -> writeChart(cells.refresh(model, sheet.name))
+                    case None -> item.data
+                }
+                builder
+                    .add(
+                        chartPath,
+                        "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+                        payload
+                    )
+                builder.relate(path, OpcRelationship("chart" + id, relNS + "/chart", chartPath))
+                xml.chartFrame(id, item.name, w, h)
+            } else
+                xml.shape(id, item.name, image, w, h)
             xml.emptyElement("xdr:clientData")
             xml.endElement()
         }

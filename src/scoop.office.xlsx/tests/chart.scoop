@@ -1,0 +1,43 @@
+package scoop.office.xlsx
+
+import scoop.office.opc.*
+import scoop.test.*
+
+@Test
+private class ChartTest {
+    @Test fun referencesAndValues() {
+        val name = "Bob's 季度"
+        val data = [
+            XlsxCell(0L, 0L, "类别"),
+            XlsxCell(0L, 1L, "销售额"),
+            XlsxCell(0L, 2L, "成本"),
+            XlsxCell(1L, 0L, "甲"),
+            XlsxCell(1L, 1L, "60", "number"),
+            XlsxCell(1L, 2L, "20", "number"),
+            XlsxCell(2L, 0L, "乙"),
+            XlsxCell(2L, 1L, "72", "number", "B2*1.2")
+        ]
+        val kinds = ["column", "line", "pie", "area", "bar", "doughnut"]
+        val drawings = Array<XlsxDrawing>(kinds.size) { i ->
+            xlsxChartDrawing(name, XlsxMerge(0L, 0L, 2L, 2L), kinds[i], "销售 & 成本").{row: i * 18L}
+        }
+        val file = writeXlsx(XlsxWorkbook([XlsxSheet(name, data, drawings = drawings)]))
+        val sheet = readXlsx(file).sheets[0L]
+        assertEquals(6L, sheet.drawings.size)
+        for (i in 0L..<kinds.size) {
+            val chart = sheet.drawings[i].chart!!
+            assertEquals(kinds[i], chart.kind)
+            assertEquals("销售 & 成本", chart.title)
+            val series = chart.series[0L]
+            assertEquals("销售额", series.name)
+            assertEquals("'Bob''s 季度'!$B$2:$B$3", series.valueRef)
+            assertEquals("乙", series.labels[1L])
+            assertEquals("72", series.values[1L])
+        }
+        val changed = Array<XlsxCell>(data.size) { i ->
+            if (i == 4L) data[i].{value: "95"} else data[i]
+        }
+        val next = readXlsx(writeXlsx(XlsxWorkbook([sheet.{cells: changed}])))
+        assertEquals("95", next.sheets[0L].drawings[1L].chart!!.series[0L].values[0L])
+    }
+}

@@ -1,0 +1,51 @@
+package scoop.document.editing
+
+/** The domain defines position units within a stable target. Text uses UTF-8.
+ * A cell or a shape can be selected by target alone. */
+public struct EditSelection(val target: String, val anchor: Long = 0L, val head: Long = 0L)
+
+public struct EditPresence(val source: EditSource, val revision: Long, val selection: EditSelection)
+
+public class EditUpdate<M, O> internal constructor(
+    public val revision: Long,
+    public val document: M,
+    public val reload: Boolean,
+    public val changes: Array<EditEvent<O>>,
+    public val peers: Array<EditPresence>,
+    public val proposals: Array<EditProposal<O>>
+)
+
+/** Independent view cursor. Acknowledge only after adopting the corresponding
+ * snapshot. A remote edit never drives focus, scroll, local selection or IME. */
+public class EditView<M, O> internal constructor(private val port: EditPort<M, O>) {
+    private var seen = -1L
+    public fun read(): EditUpdate<M, O> {
+        if (!port.connected) throw IllegalStateException(Some("disconnected view"))
+        val owner = port.owner
+        val changes = owner.changesSince(seen)
+        return EditUpdate(
+            owner.revision, owner.current, seen < owner.oldestBase,
+            changes ?: [], owner.others(port), owner.proposals
+        )
+    }
+    public fun acknowledge(revision: Long): Boolean {
+        if (!port.connected || revision < seen || revision > port.revision || revision < 0L)
+            return false
+        seen = revision
+        return true
+    }
+    public fun isCurrent(revision: Long): Boolean = port.connected && revision == port.revision
+    public fun isLocal(event: EditEvent<O>): Boolean = event.source.instance == port.source.instance
+    /** Map a peer selection through the intervening operations, or hide it if stale. */
+    public fun locate(
+        peer: EditPresence,
+        map: (EditSelection, O) -> EditSelection?
+    ): EditSelection? {
+        if (!port.connected) return None
+        val events = port.owner.changesSince(peer.revision) ?: return None
+        var selection = peer.selection
+        for (event in events)
+            selection = map(selection, event.operation) ?: return None
+        return Some(selection)
+    }
+}

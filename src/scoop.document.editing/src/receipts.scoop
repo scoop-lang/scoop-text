@@ -1,0 +1,70 @@
+package scoop.document.editing
+
+/** The status is stable for machines. Human explanations may be localized by the host. */
+public enum EditCode {
+    Applied, PendingReview, Rejected, NoPermission, Disconnected, SequenceGap, ReusedSequence,
+    ReceiptExpired, HistoryExpired, FutureRevision, UnknownProposal, QueueFull, NoHistory,
+    Overlap, InvalidRange, SplitGrapheme, PreconditionFailed, NoChange, MissingTarget,
+    Unsupported, ModelFailure
+}
+
+public enum EditAdvice {
+    Done, AwaitReview, Refresh, Revise, AskHuman, ResendMissing, Reconnect
+}
+
+/** UTF-8 offsets in target, with a bounded excerpt from the stated revision.
+ * The selected text can be clipped. Never use an excerpt as an unconditional replacement. */
+public struct EditExcerpt(
+    val target: String,
+    val start: Long,
+    val end: Long,
+    val prefix: String,
+    val selected: String,
+    val suffix: String,
+    val clipped: Boolean
+)
+
+/** A successful receipt attests to a model commit. Saving, publishing and
+ * pagination are separate operations. Retried deliveries return the original event. */
+public class EditReceipt<O> internal constructor(
+    public val documentId: String,
+    public val source: EditSource,
+    public val sequence: Long,
+    public val base: Long,
+    public val requested: O?,
+    public val code: EditCode,
+    public val advice: EditAdvice,
+    public val revision: Long,
+    public val before: EditExcerpt?,
+    public val after: EditExcerpt?,
+    public val event: EditEvent<O>? = None,
+    public val conflictRevision: Long = 0L,
+    public val replayed: Boolean = false,
+    public val proposal: EditProposal<O>? = None
+) {
+    public val applied: Boolean get() = code == EditCode.Applied
+    public val beforeRevision: Long get() = if (applied) revision - 1L else revision
+    public val effective: O? get() = event?.operation
+    internal fun duplicate(): EditReceipt<O> = EditReceipt(
+        documentId, source, sequence, base, requested, code, advice, revision, before, after, event,
+        conflictRevision, true, proposal
+    )
+}
+
+internal fun editAdvice(code: EditCode): EditAdvice = when (code) {
+    case Applied -> EditAdvice.Done
+    case PendingReview -> EditAdvice.AwaitReview
+    case Disconnected -> EditAdvice.Reconnect
+    case SequenceGap -> EditAdvice.ResendMissing
+    case FutureRevision -> EditAdvice.Refresh
+    case HistoryExpired -> EditAdvice.Refresh
+    case ReceiptExpired -> EditAdvice.Refresh
+    case PreconditionFailed -> EditAdvice.Refresh
+    case MissingTarget -> EditAdvice.Refresh
+    case Rejected -> EditAdvice.AskHuman
+    case Overlap -> EditAdvice.AskHuman
+    case NoPermission -> EditAdvice.AskHuman
+    case ModelFailure -> EditAdvice.AskHuman
+    case QueueFull -> EditAdvice.AwaitReview
+    case _ -> EditAdvice.Revise
+}

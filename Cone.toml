@@ -23,6 +23,7 @@ members = [
     "src/scoop.office.docx",
     "src/scoop.office.doc",
     "src/scoop.office",
+    "src/scoop.office.editing",
     "src/scoop.document.editing",
     "src/scoop.document.view",
 ]

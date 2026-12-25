@@ -1,0 +1,54 @@
+package scoop.document.view
+
+import scoop.document.editing.*
+import scoop.graphics.*
+import scoop.text.*
+import scoop.test.*
+
+@Test
+private class MultiSourceLayer {
+    @Test
+    fun selectionOverlaysRequireMatchingLayoutAndAdoptedRevision() {
+        val session = EditSession<String, TextPatch>("doc", "abc", TextEdits())
+        val reader = session
+            .connect(EditSource("local", "one", ActorKind.Human, "read"), EditAccess())
+        val writer = session
+            .connect(EditSource("peer", "two", ActorKind.Agent, "job"), EditAccess(write = true))
+        val layer = CollaborationLayer(reader.view()) { cursor, op -> Some(op.map(cursor)) }
+        writer.presence(0L, Some(EditSelection("text", 0L, 1L)))
+        assertTrue(layer.refresh { update -> update.reload })
+        val target = RasterSurface(100, 100)
+        try {
+            target
+                .draw { canvas ->
+                    val offset = ArrayList<Long>()
+                    val paint: (EditSource, EditSelection) -> PeerMark? = { _, at ->
+                        offset.add(at.head)
+                        Some(
+                            PeerMark(
+                                Some(Rect(3.0, 2.0, 1.0, 20.0)),
+                                [Rect(0.0, 0.0, 2.0, 2.0)],
+                                Color.Black,
+                                Color.White
+                            )
+                        )
+                    }
+                    assertEquals(1L, layer.draw(canvas, 0L, paint))
+                    assertEquals(1L, offset[0L])
+                    writer.submit(1L, 0L, TextPatch(ByteRange(0L, 0L), "A"))
+                    assertEquals(0L, layer.draw(canvas, 0L, paint))
+                    assertFalse(layer.refresh { _ -> false })
+                    assertEquals(0L, layer.revision)
+                    assertTrue(layer.refresh { update -> update.changes.size == 1L })
+                    assertEquals(0L, layer.draw(canvas, 0L, paint))
+                    assertEquals(1L, layer.draw(canvas, 1L, paint))
+                    assertEquals(2L, offset[1L])
+                    writer.close()
+                    layer.refresh { _ -> true }
+                    assertEquals(0L, layer.draw(canvas, 1L, paint))
+                }
+        } finally {
+            target.close()
+        }
+    }
+}

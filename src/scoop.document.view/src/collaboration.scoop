@@ -1,0 +1,54 @@
+package scoop.document.view
+
+import scoop.document.editing.*
+import scoop.graphics.*
+
+/** Geometry is projected by the actual layout, grid or slide owner.
+ * These marks are ephemeral and never baked into page recordings. */
+public class PeerMark public constructor(
+    public val caret: Rect?,
+    public val selection: Array<Rect>,
+    public val ink: Color,
+    public val tint: Color
+)
+
+/** Bind one mounted surface to one view cursor. The owner drives presentation
+ * on its UI thread and may defer adoption while composing or repaginating. */
+public class CollaborationLayer<M, O> public constructor(
+    private val view: EditView<M, O>,
+    private val transform: (EditSelection, O) -> EditSelection?
+) {
+    private var shown = -1L
+    private var peers: Array<EditPresence> = []
+    public val revision: Long get() = shown
+
+    /** Call once per update, including presence-only updates. A refused frame
+     * is retried without losing operations. Do not move a local caret on a remote edit. */
+    public fun refresh(adopt: (EditUpdate<M, O>) -> Boolean): Boolean {
+        val frame = view.read()
+        if (!adopt(frame) || !view.acknowledge(frame.revision)) return false
+        shown = frame.revision
+        peers = frame.peers
+        return true
+    }
+    public fun draw(
+        canvas: Canvas,
+        layoutRevision: Long,
+        project: (EditSource, EditSelection) -> PeerMark?
+    ): Long {
+        if (layoutRevision != shown || !view.isCurrent(shown)) return 0L
+        var count = 0L
+        for (peer in peers) {
+            val cursor = view.locate(peer, transform) ?: continue
+            val mark = project(peer.source, cursor) ?: continue
+            for (rect in mark.selection)
+                canvas.drawRect(rect, Paint(mark.tint))
+            when (mark.caret) {
+                case Some(val rect) -> canvas.drawRect(rect, Paint(mark.ink))
+                case None -> Unit
+            }
+            count += 1L
+        }
+        return count
+    }
+}

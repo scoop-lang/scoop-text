@@ -2,43 +2,188 @@ package scoop.document.editing
 
 import scoop.text.*
 
-/** Bounded history of caller-owned immutable states. A transient preview can be
- * replaced in place, then restored before committing a single compound edit. */
-public class EditHistory<T> public constructor(initial: T, private val limit: Long = 150L) {
-    private val back = ArrayList<T>()
-    private val forward = ArrayList<T>()
-    private var value = initial
+/** A document-local history node. Identity, not depth, distinguishes redo branches.
+ * Holding a point never keeps the edited snapshot or any older snapshot alive. */
+public class HistoryPoint internal constructor(
+    internal val epoch: HistoryEpoch,
+    public val id: Long
+)
+
+internal class HistoryEpoch
+
+/** Finish a write against exactly the snapshot captured at its start. */
+public class SaveTicket internal constructor(
+    public val point: HistoryPoint,
+    internal val order: Long
+) {
+    internal var pending = true
+}
+
+public interface SaveHistory {
+    public val currentPoint: HistoryPoint
+    public val isDirty: Boolean
+    public fun markSaved()
+    public fun beginSave(): SaveTicket
+    public fun finishSave(ticket: SaveTicket, success: Boolean): Boolean
+}
+
+private class Entry<T>(val value: T, val point: HistoryPoint)
+
+private class Step<T>(val before: Entry<T>, val label: String)
+
+/** Marker for a multi-event gesture. End in LIFO order on the owning history. */
+public class UndoGroup internal constructor()
+
+private class Group<T>(val start: Entry<T>, val label: String, val token: UndoGroup)
+
+/** Bounded immutable document snapshots. amend is reserved for transient view state.
+ * All calls belong to a single owner. Serialize writes to a shared output file. */
+public class EditHistory<T> public constructor(initial: T, private val limit: Long = 150L) :
+    SaveHistory {
+    private val back = ArrayList<Step<T>>()
+    private val forward = ArrayList<Step<T>>()
+    private val groups = ArrayList<Group<T>>()
+    private var epoch = HistoryEpoch()
+    private var revision = 0L
+    private var order = 0L
+    private var confirmed = 0L
+    private var entry = Entry(initial, HistoryPoint(epoch, 0L))
+    private var saved: HistoryPoint? = Some(entry.point)
+
     init {
         if (limit < 1L) throw IllegalArgumentException(Some("history limit must be positive"))
     }
-    public val current: T get() = value
-    public val canUndo: Boolean get() = back.size > 0L
-    public val canRedo: Boolean get() = forward.size > 0L
+
+    public val current: T get() = entry.value
+    public override val currentPoint: HistoryPoint get() = entry.point
+    public val savePoint: HistoryPoint? get() = saved
+    public override val isDirty: Boolean
+        get() = when (saved) {
+            case Some(val point) -> point !== entry.point
+            case None -> true
+        }
+    public val undoCount: Long get() = back.size
+    public val redoCount: Long get() = forward.size
+    public val groupDepth: Long get() = groups.size
+    public val canUndo: Boolean get() = groups.size == 0L && back.size > 0L
+    public val canRedo: Boolean get() = groups.size == 0L && forward.size > 0L
+    public val undoLabel: String? get() = if (canUndo) Some(back[back.size - 1L].label) else None
+    public val redoLabel: String?
+        get() = if (canRedo) Some(forward[forward.size - 1L].label) else None
+
     public fun amend(next: T) {
-        value = next
+        entry = Entry(next, entry.point)
     }
-    public fun commit(next: T) {
-        back.add(value)
+
+    private fun record(start: Entry<T>, label: String) {
+        back.add(Step(start, label))
         if (back.size > limit) back.removeAt(0L)
         forward.clear()
-        value = next
     }
+
+    public fun commit(next: T, label: String = "") {
+        if (revision == Long.MAX_VALUE)
+            throw IllegalStateException(Some("history revision exhausted"))
+        if (groups.size == 0L) record(entry, label)
+        revision += 1L
+        entry = Entry(next, HistoryPoint(epoch, revision))
+    }
+
     public fun undo(): Boolean {
         if (!canUndo) return false
-        forward.add(value)
-        value = back.removeAt(back.size - 1L)
+        val step = back.removeAt(back.size - 1L)
+        forward.add(Step(entry, step.label))
+        entry = step.before
         return true
     }
     public fun redo(): Boolean {
         if (!canRedo) return false
-        back.add(value)
-        value = forward.removeAt(forward.size - 1L)
+        val step = forward.removeAt(forward.size - 1L)
+        back.add(Step(entry, step.label))
+        entry = step.before
         return true
     }
+
+    public fun beginGroup(label: String = ""): UndoGroup {
+        val token = UndoGroup()
+        groups.add(Group(entry, label, token))
+        return token
+    }
+    private fun finishGroup(token: UndoGroup, commit: Boolean) {
+        if (groups.size == 0L || groups[groups.size - 1L].token !== token)
+            throw IllegalStateException(Some("wrong undo group or close order"))
+        val group = groups.removeAt(groups.size - 1L)
+        if (!commit)
+            entry = group.start
+        else if (groups.size == 0L && entry.point !== group.start.point)
+            record(group.start, group.label)
+    }
+    public fun endGroup(token: UndoGroup) {
+        finishGroup(token, true)
+    }
+    public fun cancelGroup(token: UndoGroup) {
+        finishGroup(token, false)
+    }
+
+    /** Nested edits become one outer step. Throwing rolls back the scope,
+     * without touching redo or consuming undo capacity. */
+    public fun group(label: String = "", edit: () -> Unit) {
+        val token = beginGroup(label)
+        val depth = groups.size
+        var ok = false
+        try {
+            edit()
+            if (depth != groups.size) throw IllegalStateException(Some("unclosed nested group"))
+            ok = true
+        } finally {
+            while (groups.size > depth)
+                cancelGroup(groups[groups.size - 1L].token)
+            finishGroup(token, ok)
+        }
+    }
+
+    private fun stable() {
+        if (groups.size != 0L) throw IllegalStateException(Some("uncommitted undo group"))
+    }
+
+    /** Start a new document lifetime. Results for old writes will be ignored. */
     public fun reset(next: T) {
-        value = next
-        forward.clear()
+        stable()
+        epoch = HistoryEpoch()
+        entry = Entry(next, HistoryPoint(epoch, 0L))
+        saved = Some(entry.point)
+        revision = 0L
+        order = 0L
+        confirmed = 0L
+        clearHistory()
+    }
+
+    /** Forget undo payloads without asserting that the current document was saved. */
+    public fun clearHistory() {
+        stable()
         back.clear()
+        forward.clear()
+    }
+    public override fun beginSave(): SaveTicket {
+        stable()
+        if (order == Long.MAX_VALUE) throw IllegalStateException(Some("save sequence exhausted"))
+        order += 1L
+        return SaveTicket(entry.point, order)
+    }
+    public override fun finishSave(ticket: SaveTicket, success: Boolean): Boolean {
+        if (ticket.point.epoch !== epoch || !ticket.pending) return false
+        ticket.pending = false
+        if (!success || ticket.order <= confirmed) return false
+        confirmed = ticket.order
+        saved = Some(ticket.point)
+        return true
+    }
+    public override fun markSaved() {
+        val _ = finishSave(beginSave(), true)
+    }
+    public fun invalidateSavePoint() {
+        confirmed = beginSave().order
+        saved = None
     }
 }
 

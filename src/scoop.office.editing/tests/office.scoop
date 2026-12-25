@@ -1,0 +1,88 @@
+package scoop.office.editing
+
+import scoop.office.*
+import scoop.office.docx.*
+import scoop.office.xlsx.*
+import scoop.office.pptx.*
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.test.*
+
+@Test
+private class OfficeCollaborationTest {
+    private fun roundtrip(file: OfficeFile, key: String, target: OfficeTarget) {
+        val model = OfficeEdits()
+        val owner = EditSession<OfficeFile, OfficePatch>("case", file, model)
+        val ai = owner
+            .connect(
+                EditSource("assistant", "ai", ActorKind.Agent, "edit"),
+                EditAccess(write = true)
+            )
+        val viewer = owner
+            .connect(EditSource("author", "desktop", ActorKind.Human, "canvas"), EditAccess())
+            .view()
+        viewer.acknowledge(viewer.read().revision)
+        val patch = OfficePatch(target, TextPatch(ByteRange(0L, 3L), "new", Some("old")))
+        val receipt = ai.submit(1L, 0L, patch)
+        assertTrue(receipt.applied)
+        assertEquals("old", receipt.before!!.selected)
+        assertEquals("new", receipt.after!!.selected)
+        assertEquals(targetKey(target), receipt.after!!.target)
+        val update = viewer.read()
+        assertEquals(1L, update.changes.size)
+        assertFalse(viewer.isLocal(update.changes[0L]))
+        val loaded = readOffice(writeOffice(update.document, key))
+        assertEquals("new", model.inspect(loaded, patch)!!.selected)
+        assertTrue(ai.undo(2L).applied)
+        assertEquals("old", ai.context(patch)!!.selected)
+    }
+    @Test
+    fun writeAndReopenDocx() {
+        val p = DocxParagraph(DocxParagraphStyle(), [DocxRun("old", DocxFont(bold = true))])
+        roundtrip(
+            OfficeFile.Document(DocxDocument([DocxBlock.Paragraph(p)])),
+            "docx",
+            OfficeTarget.Run(0L, 0L)
+        )
+    }
+    @Test
+    fun writeAndReopenWorkbook() {
+        val sheet = XlsxSheet("Work", [XlsxCell(3L, 4L, "old")])
+        roundtrip(OfficeFile.Workbook(XlsxWorkbook([sheet])), "xlsx", OfficeTarget.Cell(0L, 3L, 4L))
+    }
+    @Test
+    fun writeAndReopenSlidesAndNotes() {
+        val page = PptxSlide([PptxShape("old")], notes = "old")
+        val deck = OfficeFile.Presentation(PptxPresentation([page]))
+        roundtrip(deck, "pptx", OfficeTarget.SlideRun(0L, 0L, 0L, 0L))
+        roundtrip(deck, "pptx", OfficeTarget.Notes(0L))
+    }
+    @Test
+    fun targetIsolationAndUnsupportedCells() {
+        val sheet = XlsxSheet(
+            "Sheet",
+            [XlsxCell(0L, 0L, "A"), XlsxCell(0L, 1L, "B"), XlsxCell(0L, 2L, "2", "number", "1+1")]
+        )
+        val file = OfficeFile.Workbook(XlsxWorkbook([sheet]))
+        val owner = EditSession<OfficeFile, OfficePatch>("sheet", file, OfficeEdits())
+        val user = owner
+            .connect(EditSource("user", "local", ActorKind.Human, "grid"), EditAccess(write = true))
+        val bot = owner
+            .connect(
+                EditSource("import", "srv", ActorKind.Service, "worker"),
+                EditAccess(write = true)
+            )
+        fun cell(column: Long): OfficePatch = OfficePatch(
+            OfficeTarget.Cell(0L, 0L, column),
+            TextPatch(ByteRange(0L, 1L), "Z")
+        )
+        assertTrue(user.submit(1L, 0L, cell(0L)).applied)
+        assertTrue(bot.submit(1L, 0L, cell(1L)).applied)
+        assertTrue(user.undo(2L).applied)
+        assertEquals("A", user.context(cell(0L))!!.selected)
+        assertEquals("Z", user.context(cell(1L))!!.selected)
+        assertEquals(EditCode.Unsupported, bot.submit(2L, 3L, cell(2L)).code)
+        assertEquals(EditCode.MissingTarget, bot.submit(2L, 3L, cell(99L)).code)
+        assertEquals(3L, owner.revision)
+    }
+}

@@ -13,7 +13,7 @@ export function createWorkspace({ notify, call, status, focus, reading, wordChan
   const host = $("surface"), toolbar = $("panel-tools");
   const documents = { text: { name: $("name").value } };
   let current = "text", view, busy = false;
-  const dirty = k => k === "text" ? wordChanged() : !!documents[k]?.dirty;
+  const dirty = k => k === "text" ? wordChanged() : documents[k]?.point !== documents[k]?.savedPoint;
   function refresh() {
     const doc = documents[current];
     if (current !== "text") {
@@ -32,10 +32,11 @@ export function createWorkspace({ notify, call, status, focus, reading, wordChan
     const change = (apply, undo) => {
       if (reading() || busy || doc !== documents[current]) return;
       apply();
-      doc.undo.push({ apply, undo });
+      const before = doc.point;
+      doc.point = Symbol();
+      doc.undo.push({ apply, undo, before, after:doc.point });
       if (doc.undo.length > 80) doc.undo.shift();
       doc.redo.length = 0;
-      doc.dirty = true;
       view?.refresh();
       refresh();
     };
@@ -52,7 +53,7 @@ export function createWorkspace({ notify, call, status, focus, reading, wordChan
     if (redo) item.apply();
     else item.undo();
     to.push(item);
-    doc.dirty = true;
+    doc.point = redo ? item.after : item.before;
     view.refresh();
     refresh();
   }
@@ -95,7 +96,7 @@ export function createWorkspace({ notify, call, status, focus, reading, wordChan
   }
   async function download() {
     if (busy) return;
-    const doc = documents[current], ext = $("formats").value;
+    const doc = documents[current], ext = $("formats").value, point = doc.point;
     busy = true;
     status();
     try {
@@ -106,7 +107,7 @@ export function createWorkspace({ notify, call, status, focus, reading, wordChan
       a.download = ($("name").value.trim() || "Office Lite") + "." + ext;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-      doc.dirty = false;
+      doc.savedPoint = point;
       notify("已请求下载 " + a.download);
     } catch (error) { notify("下载失败。" + error.message); }
     finally { busy = false; status(); }

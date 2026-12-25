@@ -38,3 +38,7 @@ fun pageStack(pages: ReadOnlyPages, offset: Double, height: Double): View {
 更换主题、外部图片或视觉状态后调用 `clear()` 并请求重绘。文档或字体几何改变后创建新的分页快照和视图。宿主在卸载后调用 `close()`，并最后释放绘图资源。`close()` 可重复执行。关闭后绘制会抛出异常。
 
 [缓存和释放测试](tests/cache.scoop) · [视口边界测试](../scoop.document.layout/tests/viewport.scoop) · [性能验收](../../examples/word-lite/PERFORMANCE.md)
+
+## 协作标记
+
+[CollaborationLayer](src/collaboration.scoop) 在现有画布上单独绘制协作者选区与光标。传入布局版本和针对实际文档的几何投影。只有会话、已采纳视图、布局的版本一致时才会绘制。详见[多来源视图约定](../../docs/09-collaboration.md)。

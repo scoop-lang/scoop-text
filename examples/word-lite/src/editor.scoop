@@ -27,6 +27,7 @@ internal class Editor(initial: Story) {
     // Selection, navigation and typing-style changes do not invalidate raster pages.
     private var changes = 0L
     val documentVersion: Long get() = changes
+    val saveHistory: SaveHistory get() = history
     val canUndo: Boolean get() = history.canUndo
     val canRedo: Boolean get() = history.canRedo
     val review = ReviewSession()

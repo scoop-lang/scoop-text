@@ -1,0 +1,29 @@
+schema = 1
+
+[cone]
+group = "scoop"
+name = "scoop.office.editing"
+version = "0.1.0"
+kind = "library"
+description = "文字、工作簿和演示的协作编辑适配器、来源与上下文回执"
+categories = ["text"]
+keywords = ["文字", "排版", "Unicode", "text", "layout"]
+authors = [{ name = "Chen Xu", email = "windoze@0d0a.com" }]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/scoop-lang/scoop-text"
+homepage = "https://scoop-lang.org/"
+documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.editing/README.md"
+readme = "README.md"
+
+[dependencies]
+"scoop:scoop.core" = "0.1.0"
+"scoop:scoop.std" = "0.1.0"
+"scoop:scoop.text" = { path = "../scoop.text", version = "0.1.2" }
+"scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.1.1" }
+"scoop:scoop.office" = { path = "../scoop.office", version = "0.1.0" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.1" }
+"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.0" }
+"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.1.0" }
+
+[test-dependencies]
+"scoop:scoop.test" = "0.1.0"

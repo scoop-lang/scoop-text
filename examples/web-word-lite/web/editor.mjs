@@ -9,6 +9,7 @@ const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 for (const element of document.querySelectorAll("[data-icon]")) decorate(element);
 
+let savedHistoryId = "0";
 let state, changed = false, reading = false, current = 0, scale = 1;
 let fit = small.matches, timer, fileBusy = false, composing = false;
 let stopped = false;
@@ -73,7 +74,9 @@ function status() {
 function apply(next, reset = false, reveal = false) {
   const redraw = next.generation !== state?.generation;
   const wasDirty = changed;
-  changed = !reset && (changed || redraw);
+  // Raster generations are monotonic even when undo returns to the saved node.
+  if (reset || !state) savedHistoryId = next.historyId;
+  changed = next.historyId !== savedHistoryId;
   next.count = reset ? 1 : state.count;
   // A new file has no trusted extent. An edit does: retain the last
   // committed count until the pager has closed more pages or finished.
@@ -837,7 +840,10 @@ async function save(kind) {
     a.download = ($("name").value.trim() || "未命名文档") + extension;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    if (!png && generation === state.generation) changed = false;
+    if (!png) {
+      savedHistoryId = result.historyId;
+      changed = state.historyId !== savedHistoryId;
+    }
     notify("已请求下载 " + a.download);
   } catch (error) { notify("下载失败，" + error.message); }
   finally { fileBusy = false; status(); focusEditor(); }

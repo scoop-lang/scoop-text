@@ -49,13 +49,29 @@ internal class StoryJournal {
         for (task in tasks)
             task.observe()
     }
-    fun range(base: Long, r: ByteRange, scope: Boolean = false): ByteRange? {
+    fun range(
+        base: Long,
+        r: ByteRange,
+        scope: Boolean = false,
+        ownInsertion: Boolean = false
+    ): ByteRange? {
         if (!active || base < oldest || base > revision) return None
         var at = r
         for (i in base - oldest..<log.size)
             for (d in log[i].changes) {
                 if (!scope)
                     at = d.untouched(at) ?: return None
+                // Only this task may extend its grant at an insertion boundary.
+                // An adjacent keystroke or a peer's text must stay outside.
+                else if (ownInsertion &&
+                    d.removed.start ==
+                    d.removed.end &&
+                    d.removed.start >=
+                    at.start &&
+                    d.removed.end <=
+                    at.end
+                )
+                    at = ByteRange(at.start, at.end + d.delta)
                 else if (at.end <= d.removed.start)
                     continue
                 else if (at.start >= d.removed.end)
@@ -172,6 +188,47 @@ internal fun Story.projection(range: ByteRange, version: Long): VisibleStory {
         offset = span.end - o.range.end
     }
     return VisibleStory(version, range.start, range.end, text(range), parts.toArray())
+}
+
+/** Build an isolated excerpt, not a crop of a page that might contain
+ * overlapping private content. Never carry a header, float, sidebar, hidden
+ * revision payload, section decoration, table row or neighbouring paragraph. */
+internal fun Story.visualExcerpt(range: ByteRange): Story {
+    requireStory(
+        range.start >=
+            0L &&
+            range.end <=
+            length &&
+            range.end >
+            range.start &&
+            range.end -
+            range.start <=
+            65536L,
+        "InvalidRange"
+    )
+    val part = sliceStory(range, true)
+    val clean = Array<Format>(part.formats.size) { i ->
+        val f = part.formats[i]
+        Format(
+            paragraph = f.paragraph,
+            before = f.before,
+            after = f.after,
+            shaded = f.shaded,
+            heading = f.heading
+        )
+    }
+    return Story(
+        part.input,
+        clean,
+        Paper(header = "", footer = "", margin = 24.0),
+        embeds = part.embeds
+    )
+}
+
+internal fun Studio.excerptPng(doc: Story, range: ByteRange, page: Long): Array<Byte> {
+    val book = WordLayout(layout).layout(doc.visualExcerpt(range))
+    requireStory(page >= 0L && page < book.count, "InvalidRange")
+    return png(book, page)
 }
 
 internal class StoryTarget(
@@ -345,6 +402,15 @@ internal class StoryTask(
 ) {
     private val owner = editor.journal
     private var area = initial
+    private var committing = false
+    private fun commit(value: StoryCandidate, accepted: Boolean) {
+        committing = true
+        try {
+            editor.commitStory(value, source, accepted)
+        } finally {
+            committing = false
+        }
+    }
     private var active = true
     private var serial = 0L
     private val plans = ArrayList<StoryPlan>()
@@ -370,7 +436,7 @@ internal class StoryTask(
     }
     fun observe() {
         if (!connected) return
-        val moved = owner.range(revision - 1L, area, true)
+        val moved = owner.range(revision - 1L, area, true, committing)
         if (moved == None) {
             cancel();
             return
@@ -406,6 +472,7 @@ internal class StoryTask(
     }
     fun visible(base: Long, from: Long, to: Long): StoryTarget {
         val view = read()
+        requireStory(from >= 0L && from <= to && to <= view.text.byteLength, "InvalidRange")
         requireStory(base == revision, "Refresh")
         val start = view.modelOffset(from) ?: throw IllegalArgumentException(Some("InlineObject"))
         val end = view.modelOffset(to) ?: throw IllegalArgumentException(Some("InlineObject"))
@@ -532,7 +599,7 @@ internal class StoryTask(
             plans.removeAt(at)
         }
         if (!propose) {
-            editor.commitStory(candidate, source, false)
+            commit(candidate, false)
             plan.status = "Applied"
             plan.version = revision
         }
@@ -552,7 +619,7 @@ internal class StoryTask(
         else {
             try {
                 val candidate = preview(plan)
-                editor.commitStory(candidate, source, true)
+                commit(candidate, true)
                 plan.status = "Accepted"
             } catch (err: IllegalArgumentException) {
                 plan.status = "Refresh"

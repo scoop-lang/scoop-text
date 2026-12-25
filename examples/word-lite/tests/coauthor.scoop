@@ -26,6 +26,30 @@ private fun blocked(code: String, action: () -> Unit) {
 }
 
 @Test private class LiveStoryTests {
+    @Test fun scopedPrefixAndSuffixStayVisibleOnlyToOwner() {
+        val e = testEditor("原编辑区")
+        val a = StoryTask(
+            e,
+            "first",
+            "worker",
+            ByteRange(3L, 9L),
+            EditAccess(suggest = true, write = true)
+        )
+        val b = StoryTask(e, "other", "worker", ByteRange(3L, 9L), EditAccess(suggest = true))
+        val _ = a.submit(plan(a, "编辑", "共同编辑"))
+        val _ = a.decide(1L, true, "local")
+        assertEquals("共同编辑", a.read().text)
+        assertEquals("编辑", b.read().text)
+        e.undo()
+        assertEquals("编辑", a.read().text)
+        val _ = a.submit(plan(a, "编辑", "编辑器", 2L), false)
+        assertEquals("编辑器", a.read().text)
+        assertEquals("编辑", b.read().text)
+        e.select(ByteRange(3L, 3L))
+        e.type("甲")
+        assertEquals("编辑器", a.read().text)
+        blocked("InvalidRange") { val _ = a.visible(a.revision, 6L, 3L) }
+    }
     @Test fun geometryIsReadOnly() {
         val e = testEditor("第一段\nA second line")
         val p = task(e)
@@ -33,6 +57,12 @@ private fun blocked(code: String, action: () -> Unit) {
         val proposed = p.preview(proposal)
         Studio()
             .use { studio ->
+                val span = proposal.changes[0L].target.region
+                val clipped = e.doc.visualExcerpt(span)
+                assertEquals("second", clipped.text())
+                assertEquals("", clipped.paper.header)
+                assertEquals(0L, clipped.paper.objects.size)
+                assertTrue(studio.excerptPng(e.doc, span, 0L).size > 10L)
                 val layout = WordLayout(studio.layout)
                 val a = layout.layout(e.doc)
                 val b = layout.layout(proposed.revision.doc)

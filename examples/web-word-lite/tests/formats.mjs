@@ -21,11 +21,17 @@ export async function checkFormats(run, base) {
     const pages = run("paginate","",[0,state.generation]);
     assert(pages.complete && pages.count > 0);
     assert(run("command","全选").selected.includes("文字与表格 2026"),ext);
+    if (ext === "wps") {
+      run("new");
+      run("open","wpt",[],data);
+      assert(run("command","全选").selected.includes("文字与表格 2026"));
+    }
   }
   const version = run("state").generation;
   for(const ext of ["xlsx","xls","ods","et"]) {
     const model = open(save(sheetExample(),ext),ext);
     assert.equal(model.sheets.length,2,ext);
+    if (ext === "et") assert.equal(open(save(model,ext),"ett").sheets.length,2);
     const match = (m,row,col) => m.sheets[0].cells.find(c=>c.row===row&&c.col===col);
     const quantity=match(model,2,2);
     assert.equal(Number(quantity.value),12,ext);
@@ -50,7 +56,26 @@ export async function checkFormats(run, base) {
     const again=open(save(deck,ext),ext);
     assert(again.slides[0].shapes.some(s=>s.text.includes("复核")),ext);
   }
+  // Media must survive an edit and a save without riding in the JSON snapshot.
+  const picture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const sample = slideExample(true);
+  sample.slides[0].shapes.push({ kind:"picture", x:10, y:10, width:40, height:40,
+    insertedImage:"data:image/png;base64," + picture });
+  let content = save(sample, "dps");
+  for (const ext of ["dpt", "dps"]) {
+    const result = run("panelOpen", ext, [], content);
+    assert(!result.source.includes("base64,"));
+    const deck = JSON.parse(result.source);
+    const shape = deck.slides[0].shapes[0];
+    assert.equal(shape.media, 0);
+    assert.equal(result.media.length, 1);
+    const blob = result.media[shape.media];
+    assert.equal(blob.type, "image/png");
+    assert.equal(Buffer.from(await blob.arrayBuffer()).toString("base64"), picture);
+    shape.x += 10;
+    content = save(deck, "dps");
+  }
   assert.equal(run("state").generation,version,"sheets or slides replaced the text session");
   assert.throws(()=>open(new Uint8Array([1,2]),"pptx"));
-  console.log("Verified 12 Office formats, text, formula updates, slide edits and workspace isolation");
+  console.log("Verified 12 Office formats, 3 template inputs, slide media, text, formula updates, slide edits and workspace isolation");
 }

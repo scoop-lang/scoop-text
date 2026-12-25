@@ -14,6 +14,21 @@ private fun field(bytes: Array<Byte>, offset: Long): Long {
 
 @Test
 private class BinaryPowerPoint {
+    @Test
+    fun reusedPicturesKeepOnePayloadAndSeparateFrames() {
+        val bytes = Array<Byte>(5120L) { i -> i.toByte() }
+        val a = PptxShape(kind = "picture", image = bytes, mime = "image/png", x = 12.0)
+        val raw = writePpt(PptxPresentation([PptxSlide([a]), PptxSlide([a.{x: 36.0}])]))
+        assertEquals(bytes.size + 25L, cfbStream(readCfb(raw), "Pictures")!!.size)
+        val deck = readPpt(raw)
+        val first = deck.slides[0L].shapes[0L]
+        val second = deck.slides[1L].shapes[0L]
+        assertEquals(12.0, first.x)
+        assertEquals(36.0, second.x)
+        assertEquals(bytes.size, first.image.size)
+        assertTrue(first.image === second.image)
+    }
+
     @Test fun powerPointClassAndUnicodePropertySets() {
         val bytes = writePpt(PptxPresentation([PptxSlide([])]))
         // CFB version 3, first directory sector, first entry CLSID.

@@ -70,7 +70,7 @@ function el(tag, className, text) {
   return node;
 }
 
-function drawShape(item, index) {
+function renderShape(item, index, mediaUrl) {
   const node = el("div", "sl-object");
   node.dataset.shape = index;
   const family = String(item.font || "Arial").replace(/[^\p{L}\p{N} ._-]/gu, "").slice(0,120);
@@ -88,12 +88,13 @@ function drawShape(item, index) {
   if (item.kind === "picture" || item.kind === "object") {
     const placeholder = el("div", "sl-passive", item.label || item.text || (item.kind === "picture" ? "图片" : "嵌入对象"));
     node.append(placeholder);
-    if (item.image && safeImage(item.image)) {
+    const src = mediaUrl || (item.image && safeImage(item.image) ? item.image : "");
+    if (src) {
       const pic = new Image();
       pic.draggable = false;
       pic.alt = item.label || "";
       pic.onload = () => placeholder.replaceWith(pic);
-      pic.src = item.image;
+      pic.src = src;
     }
   } else if (item.kind === "table") {
     const table = el("table", "sl-table");
@@ -113,7 +114,15 @@ function drawShape(item, index) {
   return node;
 }
 
-export function mountSlides({host, toolbar, model, reading, change, notify}) {
+export function mountSlides({host, toolbar, model, media = [], reading, change, notify}) {
+  const links = new Map();
+  function drawShape(item, index) {
+    const id = item.media;
+    if (Number.isInteger(id) && media[id] instanceof Blob && !links.has(id)) {
+      links.set(id, URL.createObjectURL(media[id]));
+    }
+    return renderShape(item, index, links.get(id));
+  }
   const { width, height, slides } = model;
   const abort = new AbortController();
   const { signal } = abort;
@@ -580,6 +589,8 @@ export function mountSlides({host, toolbar, model, reading, change, notify}) {
       abort.abort();
       resizeObserver.disconnect();
       visibility.disconnect();
+      for (const url of links.values()) URL.revokeObjectURL(url);
+      links.clear();
       if (document.fullscreenElement === root) document.exitFullscreen().catch(() => {});
       root.remove();
       toolbar.replaceChildren();

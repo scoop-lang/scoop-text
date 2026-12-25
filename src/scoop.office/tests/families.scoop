@@ -1,5 +1,6 @@
 package scoop.office
 
+import scoop.office.cfb.*
 import scoop.office.docx.*
 import scoop.office.xlsx.*
 import scoop.office.pptx.*
@@ -21,6 +22,76 @@ private class Families {
             }
         }
     }
+    @Test
+    fun templatesOpenAsDocumentsWithoutAddingTemplateWriters() {
+        val text = OfficeFile
+            .Document(
+                DocxDocument(
+                    [
+                        DocxBlock
+                            .Paragraph(
+                                DocxParagraph(DocxParagraphStyle(), [DocxRun("测试模板")])
+                            )
+                    ]
+                )
+            )
+        val sheet = OfficeFile.Workbook(XlsxWorkbook([XlsxSheet("模板")]))
+        val slides = OfficeFile.Presentation(PptxPresentation([PptxSlide([PptxShape("示例")])]))
+        // Mark a generated WPS document as a template in the Word FIB.
+        val streams = readCfb(writeOffice(text, "wps"))
+        val template = writeCfb(
+            Array<CfbStream>(streams.size) { i ->
+                val stream = streams[i]
+                if (stream.name != "WordDocument")
+                    stream
+                else
+                    CfbStream(
+                        stream.name,
+                        Array<Byte>(stream.data.size) { j ->
+                            if (j == 10L) (stream.data[j].toInt() or 1).toByte() else stream.data[j]
+                        }
+                    )
+            }
+        )
+        assertEquals("wpt", inspectOffice(template).format)
+        assertEquals("wpt", inspectOffice(template, "wps").format)
+        when (readOffice(template)) {
+            case Document(val d) -> assertEquals(1L, d.blocks.size)
+            case _ -> assertTrue(false)
+        }
+        for (ext in ["wps", "docx"]) {
+            val bytes = writeOffice(text, ext)
+            assertEquals("wpt", inspectOffice(bytes, "WPT").format)
+            assertEquals("text", inspectOffice(bytes, "dpt").family)
+            assertEquals(ext, inspectOffice(bytes, "dpt").format)
+            when (readOffice(bytes, "WPT")) {
+                case Document(val d) -> assertEquals(1L, d.blocks.size)
+                case _ -> assertTrue(false)
+            }
+        }
+        for (ext in ["dps", "pptx"]) {
+            val bytes = writeOffice(slides, ext)
+            assertEquals("dpt", inspectOffice(bytes, "DPT").format)
+            assertEquals("dps", inspectOffice(bytes, "dps").format)
+            when (readOffice(bytes, "DPT")) {
+                case Presentation(val d) -> assertEquals(1L, d.slides.size)
+                case _ -> assertTrue(false)
+            }
+        }
+        val book = writeOffice(sheet, "et")
+        assertEquals("ett", inspectOffice(book, "ett").format)
+        when (readOffice(book, "ETT")) {
+            case Workbook(val w) -> assertEquals("模板", w.sheets[0L].name)
+            case _ -> assertTrue(false)
+        }
+        assertFailsWith<IllegalArgumentException> { readOffice(book, "wpt") }
+        assertFailsWith<IllegalArgumentException> { writeOffice(slides, "dpt") }
+        assertFailsWith<IllegalArgumentException> { writeOffice(text, "wpt") }
+        assertEquals("wps", officeDocumentFormat("WPT"))
+        assertEquals("et", officeDocumentFormat("ett"))
+        assertEquals("dps", officeDocumentFormat("Dpt"))
+    }
+
     @Test
     fun detectAndConvert() {
         val doc = OfficeFile

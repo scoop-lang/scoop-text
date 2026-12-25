@@ -61,7 +61,9 @@ private fun sectors(size: Long, unit: Long): Long = (size + unit - 1L) / unit
 private class Reader(private val file: Array<Byte>, private val limits: CfbLimits) {
     private val version = file.u16(26L)
     private val size = if (version == 3L) 512L else 4096L
-    private val count = file.size / size - 1L
+    // Some producers omit unused padding at EOF. The final physical sector
+    // may be referenced, but every byte consumed from it must actually exist.
+    private val count = sectors(file.size, size) - 1L
     private val used = MutableArray<Boolean>(count) { _ -> false }
     private val fatIds = ArrayList<Long>()
     private val streams = ArrayList<CfbStream>()
@@ -72,10 +74,13 @@ private class Reader(private val file: Array<Byte>, private val limits: CfbLimit
     private var tiny = MutableArray<Boolean>(0L) { _ -> false }
     private var seen = MutableArray<Boolean>(0L) { _ -> false }
 
-    private fun sector(id: Long): Long {
+    private fun sector(id: Long, remaining: Long = -1L): Long {
         valid(id >= 0L && id < count && !used[id], "sector chain")
+        val at = (id + 1L) * size
+        val required = if (remaining > 0L && remaining < size) remaining else size
+        valid(required <= file.size - at, "truncated sector")
         used[id] = true
-        return (id + 1L) * size
+        return at
     }
     private fun next(id: Long): Long {
         val table = id / (size / 4L)
@@ -99,7 +104,7 @@ private class Reader(private val file: Array<Byte>, private val limits: CfbLimit
                 positions.add(id * unit)
                 id = miniTable.word(id * 4L)
             } else {
-                positions.add(sector(id))
+                positions.add(sector(id, bytes - positions.size * unit))
                 id = next(id)
             }
             if (bytes < 0L)
@@ -149,10 +154,7 @@ private class Reader(private val file: Array<Byte>, private val limits: CfbLimit
                 file.u16(32L) ==
                 6L &&
                 file.word(56L) ==
-                4096L &&
-                file.size %
-                size ==
-                0L,
+                4096L,
             "header"
         )
         val fatCount = file.word(44L)
@@ -200,6 +202,7 @@ private class Reader(private val file: Array<Byte>, private val limits: CfbLimit
         mini = chain(directory.word(116L), miniSize)
         tiny = MutableArray<Boolean>(mini.size / 64L) { _ -> false }
         entry(directory.word(76L), "", 1L)
+        valid(file.size % size == 0L || used[count - 1L], "unreferenced partial sector")
         return streams.toArray()
     }
 }

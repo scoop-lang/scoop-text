@@ -1,4 +1,4 @@
-import { createWorkspace, familyOf } from "./workspace.mjs";
+import { createWorkspace, documentFormat, documentName, familyOf } from "./workspace.mjs";
 import { Session, screenCachePages } from "./session.mjs";
 import { decorate } from "./icons.mjs";
 
@@ -786,9 +786,10 @@ $("files").onclick = () => menu($("fileMenu").hidden);
 document.addEventListener("pointerdown", e => {
   if (!e.target.closest("#files,#fileMenu")) menu(false);
 });
+const maxFileBytes = 128 * 1024 * 1024;
 async function replaceDocument(kind, file, ext = "") {
   if (!state || fileBusy) return;
-  if (file && file.size > 64 * 1024 * 1024) return notify("请选择小于 64 MiB 的文件");
+  if (file && file.size > maxFileBytes) return notify("请选择不超过 128 MiB 的文件");
   if (changed && !confirm("当前文档的更改尚未下载，继续打开会丢失这些更改。继续吗？")) return;
   fileBusy = true;
   status();
@@ -796,9 +797,9 @@ async function replaceDocument(kind, file, ext = "") {
     const data = file ? new Uint8Array(await file.arrayBuffer()) : "";
     const next = await call(kind, ext, [], data);
     if (workspace.current !== "text") workspace.show("text");
-    $("formats").value = kind === "open" ? ext : "docx";
+    $("formats").value = kind === "open" ? documentFormat(ext) : "docx";
     $("formats").onchange();
-    $("name").value = file ? file.name.slice(0, file.name.lastIndexOf(".")) :
+    $("name").value = file ? documentName(file, ext) :
       kind === "new" ? "未命名文档" : "河岸街区观察笔记";
     apply(next, true);
   } catch (error) {
@@ -813,13 +814,13 @@ function openFile(file) {
   if (!file) return;
   if (!state || fileBusy || workspace.busy) return notify("请稍等，准备就绪后再打开文件");
   if (workspace.current !== "text") document.activeElement.blur();
-  if (file.size > 64 * 1024 * 1024) return notify("请选择小于 64 MiB 的文件");
+  if (file.size > maxFileBytes) return notify("请选择不超过 128 MiB 的文件");
   const ext = file.name.split(".").pop().toLowerCase();
   if (ext === "json" || ext === "wordlite") return replaceDocument("load", file);
   const family = familyOf(ext);
   if (family === "text") return replaceDocument("open", file, ext);
   if (family) return workspace.open(family, file, ext);
-  notify("支持 DOCX、XLSX、PPTX、DOC、XLS、PPT、ODT、ODS、ODP、WPS、ET、DPS 与 Word Lite 源文件");
+  notify("支持 DOCX、XLSX、PPTX、DOC、XLS、PPT、ODT、ODS、ODP、WPS、ET、DPS、WPT、ETT、DPT 与 Word Lite 源文件");
 }
 async function save(kind) {
   if (workspace.current !== "text") return workspace.download();

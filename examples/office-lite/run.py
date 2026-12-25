@@ -20,7 +20,7 @@ sys.path.insert(0, str(WEB))
 from publish import TYPES, validate  # noqa: E402
 
 HOST = "127.0.0.1"
-MAX_BYTES = 64 * 1024 * 1024
+MAX_BYTES = 128 * 1024 * 1024
 CSP = (
     "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
     "style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; "
@@ -36,7 +36,7 @@ def snapshot(path):
     with path.open("rb") as stream:
         data = stream.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
-        raise ValueError("--open 文件不能超过 64 MiB")
+        raise ValueError(f"--open 文件不能超过 {MAX_BYTES // (1024 * 1024)} MiB")
     return urllib.parse.quote(path.name, safe=""), data
 
 

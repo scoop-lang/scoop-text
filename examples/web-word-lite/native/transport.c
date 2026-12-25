@@ -52,6 +52,18 @@ void word_pixels(const uint8_t *data, int width, int height, int bodyPage, int t
     send_pixels(data, width, height, bodyPage, top, pageHeight);
 }
 
+// A Blob owns the image after the call, independently of Wasm heap growth.
+EM_JS(void, send_slide_image, (const uint8_t *bytes, int length), {
+    const out = globalThis["wordLitePort"].output;
+    if (!out.media) out.media = [];
+    const type = ({137:"image/png", 255:"image/jpeg", 71:"image/gif", 82:"image/webp"})[HEAPU8[bytes]];
+    const data = HEAPU8.subarray(bytes, bytes + length);
+    out.media.push(type && length >= 4
+        ? new Blob([data.buffer instanceof ArrayBuffer ? data : data.slice()], {type})
+        : null);
+});
+void word_slide_image(const uint8_t *p, int length) { send_slide_image(p, length); }
+
 EM_JS(void, send_bytes, (const uint8_t *bytes, int length, int bodyPage), {
     const out = globalThis["wordLitePort"].output;
     out.bytes = HEAPU8.slice(bytes, bytes + length);

@@ -3,6 +3,7 @@ package scoop.examples.wordlite
 import scoop.document.layout.*
 import scoop.graphics.*
 import scoop.text.layout.LayoutPoint
+import scoop.text.layout.LayoutRect
 import scoop.window.*
 
 /** Track position independently of the last submitted frame. Several wheel events may be
@@ -59,12 +60,20 @@ internal class ScrollPosition {
         return Some(y + v.extent <= end + 0.00001)
     }
 
-    fun arrangeBook(book: Book, height: Double, extent: Double, follow: Long?): PageViewport {
+    fun arrangeBook(
+        book: Book,
+        height: Double,
+        extent: Double,
+        follow: Long?,
+        caret: LayoutRect? = None,
+        scale: Double = 1.0
+    ): PageViewport {
         val saved = if (follow == None) anchor(book) else None
         val correction = when (saved) {
             case Some(val value) -> value.resolve(book, height, extent)
             case None -> None
         }
+        val previous = view
         val result = arrange(
             book.backdrop?.count ?: book.count, height, extent, follow,
             book.complete, correction
@@ -73,6 +82,16 @@ internal class ScrollPosition {
             Some(book)
         else
             None
+        // At the minimum zoom a short window can clip even the current page.
+        if (follow != None && caret != None && follow!! < result.count && height > extent) {
+            val base = if (previous?.current == follow)
+                result.scrollBy(previous!!.offset - result.offset)
+            else
+                result
+            val shown = base.reveal(follow!!, caret!!.y * scale, caret!!.height * scale, 12.0)
+            view = Some(shown)
+            return shown
+        }
         return result
     }
     fun arrange(
@@ -177,7 +196,8 @@ internal fun pageFrame(
     scroll: ScrollPosition,
     size: Size,
     top: Double,
-    follow: Long? = None
+    follow: Long? = None,
+    caret: LayoutRect? = None
 ): Frame {
     val paper = book.story.paper
     val sx = (size.width - 32.0) / paper.width
@@ -187,7 +207,7 @@ internal fun pageFrame(
     val height = paper.height * scale
     val extent = if (sy <= 0.0) 0.0 else sy * paper.height
     val viewport = scroll
-        .arrangeBook(book, height, extent, follow)
+        .arrangeBook(book, height, extent, follow, caret, scale)
     return Frame(book, viewport, (size.width - paper.width * scale) / 2.0, top, scale)
 }
 

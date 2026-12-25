@@ -4,6 +4,24 @@ import scoop.test.*
 
 @Test
 private class ScrollViewport {
+    @Test fun revealAcrossPages() {
+        val v = PageViewport(4L, 300.0, 100.0, 20.0, 25.0)
+        assertEquals(25.0, v.reveal(0L, 40.0, 20.0, 10.0).offset)
+        val next = v.reveal(2L, 220.0, 30.0, 10.0)
+        assertEquals(800.0, next.offset)
+        assertEquals(800.0, next.reveal(2L, 220.0, 30.0, 10.0).offset)
+        assertEquals(340.0, next.reveal(1L, 30.0, 20.0, 10.0).offset)
+        assertEquals(0.0, next.reveal(0L, 0.0, 30.0, 20.0).offset)
+        assertEquals(v.maximum, v.reveal(3L, 285.0, 15.0, 10.0).offset)
+        assertEquals(365.0, v.reveal(1L, 50.0, 90.0, 20.0).offset)
+        assertEquals(370.0, v.reveal(1L, 50.0, 160.0, 20.0).offset)
+        assertEquals(0.0, PageViewport(1L, 10.0, 0.0).reveal(0L, 5.0, 2.0).offset)
+        assertFailsWith<IllegalArgumentException> { v.reveal(4L, 0.0, 3.0) }
+        assertFailsWith<IllegalArgumentException> { v.reveal(1L, Double.NaN, 2.0) }
+        assertFailsWith<IllegalArgumentException> { v.reveal(0L, 0.0, -1.0) }
+        assertFailsWith<IllegalArgumentException> { v.reveal(0L, 0.0, 2.0, -1.0) }
+    }
+
     @Test fun clippedPagesAndGaps() {
         val view = PageViewport(30000L, 100.0, 90.0, 20.0, 60.0)
         assertEquals(0L, view.first)

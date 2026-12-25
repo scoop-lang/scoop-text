@@ -110,7 +110,6 @@ internal fun rtf(doc: Story): String {
     out.append("{\\header\\pard\\fs17 " + quoted(p.header) + "\\par}")
     out.append("{\\footer\\pard\\fs17 " + quoted(p.footer) + "\\tab \\chpgn\\par}")
     val blocks = paragraphs(doc.input)
-    val index = doc.input.index
     var columns = p.columns
     val markers = listMarkers(doc)
     for (i in 0L..<blocks.size) {
@@ -130,7 +129,7 @@ internal fun rtf(doc: Story): String {
                     case Flow -> Unit
                 }
         }
-        val cells = if (f.table) parts(index, part, "\t") else [part]
+        val cells = if (f.table) doc.cellsIn(part) else [part]
         if (f.table) {
             val w = (p.bodyWidth - (columns - 1L).toDouble() * p.gap) /
                 columns.toDouble() /

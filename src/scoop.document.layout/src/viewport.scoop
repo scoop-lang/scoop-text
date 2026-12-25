@@ -112,6 +112,31 @@ public class PageViewport public constructor(
         gap,
         offset + pixels
     )
+    /** Scroll just enough to expose a page-local interval. All arguments use
+     * the same units as height. Reduce the padding for large targets. If the
+     * interval cannot fit, align its start rather than oscillating between edges. */
+    public fun reveal(page: Long, y: Double, size: Double, padding: Double = 0.0): PageViewport {
+        val start = top(page) + y
+        if (!y.isFinite() ||
+            !size.isFinite() ||
+            size <
+            0.0 ||
+            !padding.isFinite() ||
+            padding <
+            0.0 ||
+            !start.isFinite() ||
+            !(start + size).isFinite()
+        )
+            throw IllegalArgumentException(Some("invalid page interval"))
+        if (extent == 0.0) return this
+        if (size >= extent) return scrollBy(start)
+        val room = (extent - size) / 2.0
+        val margin = if (padding > room) room else padding
+        if (start < margin) return scrollBy(start - margin)
+        if (start + size > extent - margin) return scrollBy(start + size - extent + margin)
+        return this
+    }
+
     public fun show(page: Long): PageViewport {
         val _ = top(page)
         return PageViewport(count, height, extent, gap, page.toDouble() * stride)

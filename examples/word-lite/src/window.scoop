@@ -782,12 +782,15 @@ private class Desk(private val props: Props<DeskProps>, scope: ComponentScope) :
         if (!session.follow) session.scroll.flush()
         val book = session.schedule(measured)
         session.opening?.mark("ready")
-        val follow = if (session.follow && !book.waiting)
-            Some(book.locate(editor.selection.cursor)?.page ?: session.page)
-        else
-            None
+        val following = session.follow && !book.waiting
+        val active = if (following) book.locate(editor.selection.cursor) else None
+        val follow = if (following) Some(active?.page ?: session.page) else None
+        val cursor = when (active) {
+            case Some(val piece) -> piece.caret(editor.selection.cursor)
+            case None -> None
+        }
         val top = if (this.input === editor) 100.0 else 190.0
-        val view = pageFrame(book, session.scroll, size, top, follow)
+        val view = pageFrame(book, session.scroll, size, top, follow, cursor)
         if (book.waiting) return LayoutResult(LayoutMetrics(size), view)
         for (page in view.viewport.first..<view.viewport.limit) {
             for (n in book.layout.page(page).pieces) {

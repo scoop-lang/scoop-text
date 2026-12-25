@@ -1,0 +1,240 @@
+package scoop.office.pptx
+
+import scoop.collections.HashMap
+import scoop.text.*
+import scoop.xml.*
+
+private val extensionNS = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+
+private fun a(key: String, value: String): XmlAttribute = XmlAttribute(key, value)
+
+internal fun XmlWriter.sections(pages: Array<PptxSlide>) {
+    var present = false
+    for (s in pages)
+        if (s.section.id != "") present = true
+    if (!present) return
+    startElement("p:extLst")
+    startElement("p:ext", [a("uri", "{521415D9-36F7-43E2-AB2F-B90AF26B5E84}")])
+    startElement("p14:sectionLst", [a("xmlns:p14", extensionNS)])
+    val seen = HashMap<String, Boolean>()
+    var first = 0L
+    while (first < pages.size) {
+        val section = pages[first].section
+        var id = section.id
+        if (id == "" || seen[id] == Some(true)) {
+            var n = 2147483647L - first
+            id = pptxSectionId(n)
+            while (seen[id] == Some(true)) {
+                n -= 1L;
+                id = pptxSectionId(n)
+            }
+        }
+        seen[id] = true
+        startElement(
+            "p14:section",
+            [a("name", if (section.name == "") "默认节" else section.name), a("id", id)]
+        )
+        startElement("p14:sldIdLst")
+        while (first < pages.size && pages[first].section.id == section.id) {
+            emptyElement("p14:sldId", [a("id", pages[first].id.toString())])
+            first += 1L
+        }
+        endElement()
+        endElement()
+    }
+    endElement()
+    endElement()
+    endElement()
+}
+
+internal fun XmlWriter.transition(t: PptxTransition) {
+    if (t.effect == "none" && t.advance < 0L && t.click) return
+    val attrs = ArrayList<XmlAttribute>()
+    attrs.add(a("xmlns:mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"))
+    attrs.add(a("xmlns:p14", extensionNS))
+    attrs.add(a("mc:Ignorable", "p14"))
+    attrs.add(a("p14:dur", t.duration.toString()))
+    attrs
+        .add(
+            a("spd", if (t.duration >= 1000L) "slow" else if (t.duration >= 600L) "med" else "fast")
+        )
+    attrs.add(a("advClick", if (t.click) "1" else "0"))
+    if (t.advance >= 0L) attrs.add(a("advTm", t.advance.toString()))
+    startElement("p:transition", attrs.toArray())
+    when (t.effect) {
+        case "none" -> Unit
+        case "push" -> emptyElement("p:push", [a("dir", t.direction)])
+        case "wipe" -> emptyElement("p:wipe", [a("dir", t.direction)])
+        case "cover" -> emptyElement("p:cover", [a("dir", t.direction)])
+        case "pull" -> emptyElement("p:pull", [a("dir", t.direction)])
+        case "cut" -> emptyElement("p:cut")
+        case "dissolve" -> emptyElement("p:dissolve")
+        else -> emptyElement("p:fade")
+    }
+    endElement()
+}
+
+private class Timing(val w: XmlWriter) {
+    private var number = 0L
+    private fun id(): XmlAttribute {
+        number += 1L;
+        return a("id", number.toString())
+    }
+    private fun close(n: Long) {
+        for (i in 0L..<n)
+            w.endElement()
+    }
+    private fun start(delay: String) {
+        w.startElement("p:stCondLst")
+        w.emptyElement("p:cond", [a("delay", delay)])
+        w.endElement()
+    }
+    private fun parallel(delay: String) {
+        w.startElement("p:par")
+        w.startElement("p:cTn", [id(), a("fill", "hold")])
+        start(delay)
+        w.startElement("p:childTnLst")
+    }
+    private fun behavior(t: PptxAnimation, property: String, delay: Long, duration: Long) {
+        w.startElement("p:cBhvr")
+        w.startElement("p:cTn", [id(), a("dur", duration.toString()), a("fill", "hold")])
+        start(delay.toString())
+        w.endElement()
+        w.startElement("p:tgtEl")
+        w.emptyElement("p:spTgt", [a("spid", t.target.toString())])
+        w.endElement()
+        if (property != "") {
+            w.startElement("p:attrNameLst")
+            w.startElement("p:attrName")
+            w.text(property)
+            close(2L)
+        }
+        w.endElement()
+    }
+    private fun effect(t: PptxAnimation) {
+        val preset = when (t.effect) {
+            case "appear" -> "1"
+            case "fly" -> "2"
+            case "wipe" -> "22"
+            case "zoom" -> "23"
+            else -> "10"
+        }
+        val kind = if (t.trigger == "with")
+            "withEffect"
+        else if (t.trigger == "after") "afterEffect" else "clickEffect"
+        w.startElement("p:par")
+        w
+            .startElement(
+                "p:cTn",
+                [
+                    id(),
+                    a("presetID", preset),
+                    a("presetClass", if (t.exit) "exit" else "entr"),
+                    a("presetSubtype", "0"),
+                    a("fill", "hold"),
+                    a("nodeType", kind)
+                ]
+            )
+        start(t.delay.toString())
+        w.startElement("p:childTnLst")
+        w.startElement("p:set")
+        behavior(
+            t,
+            "style.visibility",
+            if (t.exit) t.duration else 0L,
+            if (t.effect == "appear") t.duration else 1L
+        )
+        w.startElement("p:to")
+        w.emptyElement("p:strVal", [a("val", if (t.exit) "hidden" else "visible")])
+        close(2L)
+        if (t.effect == "zoom") {
+            w.startElement("p:animScale")
+            behavior(t, "", 0L, t.duration)
+            val from = if (t.exit) "100000" else "0"
+            val to = if (t.exit) "0" else "100000"
+            w.emptyElement("p:from", [a("x", from), a("y", from)])
+            w.emptyElement("p:to", [a("x", to), a("y", to)])
+            w.endElement()
+        } else if (t.effect == "fly") {
+            w.startElement("p:anim", [a("calcmode", "lin"), a("valueType", "num")])
+            behavior(t, "ppt_x", 0L, t.duration)
+            w.startElement("p:tavLst")
+            for (s in ["0", "100000"]) {
+                w.startElement("p:tav", [a("tm", s)])
+                w.startElement("p:val")
+                w
+                    .emptyElement(
+                        "p:strVal",
+                        [
+                            a(
+                                "val",
+                                if (s == "0")
+                                    (if (t.exit) "#ppt_x" else "0-#ppt_w/2")
+                                else if (t.exit) "1+#ppt_w/2" else "#ppt_x"
+                            )
+                        ]
+                    )
+                close(2L)
+            }
+            close(2L)
+        } else if (t.effect != "appear") {
+            w
+                .startElement(
+                    "p:animEffect",
+                    [
+                        a("transition", if (t.exit) "out" else "in"),
+                        a("filter", if (t.effect == "wipe") "wipe(right)" else "fade")
+                    ]
+                )
+            behavior(t, "", 0L, t.duration)
+            w.endElement()
+        }
+        close(3L)
+    }
+    fun write(page: PptxSlide) {
+        val cues = pptxTimeline(page)
+        if (cues.size == 0L) return
+        w.startElement("p:timing")
+        w.startElement("p:tnLst")
+        w.startElement("p:par")
+        w
+            .startElement(
+                "p:cTn",
+                [id(), a("dur", "indefinite"), a("restart", "never"), a("nodeType", "tmRoot")]
+            )
+        w.startElement("p:childTnLst")
+        w.startElement("p:seq", [a("concurrent", "1"), a("nextAc", "seek")])
+        w.startElement("p:cTn", [id(), a("dur", "indefinite"), a("nodeType", "mainSeq")])
+        w.startElement("p:childTnLst")
+        var i = 0L
+        while (i < cues.size) {
+            val group = cues[i].group
+            parallel(if (group == 0L) "0" else "indefinite")
+            while (i < cues.size && cues[i].group == group) {
+                val t = cues[i].animation
+                parallel((cues[i].start - t.delay).toString())
+                effect(t)
+                close(3L)
+                i += 1L
+            }
+            close(3L)
+        }
+        close(2L)
+        for (event in ["prev", "next"]) {
+            w.startElement("p:" + event + "CondLst")
+            w
+                .startElement(
+                    "p:cond",
+                    [a("evt", if (event == "prev") "onPrev" else "onNext"), a("delay", "0")]
+                )
+            w.startElement("p:tgtEl")
+            w.emptyElement("p:sldTgt")
+            close(3L)
+        }
+        close(6L)
+    }
+}
+
+internal fun XmlWriter.timing(page: PptxSlide) {
+    Timing(this).write(page)
+}

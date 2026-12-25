@@ -1,0 +1,372 @@
+package scoop.office.editing
+
+import scoop.document.editing.*
+import scoop.office.pptx.*
+import scoop.collections.HashMap
+import scoop.text.*
+
+private fun <T> equivalent(x: Array<T>, y: Array<T>, same: (T, T) -> Boolean): Boolean {
+    if (x === y) return true
+    if (x.size != y.size) return false
+    for (i in 0L..<x.size)
+        if (!same(x[i], y[i])) return false
+    return true
+}
+
+private fun sameTheme(a: PptxTheme, b: PptxTheme): Boolean = a.name ==
+    b.name &&
+    a.heading ==
+    b.heading &&
+    a.body ==
+    b.body &&
+    equivalent(a.colors, b.colors) { x, y -> x == y }
+
+private fun sameShape(a: PptxShape, b: PptxShape): Boolean {
+    if (a.id !=
+        b.id ||
+        a.text !=
+        b.text ||
+        a.x !=
+        b.x ||
+        a.y !=
+        b.y ||
+        a.width !=
+        b.width ||
+        a.height !=
+        b.height ||
+        a.kind !=
+        b.kind ||
+        a.name !=
+        b.name ||
+        a.font !=
+        b.font ||
+        a.fill !=
+        b.fill ||
+        a.stroke !=
+        b.stroke ||
+        a.rotation !=
+        b.rotation ||
+        a.align !=
+        b.align ||
+        a.mime !=
+        b.mime ||
+        a.placeholder !=
+        b.placeholder ||
+        a.description !=
+        b.description ||
+        a.placeholderIndex !=
+        b.placeholderIndex ||
+        a.flipX !=
+        b.flipX ||
+        a.flipY !=
+        b.flipY
+    )
+        return false
+    if (!equivalent(a.image, b.image) { x, y -> x == y }) return false
+    when (a.embedded) {
+        case Some(val obj) -> {
+            val other = b.embedded ?: return false
+            if (obj.kind !=
+                other.kind ||
+                obj.name !=
+                other.name ||
+                obj.mime !=
+                other.mime ||
+                obj.program !=
+                other.program ||
+                !equivalent(obj.data, other.data) { x, y -> x == y } ||
+                !equivalent(obj.preview, other.preview) { x, y -> x == y }
+            )
+                return false
+        }
+
+        case None -> if (b.embedded?.kind != None) return false
+    }
+    return equivalent(a.paragraphs, b.paragraphs) { x, y ->
+        x.align ==
+            y.align &&
+            x.level ==
+            y.level &&
+            x.bullet ==
+            y.bullet &&
+            equivalent(x.runs, y.runs) { a1, b1 -> a1 == b1 }
+    }
+}
+
+private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
+    val paths = ArrayList<String>()
+    if (!sameTheme(a.theme, b.theme)) paths.add("theme")
+    if (a.width != b.width || a.height != b.height) paths.add("size")
+    if (!equivalent(a.slides, b.slides) { x, y -> x.id == y.id }) paths.add("order")
+    val old = HashMap<Long, PptxSlide>()
+    val seen = HashMap<Long, Boolean>()
+    for (s in a.slides)
+        old[s.id] = s
+    for (s in b.slides) {
+        seen[s.id] = true
+        val path = "slide/" + s.id.toString()
+        val previous = old[s.id]
+        if (previous?.id == None) {
+            paths.add(path);
+            continue
+        }
+        val p = previous!!
+        if (p.name != s.name) paths.add(path + "/name")
+        if (p.notes != s.notes) paths.add(path + "/notes")
+        if (p.hidden != s.hidden) paths.add(path + "/hidden")
+        if (p.background != s.background) paths.add(path + "/background")
+        if (p.section != s.section) paths.add(path + "/section")
+        if (p.layout != s.layout || p.layoutName != s.layoutName) paths.add(path + "/layout")
+        if (p.transition != s.transition) paths.add(path + "/transition")
+        if (!equivalent(p.animations, s.animations) { x, y -> x == y })
+            paths.add(path + "/animations")
+        if (p.shapes === s.shapes) continue
+        if (!equivalent(p.shapes, s.shapes) { x, y -> x.id == y.id }) paths.add(path + "/order")
+        val items = HashMap<Long, PptxShape>()
+        val live = HashMap<Long, Boolean>()
+        for (item in p.shapes)
+            items[item.id] = item
+        for (item in s.shapes) {
+            live[item.id] = true
+            val before = items[item.id]
+            if (before?.id == None || !sameShape(before!!, item))
+                paths.add(path + "/shape/" + item.id.toString())
+        }
+        for (item in p.shapes)
+            if (live[item.id] != Some(true)) paths.add(path + "/shape/" + item.id.toString())
+    }
+    for (s in a.slides)
+        if (seen[s.id] != Some(true)) paths.add("slide/" + s.id.toString())
+    return paths.toArray()
+}
+
+/** One immutable transaction. Only changed fields are applied, with stable ids
+ * and expected values. Order is distinct from the contents of each item. */
+public class PresentationPatch public constructor(
+    public val before: PptxPresentation,
+    public val after: PptxPresentation
+) {
+    public val targets: Array<String> = changes(before, after)
+    private val exact = HashMap<String, Boolean>()
+    private val parents = HashMap<String, Boolean>()
+    init {
+        for (key in targets) {
+            exact[key] = true
+            if (key.startsWith("slide/")) parents["slide/" + key.split('/')[1L]] = true
+        }
+    }
+    internal fun has(path: String): Boolean = exact[path] == Some(true)
+    internal fun overlaps(other: Array<String>): Boolean {
+        for (k in other) {
+            if (has(k) || parents[k] == Some(true)) return true
+            if (k.startsWith("slide/") && has("slide/" + k.split('/')[1L])) return true
+        }
+        return false
+    }
+    private fun page(current: PptxSlide, next: PptxSlide): PptxSlide {
+        val path = "slide/" + next.id.toString()
+        if (has(path)) return next
+        if (parents[path] != Some(true)) return current
+        val order = if (has(path + "/order")) next.shapes else current.shapes
+        val items = HashMap<Long, PptxShape>()
+        for (shape in current.shapes)
+            items[shape.id] = shape
+        for (shape in next.shapes)
+            if (has(path + "/shape/" + shape.id.toString())) items[shape.id] = shape
+        val shapes = Array<PptxShape>(order.size) { i -> items[order[i].id]!! }
+        return current.{
+            name: if (has(path + "/name")) next.name else current.name,
+            notes: if (has(path + "/notes")) next.notes else current.notes,
+            hidden: if (has(path + "/hidden")) next.hidden else current.hidden,
+            background: if (has(path + "/background")) next.background else current.background,
+            section: if (has(path + "/section")) next.section else current.section,
+            layout: if (has(path + "/layout")) next.layout else current.layout,
+            layoutName: if (has(path + "/layout")) next.layoutName else current.layoutName,
+            transition: if (has(path + "/transition")) next.transition else current.transition,
+            animations: if (has(path + "/animations")) next.animations else current.animations,
+            shapes: shapes
+        }
+    }
+    internal fun merged(current: PptxPresentation): PptxPresentation {
+        val order = if (has("order")) after.slides else current.slides
+        val source = HashMap<Long, PptxSlide>()
+        val proposed = HashMap<Long, PptxSlide>()
+        for (p in current.slides)
+            source[p.id] = p
+        for (p in after.slides)
+            proposed[p.id] = p
+        val slides = Array<PptxSlide>(order.size) { i ->
+            val id = order[i].id
+            val prior = source[id] ?: order[i]
+            page(prior, proposed[id] ?: prior)
+        }
+        return current.{
+            slides: slides,
+            theme: if (has("theme")) after.theme else current.theme,
+            width: if (has("size")) after.width else current.width,
+            height: if (has("size")) after.height else current.height
+        }
+    }
+}
+
+private fun description(doc: PptxPresentation, key: String): String {
+    if (key == "theme") return doc.theme.name
+    if (key == "size") return doc.width.toString() + "x" + doc.height.toString()
+    if (key == "order") {
+        val b = StringBuilder()
+        for (p in doc.slides)
+            b.append(p.id.toString() + " ")
+        return b.toString()
+    }
+    val parts = key.split('/')
+    for (p in doc.slides) {
+        if (p.id.toString() != parts[1L]) continue
+        if (parts.size == 2L) return p.name + " #" + p.id.toString()
+        when (parts[2L]) {
+            case "name" -> return p.name
+            case "section" -> return p.section.name
+            case "notes" -> return p.notes
+            case "layout" -> return p.layoutName + " " + p.layout
+            case "background" -> return p.background
+            case "hidden" -> return p.hidden.toString()
+            case "transition" ->
+                return p.transition.effect +
+                    " " +
+                    p.transition.duration.toString() +
+                    "ms " +
+                    p.transition.direction +
+                    " " +
+                    p.transition.advance.toString() +
+                    " " +
+                    p.transition.click.toString()
+
+            case "animations" -> {
+                val b = StringBuilder()
+                for (a in p.animations)
+                    b
+                        .append(
+                            a.target.toString() +
+                                " " +
+                                a.effect +
+                                " " +
+                                a.trigger +
+                                " " +
+                                a.duration.toString() +
+                                " " +
+                                a.delay.toString() +
+                                " " +
+                                a.exit.toString() +
+                                "\n"
+                        )
+                return b.toString()
+            }
+
+            case "order" -> {
+                val b = StringBuilder()
+                for (s in p.shapes)
+                    b.append(s.id.toString() + " ")
+                return b.toString()
+            }
+
+            else ->
+                for (s in p.shapes)
+                    if (s.id.toString() == parts[3L])
+                        return s.kind +
+                            " " +
+                            s.name +
+                            " " +
+                            s.x.toString() +
+                            "," +
+                            s.y.toString() +
+                            " " +
+                            s.width.toString() +
+                            "x" +
+                            s.height.toString() +
+                            " " +
+                            s.text
+        }
+    }
+    return ""
+}
+
+/** Supports independent revisioned producers, proposals and per-source inverse edits. */
+public class PresentationEdits public constructor() :
+    EditModel<PptxPresentation, PresentationPatch> {
+    public override fun same(first: PresentationPatch, second: PresentationPatch): Boolean =
+        first ===
+            second ||
+            (
+                changes(first.before, second.before).size ==
+                    0L &&
+                    changes(first.after, second.after).size ==
+                    0L
+            )
+    public override fun mapFocus(
+        operation: PresentationPatch,
+        over: PresentationPatch
+    ): PresentationPatch = operation
+    public override fun rebase(
+        operation: PresentationPatch,
+        over: PresentationPatch
+    ): PresentationPatch? = if (operation.overlaps(over.targets)) None else Some(operation)
+    public override fun inspect(
+        document: PptxPresentation,
+        operation: PresentationPatch
+    ): EditExcerpt? {
+        if (operation.targets.size == 0L) return None
+        val key = operation.targets[0L]
+        val value = description(document, key)
+        val short = if (value.charLength > 320L) value.slice(0L, 320L) else value
+        return Some(EditExcerpt(key, 0L, value.byteLength, "", short, "", short != value))
+    }
+    public override fun validate(
+        document: PptxPresentation,
+        operation: PresentationPatch
+    ): EditCode? {
+        if (operation.targets.size == 0L) return Some(EditCode.NoChange)
+        if (operation.overlaps(changes(operation.before, document)))
+            return Some(EditCode.PreconditionFailed)
+        val result = operation.merged(document)
+        if (result.width <= 0.0 || result.height <= 0.0 || result.theme.colors.size != 12L)
+            return Some(EditCode.InvalidRange)
+        val seen = HashMap<Long, Boolean>()
+        for (p in result.slides) {
+            if (p.id < 256L || p.id > 2147483647L || seen[p.id] == Some(true))
+                return Some(EditCode.InvalidRange)
+            seen[p.id] = true
+            val ids = HashMap<Long, Boolean>()
+            for (s in p.shapes) {
+                if (s.id < 2L || s.id > 4294967295L || ids[s.id] == Some(true))
+                    return Some(EditCode.InvalidRange)
+                ids[s.id] = true
+            }
+            if (p.transition.advance <
+                -1L ||
+                p.transition.duration <
+                0L ||
+                p.transition.duration >
+                600000L
+            )
+                return Some(EditCode.InvalidRange)
+            for (a in p.animations) {
+                if (ids[a.target] != Some(true)) return Some(EditCode.MissingTarget)
+                if (a.duration < 1L || a.duration > 600000L || a.delay < 0L || a.delay > 600000L)
+                    return Some(EditCode.InvalidRange)
+                if (a.trigger != "click" && a.trigger != "with" && a.trigger != "after")
+                    return Some(EditCode.Unsupported)
+            }
+        }
+        return None
+    }
+    public override fun apply(document: PptxPresentation, operation: PresentationPatch): EditResult<
+        PptxPresentation,
+        PresentationPatch
+    >? {
+        when (validate(document, operation)) {
+            case Some(_) -> return None
+            case None -> Unit
+        }
+        val next = operation.merged(document)
+        return Some(EditResult(next, PresentationPatch(next, document)))
+    }
+}

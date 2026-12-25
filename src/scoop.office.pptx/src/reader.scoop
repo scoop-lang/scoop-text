@@ -51,6 +51,113 @@ private fun XmlElement.flag(key: String, fallback: Boolean = false): Boolean {
     return value == "1" || value == "true" || value == "on"
 }
 
+private fun readTheme(root: XmlElement): PptxTheme {
+    val source = root.first("clrScheme")
+    val defaults = PptxTheme()
+    val fonts = root.first("fontScheme")
+    val colors = Array<String>(schemeKeys.size) { i ->
+        val rgb = source.child(schemeKeys[i]).schemeValue()
+        if (rgb.byteLength == 6L) rgb else defaults.colors[i]
+    }
+    return PptxTheme(
+        root.str("name", defaults.name), fonts
+            .child("majorFont")
+            .child("latin")
+            .str("typeface", defaults.heading),
+        fonts.child("minorFont").child("latin").str("typeface", defaults.body), colors
+    )
+}
+
+private val p14NS = "http://schemas.microsoft.com/office/powerpoint/2010/main"
+
+private fun readSections(root: XmlElement): HashMap<Long, PptxSection> {
+    val result = HashMap<Long, PptxSection>()
+    for (ext in root.child("extLst").elements()) {
+        val list = ext.child("sectionLst")
+        if (list.namespaceUri != Some(p14NS)) continue
+        for (e in list.elements()) {
+            val section = PptxSection(e.str("id"), e.str("name"))
+            for (s in e.child("sldIdLst").elements())
+                if (s.localName == "sldId") result[s.number("id")] = section
+        }
+    }
+    return result
+}
+
+private fun readTransition(root: XmlElement): PptxTransition {
+    var t = root.child("transition")
+    if (t === blank) t = root.child("AlternateContent").first("transition")
+    val duration = when (t.str("spd")) {
+        case "slow" -> 1000L
+        case "med" -> 750L
+        else -> 500L
+    }
+    val value = PptxTransition(
+        duration = (t.attributeNS(Some(p14NS), "dur") ?: "").toLongOrNone() ?: duration,
+        advance = t.number("advTm", -1L),
+        click = t.flag("advClick", true)
+    )
+    for (e in t.elements()) {
+        if (e.localName == "extLst" || e.localName == "sndAc") continue
+        return value.{effect: e.localName, direction: e.str("dir", "l")}
+    }
+    return value
+}
+
+private fun readEffects(node: XmlElement, out: ArrayList<PptxAnimation>) {
+    val kind = node.str("nodeType")
+    if (node.localName ==
+        "cTn" &&
+        (kind == "clickEffect" || kind == "afterEffect" || kind == "withEffect")
+    ) {
+        val effect = node.first("animEffect")
+        val target = node.first("spTgt").number("spid")
+        if (target < 1L) return
+        val filter = effect.str("filter")
+        val name = if (filter.startsWith("wipe"))
+            "wipe"
+        else if (filter.startsWith("slide"))
+            "fly"
+        else if (filter == "fade")
+            "fade"
+        else
+            when (node.number("presetID")) {
+                case 2L -> "fly"
+                case 10L -> "fade"
+                case 22L -> "wipe"
+                case 23L -> "zoom"
+                else -> "appear"
+            }
+        val trigger = if (kind == "afterEffect")
+            "after"
+        else if (kind == "withEffect") "with" else "click"
+        val beh = if (effect !== blank)
+            effect.child("cBhvr")
+        else if (node.first("animScale") !== blank)
+            node.first("animScale").child("cBhvr")
+        else if (node.first("anim") !== blank)
+            node.first("anim").child("cBhvr")
+        else
+            node.first("cBhvr")
+        val duration = beh.child("cTn").number("dur", node.number("dur", 500L))
+        val delay = node.child("stCondLst").child("cond").number("delay")
+        out
+            .add(
+                PptxAnimation(
+                    target,
+                    name,
+                    trigger,
+                    duration,
+                    delay,
+                    node.str("presetClass") == "exit" || effect.str("transition") == "out"
+                )
+            )
+        return
+    }
+    for (c in node.elements())
+        readEffects(c, out)
+}
+
 private fun XmlElement.requireRoot(tag: String) {
     if (localName !=
         tag ||
@@ -341,7 +448,8 @@ private class SlideReader(
             palette.color(outline.child("solidFill"), ""), tr.number("rot").toDouble() / 60000.0,
             align,
             paragraphs = para, placeholder = role, placeholderIndex = ph.number("idx"),
-            description = nv.str("descr"), flipX = tr.flag("flipH"), flipY = tr.flag("flipV")
+            description = nv.str("descr"), flipX = tr.flag("flipH"), flipY = tr.flag("flipV"), id =
+                nv.number("id")
         )
         if (e.localName == "pic") {
             val image = slide.byId(e.child("blipFill").child("blip").rel("embed"))
@@ -422,12 +530,16 @@ private class SlideReader(
         }
         tree(common.child("spTree"), Mapping())
         tree(common.child("controls"), Mapping())
+        val effects = ArrayList<PptxAnimation>()
+        readEffects(slide.root.child("timing"), effects)
         return PptxSlide(
             shapes.toArray(),
             common.str("name"),
             bg,
             note,
-            !slide.root.flag("show", true)
+            !slide.root.flag("show", true), layout = layout.str("type", "cust"), layoutName =
+                layoutBody.str("name"), transition = readTransition(slide.root), animations =
+                effects.toArray()
         )
     }
 }
@@ -447,6 +559,8 @@ public fun readPptx(bytes: Array<Byte>, limits: OpcLimits = OpcLimits()): PptxPr
     val height = size.emu("cy", 540.0)
     if (width <= 0.0 || height <= 0.0)
         throw IllegalArgumentException(Some("invalid PPTX slide size"))
+    val sections = readSections(doc.root)
+    var design = readTheme(Part(pkg, doc.target("theme")).root)
     val parts = HashMap<String, Part>()
     val result = ArrayList<PptxSlide>()
     val seen = HashMap<String, Boolean>()
@@ -475,7 +589,10 @@ public fun readPptx(bytes: Array<Byte>, limits: OpcLimits = OpcLimits()): PptxPr
             Theme(master.root, theme.root),
             doc.root.child("defaultTextStyle")
         )
-        result.add(reader.compose(notes(speakerNotes.root)))
+        if (result.size == 0L && tp != "") design = readTheme(theme.root)
+        val id = e.number("id")
+        val page = reader.compose(notes(speakerNotes.root))
+        result.add(page.{id: id, section: sections[id] ?: PptxSection()})
     }
-    return PptxPresentation(result.toArray(), width, height)
+    return identifyPresentation(PptxPresentation(result.toArray(), width, height, design))
 }

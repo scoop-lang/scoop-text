@@ -1,0 +1,131 @@
+package scoop.office.pptx
+
+import scoop.collections.HashMap
+import scoop.text.*
+
+/** Contiguous slides share a section GUID. Empty id means no section. */
+public struct PptxSection(val id: String = "", val name: String = "")
+
+/** Theme slots follow DrawingML order, dk1, lt1, dk2, lt2, accent1..6, hlink, folHlink. */
+public struct PptxTheme(
+    val name: String = "Scoop",
+    val heading: String = "Arial",
+    val body: String = "Arial",
+    val colors: Array<String> = [
+        "000000",
+        "FFFFFF",
+        "203444",
+        "F2F5F6",
+        "0A7365",
+        "BD643F",
+        "4866A3",
+        "AA852D",
+        "7064AA",
+        "538EAA",
+        "005EA0",
+        "653988"
+    ]
+)
+
+internal val schemeKeys = [
+    "dk1",
+    "lt1",
+    "dk2",
+    "lt2",
+    "accent1",
+    "accent2",
+    "accent3",
+    "accent4",
+    "accent5",
+    "accent6",
+    "hlink",
+    "folHlink"
+]
+
+/** Direction denotes the destination edge. Negative advance disables automatic advance. */
+public struct PptxTransition(
+    val effect: String = "none",
+    val direction: String = "l",
+    val duration: Long = 500L,
+    val advance: Long = -1L,
+    val click: Boolean = true
+)
+
+/** Ordered effects target cNvPr ids, never array indices. Times are milliseconds. */
+public struct PptxAnimation(
+    val target: Long,
+    val effect: String = "fade",
+    val trigger: String = "click",
+    val duration: Long = 500L,
+    val delay: Long = 0L,
+    val exit: Boolean = false
+)
+
+private class IdPool(private var cursor: Long, private val maximum: Long) {
+    private val reserved = HashMap<Long, Boolean>()
+    private val used = HashMap<Long, Boolean>()
+    fun reserve(value: Long) {
+        if (value >= cursor && value <= maximum) reserved[value] = true
+    }
+    fun take(value: Long): Long {
+        if (reserved[value] == Some(true) && used[value] != Some(true)) {
+            used[value] = true
+            return value
+        }
+        while (reserved[cursor] == Some(true))
+            cursor += 1L
+        if (cursor > maximum)
+            throw IllegalArgumentException(Some("exhausted presentation identifiers"))
+        cursor += 1L
+        return cursor - 1L
+    }
+}
+
+/** Assign missing/duplicate ids without changing any later valid references. */
+public fun identifyPresentation(deck: PptxPresentation): PptxPresentation {
+    val ids = IdPool(256L, 2147483647L)
+    for (page in deck.slides)
+        ids.reserve(page.id)
+    return deck.{
+        slides: Array<PptxSlide>(deck.slides.size) { i ->
+            val page = deck.slides[i]
+            val shapes = IdPool(2L, 4294967295L)
+            for (item in page.shapes)
+                shapes.reserve(item.id)
+            val items = Array<PptxShape>(page.shapes.size) { j ->
+                val item = page.shapes[j]
+                item.{id: shapes.take(item.id)}
+            }
+            page.{id: ids.take(page.id), shapes: items}
+        }
+    }
+}
+
+/** Group zero runs on slide entry. Later groups start on successive clicks. */
+public struct PptxCue(val animation: PptxAnimation, val group: Long, val start: Long, val end: Long)
+
+public fun pptxTimeline(slide: PptxSlide): Array<PptxCue> {
+    val result = ArrayList<PptxCue>()
+    var group = 0L
+    var start = 0L
+    var end = 0L
+    for (a in slide.animations) {
+        if (a.trigger == "click") {
+            group += 1L;
+            start = 0L
+        } else if (a.trigger == "after") start = end
+        start += a.delay
+        end = start + a.duration
+        result.add(PptxCue(a, group, start, end))
+    }
+    return result.toArray()
+}
+
+public fun pptxSectionId(number: Long): String {
+    if (number < 1L || number > 2147483647L)
+        throw IllegalArgumentException(Some("invalid section identifier"))
+    var n = number.toString()
+    while (n.byteLength < 12L)
+        n = "0" + n
+    return "{D4D20A1E-71D0-4A13-A247-" + n + "}"
+}

@@ -75,7 +75,11 @@ internal class VisiblePages(
         for (i in 0L..<first)
             columns = doc.formats[i].sectionColumns ?: columns
         val paper = doc.paper.{columns: columns, objects: images.toArray()}
-        val part = WordLayout(engine).layout(Story(input, formats, paper), cancel = Some(control))
+        val part = WordLayout(engine)
+            .layout(
+                Story(input, formats, paper, cellTabs = doc.tabsIn(range)),
+                cancel = Some(control)
+            )
         var span = part.count
         if (index >= 0L && breaks[index + 1L] < limit) {
             val cut = rows[breaks[index + 1L]].start - range.start

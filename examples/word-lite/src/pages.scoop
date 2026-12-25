@@ -275,6 +275,8 @@ internal fun sameStory(doc: Story, prior: Story): Boolean = (
         doc.input ||
         (prior.input.stamp == doc.input.stamp && prior.input.sameContent(doc.input))
 ) &&
+    prior.cellTabs ===
+    doc.cellTabs &&
     prior.formats ===
     doc.formats &&
     prior.paper.objects ===
@@ -354,14 +356,15 @@ internal class WordLayout(private val engine: LayoutEngine) {
         width: Double,
         number: Long,
         progressive: Boolean,
-        control: WorkControl?
+        control: WorkControl?,
+        unchanged: Boolean = false
     ): SourceBlock {
         // The widest tab-separated row defines a fixed grid. Only scan
         // delimiters now. Slice rich text and shape cells on demand.
         val data = Array<Array<ByteRange>>(end - i) { r ->
             if (control?.isCancelled?.invoke() == Some(true))
                 throw LayoutException(LayoutError.Cancelled, "table indexing cancelled")
-            val segments = parts(doc.input.index, blocks[i + r], "\t")
+            val segments = doc.cellsIn(blocks[i + r])
             val meta = doc.formats[i + r].row
             if (meta?.cells?.size == Some(segments.size) && meta!!.visible.size != segments.size) {
                 val kept = ArrayList<ByteRange>()
@@ -370,6 +373,17 @@ internal class WordLayout(private val engine: LayoutEngine) {
                 kept.toArray()
             } else
                 segments
+        }
+        val prior = if (number < previous.size) Some(previous[number]) else None
+        // The grid's paragraph offsets are cell-local. A verified splice
+        // outside the table can shift origins without changing the grid.
+        // Always use fresh source ranges for hit testing and selection.
+        if (unchanged && number < previous.size) {
+            when (previous[number].content) {
+                case Table(val saved) ->
+                    if (saved.rows.size == data.size) return SourceBlock(i, data, previous[number])
+                case Text(_) -> Unit
+            }
         }
         var count = 1L
         for (row in data)
@@ -416,8 +430,7 @@ internal class WordLayout(private val engine: LayoutEngine) {
         while (heads + 1L < data.size && doc.formats[i + heads].shaded)
             heads += 1L
         val format = blockFormat(doc.formats[i], "").{after: doc.formats[end - 1L].after}
-        val prior = if (number < previous.size) Some(previous[number]) else None
-        // Reuse a gridSizes only after verifying every cell, including measured objects.
+        // For other edits verify every cell, including measured objects.
         val old: TableSpec? = when (prior) {
             case Some(val block) ->
                 when (block.content) {
@@ -578,6 +591,17 @@ internal class WordLayout(private val engine: LayoutEngine) {
         return Book(doc, [], emptyDocumentLayout(), [], true)
     }
 
+    private fun reusableTablePrefix(doc: Story, edit: StoryEdit?): Long {
+        val splice = edit ?: return -1L
+        val prior = display?.story ?: return -1L
+        if (splice.oldTabs !== prior.cellTabs || splice.newTabs !== doc.cellTabs) return -1L
+        val a = prior.paper
+        val b = doc.paper
+        if (a.bodyWidth != b.bodyWidth || a.gap != b.gap || a.columns != b.columns) return -1L
+        if (a.compatibilityMode != b.compatibilityMode) return -1L
+        return splice.cut.start
+    }
+
     private fun untouched(
         doc: Story,
         edit: StoryEdit?,
@@ -626,7 +650,23 @@ internal class WordLayout(private val engine: LayoutEngine) {
         }
         val p = doc.paper
         val sheet = p.sheet(engine)
+        val prefix = reusableTablePrefix(doc, edit)
         val blocks = paragraphs(doc.input)
+        // Within one paragraph replace() preserves every paragraph rule
+        // and section boundary. All later tables keep their block index
+        // and column width, even if their UTF-8 origins move.
+        var after = doc.length
+        if (prefix >= 0L && edit?.oldRules?.size == Some(doc.formats.size)) {
+            val cut = edit!!.cut
+            val tail = cut.end + doc.length - edit!!.before.text.byteLength
+            val row = blockAt(blocks, prefix)
+            if (blockAt(blocks, tail) ==
+                row &&
+                (cut.start == cut.end || blockAt(paragraphs(edit!!.before), cut.end) == row)
+            )
+                after = tail
+        }
+        val suffix = after
         if (blocks.size != doc.formats.size)
             throw IllegalArgumentException(Some("paragraph count mismatch"))
         val labels = listMarkers(doc)
@@ -683,7 +723,8 @@ internal class WordLayout(private val engine: LayoutEngine) {
                             sheet.columnWidth(columns[row]),
                             j,
                             delivery?.firstPages != None,
-                            control
+                            control,
+                            blocks[end - 1L].end < prefix || blocks[row].start > suffix
                         )
                     )
             else {

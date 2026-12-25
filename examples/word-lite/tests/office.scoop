@@ -213,6 +213,128 @@ private class NativeOffice {
         assertEquals("A{B}\tC\t{PAGE}", reopenOffice(story).paper.decor!!.header.normal[0L].text)
     }
 
+    @Test fun tabsInCellsKeepTheGridAndRoundTripAsTabs() {
+        val a = DocxParagraph(DocxParagraphStyle(), [DocxRun("甲\t乙")])
+        val b = DocxParagraph(DocxParagraphStyle(), [DocxRun("丙")])
+        val first = DocxCell([a], 2L, 200.0, "A1B2C3", "top", "", 4.0, 4.0, 0.0, 0.0)
+        val second = first.{paragraphs: [b], span: 1L, width: 80.0}
+        val row = DocxRow([first, second], false, true, 24.0, false)
+        val grid = DocxTable([row], [120.0, 80.0, 80.0], 280.0, 0.0, "right", 0.0, true)
+        val doc = importDocument(DocxDocument([DocxBlock.Table(grid)]))
+        val editor = Editor(doc)
+        assertEquals("甲\t乙\t丙", editor.doc.input.text)
+        assertEquals(3L, editor.doc.cellTabs[0L])
+        editor.move(Position(8L))
+        editor.type("\t")
+        val changed = editor.doc
+        assertEquals("甲\t乙\t\t丙", changed.input.text)
+        editor.undo()
+        assertEquals(1L, editor.doc.cellTabs.size)
+        editor.redo()
+        editor.move(Position(0L))
+        editor.type("开")
+        val copy = readStory(saveStory(editor.doc))
+        val imported = reopenOffice(copy)
+        assertEquals("开甲\t乙\t\t丙", imported.input.text)
+        assertEquals(2L, imported.cellTabs.size)
+        assertEquals(6L, imported.cellTabs[0L])
+        assertEquals(11L, imported.cellTabs[1L])
+        val cells = imported.cellsIn(ByteRange(0L, imported.length))
+        assertEquals(2L, cells.size)
+        assertEquals("开甲\t乙", imported.text(cells[0L]))
+        assertEquals("\t丙", imported.text(cells[1L]))
+        assertEquals(2L, imported.formats[0L].row!!.cells[0L].span)
+        engine(fonts())
+            .use { layout ->
+                val book = WordLayout(layout).layout(imported)
+                assertEquals(2L, book.borders.size)
+
+                val tail = Editor(
+                    importDocument(DocxDocument([DocxBlock.Table(grid), DocxBlock.Paragraph(b)]))
+                )
+                val pages = WordLayout(layout)
+                val initial = pages.layout(tail.doc)
+                tail.move(Position(tail.doc.length))
+                tail.type("\t")
+                val local = pages.layout(tail.doc)
+                val fresh = WordLayout(layout).layout(tail.doc)
+                assertTrue(local.layout.stats.reusedBlocks >= 1L)
+                assertTrue(initial.pieces[0L].fragment === local.pieces[0L].fragment)
+                assertEquals(fresh.count, local.count)
+                assertEquals(fresh.pieces.size, local.pieces.size)
+                for (i in 0L..<fresh.pieces.size) {
+                    assertEquals(fresh.pieces[i].box, local.pieces[i].box)
+                    assertEquals(fresh.pieces[i].range, local.pieces[i].range)
+                }
+            }
+    }
+
+    @Test fun editingBeforeTablesRetainsLayoutWithFreshCellOffsets() {
+        val a = DocxParagraph(DocxParagraphStyle(), [DocxRun("开头")])
+        val b = DocxParagraph(DocxParagraphStyle(), [DocxRun("格\t内")])
+        val cell = DocxCell([b], 1L, 180.0, "", "top", "", 4.0, 4.0, 0.0, 0.0)
+        val row = DocxRow([cell], false, true, 24.0, false)
+        val grid = DocxTable([row], [180.0], 180.0, 0.0, "left", 0.0, true)
+        val editor = Editor(
+            importDocument(DocxDocument([DocxBlock.Paragraph(a), DocxBlock.Table(grid)]))
+        )
+        engine(fonts())
+            .use { layout ->
+                val pages = WordLayout(layout)
+                val first = pages.layout(editor.doc)
+                editor.move(Position(0L))
+                editor.type("字")
+                val after = pages.layout(editor.doc)
+                assertTrue(after.layout.stats.reusedBlocks >= 1L)
+                assertTrue(first.pieces[1L].fragment === after.pieces[1L].fragment)
+                assertEquals(first.pieces[1L].range.start + 3L, after.pieces[1L].range.start)
+                editor.select(ByteRange(0L, 3L))
+                editor.type("First")
+                for (step in 0L..<5L) {
+                    if (step == 1L) editor.undo()
+                    if (step == 2L) editor.redo()
+                    if (step == 3L) editor.type("\n正文")
+                    if (step == 4L) {
+                        editor.move(Position(editor.doc.length))
+                        editor.type("新")
+                    }
+                    val actual = pages.layout(editor.doc)
+                    val fresh = WordLayout(layout).layout(editor.doc)
+                    assertEquals(fresh.count, actual.count)
+                    assertEquals(fresh.pieces.size, actual.pieces.size)
+                    for (n in 0L..<actual.pieces.size) {
+                        assertEquals(fresh.pieces[n].range, actual.pieces[n].range)
+                        assertEquals(fresh.pieces[n].box, actual.pieces[n].box)
+                        assertEquals(fresh.pieces[n].page, actual.pieces[n].page)
+                    }
+                }
+            }
+    }
+
+    @Test fun cellTabOffsetsSurviveClipboardAndRevisionRejection() {
+        val input = plainParagraph(SourceStamp(1L, 1L), "ab\tcd", body)
+        val doc = Story(input, [Format(table = true)])
+        val editor = Editor(doc)
+        editor.move(Position(1L))
+        editor.type("\t")
+        editor.select(ByteRange(1L, 2L))
+        val clip = editor.copy()
+        assertEquals(0L, clip.cellTabs[0L])
+        editor.move(Position(editor.doc.length))
+        editor.paste(clip)
+        assertEquals(2L, editor.doc.cellTabs.size)
+        assertEquals(2L, editor.doc.cellsIn(ByteRange(0L, editor.doc.length)).size)
+        editor.track()
+        editor.select(ByteRange(1L, 2L))
+        editor.type("xyz")
+        assertEquals(1L, editor.doc.cellTabs.size)
+        val _ = editor.resolveReview(false, true)
+        assertEquals("a\tb\tcd\t", editor.doc.input.text)
+        assertEquals(2L, editor.doc.cellTabs.size)
+        assertEquals(1L, editor.doc.cellTabs[0L])
+        assertEquals(6L, editor.doc.cellTabs[1L])
+    }
+
     @Test fun gridSpansTableFootnotesAndMultipleParagraphs() {
         val p = DocxParagraph(DocxParagraphStyle(), [DocxRun("A"), DocxRun("1", note = "note")])
         val text = DocxParagraph(DocxParagraphStyle(), [DocxRun("B")])

@@ -336,7 +336,7 @@ private class Exporter(private val doc: Story) {
         val width = points(
             (paper.bodyWidth - (columns - 1L).toDouble() * paper.gap) / columns.toDouble()
         )
-        val first = parts(doc.input.index, ranges[start], "\t")
+        val first = doc.cellsIn(ranges[start])
         val raw = meta?.grid ?: []
         val grid = if (raw.size > 0L)
             Array<Double>(raw.size) { i -> points(raw[i]) }
@@ -348,7 +348,7 @@ private class Exporter(private val doc: Story) {
             if (!f.table || (i != start && (f.row?.first == Some(true) || f.sectionColumns != None))
             )
                 break
-            val segments = parts(doc.input.index, ranges[i], "\t")
+            val segments = doc.cellsIn(ranges[i])
             val cells = ArrayList<DocxCell>()
             for (j in 0L..<segments.size) {
                 val info = if (f.row?.cells?.size == Some(segments.size))

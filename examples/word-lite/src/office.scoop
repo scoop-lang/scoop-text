@@ -318,6 +318,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     val floats = ArrayList<FloatBox>()
     val notes = ArrayList<Note>()
     val embeds = ArrayList<Embed>()
+    val cellTabs = ArrayList<Long>()
     var offset = 0L
     var section = 0L
     var newSection = false
@@ -462,14 +463,20 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 objectRun(b, r, r.picture)
             else {
                 val raw = r.text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\u{2028}")
-                val text = if (table) raw.replace("\t", "    ") else raw
+                if (table && raw.contains('\t')) {
+                    var pos = start
+                    for (chunk in raw.split('\t')) {
+                        if (pos != start) cellTabs.add(pos - 1L)
+                        pos += chunk.byteLength + 1L
+                    }
+                }
                 var style = fontStyle(if (blank) p.style.font else r.font)
                 if (r.note != "" && style.baselineShift == 0.0)
                     style = style.{
                         font: style.font.{size: style.font.size * 0.65},
                         baselineShift: style.font.size * 0.35
                     }
-                append(b, text, style)
+                append(b, raw, style)
             }
             if (offset > start) {
                 hasText = true
@@ -598,7 +605,14 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 )
             }
         )
-        return Story(input, formats.toArray(), paper, notes.toArray(), embeds.toArray())
+        return Story(
+            input,
+            formats.toArray(),
+            paper,
+            notes.toArray(),
+            embeds.toArray(),
+            cellTabs = cellTabs.toArray()
+        )
     }
 }
 

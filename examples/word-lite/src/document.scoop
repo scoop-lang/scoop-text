@@ -146,7 +146,9 @@ internal class StoryEdit(
     val after: ParagraphInput,
     val cut: ByteRange,
     val oldRules: Array<Format>,
-    val newRules: Array<Format>
+    val newRules: Array<Format>,
+    val oldTabs: Array<Long>,
+    val newTabs: Array<Long>
 )
 
 internal struct Story(
@@ -156,7 +158,10 @@ internal struct Story(
     val notes: Array<Note> = [],
     val embeds: Array<Embed> = [],
     val changes: Array<TrackedEdit> = [],
-    val edit: StoryEdit? = None
+    val edit: StoryEdit? = None,
+    // Absolute UTF-8 offsets of literal tabs in cells. All other tabs in
+    // table rows delimit cells, including tables created from plain text.
+    val cellTabs: Array<Long> = []
 ) {
     fun objectKind(key: ObjectKey): String {
         for (entry in embeds)
@@ -176,6 +181,40 @@ internal struct Story(
         result.append(input.index.slice(ByteRange(at, range.end)))
         return result.toString()
     }
+}
+
+private fun Array<Long>.firstAtOrAfter(offset: Long): Long {
+    var start = 0L
+    var end = size
+    while (start < end) {
+        val mid = start + (end - start) / 2L
+        if (this[mid] < offset) start = mid + 1L else end = mid
+    }
+    return start
+}
+
+internal fun Story.tabsIn(range: ByteRange): Array<Long> {
+    val first = cellTabs.firstAtOrAfter(range.start)
+    val stop = cellTabs.firstAtOrAfter(range.end)
+    return Array<Long>(stop - first) { i -> cellTabs[first + i] - range.start }
+}
+
+internal fun Story.cellsIn(row: ByteRange): Array<ByteRange> {
+    val fields = input.index.fields('\t', row)
+    if (cellTabs.size == 0L || fields.size == 1L) return fields
+    var tab = cellTabs.firstAtOrAfter(row.start)
+    if (tab == cellTabs.size || cellTabs[tab] >= row.end) return fields
+    val result = ArrayList<ByteRange>()
+    var start = row.start
+    for (field in fields) {
+        if (field.end < row.end && tab < cellTabs.size && field.end == cellTabs[tab]) {
+            tab += 1L
+        } else {
+            result.add(ByteRange(start, field.end))
+            start = field.end + 1L
+        }
+    }
+    return result.toArray()
 }
 
 internal fun story(input: ParagraphInput): Story = Story(
@@ -363,11 +402,32 @@ internal fun Story.replace(
         val anchor = box.anchor ?: continue
         boxes.add(box.{anchor: Some(next.index.snap(Position(cut.start + anchor)).offset)})
     }
+    // Keep structural delimiters in rich clips. Plain input in a cell
+    // (including paste and IME) must never implicitly change the grid.
+    val tabs = ArrayList<Long>()
+    for (i in 0L..<cellTabs.firstAtOrAfter(cut.start))
+        tabs.add(cellTabs[i])
+    if (insert.text.contains('\t')) {
+        val literals = rich?.cellTabs ?: []
+        for (field in insert.index.fields('\t')) {
+            val pos = field.end
+            if (pos == insert.text.byteLength) break
+            val at = pos + cut.start
+            val fromTable = rich?.formats?.get(blockAt(inserted, pos))?.table == Some(true)
+            if (fromTable) {
+                val j = literals.firstAtOrAfter(pos)
+                if (j < literals.size && literals[j] == pos) tabs.add(at)
+            } else if (styles[blockAt(fresh, at)].table) tabs.add(at)
+        }
+    }
+    for (i in cellTabs.firstAtOrAfter(cut.end)..<cellTabs.size)
+        tabs.add(cellTabs[i] + delta)
+    val newTabs = tabs.toArray()
     val result = Story(
         next, styles, paper.{objects: boxes.toArray()}, notesOut.toArray(),
         retainEmbeds(next, embeds, rich?.embeds ?: []), edit = Some(
-            StoryEdit(input, next, cut, formats, styles)
-        )
+            StoryEdit(input, next, cut, formats, styles, cellTabs, newTabs)
+        ), cellTabs = newTabs
     )
     return when (recorder) {
         case Some(val owner) -> owner.changed(this, result, cut, false, removeAnchors)
@@ -399,6 +459,6 @@ internal fun Story.sliceStory(range: ByteRange, completeNotes: Boolean = false):
         Array<Format>(paragraphs(clip).size) { i -> this.formats[start + i] },
         this.paper.{objects: floats.toArray()},
         notes.toArray(),
-        retainEmbeds(clip, this.embeds, [])
+        retainEmbeds(clip, this.embeds, []), cellTabs = tabsIn(range)
     )
 }

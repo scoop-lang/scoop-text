@@ -64,7 +64,7 @@ fun composeReport(session: DocumentSession, style: RunStyle): DocumentLayout {
 ## 连续滚动与只读查询
 
 - 对同一份不可变结果重复调用 `layout.page(n)`，可直接取得该页 `pieces`、`borders`、`objects`、`generated` 和 `references` 在原数组中的下标。稀疏索引保留绘制顺序，空页得到空数组，越界页抛出异常。根据块号定位采用二分查找。重复表头保留原文字归属。
-- `PageViewport(count, height, extent, gap, offset)` 适用于统一高度的纸张。按 `first..<limit` 遍历与可见区相交的页。`top(page)` 返回相对于视口的页顶。`pageAt(y)` 对页间隙返回 `None`。滚动与跳页都返回新视口并把偏移限制在文档内。见[实现](src/viewport.scoop)和[只读 UI](../scoop.document.view/README.md)。
+- `PageViewport(count, height, extent, gap, offset)` 适用于统一高度的纸张。按 `first..<limit` 遍历与可见区相交的页。`top(page)` 返回相对于视口的页顶。`pageAt(y)` 对页间隙返回 `None`。滚动与跳页都返回新视口并把偏移限制在文档内。`reveal(page, y, size, padding)` 按页内纵坐标和高度最小幅度滚动，适合让活动光标或查找结果保持可见。各参数使用与视口相同的单位。目标高于视口时优先显示起点。见[实现](src/viewport.scoop)和[只读 UI](../scoop.document.view/README.md)。
 - 文档开头插入或删除内容后，未拆分的横排段落在相同栏宽、无绕排、无基线网格且空间足够时可平移复用。当页尾不足以放下整段，且孤行规则或段内不分页要求整段移入下一栏时，下一栏仍需满足上述条件。命中和页码使用新的放置坐标。`reusedBlocks` 包括这些平移块，`firstChanged` 和 `lastChanged` 记录重新组合的块，局部重绘仍需考虑位移。整份快照仍保存全部块和页面的几何信息。
 - 段落准备结果和可用宽度都未变化时，保留同页约束所需的整段或首行高度。分页时会重新计算相邻段落的组合高度与段间距。
 

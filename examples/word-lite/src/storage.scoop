@@ -515,6 +515,14 @@ private fun storyData(doc: Story): JsonValue {
     return jsonObject {
         add("wordLite", num(1L))
         add("text", str(source.text))
+        if (doc.cellTabs.size > 0L)
+            add(
+                "cellTabs",
+                jsonArray {
+                    for (at in doc.cellTabs)
+                        add(num(at))
+                }
+            )
         if (p.decor?.title != None) add("decoration", decoration(p.decor!!))
         if (p.separators.size > 0L)
             add(
@@ -788,7 +796,15 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             if (list[i].size > 6L) Some(readStyle(list[i][6L])) else None
         )
     }
-    val story = Story(source, formats, paper, notes, embeds.toArray())
+    val storedTabs = v["cellTabs"]
+    val tabs = Array<Long>(storedTabs?.size ?: 0L) { i ->
+        val at = storedTabs!!.longAt(i)
+        check(at >= 0L && at < source.text.byteLength)
+        check(i == 0L || at > storedTabs!!.longAt(i - 1L))
+        check(source.index.slice(ByteRange(at, at + 1L)) == "\t")
+        at
+    }
+    val story = Story(source, formats, paper, notes, embeds.toArray(), cellTabs = tabs)
     val changes = v["changes"] ?: return story
     check(root)
     val pending = ArrayList<TrackedEdit>()

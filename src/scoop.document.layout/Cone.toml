@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.document.layout"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "文档流、分节分页、表格、浮动对象、注释与增量布局"
 categories = ["text"]

@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.document.view"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "只读分页视图、可见区域与绘制缓存"
 categories = ["text"]
@@ -31,7 +31,7 @@ supported-targets = [
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.1.0" }
+"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.1.1" }
 "scoop:scoop.graphics" = "0.1.8"
 "scoop:scoop.ui" = "0.1.5"
 

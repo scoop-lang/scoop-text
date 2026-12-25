@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from release_tree import ASSETS, release_id
+from release_tree import ASSETS, OFFICE_ASSETS, release_id
 
 PREFIX = "artifacts/office-lite/"
 LEGACY = "artifacts/word-lite/"
@@ -20,19 +20,20 @@ TYPES = {
     ".svg": "image/svg+xml",
     ".wasm": "application/wasm",
     ".json": "application/json",
+    ".ttf": "font/ttf",
     ".otf": "font/otf",
     ".txt": "text/plain; charset=utf-8",
     ".zip": "application/zip",
 }
 
 
-def validate(site):
+def validate(site, assets=ASSETS):
     entry = (site / "index.html").read_text()
     (release,) = (site / "releases").iterdir()
     if not re.fullmatch(r"[a-f0-9]{24}", release.name):
         raise ValueError("Expected a content-addressed release")
     prefix = f"releases/{release.name}/"
-    expected = {prefix + name for name in ASSETS}
+    expected = {prefix + name for name in assets}
     actual = set()
     for path in site.rglob("*"):
         if path.is_symlink():
@@ -44,7 +45,7 @@ def validate(site):
     changes = actual ^ (expected | {"index.html"})
     if changes:
         raise ValueError(f"Missing or unexpected release files: {sorted(changes)}")
-    if release_id(release) != release.name:
+    if release_id(release, assets) != release.name:
         raise ValueError("Release contents changed after staging")
     for url in re.findall(r'(?:src|href)="([^"]+)"', entry):
         if not url.startswith("./") or url[2:] not in expected:
@@ -150,7 +151,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("site", type=Path)
     parser.add_argument("--publish", action="store_true")
+    parser.add_argument("--office", action="store_true", help="Require a Scoop Office release bundle")
     args = parser.parse_args()
-    assets = validate(args.site)
+    assets = validate(args.site, OFFICE_ASSETS if args.office else ASSETS)
     if args.publish:
         publish(args.site, assets)

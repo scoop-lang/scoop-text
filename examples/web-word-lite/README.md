@@ -73,3 +73,7 @@ work=$(mktemp -d)
 ## 部署
 
 在主线通过 CI 后运行 [Publish Office Lite](../../.github/workflows/publish-word-lite.yml)。流程构建发布目录，检查文件清单，运行 Node 引擎回归和桌面启动器测试，再上传 `artifacts/office-lite/releases/<内容摘要>/`。从公网验证字节和 MIME 类型后，更新 `artifacts/office-lite/index.html`、[原 Word Lite 地址](https://registry.scoop-lang.org/artifacts/word-lite/index.html)及两个目录入口。旧资源保留，已打开的标签页仍能加载。
+
+### 部署 Scoop Office 发布包
+
+在 main 手动运行 [Publish Office Lite](https://github.com/scoop-lang/scoop-text/actions/workflows/publish-word-lite.yml) 时，填入 `office_version`（例如 `0.1.2`）即可复用 [Scoop Office](https://github.com/windoze/scoop-office/releases) 同版本的 WASM 包。流程先核对 SHA256SUMS、文件清单和资源目录标识，再逐个上传、验证并切换 Office Lite 与 Word Lite 的入口。留空则构建本仓库示例。

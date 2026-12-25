@@ -81,7 +81,7 @@ private class Timing(val w: XmlWriter) {
         return a("id", number.toString())
     }
     private fun close(n: Long) {
-        for (i in 0L..<n)
+        for (_ in 0L..<n)
             w.endElement()
     }
     private fun start(delay: String) {

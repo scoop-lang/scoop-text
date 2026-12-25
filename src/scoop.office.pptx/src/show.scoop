@@ -81,6 +81,19 @@ private class IdPool(private var cursor: Long, private val maximum: Long) {
     }
 }
 
+// A flattened group or missing drawing can leave an animation target
+// behind. Never retarget it to a newly assigned id.
+private fun attachedEffects(page: PptxSlide): Array<PptxAnimation> {
+    if (page.animations.size == 0L) return page.animations
+    val live = HashMap<Long, Boolean>()
+    for (item in page.shapes)
+        if (item.id >= 2L) live[item.id] = true
+    val effects = ArrayList<PptxAnimation>()
+    for (fx in page.animations)
+        if (live[fx.target] == Some(true)) effects.add(fx)
+    return if (effects.size == page.animations.size) page.animations else effects.toArray()
+}
+
 /** Assign missing/duplicate ids without changing any later valid references. */
 public fun identifyPresentation(deck: PptxPresentation): PptxPresentation {
     val ids = IdPool(256L, 2147483647L)
@@ -96,7 +109,7 @@ public fun identifyPresentation(deck: PptxPresentation): PptxPresentation {
                 val item = page.shapes[j]
                 item.{id: shapes.take(item.id)}
             }
-            page.{id: ids.take(page.id), shapes: items}
+            page.{id: ids.take(page.id), shapes: items, animations: attachedEffects(page)}
         }
     }
 }

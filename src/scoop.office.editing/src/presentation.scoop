@@ -13,6 +13,29 @@ private fun <T> equivalent(x: Array<T>, y: Array<T>, same: (T, T) -> Boolean): B
     return true
 }
 
+private fun hex(n: Int): Boolean = (n >= 48 && n <= 57) ||
+    (n >= 65 && n <= 70) ||
+    (n >= 97 && n <= 102)
+
+private fun validSection(value: String): Boolean {
+    if (value.byteLength != 38L || !value.startsWith("{") || !value.endsWith("}")) return false
+    val bytes = value.toByteArray()
+    for (i in 1L..<37L) {
+        val n = bytes[i].toInt()
+        if (i == 9L || i == 14L || i == 19L || i == 24L) {
+            if (n != 45) return false
+        } else if (!hex(n)) return false
+    }
+    return true
+}
+
+private fun supportedTransition(t: PptxTransition): Boolean {
+    if (t.effect == "none" || t.effect == "fade" || t.effect == "cut") return true
+    if (t.effect != "push" && t.effect != "wipe" && t.effect != "cover" && t.effect != "pull")
+        return false
+    return t.direction == "l" || t.direction == "r" || t.direction == "u" || t.direction == "d"
+}
+
 private fun sameTheme(a: PptxTheme, b: PptxTheme): Boolean = a.name ==
     b.name &&
     a.heading ==
@@ -402,8 +425,28 @@ public class PresentationEdits public constructor() :
         val result = operation.merged(document)
         if (result.width <= 0.0 || result.height <= 0.0 || result.theme.colors.size != 12L)
             return Some(EditCode.InvalidRange)
+        if (operation.has("theme"))
+            for (color in result.theme.colors) {
+                if (color.byteLength != 6L) return Some(EditCode.InvalidRange)
+                for (b in color.toByteArray())
+                    if (!hex(b.toInt())) return Some(EditCode.InvalidRange)
+            }
         val seen = HashMap<Long, Boolean>()
+        val sections = HashMap<String, Boolean>()
+        var checkpoint = PptxSection()
         for (p in result.slides) {
+            val path = "slide/" + p.id.toString()
+            val changed = operation.has(path)
+            val key = p.section.id.uppercaseAscii()
+            if (key != "") {
+                if ((changed || operation.has(path + "/section")) && !validSection(key))
+                    return Some(EditCode.InvalidRange)
+                if (checkpoint.id.uppercaseAscii() == key) {
+                    if (checkpoint.name != p.section.name) return Some(EditCode.InvalidRange)
+                } else if (sections[key] == Some(true)) return Some(EditCode.InvalidRange)
+                sections[key] = true
+            } else if (p.section.name != "") return Some(EditCode.InvalidRange)
+            checkpoint = p.section
             if (p.id < 256L || p.id > 2147483647L || seen[p.id] == Some(true))
                 return Some(EditCode.InvalidRange)
             seen[p.id] = true
@@ -413,16 +456,33 @@ public class PresentationEdits public constructor() :
                     return Some(EditCode.InvalidRange)
                 ids[s.id] = true
             }
-            if (p.transition.advance <
-                -1L ||
-                p.transition.duration <
-                0L ||
-                p.transition.duration >
-                600000L
-            )
-                return Some(EditCode.InvalidRange)
+            if (changed || operation.has(path + "/transition")) {
+                if (p.transition.advance <
+                    -1L ||
+                    p.transition.advance >
+                    4294967295L ||
+                    p.transition.duration <
+                    0L ||
+                    p.transition.duration >
+                    600000L
+                )
+                    return Some(EditCode.InvalidRange)
+                if (!supportedTransition(p.transition)) return Some(EditCode.Unsupported)
+            }
             for (a in p.animations) {
                 if (ids[a.target] != Some(true)) return Some(EditCode.MissingTarget)
+                if (a.effect !=
+                    "appear" &&
+                    a.effect !=
+                    "fade" &&
+                    a.effect !=
+                    "zoom" &&
+                    a.effect !=
+                    "wipe" &&
+                    a.effect !=
+                    "fly"
+                )
+                    return Some(EditCode.Unsupported)
                 if (a.duration < 1L || a.duration > 600000L || a.delay < 0L || a.delay > 600000L)
                     return Some(EditCode.InvalidRange)
                 if (a.trigger != "click" && a.trigger != "with" && a.trigger != "after")

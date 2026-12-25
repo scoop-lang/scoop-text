@@ -147,8 +147,8 @@ private fun readEffects(node: XmlElement, out: ArrayList<PptxAnimation>) {
                     target,
                     name,
                     trigger,
-                    duration,
-                    delay,
+                    if (duration <= 0L) 1L else if (duration > 600000L) 600000L else duration,
+                    if (delay < 0L) 0L else if (delay > 600000L) 600000L else delay,
                     node.str("presetClass") == "exit" || effect.str("transition") == "out"
                 )
             )

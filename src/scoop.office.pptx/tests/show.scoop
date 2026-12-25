@@ -79,4 +79,18 @@ private class PresentationShow {
         assertEquals(2L, deck.slides[0L].shapes[1L].id)
         assertEquals(4L, deck.slides[0L].shapes[2L].id)
     }
+    @Test fun danglingTargetsDoNotAttachToGeneratedIds() {
+        val doc = PptxPresentation(
+            [
+                PptxSlide(
+                    [PptxShape("new"), PptxShape("live", id = 9L)],
+                    animations = [PptxAnimation(2L), PptxAnimation(9L)]
+                )
+            ]
+        )
+        val saved = readPptx(writePptx(doc)).slides[0L]
+        assertEquals(2L, saved.shapes[0L].id)
+        assertEquals(1L, saved.animations.size)
+        assertEquals(9L, saved.animations[0L].target)
+    }
 }

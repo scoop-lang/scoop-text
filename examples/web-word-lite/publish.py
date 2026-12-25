@@ -33,6 +33,10 @@ def validate(site, assets=ASSETS):
     if not re.fullmatch(r"[a-f0-9]{24}", release.name):
         raise ValueError("Expected a content-addressed release")
     prefix = f"releases/{release.name}/"
+    # Office 0.2.0 predates the separate presentation module. Require it
+    # exactly when the browser entry imports it, and hash it with the release.
+    if assets == OFFICE_ASSETS and '"./presentation.mjs"' in (release / "slides.mjs").read_text():
+        assets = assets | {"presentation.mjs"}
     expected = {prefix + name for name in assets}
     actual = set()
     for path in site.rglob("*"):

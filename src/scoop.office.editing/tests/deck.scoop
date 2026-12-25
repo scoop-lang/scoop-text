@@ -47,6 +47,32 @@ private class PresentationCollaboration {
         assertTrue(agent.redo(3L).applied)
         assertEquals("review", session.current.slides[1L].shapes[0L].text)
     }
+    @Test fun moveAndTextCanShareAShape() {
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "deck",
+            start,
+            PresentationEdits()
+        )
+        val author = session
+            .connect(
+                EditSource("lee", "local", ActorKind.Human, "native"),
+                EditAccess(write = true)
+            )
+        val peer = session
+            .connect(EditSource("bot", "other", ActorKind.Agent, "batch"), EditAccess(write = true))
+        val original = a.shapes[0L]
+        val move = edit(a.{shapes: [original.{x: 333.0}, a.shapes[1L]]})
+        val label = edit(a.{shapes: [original.{text: "Hello"}, a.shapes[1L]]})
+        val drop = edit(a.{shapes: [a.shapes[1L]]})
+        assertTrue(author.submit(1L, 0L, move).applied)
+        assertTrue(peer.submit(1L, 0L, label).applied)
+        assertEquals(333.0, session.current.slides[0L].shapes[0L].x)
+        assertEquals("Hello", session.current.slides[0L].shapes[0L].text)
+        assertEquals(EditCode.Overlap, author.submit(2L, 0L, drop).code)
+        assertTrue(author.undo(2L).applied)
+        assertEquals(original.x, session.current.slides[0L].shapes[0L].x)
+        assertEquals("Hello", session.current.slides[0L].shapes[0L].text)
+    }
     @Test fun multipleFieldsAndConflicts() {
         val session = EditSession<PptxPresentation, PresentationPatch>(
             "slides",

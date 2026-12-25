@@ -93,10 +93,25 @@ private fun sameShape(a: PptxShape, b: PptxShape): Boolean {
     }
 }
 
+private fun geometry(a: PptxShape, b: PptxShape): PptxShape = a.{
+    x: b.x,
+    y: b.y,
+    width: b.width,
+    height: b.height,
+    rotation: b.rotation,
+    flipX: b.flipX,
+    flipY: b.flipY
+}
+
+private fun color(a: PptxShape, b: PptxShape): PptxShape = a.{fill: b.fill, stroke: b.stroke}
+
+private fun shapePath(slide: String, item: String): String = "slide/" + slide + "/shape/" + item
+
 private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
     val paths = ArrayList<String>()
     if (!sameTheme(a.theme, b.theme)) paths.add("theme")
     if (a.width != b.width || a.height != b.height) paths.add("size")
+    if (a.slides === b.slides) return paths.toArray()
     if (!equivalent(a.slides, b.slides) { x, y -> x.id == y.id }) paths.add("order")
     val old = HashMap<Long, PptxSlide>()
     val seen = HashMap<Long, Boolean>()
@@ -129,8 +144,31 @@ private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
         for (item in s.shapes) {
             live[item.id] = true
             val before = items[item.id]
-            if (before?.id == None || !sameShape(before!!, item))
-                paths.add(path + "/shape/" + item.id.toString())
+            val key = path + "/shape/" + item.id.toString()
+            if (before?.id == None) {
+                paths.add(key);
+                continue
+            }
+            val prior = before!!
+            if (sameShape(prior, item)) continue
+            if (prior.x !=
+                item.x ||
+                prior.y !=
+                item.y ||
+                prior.width !=
+                item.width ||
+                prior.height !=
+                item.height ||
+                prior.rotation !=
+                item.rotation ||
+                prior.flipX !=
+                item.flipX ||
+                prior.flipY !=
+                item.flipY
+            )
+                paths.add(key + "/geometry")
+            if (prior.fill != item.fill || prior.stroke != item.stroke) paths.add(key + "/color")
+            if (!sameShape(color(geometry(prior, item), item), item)) paths.add(key + "/content")
         }
         for (item in p.shapes)
             if (live[item.id] != Some(true)) paths.add(path + "/shape/" + item.id.toString())
@@ -152,14 +190,24 @@ public class PresentationPatch public constructor(
     init {
         for (key in targets) {
             exact[key] = true
-            if (key.startsWith("slide/")) parents["slide/" + key.split('/')[1L]] = true
+            if (key.startsWith("slide/")) {
+                val parts = key.split('/')
+                parents["slide/" + parts[1L]] = true
+                if (parts.size > 4L) parents[shapePath(parts[1L], parts[3L])] = true
+            }
         }
     }
     internal fun has(path: String): Boolean = exact[path] == Some(true)
     internal fun overlaps(other: Array<String>): Boolean {
         for (k in other) {
             if (has(k) || parents[k] == Some(true)) return true
-            if (k.startsWith("slide/") && has("slide/" + k.split('/')[1L])) return true
+            if (k.startsWith("slide/")) {
+                val parts = k.split('/')
+                if (has("slide/" + parts[1L]) ||
+                    (parts.size > 4L && has(shapePath(parts[1L], parts[3L])))
+                )
+                    return true
+            }
         }
         return false
     }
@@ -171,8 +219,21 @@ public class PresentationPatch public constructor(
         val items = HashMap<Long, PptxShape>()
         for (shape in current.shapes)
             items[shape.id] = shape
-        for (shape in next.shapes)
-            if (has(path + "/shape/" + shape.id.toString())) items[shape.id] = shape
+        for (shape in next.shapes) {
+            val key = path + "/shape/" + shape.id.toString()
+            if (has(key)) {
+                items[shape.id] = shape;
+                continue
+            }
+            if (parents[key] != Some(true)) continue
+            val prior = items[shape.id]!!
+            val body = if (has(key + "/content")) shape else prior
+            val bounds = if (has(key + "/geometry")) shape else prior
+            items[shape.id] = color(
+                geometry(body, bounds),
+                if (has(key + "/color")) shape else prior
+            )
+        }
         val shapes = Array<PptxShape>(order.size) { i -> items[order[i].id]!! }
         return current.{
             name: if (has(path + "/name")) next.name else current.name,
@@ -282,6 +343,18 @@ private fun description(doc: PptxPresentation, key: String): String {
                             s.width.toString() +
                             "x" +
                             s.height.toString() +
+                            " " +
+                            s.rotation.toString() +
+                            " " +
+                            s.fill +
+                            " " +
+                            s.stroke +
+                            " " +
+                            s.font.family +
+                            " " +
+                            s.font.size.toString() +
+                            " " +
+                            s.font.color +
                             " " +
                             s.text
         }

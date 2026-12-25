@@ -6,6 +6,7 @@ import scoop.test.*
 @Test
 private class CalculateTest {
     @Test fun evaluateWorkbook() {
+        assertEquals("SUM(B:$C,$1:6,B$5)", shiftXlsxFormula("SUM(A:$C,$1:4,A$5)", 2L, 1L))
         val formulas = [
             "IF(B2>=5,\"高\",\"低\")",
             "IF(TRUE,B2,D2)",
@@ -34,7 +35,18 @@ private class CalculateTest {
             "2^3^2",
             "-2^2",
             "AVERAGEIFS(B2:B4,A2:A4,\"甲\")",
-            "IFNA(MATCH(3,B2:B4,0),\"无\")"
+            "IFNA(MATCH(3,B2:B4,0),\"无\")",
+            "SUM(B:B)",
+            "SUM($B:$B)",
+            "SUM(101:102)",
+            "SUMIF(A:A,\"甲\",B:B)",
+            "COUNTIF(A:A,\"\")",
+            "COUNTIFS(A:A,\"<>\",B:B,\">4\")",
+            "AVERAGEIFS(B:B,A:A,\"甲\")",
+            "MEDIAN(B:B)",
+            "LARGE(B2:B4,2)",
+            "SMALL(B2:B4,1)",
+            "SUMPRODUCT(B2:B4,B2:B4)"
         ]
         val expected = [
             "高",
@@ -64,7 +76,18 @@ private class CalculateTest {
             "64",
             "4",
             "6.5",
-            "无"
+            "无",
+            "15",
+            "15",
+            "0",
+            "13",
+            "1048573",
+            "2",
+            "6.5",
+            "5",
+            "5",
+            "2",
+            "93"
         ]
         val cells = ArrayList<XlsxCell>()
         for (i in 0L..<formulas.size)

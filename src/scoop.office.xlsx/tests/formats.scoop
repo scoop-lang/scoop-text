@@ -5,6 +5,13 @@ import scoop.test.*
 @Test
 private class CellFormats {
     @Test fun numbersAndDates() {
+        assertEquals(Some(45351L), xlsxDateSerial("2024-02-29"))
+        assertEquals(Some(43889L), xlsxDateSerial("2024-02-29", true))
+        assertEquals(None, xlsxDateSerial("2023-02-29"))
+        assertEquals(
+            "Thursday, February 29, 2024",
+            xlsxFormatNumber("45351", "dddd, mmmm dd, yyyy")
+        )
         assertEquals("1,234.50", xlsxFormatNumber("1234.5", "#,##0.00"))
         assertEquals("(¥19.95)", xlsxFormatNumber("-19.945", "¥#,##0.00;[Red](¥#,##0.00)"))
         assertEquals("12.35%", xlsxFormatNumber("0.12345", "0.00%"))

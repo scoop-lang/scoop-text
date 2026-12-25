@@ -30,6 +30,42 @@ internal fun excelDate(y: Long, m: Long, d: Long, date1904: Boolean): Long {
     return first + (if (first >= 60L) 1L else 0L) + d - 1L - (if (date1904) 1462L else 0L)
 }
 
+/** Strict ISO date recognition for data entry. The workbook's epoch is explicit. */
+public fun xlsxDateSerial(text: String, date1904: Boolean = false): Long? {
+    if (text.charLength != 10L) return None
+    val parts = text.split('-')
+    if (parts.size !=
+        3L ||
+        parts[0L].charLength !=
+        4L ||
+        parts[1L].charLength !=
+        2L ||
+        parts[2L].charLength !=
+        2L
+    )
+        return None
+    val year = parts[0L].toLongOrNone() ?: return None
+    val month = parts[1L].toLongOrNone() ?: return None
+    val day = parts[2L].toLongOrNone() ?: return None
+    if (year <
+        (if (date1904) 1904L else 1900L) ||
+        year >
+        9999L ||
+        month <
+        1L ||
+        month >
+        12L ||
+        day <
+        1L ||
+        day >
+        31L
+    )
+        return None
+    val n = excelDate(year, month, day, date1904)
+    if (excelDay(n, date1904) != CalendarDay(year, month, day)) return None
+    return Some(n)
+}
+
 internal fun excelDay(serial: Long, date1904: Boolean): CalendarDay {
     val n = serial + (if (date1904) 1462L else 0L)
     if (n == 60L) return CalendarDay(1900L, 2L, 29L)
@@ -61,14 +97,48 @@ private fun calendar(n: Double, f: String, system: Boolean): String {
         .replace("yyyy", c.year.toString())
         .replace("yy", (c.year % 100L).toString().padStart(2L, '0'))
     val names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    val longMonth = date.contains("mmmm")
     val months = date.contains("mmm")
+    val longDay = date.contains("dddd")
+    val weekday = date.contains("ddd")
+    if (longDay) date = date.replace("dddd", "^") else if (weekday) date = date.replace("ddd", "^")
+    if (longMonth) date = date.replace("mmmm", "~")
     if (months) date = date.replace("mmm", "~")
     date = date
         .replace("mm", c.month.toString().padStart(2L, '0'))
         .replace("m", c.month.toString())
         .replace("dd", c.day.toString().padStart(2L, '0'))
         .replace("d", c.day.toString())
-    if (months) date = date.replace("~", names[c.month - 1L])
+    if (months) {
+        val full = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December"
+        ]
+        date = date.replace("~", if (longMonth) full[c.month - 1L] else names[c.month - 1L])
+    }
+    if (weekday) {
+        val namesOfDays = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday"
+        ]
+        val day = namesOfDays[(n.toLong() + (if (system) 1462L else 0L) + 6L) % 7L]
+        date = date.replace("^", if (longDay) day else day.substring(0L, 3L))
+    }
     if (!f.contains("h") && !f.contains("ss")) return date
     val clock = if (f.contains("[h]"))
         (seconds / 3600L).toString() + ":"
@@ -117,6 +187,7 @@ public fun xlsxFormatNumber(raw: String, pattern: String, date1904: Boolean = fa
     if (f.contains('y') ||
         f.contains("dd") ||
         f.contains("d-") ||
+        f.contains("mmm") ||
         f.contains("h:") ||
         f.contains(":ss")
     )

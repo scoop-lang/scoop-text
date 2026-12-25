@@ -29,8 +29,8 @@ fun open(data: Array<Byte>): XlsxWorkbook = readXlsx(data)
 
 ## 计算与图表
 
-- 调用 `calculateXlsx(book)` 计算新快照，或传入 `XlsxGrid` 到 `recalculateXlsx`，直接更新编辑器稀疏索引中的公式缓存。涵盖跨表 A1、混合引用、运算符、常用聚合、条件统计、查找、文本、日期、数学和逻辑。IF 只求值被选分支。未知函数、外部引用和超过计算预算的表达式保留已有缓存，缓存可能过时。暂不提供动态数组、迭代求解及完整 Excel 函数库。
-- 用 `xlsxDisplay(cell, style, book.date1904)` 显示单元格，或用 `xlsxFormatNumber` 单独格式化。支持常用小数、百分比、千分位、货币、科学记数法、日期和时间。自定义格式只解释常用子集。原始格式码随工作簿保留。
+- 调用 `calculateXlsx(book)` 计算新快照，或传入 `XlsxGrid` 到 `recalculateXlsx`，直接更新编辑器稀疏索引中的公式缓存。涵盖跨表 A1、混合引用、整行整列、运算符、常用聚合、条件统计、查找、文本、日期、数学和逻辑。IF 只求值被选分支。未知函数、外部引用和超过计算预算的表达式保留已有缓存，缓存可能过时。暂不提供动态数组、迭代求解及完整 Excel 函数库。
+- 用 `xlsxDisplay(cell, style, book.date1904)` 显示单元格，或用 `xlsxFormatNumber` 单独格式化。支持常用小数、百分比、千分位、货币、科学记数法、日期和时间。`xlsxDateSerial` 识别有效的 `yyyy-mm-dd` 日期，按工作簿纪元返回序号。自定义格式只解释常用子集。原始格式码随工作簿保留。
 - `xlsxChartDrawing(sheet.name, XlsxMerge(0L,0L,4L,2L), "column", "月度预算")` 绑定区域，默认使用首行标题和首列分类。系列分别保留名称、分类、数值的引用与缓存，预览用 `resolveXlsxChart`，写出时从当前单元格刷新缓存。支持 column、bar、line、area、pie、doughnut。组合图、精确双锚点尺寸、外部数据、复杂轴、趋势线和高级主题效果不保证还原。
 
 参考 Microsoft 的 [图表结构](https://learn.microsoft.com/en-us/office/open-xml/spreadsheet/how-to-insert-a-chart-into-a-spreadsheet)、[日期系统](https://support.microsoft.com/en-us/excel/date-systems-in-excel)和[运算优先级](https://support.microsoft.com/en-us/excel/the-order-in-which-excel-performs-operations-in-formulas)。

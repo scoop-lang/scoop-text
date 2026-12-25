@@ -521,6 +521,30 @@ private class SheetCalculation(private val pages: Array<XlsxGrid>, val date1904:
             next()
             return true
         }
+        // Whole-row and whole-column references stay sparse even at Excel's row limit.
+        private fun whole(page: XlsxGrid): SheetValue? {
+            var i = at
+            while (i < chars.size && chars[i] == ' ')
+                i += 1L
+            if (i >= chars.size || chars[i] != ':' || parseXlsxAddress(token)?.row != None)
+                return None
+            val axis = token
+            next()
+            if (!take(":")) unsupportedFormula()
+            val other = token
+            val columns = parseXlsxAddress(axis + "1")
+            val span = if (columns?.column != None) {
+                val last = parseXlsxAddress(other + "1") ?: unsupportedFormula()
+                sheetBox(0L, columns!!.column, 1048575L, last.column)
+            } else {
+                val first = parseXlsxAddress("A" + axis) ?: unsupportedFormula()
+                val last = parseXlsxAddress("A" + other) ?: unsupportedFormula()
+                sheetBox(first.row, 0L, last.row, 16383L)
+            }
+            next()
+            return Some(SheetValue("range", "", Some(span), Some(page)))
+        }
+
         private fun address(): XlsxAddress {
             val a = parseXlsxAddress(token) ?: unsupportedFormula()
             next()
@@ -617,7 +641,6 @@ private class SheetCalculation(private val pages: Array<XlsxGrid>, val date1904:
             val r = args[start].span ?: formulaError("#VALUE!")
             val rows = r.lastRow - r.row + 1L
             val cols = r.lastColumn - r.column + 1L
-            if (rows * cols > 1000000L) unsupportedFormula()
             val checks = if (many) (args.size - start) / 2L else 1L
             val criteria = ArrayList<Criterion>()
             for (i in 0L..<checks)
@@ -637,18 +660,132 @@ private class SheetCalculation(private val pages: Array<XlsxGrid>, val date1904:
                     formulaError("#VALUE!")
             }
             val totals = SheetTotals(if (name.startsWith("AVERAGE")) "AVERAGE" else "SUM")
-            for (row in 0L..<rows)
-                for (col in 0L..<cols) {
-                    var ok = true
-                    for (i in 0L..<checks) {
-                        if (!criteria[i].matches(atOffset(args[start + 2L * i], row, col))) {
-                            ok = false;
-                            break
-                        }
+            // A missing target contributes no number to SUM/AVERAGE. For COUNT,
+            // count implicit blank tuples in one step, then correct occupied positions.
+            val sparse = rows * cols > 32768L
+            val indices = HashMap<Long, Boolean>()
+            var blank = count
+            if (sparse) {
+                if (count)
+                    for (test in criteria)
+                        if (!test.matches(SheetValue("blank", ""))) blank = false
+                for (i in 0L..<(if (count) checks else 1L)) {
+                    val source = if (count) args[start + i * 2L] else targets
+                    val bounds = source.span ?: formulaError("#VALUE!")
+                    if (bounds.lastRow -
+                        bounds.row +
+                        1L !=
+                        rows ||
+                        bounds.lastColumn -
+                        bounds.column +
+                        1L !=
+                        cols
+                    )
+                        formulaError("#VALUE!")
+                    for (k in source.page!!.keys()) {
+                        calc.visits += 1L
+                        if (calc.visits > 3000000L) unsupportedFormula()
+                        val y = k / 16384L - bounds.row
+                        val x = k % 16384L - bounds.column
+                        if (y >= 0L && x >= 0L && y < rows && x < cols) indices[y * cols + x] = true
                     }
-                    if (ok) totals.add(if (count) sheetNumber(1.0) else atOffset(targets, row, col))
                 }
+                if (blank) totals.add(sheetNumber((rows * cols - indices.size).toDouble()))
+            }
+            fun visit(index: Long) {
+                val row = index / cols
+                val col = index % cols
+                var ok = true
+                for (i in 0L..<checks) {
+                    if (!criteria[i].matches(atOffset(args[start + 2L * i], row, col))) {
+                        ok = false;
+                        break
+                    }
+                }
+                if (ok) totals.add(if (count) sheetNumber(1.0) else atOffset(targets, row, col))
+            }
+            if (sparse) {
+                for (index in indices.keys)
+                    visit(index)
+            } else {
+                for (index in 0L..<rows * cols)
+                    visit(index)
+            }
             return totals.result()
+        }
+        private fun statistics(name: String, args: Array<SheetValue>): SheetValue {
+            if (args.size == 0L) formulaError("#VALUE!")
+            val count = if (name == "MEDIAN") args.size else 1L
+            val values = ArrayList<Double>()
+            for (i in 0L..<count) {
+                val source = args[i]
+                val r = source.span
+                if (r == None) {
+                    values.add(source.number());
+                    continue
+                }
+                val from = r!!
+                for (k in source.page!!.keys()) {
+                    calc.visits += 1L
+                    if (calc.visits > 3000000L) unsupportedFormula()
+                    if (k /
+                        16384L <
+                        from.row ||
+                        k /
+                        16384L >
+                        from.lastRow ||
+                        k %
+                        16384L <
+                        from.column ||
+                        k %
+                        16384L >
+                        from.lastColumn
+                    )
+                        continue
+                    val v = calc.resolve(source.page!!, k)
+                    if (v.kind == "number" || v.kind == "error") values.add(v.number())
+                }
+            }
+            val n = values.size
+            if (n == 0L) formulaError("#NUM!")
+            val sorted = values.toArray().sortedBy { v -> v }
+            if (name == "MEDIAN") return sheetNumber((sorted[n / 2L] + sorted[(n - 1L) / 2L]) / 2.0)
+            if (args.size != 2L) formulaError("#VALUE!")
+            val rank = args[1L].number().toLong()
+            if (rank <= 0L || rank > n) formulaError("#NUM!")
+            return sheetNumber(sorted[if (name == "LARGE") n - rank else rank - 1L])
+        }
+        private fun sumProduct(args: Array<SheetValue>): SheetValue {
+            if (args.size == 0L) formulaError("#VALUE!")
+            val r = args[0L].span ?: formulaError("#VALUE!")
+            val rows = r.lastRow - r.row + 1L
+            val cols = r.lastColumn - r.column + 1L
+            for (source in args) {
+                val box = source.span ?: formulaError("#VALUE!")
+                if (box.lastRow - box.row + 1L != rows || box.lastColumn - box.column + 1L != cols)
+                    formulaError("#VALUE!")
+            }
+            var sum = 0.0
+            val positions = HashMap<Long, Boolean>()
+            for (source in args) {
+                val from = source.span!!
+                for (k in source.page!!.keys()) {
+                    calc.visits += 1L
+                    if (calc.visits > 3000000L) unsupportedFormula()
+                    val y = k / 16384L - from.row
+                    val x = k % 16384L - from.column
+                    if (y >= 0L && x >= 0L && y < rows && x < cols) positions[y * cols + x] = true
+                }
+            }
+            for (k in positions.keys) {
+                var product = 1.0
+                for (source in args) {
+                    val v = atOffset(source, k / cols, k % cols)
+                    product *= if (v.kind == "number" || v.kind == "error") v.number() else 0.0
+                }
+                sum += product
+            }
+            return sheetNumber(sum)
         }
         private fun lookup(name: String, args: Array<SheetValue>): SheetValue {
             if (args.size < 2L) formulaError("#VALUE!")
@@ -718,6 +855,9 @@ private class SheetCalculation(private val pages: Array<XlsxGrid>, val date1904:
                 if (name == op) return filtered(name, args)
             for (op in ["VLOOKUP", "HLOOKUP", "INDEX", "MATCH", "XLOOKUP"])
                 if (name == op) return lookup(name, args)
+            if (name == "MEDIAN" || name == "LARGE" || name == "SMALL")
+                return statistics(name, args)
+            if (name == "SUMPRODUCT") return sumProduct(args)
             return scalar(name, args, calc.date1904)
         }
 
@@ -736,6 +876,8 @@ private class SheetCalculation(private val pages: Array<XlsxGrid>, val date1904:
                 next();
                 return SheetValue("error", problem)
             }
+            val all = if (token.endsWith('!')) None else whole(here)
+            if (all?.kind != None) return all!!
             val n = token.toDoubleOrNone()
             if (n != None) {
                 next()
@@ -771,6 +913,8 @@ private class SheetCalculation(private val pages: Array<XlsxGrid>, val date1904:
                 if (title.contains("[") || title.contains("]")) unsupportedFormula()
                 p = calc.page(title)
                 next()
+                val entire = whole(p)
+                if (entire?.kind != None) return entire!!
             }
             val a = address()
             if (take(":")) {

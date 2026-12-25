@@ -1,0 +1,294 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+private struct MeasureUnit(val dimension: String, val factor: Double, val offset: Double = 0.0)
+
+private fun baseUnit(key: String): MeasureUnit? = when (key) {
+    case "g" -> Some(MeasureUnit("mass", 0.001))
+    case "sg" -> Some(MeasureUnit("mass", 14.5939029372))
+    case "lbm" -> Some(MeasureUnit("mass", 0.45359237))
+    case "u" -> Some(MeasureUnit("mass", 1.6605390666e-27))
+    case "ozm" -> Some(MeasureUnit("mass", 0.028349523125))
+    case "grain" -> Some(MeasureUnit("mass", 0.00006479891))
+    case "cwt" -> Some(MeasureUnit("mass", 45.359237))
+    case "shweight" -> Some(MeasureUnit("mass", 45.359237))
+    case "uk_cwt" -> Some(MeasureUnit("mass", 50.80234544))
+    case "lcwt" -> Some(MeasureUnit("mass", 50.80234544))
+    case "hweight" -> Some(MeasureUnit("mass", 50.80234544))
+    case "stone" -> Some(MeasureUnit("mass", 6.35029318))
+    case "ton" -> Some(MeasureUnit("mass", 907.18474))
+    case "uk_ton" -> Some(MeasureUnit("mass", 1016.0469088))
+    case "LTON" -> Some(MeasureUnit("mass", 1016.0469088))
+    case "brton" -> Some(MeasureUnit("mass", 1016.0469088))
+    case "m" -> Some(MeasureUnit("length", 1.0))
+    case "mi" -> Some(MeasureUnit("length", 1609.344))
+    case "Nmi" -> Some(MeasureUnit("length", 1852.0))
+    case "in" -> Some(MeasureUnit("length", 0.0254))
+    case "ft" -> Some(MeasureUnit("length", 0.3048))
+    case "yd" -> Some(MeasureUnit("length", 0.9144))
+    case "ang" -> Some(MeasureUnit("length", 1e-10))
+    case "ell" -> Some(MeasureUnit("length", 1.143))
+    case "ly" -> Some(MeasureUnit("length", 9460730472580800.0))
+    case "parsec" -> Some(MeasureUnit("length", 30856775814913670.0))
+    case "pc" -> Some(MeasureUnit("length", 30856775814913670.0))
+    case "Picapt" -> Some(MeasureUnit("length", 0.00035277777777777776))
+    case "Pica" -> Some(MeasureUnit("length", 0.00035277777777777776))
+    case "pica" -> Some(MeasureUnit("length", 0.004233333333333333))
+    case "survey_mi" -> Some(MeasureUnit("length", 1609.3472186944373))
+    case "yr" -> Some(MeasureUnit("time", 31557600.0))
+    case "d" -> Some(MeasureUnit("time", 86400.0))
+    case "day" -> Some(MeasureUnit("time", 86400.0))
+    case "hr" -> Some(MeasureUnit("time", 3600.0))
+    case "mn" -> Some(MeasureUnit("time", 60.0))
+    case "min" -> Some(MeasureUnit("time", 60.0))
+    case "s" -> Some(MeasureUnit("time", 1.0))
+    case "sec" -> Some(MeasureUnit("time", 1.0))
+    case "Pa" -> Some(MeasureUnit("pressure", 1.0))
+    case "p" -> Some(MeasureUnit("pressure", 1.0))
+    case "atm" -> Some(MeasureUnit("pressure", 101325.0))
+    case "at" -> Some(MeasureUnit("pressure", 101325.0))
+    case "mmHg" -> Some(MeasureUnit("pressure", 133.322387415))
+    case "Torr" -> Some(MeasureUnit("pressure", 133.32236842105263))
+    case "psi" -> Some(MeasureUnit("pressure", 6894.75729317))
+    case "N" -> Some(MeasureUnit("force", 1.0))
+    case "dyn" -> Some(MeasureUnit("force", 0.00001))
+    case "dy" -> Some(MeasureUnit("force", 0.00001))
+    case "lbf" -> Some(MeasureUnit("force", 4.44822161526))
+    case "pond" -> Some(MeasureUnit("force", 0.00980665))
+    case "J" -> Some(MeasureUnit("energy", 1.0))
+    case "e" -> Some(MeasureUnit("energy", 1e-7))
+    case "c" -> Some(MeasureUnit("energy", 4.184))
+    case "cal" -> Some(MeasureUnit("energy", 4.1868))
+    case "eV" -> Some(MeasureUnit("energy", 1.602176634e-19))
+    case "ev" -> Some(MeasureUnit("energy", 1.602176634e-19))
+    case "HPh" -> Some(MeasureUnit("energy", 2684519.5377))
+    case "hh" -> Some(MeasureUnit("energy", 2684519.5377))
+    case "Wh" -> Some(MeasureUnit("energy", 3600.0))
+    case "wh" -> Some(MeasureUnit("energy", 3600.0))
+    case "flb" -> Some(MeasureUnit("energy", 1.35581794833))
+    case "BTU" -> Some(MeasureUnit("energy", 1055.05585262))
+    case "btu" -> Some(MeasureUnit("energy", 1055.05585262))
+    case "HP" -> Some(MeasureUnit("power", 745.69987158))
+    case "h" -> Some(MeasureUnit("power", 745.69987158))
+    case "PS" -> Some(MeasureUnit("power", 735.49875))
+    case "W" -> Some(MeasureUnit("power", 1.0))
+    case "w" -> Some(MeasureUnit("power", 1.0))
+    case "T" -> Some(MeasureUnit("magnetic", 1.0))
+    case "ga" -> Some(MeasureUnit("magnetic", 0.0001))
+    case "C" -> Some(MeasureUnit("temperature", 1.0, 273.15))
+    case "cel" -> Some(MeasureUnit("temperature", 1.0, 273.15))
+    case "F" -> Some(MeasureUnit("temperature", 0.5555555555555556, 459.67))
+    case "fah" -> Some(MeasureUnit("temperature", 0.5555555555555556, 459.67))
+    case "K" -> Some(MeasureUnit("temperature", 1.0, 0.0))
+    case "kel" -> Some(MeasureUnit("temperature", 1.0, 0.0))
+    case "Rank" -> Some(MeasureUnit("temperature", 0.5555555555555556, 0.0))
+    case "Reau" -> Some(MeasureUnit("temperature", 1.25, 218.52))
+    case "tsp" -> Some(MeasureUnit("volume", 0.00000492892159375))
+    case "tspm" -> Some(MeasureUnit("volume", 0.000005))
+    case "tbs" -> Some(MeasureUnit("volume", 0.00001478676478125))
+    case "oz" -> Some(MeasureUnit("volume", 0.0000295735295625))
+    case "cup" -> Some(MeasureUnit("volume", 0.0002365882365))
+    case "pt" -> Some(MeasureUnit("volume", 0.000473176473))
+    case "us_pt" -> Some(MeasureUnit("volume", 0.000473176473))
+    case "uk_pt" -> Some(MeasureUnit("volume", 0.00056826125))
+    case "qt" -> Some(MeasureUnit("volume", 0.000946352946))
+    case "uk_qt" -> Some(MeasureUnit("volume", 0.0011365225))
+    case "gal" -> Some(MeasureUnit("volume", 0.003785411784))
+    case "uk_gal" -> Some(MeasureUnit("volume", 0.00454609))
+    case "l" -> Some(MeasureUnit("volume", 0.001))
+    case "L" -> Some(MeasureUnit("volume", 0.001))
+    case "lt" -> Some(MeasureUnit("volume", 0.001))
+    case "barrel" -> Some(MeasureUnit("volume", 0.158987294928))
+    case "bushel" -> Some(MeasureUnit("volume", 0.03523907016688))
+    case "GRT" -> Some(MeasureUnit("volume", 2.8316846592))
+    case "regton" -> Some(MeasureUnit("volume", 2.8316846592))
+    case "MTON" -> Some(MeasureUnit("volume", 1.13267386368))
+    case "uk_acre" -> Some(MeasureUnit("area", 4046.8564224))
+    case "us_acre" -> Some(MeasureUnit("area", 4046.87260987))
+    case "ar" -> Some(MeasureUnit("area", 100.0))
+    case "ha" -> Some(MeasureUnit("area", 10000.0))
+    case "Morgen" -> Some(MeasureUnit("area", 2500.0))
+    case "bit" -> Some(MeasureUnit("information", 1.0))
+    case "byte" -> Some(MeasureUnit("information", 8.0))
+    case "admkn" -> Some(MeasureUnit("speed", 0.5147733333333333))
+    case "kn" -> Some(MeasureUnit("speed", 0.5144444444444445))
+    case "m/h" -> Some(MeasureUnit("speed", 0.0002777777777777778))
+    case "m/hr" -> Some(MeasureUnit("speed", 0.0002777777777777778))
+    case "m/s" -> Some(MeasureUnit("speed", 1.0))
+    case "m/sec" -> Some(MeasureUnit("speed", 1.0))
+    case "mph" -> Some(MeasureUnit("speed", 0.44704))
+    else -> None
+}
+
+private fun measure(raw: String): MeasureUnit {
+    val name = raw.replace("^", "")
+    val known = baseUnit(name)
+    if (known?.dimension != None) return known!!
+    val power = if (name.endsWith("2")) 2L else if (name.endsWith("3")) 3L else 1L
+    val base = name.substring(0L, name.charLength - power / 2L)
+    var unit = baseUnit(base)
+    var multiplier = 1.0
+    if (unit?.dimension == None) {
+        val n = if (base.startsWith("da") || (base.charLength > 2L && base.substring(1L, 2L) == "i")
+        )
+            2L
+        else
+            1L
+        if (base.charLength <= n) formulaError("#N/A")
+        val prefix = base.substring(0L, n)
+        val factor: Double = when (prefix) {
+            case "Y" -> 1e+24
+            case "Z" -> 1e+21
+            case "E" -> 1000000000000000000.0
+            case "P" -> 1000000000000000.0
+            case "T" -> 1000000000000.0
+            case "G" -> 1000000000.0
+            case "M" -> 1000000.0
+            case "k" -> 1000.0
+            case "h" -> 100.0
+            case "da" -> 10.0
+            case "e" -> 10.0
+            case "d" -> 0.1
+            case "c" -> 0.01
+            case "m" -> 0.001
+            case "u" -> 0.000001
+            case "n" -> 1e-9
+            case "p" -> 1e-12
+            case "f" -> 1e-15
+            case "a" -> 1e-18
+            case "z" -> 1e-21
+            case "y" -> 1e-24
+            case "ki" -> 1024.0
+            case "Mi" -> 1048576.0
+            case "Gi" -> 1073741824.0
+            case "Ti" -> 1099511627776.0
+            case "Pi" -> 1125899906842624.0
+            case "Ei" -> 1152921504606847000.0
+            case "Zi" -> 1.1805916207174113e+21
+            case "Yi" -> 1.2089258196146292e+24
+            case "Ki" -> 1024.0
+            else -> formulaError("#N/A")
+        }
+        unit = baseUnit(base.substring(n))
+        multiplier = factor
+        if (n == 2L && prefix != "da" && unit?.dimension != Some("information"))
+            formulaError("#N/A")
+    }
+    val item = unit ?: formulaError("#N/A")
+    if (item.offset != 0.0 && multiplier != 1.0) formulaError("#N/A")
+    if (power == 1L) return item.{factor: item.factor * multiplier}
+    if (item.dimension != "length") formulaError("#N/A")
+    return MeasureUnit(
+        if (power == 2L) "area" else "volume",
+        pow(item.factor * multiplier, power.toDouble())
+    )
+}
+
+internal fun convertMeasure(value: Double, from: String, to: String): SheetValue {
+    val a = measure(from)
+    val b = measure(to)
+    if (a.dimension != b.dimension) formulaError("#N/A")
+    val result = (value + a.offset) * a.factor / b.factor - b.offset
+    val nearest = floor(result + 0.5)
+    return sheetNumber(if (abs(result - nearest) < 3.0e-15 * abs(result)) nearest else result)
+}
+
+private val glyphs = ["M", "D", "C", "L", "X", "V", "I"]
+
+private val values = [1000L, 500L, 100L, 50L, 10L, 5L, 1L]
+
+internal fun roman(value: Long, form: Long): String {
+    if (value < 0L || value > 3999L || form < 0L || form > 4L) formulaError("#VALUE!")
+    var n = value
+    val out = StringBuilder()
+    for (i in 0L..<7L) {
+        while (n >= values[i]) {
+            out.append(glyphs[i]);
+            n -= values[i]
+        }
+        if (i == 6L) break
+        val base = i + 2L - i % 2L
+        var j = min(6L, base + form)
+        while (j >= base) {
+            val diff = values[i] - values[j]
+            if (n >= diff) {
+                out.append(glyphs[j] + glyphs[i])
+                n -= diff
+                break
+            }
+            j -= 1L
+        }
+    }
+    return out.toString()
+}
+
+internal fun arabic(text: String): Long {
+    val raw = text.trim().uppercaseAscii()
+    val negative = raw.startsWith("-")
+    var i = raw.charLength
+    if (i > 255L) formulaError("#VALUE!")
+    var following = 0L
+    var total = 0L
+    while (i > (if (negative) 1L else 0L)) {
+        i -= 1L
+        val ch = raw.substring(i, i + 1L)
+        var value = 0L
+        for (k in 0L..<7L)
+            if (ch == glyphs[k]) value = values[k]
+        if (value == 0L) formulaError("#VALUE!")
+        if (value < following)
+            total -= value
+        else {
+            total += value;
+            following = value
+        }
+    }
+    return if (negative) -total else total
+}
+
+internal fun escapeUrl(text: String): String {
+    val digits = "0123456789ABCDEF"
+    val out = StringBuilder()
+    for (b in text.toByteArray()) {
+        val n = (b.toInt() + 256) % 256
+        if ((n >= 48 && n <= 57) ||
+            (n >= 65 && n <= 90) ||
+            (n >= 97 && n <= 122) ||
+            n ==
+            45 ||
+            n ==
+            46 ||
+            n ==
+            95 ||
+            n ==
+            126
+        )
+            out.append(n.toChar())
+        else {
+            val a = (n / 16).toLong()
+            val c = (n % 16).toLong()
+            out.append("%" + digits.substring(a, a + 1L) + digits.substring(c, c + 1L))
+        }
+    }
+    return out.toString()
+}
+
+internal fun widthOfCharacters(text: String, wide: Boolean): String {
+    val out = StringBuilder()
+    for (c in text.toMutableCharArray()) {
+        val n = c.code
+        if (wide) {
+            if (n == 32)
+                out.append((12288).toChar())
+            else if (n >= 33 && n <= 126) out.append((n + 65248).toChar()) else out.append(c)
+        } else {
+            if (n == 12288)
+                out.append(' ')
+            else if (n >= 65281 && n <= 65374) out.append((n - 65248).toChar()) else out.append(c)
+        }
+    }
+    return out.toString()
+}

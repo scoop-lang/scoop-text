@@ -1,0 +1,297 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+// Shift to a positive argument where Stirling's series is accurate.
+// The log form avoids constructing factorials in distribution tails.
+private fun lnGamma(x: Double): Double {
+    if (x <= 0.0 || x > 1.0e290) formulaError("#NUM!")
+    var z = x
+    var offset = 0.0
+    while (z < 12.0) {
+        offset -= log(z);
+        z += 1.0
+    }
+    val q = 1.0 / (z * z)
+    val rem = (
+        1.0 /
+            12.0 +
+            q *
+            (
+                -1.0 /
+                    360.0 +
+                    q *
+                    (1.0 / 1260.0 + q * (-1.0 / 1680.0 + q * (1.0 / 1188.0 - q * 691.0 / 360360.0)))
+            )
+    ) /
+        z
+    return offset + (z - 0.5) * log(z) - z + 0.9189385332046727 + rem
+}
+
+private fun nz(x: Double): Double = if (abs(x) < 1.0e-270) 1.0e-270 else x
+
+private fun unit(p: Double): Double = min(1.0, max(0.0, p))
+
+private fun betaFraction(a: Double, b: Double, x: Double): Double {
+    var left = 1.0
+    var right = 1.0 / nz(1.0 - (a + b) * x / (a + 1.0))
+    var result = right
+    for (k in 1L..<601L) {
+        val m = k.toDouble()
+        val u = a + 2.0 * m
+        val even = m * (b - m) * x / ((u - 1.0) * u)
+        right = 1.0 / nz(1.0 + even * right)
+        left = nz(1.0 + even / left)
+        result *= left * right
+        val odd = -(a + m) * (a + b + m) * x / (u * (u + 1.0))
+        right = 1.0 / nz(1.0 + odd * right)
+        left = nz(1.0 + odd / left)
+        result *= left * right
+        if (abs(left * right - 1.0) < 2.0e-14) return result
+    }
+    formulaError("#NUM!")
+}
+
+private fun normBeta(a: Double, b: Double): Double = lnGamma(a + b) - lnGamma(a) - lnGamma(b)
+
+private fun incBeta(a: Double, b: Double, x: Double): Double {
+    if (x <= 0.0) return 0.0
+    if (x >= 1.0) return 1.0
+    val factor = exp(normBeta(a, b) + a * log(x) + b * log1p(-x))
+    return unit(
+        if (x < (a + 1.0) / (a + b + 2.0))
+            factor * betaFraction(a, b, x) / a
+        else
+            1.0 - factor * betaFraction(b, a, 1.0 - x) / b
+    )
+}
+
+// Use the series below the mean and a continued fraction above it.
+// Compute the small tail directly before taking the complement.
+private fun incGamma(a: Double, x: Double, right: Boolean): Double {
+    if (x <= 0.0) return if (right) 1.0 else 0.0
+    val factor = exp(a * log(x) - x - lnGamma(a))
+    if (x < a + 1.0) {
+        var term = 1.0 / a
+        var total = term
+        for (i in 1L..<10001L) {
+            term *= x / (a + i.toDouble())
+            total += term
+            if (term < total * 1.0e-15)
+                return unit(if (right) 1.0 - factor * total else factor * total)
+        }
+    } else {
+        var b = x + 1.0 - a
+        var c = 1.0e270
+        var d = 1.0 / b
+        var value = d
+        for (i in 1L..<10001L) {
+            val m = i.toDouble()
+            val coef = m * (a - m)
+            b += 2.0
+            d = 1.0 / nz(b + coef * d)
+            c = nz(b + coef / c)
+            value *= c * d
+            if (abs(c * d - 1.0) < 2.0e-15)
+                return unit(if (right) factor * value else 1.0 - factor * value)
+        }
+    }
+    formulaError("#NUM!")
+}
+
+private fun quantile(p: Double, right: Boolean, bounded: Boolean, f: (Double) -> Double): Double {
+    if (p < 0.0 || p > 1.0) formulaError("#NUM!")
+    if (p == (if (right) 1.0 else 0.0)) return 0.0
+    if (p == (if (right) 0.0 else 1.0)) return if (bounded) 1.0 else formulaError("#NUM!")
+    var low = 0.0
+    var high = 1.0
+    fun below(x: Double): Boolean = if (right) f(x) > p else f(x) < p
+    if (!bounded)
+        while (below(high)) {
+            if (high >= 1.0e60) formulaError("#NUM!")
+            high *= 2.0
+        }
+    for (_ in 0L..<125L) {
+        val mid = (low + high) * 0.5
+        if (mid == low || mid == high) break
+        if (below(mid)) low = mid else high = mid
+    }
+    return (low + high) * 0.5
+}
+
+internal fun studentTail(t: Double, df: Double): Double {
+    if (df <= 0.0) formulaError("#NUM!")
+    return incBeta(df * 0.5, 0.5, df / (df + t * t))
+}
+
+internal fun varianceTail(f: Double, a: Double, b: Double): Double = incBeta(
+    0.5 * b,
+    0.5 * a,
+    b / (b + a * f)
+)
+
+internal fun chiTail(x: Double, df: Double): Double = incGamma(0.5 * df, x * 0.5, true)
+
+private fun betaDensity(a: Double, b: Double, x: Double): Double {
+    if (x == 0.0) return if (a < 1.0) formulaError("#NUM!") else if (a == 1.0) b else 0.0
+    if (x == 1.0) return if (b < 1.0) formulaError("#NUM!") else if (b == 1.0) a else 0.0
+    return exp(normBeta(a, b) + (a - 1.0) * log(x) + (b - 1.0) * log1p(-x))
+}
+
+private fun logChoose(n: Double, k: Double): Double = lnGamma(n + 1.0) -
+    lnGamma(k + 1.0) -
+    lnGamma(n - k + 1.0)
+
+private fun binomial(n: Double, k: Double, p: Double): Double {
+    if (k < 0.0) return 0.0
+    if (k >= n) return 1.0
+    return incBeta(n - k, k + 1.0, 1.0 - p)
+}
+
+internal fun probability(name: String, args: Array<SheetValue>): Double {
+    fun d(i: Long): Double = if (i < args.size) args[i].number() else formulaError("#VALUE!")
+    fun flag(i: Long): Boolean = if (i < args.size) args[i].truth() else formulaError("#VALUE!")
+    fun pos(i: Long): Double {
+        val v = d(i);
+        if (v <= 0.0) formulaError("#NUM!");
+        return v
+    }
+    fun df(i: Long): Double {
+        val v = floor(pos(i));
+        if (v < 1.0 || v > 1.0e10) formulaError("#NUM!");
+        return v
+    }
+    val x = d(0L)
+    if (name == "GAMMA") {
+        if (x <= 0.0 && x == floor(x)) formulaError("#NUM!")
+        if (x < 0.0) return 3.141592653589793 / sin(x * 3.141592653589793) * exp(-lnGamma(1.0 - x))
+        val v = exp(lnGamma(x))
+        return if (x < 19.0 && x == floor(x)) floor(v + 0.5) else v
+    }
+    if (name.startsWith("GAMMALN")) return lnGamma(x)
+    val inv = name.contains("INV")
+    val right = name.endsWith(".RT") ||
+        name ==
+        "CHIDIST" ||
+        name ==
+        "CHIINV" ||
+        name ==
+        "FDIST" ||
+        name ==
+        "FINV"
+    if (name.startsWith("BETA")) {
+        val a = pos(1L);
+        val b = pos(2L)
+        val off = if (name == "BETA.DIST") 4L else 3L
+        val low = if (args.size > off) d(off) else 0.0
+        val high = if (args.size > off + 1L) d(off + 1L) else 1.0
+        if (high <= low) formulaError("#NUM!")
+        if (inv) return low + (high - low) * quantile(x, false, true) { v -> incBeta(a, b, v) }
+        if (x < low || x > high) formulaError("#NUM!")
+        val scaled = (x - low) / (high - low)
+        return if (off == 3L || flag(3L))
+            incBeta(a, b, scaled)
+        else
+            betaDensity(a, b, scaled) / (high - low)
+    }
+    if (name.startsWith("CHI") || name.startsWith("GAMMA")) {
+        val chi = name.startsWith("CHI")
+        val a = if (chi) df(1L) * 0.5 else pos(1L)
+        val b = if (chi) 2.0 else pos(2L)
+        if (inv) return b * quantile(x, right, false) { v -> incGamma(a, v, right) }
+        if (x < 0.0) formulaError("#NUM!")
+        if (right || flag(if (chi) 2L else 3L)) return incGamma(a, x / b, right)
+        if (x == 0.0) return if (a == 1.0) 1.0 / b else if (a > 1.0) 0.0 else formulaError("#NUM!")
+        return exp((a - 1.0) * log(x / b) - x / b - lnGamma(a)) / b
+    }
+    if (name.startsWith("F")) {
+        val a = df(1L);
+        val b = df(2L)
+        fun dist(v: Double): Double = if (right)
+            varianceTail(v, a, b)
+        else
+            incBeta(a * 0.5, b * 0.5, a * v / (b + a * v))
+        if (inv) return quantile(x, right, false) { v -> dist(v) }
+        if (x < 0.0) formulaError("#NUM!")
+        if (right || flag(3L)) return dist(x)
+        return betaDensity(a * 0.5, b * 0.5, a * x / (b + a * x)) *
+            a *
+            b /
+            ((b + a * x) * (b + a * x))
+    }
+    if (name == "CONFIDENCE.T") {
+        val n = df(2L)
+        if (n < 2.0 || x <= 0.0 || x >= 1.0) formulaError("#NUM!")
+        return pos(1L) / sqrt(n) * quantile(x, true, false) { v -> studentTail(v, n - 1.0) }
+    }
+    if (name.startsWith("T")) {
+        val a = df(1L)
+        if (inv) {
+            if (name == "T.INV") {
+                if (x <= 0.0 || x >= 1.0) formulaError("#NUM!")
+                return (if (x < 0.5) -1.0 else 1.0) *
+                    quantile(2.0 * min(x, 1.0 - x), true, false) { v -> studentTail(v, a) }
+            }
+            return quantile(x, true, false) { v -> studentTail(v, a) }
+        }
+        val tail = studentTail(x, a)
+        if (name == "TDIST" || name == "T.DIST.2T") {
+            val n = if (name == "TDIST") d(2L) else 2.0
+            if (x < 0.0 || (n != 1.0 && n != 2.0)) formulaError("#NUM!")
+            return n * tail * 0.5
+        }
+        if (right || flag(2L)) return if ((x < 0.0) == right) 1.0 - tail * 0.5 else tail * 0.5
+        return exp(
+            lnGamma((a + 1.0) * 0.5) - lnGamma(a * 0.5) - (a + 1.0) * 0.5 * log1p(x * x / a)
+        ) /
+            sqrt(a * 3.141592653589793)
+    }
+    val k = floor(x)
+    if (x < 0.0 || k > 10000000.0) formulaError("#NUM!")
+    if (name.startsWith("HYP")) {
+        val n = floor(d(1L));
+        val good = floor(d(2L));
+        val total = df(3L)
+        val low = max(0.0, n - total + good)
+        if (n < 1.0 || good < 1.0 || n > total || good > total || k < low || k > min(n, good))
+            formulaError("#NUM!")
+        var term = exp(logChoose(good, k) + logChoose(total - good, n - k) - logChoose(total, n))
+        if (name == "HYPGEOMDIST" || !flag(4L)) return term
+        if (k - low > 100000.0) formulaError("#NUM!")
+        var sum = term
+        var i = k
+        while (i > low) {
+            term *= i * (total - good - n + i) / ((good - i + 1.0) * (n - i + 1.0))
+            sum += term
+            i -= 1.0
+        }
+        return unit(sum)
+    }
+    if (name.startsWith("NEG")) {
+        val count = df(1L)
+        val p = d(2L)
+        if (p < 0.0 || p > 1.0) formulaError("#NUM!")
+        if (name == "NEGBINOM.DIST" && flag(3L)) return incBeta(count, k + 1.0, p)
+        if (p == 0.0 || p == 1.0) return if (k == 0.0) p else 0.0
+        return exp(logChoose(k + count - 1.0, k) + k * log1p(-p) + count * log(p))
+    }
+    val p = d(1L)
+    if (p < 0.0 || p > 1.0) formulaError("#NUM!")
+    if (name == "BINOM.DIST.RANGE") {
+        val first = floor(d(2L));
+        val last = if (args.size > 3L) floor(d(3L)) else first
+        if (first < 0.0 || last < first || last > k) formulaError("#NUM!")
+        return binomial(k, last, p) - binomial(k, first - 1.0, p)
+    }
+    val alpha = d(2L)
+    if (alpha < 0.0 || alpha > 1.0) formulaError("#NUM!")
+    var lo = 0L;
+    var hi = k.toLong()
+    while (lo < hi) {
+        val mid = (lo + hi) / 2L
+        if (binomial(k, mid.toDouble(), p) + 1.0e-14 >= alpha) hi = mid else lo = mid + 1L
+    }
+    return lo.toDouble()
+}

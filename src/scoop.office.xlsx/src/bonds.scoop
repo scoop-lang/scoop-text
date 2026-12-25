@@ -1,0 +1,384 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+private fun fiscalDate(day: Long, shift: Long, system: Boolean): Long {
+    val a = excelDay(day, system)
+    val last = excelDate(a.year, a.month + shift + 1L, 0L, system)
+    if (excelDate(a.year, a.month + 1L, 0L, system) == day) return last
+    return min(last, excelDate(a.year, a.month + shift, a.day, system))
+}
+
+private class CouponDates(
+    val settlement: Long,
+    val maturity: Long,
+    val frequency: Long,
+    val basis: Long,
+    val system: Boolean
+) {
+    val months = 12L / frequency
+    private fun numberOfPayments(): Long {
+        val a = excelDay(settlement, system)
+        val b = excelDay(maturity, system)
+        var count = ((b.year - a.year) * 12L + b.month - a.month) / months
+        if (fiscalDate(maturity, -count * months, system) > settlement) count += 1L
+        return count
+    }
+    val periods = numberOfPayments()
+    val prior = fiscalDate(maturity, -periods * months, system)
+    val following = fiscalDate(maturity, (1L - periods) * months, system)
+    fun days(left: Long, right: Long): Double = if (basis == 0L || basis == 4L)
+        dateDistance("DAYS360", left, right, sheetNumber(if (basis == 0L) 0.0 else 1.0), system)
+            .number()
+    else
+        (right - left).toDouble()
+    val length: Double
+        get() = when (basis) {
+            case 1L -> (following - prior).toDouble()
+            case 3L -> 365.0 / frequency.toDouble()
+            else -> 360.0 / frequency.toDouble()
+        }
+    val elapsed: Double get() = days(prior, settlement)
+    val remaining: Double
+        get() = if (basis == 0L || basis == 4L) length - elapsed else days(settlement, following)
+    fun evaluate(rate: Double, discount: Double, redemption: Double, duration: Boolean): Double {
+        val f = frequency.toDouble()
+        val coupon = 100.0 * rate / f
+        val q = 1.0 + discount / f
+        val portion = remaining / length
+        val accrued = coupon * elapsed / length
+        if (periods == 1L && !duration)
+            return (coupon + redemption) / (1.0 + portion * discount / f) - accrued
+        var t = portion
+        var factor = pow(q, -t)
+        var amount = 0.0
+        var weighted = 0.0
+        for (i in 1L..<periods + 1L) {
+            val payment = (coupon + (if (i == periods) redemption else 0.0)) * factor
+            amount += payment
+            weighted += payment * t
+            factor /= q
+            t += 1.0
+        }
+        return if (duration) weighted / amount / f else amount - accrued
+    }
+}
+
+private fun depreciation(name: String, args: Array<SheetValue>): Double {
+    fun d(i: Long): Double = if (i < args.size) args[i].number() else formulaError("#VALUE!")
+    val cost = d(0L)
+    val salvage = d(1L)
+    val life = d(2L)
+    if (cost < 0.0 || salvage < 0.0 || life <= 0.0 || life > 100000.0) formulaError("#NUM!")
+    if (name == "DB") {
+        val period = floor(d(3L)).toLong()
+        val months = if (args.size >= 5L) floor(d(4L)) else 12.0
+        if (period < 1L || period.toDouble() > life + 1.0 || months < 1.0 || months > 12.0)
+            formulaError("#NUM!")
+        if (cost == 0.0) return 0.0
+        val rate = floor(1000.0 * (1.0 - pow(salvage / cost, 1.0 / life)) + 0.5) / 1000.0
+        var amount = cost * rate * months / 12.0
+        var value = cost - amount
+        for (i in 2L..<period + 1L) {
+            amount = value * rate
+            if (i.toDouble() > life) amount *=(12.0 - months) / 12.0
+            value -= amount
+        }
+        return amount
+    }
+    val from = d(3L)
+    val to = d(4L)
+    val factor = if (args.size > 5L && args[5L].kind != "blank") d(5L) else 2.0
+    val fixed = args.size > 6L && args[6L].truth()
+    if (from < 0.0 || from > to || to > life || factor <= 0.0) formulaError("#NUM!")
+    var value = cost
+    var sum = 0.0
+    for (i in 0L..<ceil(to).toLong()) {
+        val year = i.toDouble()
+        val remaining = value - salvage
+        if (remaining <= 0.0) break
+        val declining = value * factor / life
+        val expense = min(
+            remaining,
+            if (fixed) declining else max(declining, remaining / (life - year))
+        )
+        sum += expense * max(0.0, min(year + 1.0, to) - max(year, from))
+        value -= expense
+    }
+    return sum
+}
+
+internal fun securities(name: String, args: Array<SheetValue>, system: Boolean): Double {
+    if (name == "DB" || name == "VDB") return depreciation(name, args)
+    fun d(i: Long): Double = if (i < args.size) args[i].number() else formulaError("#VALUE!")
+    fun optional(i: Long, f: Double = 0.0): Double = if (i >= args.size || args[i].kind == "blank")
+        f
+    else
+        d(i)
+    fun date(i: Long): Long {
+        val v = floor(d(i)).toLong()
+        if (v < 0L || v > (if (system) 2957003L else 2958465L)) formulaError("#NUM!")
+        return v
+    }
+    fun positive(i: Long): Double {
+        val v = d(i)
+        if (v <= 0.0) formulaError("#NUM!")
+        return v
+    }
+    fun basis(i: Long): Long {
+        val value = optional(i).toLong()
+        if (value < 0L || value > 4L) formulaError("#NUM!")
+        return value
+    }
+    fun frequency(i: Long): Long {
+        val f = d(i).toLong()
+        if (f != 1L && f != 2L && f != 4L) formulaError("#NUM!")
+        return f
+    }
+    fun fraction(a: Long, b: Long, method: Long): Double = dateDistance(
+        "YEARFRAC",
+        a,
+        b,
+        sheetNumber(method.toDouble()),
+        system
+    )
+        .number()
+    if (name == "AMORLINC" || name == "AMORDEGRC") {
+        val cost = positive(0L);
+        val start = date(1L);
+        val end = date(2L);
+        val salvage = d(3L);
+        val period = d(4L).toLong();
+        val rate = positive(5L)
+        val method = basis(6L)
+        if (start >
+            end ||
+            salvage <
+            0.0 ||
+            salvage >
+            cost ||
+            period <
+            0L ||
+            period >
+            10000L ||
+            method ==
+            2L
+        )
+            formulaError("#NUM!")
+        val years = 1.0 / rate
+        val span = fraction(start, end, method)
+        if (name == "AMORLINC") {
+            val first = min(cost - salvage, span * cost * rate)
+            return if (period == 0L)
+                first
+            else
+                max(
+                    0.0,
+                    min(
+                        cost * rate,
+                        cost - salvage - first - cost * rate * (period - 1L).toDouble()
+                    )
+                )
+        }
+        val adjusted = rate *
+            (if (years < 3.0) 1.0 else if (years < 5.0) 1.5 else if (years <= 6.0) 2.0 else 2.5)
+        var payment = floor(span * cost * adjusted + 0.5)
+        var value = cost - payment
+        for (i in 1L..<period + 1L) {
+            payment = floor(value * adjusted + 0.5)
+            if (value - payment < salvage)
+                return if (period - i <= 1L) floor(value / 2.0 + 0.5) else 0.0
+            value -= payment
+        }
+        return payment
+    }
+    val a = date(0L)
+    val b = date(1L)
+    if (name == "ACCRINT") {
+        val last = date(2L)
+        val rate = positive(3L)
+        val par = optional(4L, 1000.0)
+        val f = frequency(5L)
+        val method = basis(6L)
+        if (a >= last || b <= a || par <= 0.0) formulaError("#NUM!")
+        val start = if (last > b && args.size > 7L && !args[7L].truth()) b else a
+        if (method != 1L) return par * rate * fraction(start, last, method)
+        var current = start
+        var amount = 0.0
+        val months = 12L / f
+        val prior = CouponDates(a, b, f, method, system)
+        var shift = (1L - prior.periods) * months
+        while (current < last) {
+            val day = fiscalDate(b, shift, system)
+            val prev = fiscalDate(b, shift - months, system)
+            if (day <= current || prev >= day) formulaError("#NUM!")
+            amount +=(min(day, last) - current).toDouble() / (day - prev).toDouble()
+            current = day
+            shift += months
+        }
+        return amount * par * rate / f.toDouble()
+    }
+    if (a >= b) formulaError("#NUM!")
+    if (name == "ACCRINTM") {
+        val par = optional(3L, 1000.0)
+        if (par <= 0.0) formulaError("#NUM!")
+        return positive(2L) * par * fraction(a, b, basis(4L))
+    }
+    if (name.startsWith("TBILL")) {
+        val days = (b - a).toDouble()
+        val rate = positive(2L)
+        if (b > fiscalDate(a, 12L, system)) formulaError("#NUM!")
+        if (name == "TBILLYIELD") return (100.0 - rate) / rate * 360.0 / days
+        if (name == "TBILLPRICE") return 100.0 * (1.0 - rate * days / 360.0)
+        if (days * rate >= 360.0) formulaError("#NUM!")
+        return 365.0 * rate / (360.0 - rate * days)
+    }
+    if (name.startsWith("ODD")) {
+        val first = name.startsWith("ODDF")
+        val oddDate = date(2L)
+        val index = if (first) 4L else 3L
+        val couponDate = if (first) date(3L) else oddDate
+        val rate = d(index);
+        val amount = d(index + 1L);
+        val redemption = positive(index + 2L)
+        val f = frequency(index + 3L)
+        val method = basis(index + 4L)
+        if (rate <
+            0.0 ||
+            amount <
+            0.0 ||
+            oddDate >=
+            a ||
+            (first && (couponDate <= a || couponDate >= b))
+        )
+            formulaError("#NUM!")
+        val coupon = 100.0 * rate / f.toDouble()
+        val months = 12L / f
+        val dates = CouponDates(a, b, f, method, system)
+        val yieldMode = name.endsWith("YIELD")
+        if (yieldMode && amount <= 0.0) formulaError("#NUM!")
+        if (!first) {
+            var shift = 0L
+            var current = oddDate
+            var paid = 0.0;
+            var all = 0.0
+            while (current < b) {
+                shift += months
+                val end = fiscalDate(oddDate, shift, system)
+                val size = dates.days(current, end)
+                if (size <= 0.0) formulaError("#NUM!")
+                all += dates.days(current, min(end, b)) / size
+                if (a > current) paid += dates.days(current, min(end, a)) / size
+                current = end
+            }
+            val left = all - paid
+            if (left <= 0.0) formulaError("#NUM!")
+            if (yieldMode)
+                return f.toDouble() *
+                    ((redemption + coupon * all) / (amount + coupon * paid) - 1.0) /
+                    left
+            return (redemption + coupon * all) /
+                (1.0 + amount * left / f.toDouble()) -
+                coupon *
+                paid
+        }
+        val regular = CouponDates(couponDate, b, f, method, system)
+        if (regular.prior != couponDate) formulaError("#NUM!")
+        val schedule = CouponDates(oddDate, couponDate, f, method, system)
+        val until = CouponDates(a, couponDate, f, method, system)
+        val firstPayment = coupon *
+            ((schedule.periods - 1L).toDouble() + schedule.remaining / schedule.length)
+        val accrued = coupon *
+            (
+                (schedule.periods - until.periods).toDouble() -
+                    schedule.elapsed /
+                    schedule.length +
+                    until.elapsed /
+                    until.length
+            )
+        val distance = (until.periods - 1L).toDouble() + until.remaining / until.length
+        fun price(y: Double): Double {
+            val q = 1.0 + y / f.toDouble()
+            var factor = pow(q, -distance)
+            var pv = firstPayment * factor
+            for (i in 1L..<regular.periods + 1L) {
+                factor /= q
+                pv +=(coupon + (if (i == regular.periods) redemption else 0.0)) * factor
+            }
+            return pv - accrued
+        }
+        if (!yieldMode) return price(amount)
+        var low = -0.999999 * f.toDouble()
+        var high = 1.0
+        while (price(high) > amount && high < 1.0e12)
+            high *= 2.0
+        for (_ in 0L..<90L) {
+            val mid = low + (high - low) * 0.5
+            if (price(mid) > amount) low = mid else high = mid
+        }
+        return (low + high) * 0.5
+    }
+    if (name == "PRICEMAT" || name == "YIELDMAT") {
+        val issue = date(2L);
+        val rate = d(3L);
+        val value = d(4L);
+        val method = basis(5L)
+        if (issue > a || rate < 0.0 || value < 0.0) formulaError("#NUM!")
+        val full = 100.0 * (1.0 + rate * fraction(issue, b, method))
+        val accrued = 100.0 * rate * fraction(issue, a, method)
+        val span = fraction(a, b, method)
+        return if (name == "PRICEMAT")
+            full / (1.0 + value * span) - accrued
+        else
+            (full / (value + accrued) - 1.0) / span
+    }
+    if (name.startsWith("COUP")) {
+        val c = CouponDates(a, b, frequency(2L), basis(3L), system)
+        return when (name) {
+            case "COUPDAYBS" -> c.elapsed
+            case "COUPDAYS" -> c.length
+            case "COUPDAYSNC" -> c.remaining
+            case "COUPNUM" -> c.periods.toDouble()
+            case "COUPPCD" -> c.prior.toDouble()
+            else -> c.following.toDouble()
+        }
+    }
+    if (name == "DURATION" || name == "MDURATION" || name == "PRICE" || name == "YIELD") {
+        val duration = name.endsWith("DURATION")
+        val rate = d(2L);
+        val y = d(3L)
+        val redemption = if (duration) 100.0 else positive(4L)
+        val index = if (duration) 4L else 5L
+        val f = frequency(index)
+        if (rate < 0.0 || y < 0.0) formulaError("#NUM!")
+        val c = CouponDates(a, b, f, basis(index + 1L), system)
+        if (name == "YIELD") {
+            if (y <= 0.0) formulaError("#NUM!")
+            var low = -0.999999 * f.toDouble();
+            var high = 1.0
+            while (c.evaluate(rate, high, redemption, false) > y && high < 1.0e12)
+                high *= 2.0
+            for (_ in 0L..<90L) {
+                val mid = low + (high - low) * 0.5
+                if (c.evaluate(rate, mid, redemption, false) > y) low = mid else high = mid
+            }
+            return (low + high) * 0.5
+        }
+        val value = c.evaluate(rate, y, redemption, duration)
+        return if (name == "MDURATION") value / (1.0 + y / f.toDouble()) else value
+    }
+    val x = positive(2L);
+    val y = positive(3L)
+    val span = fraction(a, b, basis(4L))
+    if (span <= 0.0) formulaError("#NUM!")
+    return when (name) {
+        case "DISC" -> (y - x) / y / span
+        case "INTRATE" -> (y - x) / x / span
+        case "PRICEDISC" -> y * (1.0 - x * span)
+        case "YIELDDISC" -> (y - x) / x / span
+        case "RECEIVED" -> if (y * span >= 1.0) formulaError("#NUM!") else x / (1.0 - y * span)
+        else -> unsupportedFormula()
+    }
+}

@@ -118,7 +118,7 @@ private fun integerBits(name: String, args: Array<SheetValue>): SheetValue {
 // Summing the series before multiplying by the density avoids cancellation.
 private fun gaussian(x: Double): Double = exp(-0.5 * x * x) / sqrt(6.283185307179586)
 
-private fun cumulativeNormal(x: Double): Double {
+internal fun cumulativeNormal(x: Double): Double {
     if (x <= -8.3) return 0.0
     if (x >= 8.3) return 1.0
     var term = x
@@ -243,6 +243,10 @@ private fun distribution(name: String, args: Array<SheetValue>): Double {
 }
 
 internal fun extraNumeric(name: String, args: Array<SheetValue>): SheetValue {
+    if ("|GAMMA|GAMMALN|GAMMALN.PRECISE|GAMMA.DIST|GAMMADIST|GAMMA.INV|GAMMAINV|BETA.DIST|BETADIST|BETA.INV|BETAINV|BINOM.DIST.RANGE|BINOM.INV|CRITBINOM|HYPGEOM.DIST|HYPGEOMDIST|NEGBINOM.DIST|NEGBINOMDIST|T.DIST|T.DIST.RT|T.DIST.2T|TDIST|T.INV|T.INV.2T|TINV|CONFIDENCE.T|F.DIST|F.DIST.RT|FDIST|F.INV|F.INV.RT|FINV|CHISQ.DIST|CHISQ.DIST.RT|CHIDIST|CHISQ.INV|CHISQ.INV.RT|CHIINV|"
+        .contains("|" + name + "|")
+    )
+        return sheetNumber(probability(name, args))
     if ("|BASE|DECIMAL|HEX2DEC|BIN2DEC|OCT2DEC|DEC2HEX|DEC2OCT|DEC2BIN|HEX2BIN|HEX2OCT|BIN2HEX|BIN2OCT|OCT2HEX|OCT2BIN|"
         .contains("|" + name + "|")
     )

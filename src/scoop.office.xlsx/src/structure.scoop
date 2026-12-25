@@ -165,7 +165,8 @@ private class SheetEdit(
             if (command == "scan") {
                 if (i < data.size && data[i] == '(') {
                     if (ref.uppercaseAscii().endsWith("INDIRECT") ||
-                        ref.uppercaseAscii().endsWith("OFFSET")
+                        ref.uppercaseAscii().endsWith("OFFSET") ||
+                        ref.uppercaseAscii().endsWith("GETPIVOTDATA")
                     )
                         references.add(XlsxReadRange("", XlsxMerge(0L, 0L, 1048575L, 16383L)))
                 } else {

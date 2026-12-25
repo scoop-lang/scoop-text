@@ -1,0 +1,126 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+/** Orthogonalize columns with a second pass. Drop constant or dependent
+ * predictors instead of solving a nearly singular system of normal equations. */
+internal class LinearFit(
+    private val n: Long,
+    private val columns: Long,
+    private val constant: Boolean,
+    private val exponential: Boolean,
+    y: (Long) -> Double,
+    x: (Long, Long) -> Double
+) {
+    private val p = columns + (if (constant) 1L else 0L)
+    private val input = Array<Double>(n) { i ->
+        val a = y(i)
+        if (!exponential) a else if (a > 0.0) log(a) else formulaError("#NUM!")
+    }
+    private val basis = MutableArray<Double>(p * n) { _ -> 0.0 }
+    private val upper = MutableArray<Double>(p * p) { _ -> 0.0 }
+    private val coeff = MutableArray<Double>(p) { _ -> 0.0 }
+    private val error = MutableArray<Double>(p) { _ -> 0.0 }
+    private var residual = 0.0
+    private var total = 0.0
+    private var rank = 0L
+    init {
+        var avg = 0.0
+        if (constant)
+            for (i in 0L..<n)
+                avg +=(input[i] - avg) / (i + 1L).toDouble()
+        for (i in 0L..<n) {
+            val d = input[i] - avg
+            total += d * d
+        }
+        for (j in 0L..<p) {
+            var scale = 0.0
+            for (i in 0L..<n) {
+                val v = if (constant && j == 0L) 1.0 else x(i, if (constant) j - 1L else j)
+                basis[j * n + i] = v
+                scale = hypot(scale, v)
+            }
+            for (_ in 0L..<2L)
+                for (k in 0L..<j) {
+                    var dot = 0.0
+                    for (i in 0L..<n)
+                        dot += basis[k * n + i] * basis[j * n + i]
+                    upper[k * p + j] = upper[k * p + j] + dot
+                    for (i in 0L..<n)
+                        basis[j * n + i] = basis[j * n + i] - dot * basis[k * n + i]
+                }
+            var size = 0.0
+            for (i in 0L..<n)
+                size = hypot(size, basis[j * n + i])
+            if (size <= scale * 1.0e-12) {
+                for (i in 0L..<n)
+                    basis[j * n + i] = 0.0
+                continue
+            }
+            rank += 1L
+            upper[j * p + j] = size
+            for (i in 0L..<n) {
+                basis[j * n + i] = basis[j * n + i] / size
+                coeff[j] = coeff[j] + basis[j * n + i] * input[i]
+            }
+        }
+        for (i in 0L..<n) {
+            var r = input[i]
+            for (j in 0L..<p)
+                r -= basis[j * n + i] * coeff[j]
+            residual += r * r
+        }
+        if (residual < total * 1.0e-28) residual = 0.0
+        val inverse = MutableArray<Double>(p * p) { _ -> 0.0 }
+        var row = p
+        while (row > 0L) {
+            row -= 1L
+            val pivot = upper[row * p + row]
+            if (pivot == 0.0) continue
+            var value = coeff[row]
+            for (k in row + 1L..<p)
+                value -= upper[row * p + k] * coeff[k]
+            coeff[row] = value / pivot
+            var sum = 0.0
+            for (j in row..<p) {
+                var v = if (j == row) 1.0 else 0.0
+                for (k in row + 1L..<p)
+                    v -= upper[row * p + k] * inverse[k * p + j]
+                v /= pivot
+                inverse[row * p + j] = v
+                sum += v * v
+            }
+            if (n > rank) error[row] = sqrt(sum * residual / (n - rank).toDouble())
+        }
+    }
+    fun prediction(inputAt: (Long) -> Double): SheetValue {
+        var sum = if (constant) coeff[0L] else 0.0
+        for (i in 0L..<columns)
+            sum += inputAt(i) * coeff[if (constant) i + 1L else i]
+        return sheetNumber(if (exponential) exp(sum) else sum)
+    }
+    fun output(r: Long, c: Long): SheetValue {
+        val i = p - c - 1L
+        if (r == 0L) {
+            val value = if (i < 0L) 0.0 else coeff[i]
+            return sheetNumber(if (exponential) exp(value) else value)
+        }
+        if (r == 1L && i >= 0L) return sheetNumber(error[i])
+        if (c > 1L || r == 1L) return SheetValue("error", "#N/A")
+        val df = (n - rank).toDouble()
+        val used = rank.toDouble() - (if (constant) 1.0 else 0.0)
+        val explained = max(0.0, total - residual)
+        if (r == 2L) {
+            if (c == 0L) return sheetNumber(if (total == 0.0) 1.0 else explained / total)
+            return sheetNumber(if (df == 0.0) 0.0 else sqrt(residual / df))
+        }
+        if (r == 3L) {
+            if (c == 1L) return sheetNumber(df)
+            if (used == 0.0 || residual == 0.0) return SheetValue("error", "#NUM!")
+            return sheetNumber(explained * df / (used * residual))
+        }
+        return sheetNumber(if (c == 0L) explained else residual)
+    }
+}

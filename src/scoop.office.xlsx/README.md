@@ -40,6 +40,16 @@ fun open(data: Array<Byte>): XlsxWorkbook = readXlsx(data)
 
 参考 Microsoft 的 [图表结构](https://learn.microsoft.com/en-us/office/open-xml/spreadsheet/how-to-insert-a-chart-into-a-spreadsheet)、[日期系统](https://support.microsoft.com/en-us/excel/date-systems-in-excel)和[运算优先级](https://support.microsoft.com/en-us/excel/the-order-in-which-excel-performs-operations-in-formulas)。
 
+## 函数与兼容性
+
+同一计算入口用于原生和 Wasm。可运行 [按函数族分组的测试](tests/function-families.scoop) 和 [工作簿测试](tests/advanced.scoop)。覆盖范围参考 [Microsoft 的函数索引](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical)。兼容旧名和新名的函数共用计算逻辑。
+
+- 汇总和数组支持 AGGREGATE、SUBTOTAL、FREQUENCY、MODE.MULT、TRIMRANGE、GROUPBY 和 PIVOTBY。可按行列字段筛选分组并对各个值列单独聚合，支持常见汇总函数和单参数 LAMBDA。总计对原始值重算。多层小计、按度量排序及部分布局选项暂未实现。GETPIVOTDATA 支持本库生成的透视表。以 XlsxGrid 接入的宿主应传递 hidden 和 pivots。
+- 统计支持常见的分布、密度、分位数、假设检验、置信区间、样本矩、线性和指数回归。回归对相关预测变量做正交化。MDETERM 与 MINVERSE 采用带主元的消元法，限制在 256 阶以内。贝塞尔函数参考 [NIST DLMF](https://dlmf.nist.gov/10)。极端尾部概率、超大自由度及病态矩阵的精度可能与 Excel 不同。
+- 工程计算支持复数、常用单位和公制或二进制前缀。财务函数含现金流、不同折旧法、定期和不规则首尾付息、期限和价格收益率。EUROCONVERT 仅支持[固定换算率](https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:01998R2866-20260101)，不访问实时汇率。
+- FILTERXML 只处理传入的 XML 文本，支持简单的子节点、后代、属性及序号路径。HYPERLINK 计算显示值。DBCS 兼容函数采用中日文双字节规则，未加载系统代码页。CELL 支持行列、地址、类型和内容。
+- 外部连接和数据类型、CUBE、实时数据、语言服务、图像抓取、正则表达式、FORECAST.ETS 系列以及系统或插件专属函数仍有缺口。对这些公式请使用原应用复核。保留已有缓存不代表重算成功。
+
 ## 交换范围
 
 读取 Strict 与 Transitional 主命名空间、共享字符串、内联字符串、常见样式和公式缓存。写出新的 Transitional 包。富文本片段会合为纯文本，精确主题色调、复杂条件格式、多维数据透视表、独立图表页、定义名称、宏、签名和私有部件不保证保留。复杂表格请另存并保留原件。

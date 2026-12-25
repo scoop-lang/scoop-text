@@ -1,0 +1,209 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+import scoop.xml.*
+
+private fun thaiInteger(value: Long, first: Boolean = true): String {
+    if (value == 0L) return if (first) "ศูนย์" else ""
+    if (value >= 1000000L)
+        return thaiInteger(value / 1000000L) + "ล้าน" + thaiInteger(value % 1000000L, false)
+    val digit = ["", "หนึ่ง", "สอง", "สาม", "สี่", "ห้า", "หก", "เจ็ด", "แปด", "เก้า"]
+    val unit = ["", "สิบ", "ร้อย", "พัน", "หมื่น", "แสน"]
+    var n = value
+    var i = 0L
+    var s = ""
+    while (n > 0L) {
+        val d = n % 10L
+        if (d > 0L) {
+            val word = if (i == 1L && d == 1L)
+                ""
+            else if (i == 1L && d == 2L)
+                "ยี่"
+            else if (i == 0L && d == 1L && (!first || value > 1L)) "เอ็ด" else digit[d]
+            s = word + unit[i] + s
+        }
+        n /= 10L
+        i += 1L
+    }
+    return s
+}
+
+internal fun baht(x: Double): String {
+    if (abs(x) > 90000000000000.0) formulaError("#NUM!")
+    val n = floor(abs(x) * 100.0 + 0.5).toLong()
+    val cents = n % 100L
+    val body = if (n == 0L || n >= 100L) thaiInteger(n / 100L) + "บาท" else ""
+    return (if (x < 0.0 && n != 0L) "ลบ" else "") +
+        body +
+        (if (cents == 0L) "ถ้วน" else thaiInteger(cents) + "สตางค์")
+}
+
+// Irrevocable conversion factors from Council Regulation (EC) No 2866/98.
+// These are historical denominations, never market data.
+private fun euroUnit(code: String): Double = when (code) {
+    case "EUR" -> 1.0
+    case "BEF" -> 40.3399
+    case "LUF" -> 40.3399
+    case "DEM" -> 1.95583
+    case "ESP" -> 166.386
+    case "FRF" -> 6.55957
+    case "IEP" -> 0.787564
+    case "ITL" -> 1936.27
+    case "NLG" -> 2.20371
+    case "ATS" -> 13.7603
+    case "PTE" -> 200.482
+    case "FIM" -> 5.94573
+    case "GRD" -> 340.75
+    case "SIT" -> 239.64
+    else -> formulaError("#VALUE!")
+}
+
+internal fun euro(value: Double, from: String, to: String, full: Boolean, digits: Long): Double {
+    if (digits < 3L) formulaError("#VALUE!")
+    val source = from.uppercaseAscii()
+    val target = to.uppercaseAscii()
+    val raw = value / euroUnit(source)
+    if (source == target) return value
+    val euros = if (source == "EUR" || target == "EUR" || digits >= 15L)
+        raw
+    else
+        excelRound(raw, digits, "ROUND")
+    val result = euros * euroUnit(target)
+    return if (full)
+        result
+    else
+        excelRound(
+            result,
+            if ("|BEF|LUF|ESP|ITL|PTE|GRD|".contains("|" + target + "|")) 0L else 2L,
+            "ROUND"
+        )
+}
+
+/** Deliberately bounded XML paths. Parse only the supplied literal XML.
+ * Do not attempt to resolve documents, links or arbitrary XPath functions. */
+internal fun filterMarkup(input: String, path: String): Array<SheetValue> {
+    if (input.byteLength > 1048576L || path.byteLength > 4096L || !path.startsWith("/"))
+        formulaError("#VALUE!")
+    val root = try {
+        Xml.parse(input).root
+    } catch (_: XmlException) {
+        formulaError("#VALUE!")
+    }
+    val fields = path.split('/')
+    val results = ArrayList<SheetValue>()
+    val budget = MutableArray<Long>(1L) { _ -> 100000L }
+    fun select(node: XmlElement, i: Long) {
+        budget[0L] = budget[0L] - 1L
+        if (budget[0L] < 0L || i >= fields.size || i > 256L) formulaError("#VALUE!")
+        val token = fields[i]
+        if (token == "") {
+            select(node, i + 1L)
+            for (child in node.elements())
+                select(child, i)
+            return
+        }
+        val name = token.substringBefore("[")
+        if (name != "*" && node.name != name) return
+        if (i + 1L == fields.size || fields[i + 1L] == "text()") {
+            val v = node.textContent
+            val x = v.trim().toDoubleOrNone()
+            results
+                .add(if (x?.isFinite() == Some(true)) sheetNumber(x!!) else SheetValue("text", v))
+            return
+        }
+        val next = fields[i + 1L]
+        if (next.startsWith("@")) {
+            if (i + 2L != fields.size) formulaError("#VALUE!")
+            val a = node.attribute(next.substring(1L)) ?: return
+            results.add(SheetValue("text", a))
+            return
+        }
+        if (next.contains("[")) {
+            val idx = next.substringAfter("[").substringBefore("]").toLongOrNone() ?:
+                unsupportedFormula()
+            val label = next.substringBefore("[")
+            var k = 0L
+            for (child in node.elements())
+                if (label == "*" || child.name == label) {
+                    k += 1L
+                    if (k == idx) {
+                        select(child, i + 1L);
+                        return
+                    }
+                }
+            return
+        }
+        for (child in node.elements())
+            select(child, i + 1L)
+    }
+    select(root, 1L)
+    if (results.size == 0L) formulaError("#VALUE!")
+    return results.toArray()
+}
+
+// Legacy DBCS functions use one byte for ASCII and half-width kana and
+// two for East Asian text. A partial character is represented by a space.
+private fun byteUnits(c: Char): Long = if (c.code <= 127 || (c.code >= 65377 && c.code <= 65439))
+    1L
+else
+    2L
+
+internal fun dbcsFormula(name: String, args: Array<SheetValue>): SheetValue {
+    fun arg(i: Long): SheetValue = if (i < args.size) args[i] else formulaError("#VALUE!")
+    val search = name == "FINDB" || name == "SEARCHB"
+    val s = arg(if (search) 1L else 0L).stringValue()
+    val input = s.toMutableCharArray()
+    var size = 0L
+    for (c in input)
+        size += byteUnits(c)
+    if (name == "LENB") return sheetNumber(size.toDouble())
+    if (search) {
+        val first = if (args.size > 2L) arg(2L).number().toLong() - 1L else 0L
+        if (first < 0L || first > size) formulaError("#VALUE!")
+        val needle = arg(0L).stringValue()
+        var pos = 0L;
+        var index = 0L
+        while (pos < first) {
+            pos += byteUnits(input[index]);
+            index += 1L
+        }
+        val tail = s.substring(index)
+        val found = if (name == "FINDB")
+            tail.indexOf(needle)
+        else
+            tail.uppercaseAscii().indexOf(needle.uppercaseAscii())
+        if (found < 0L) formulaError("#VALUE!")
+        for (i in 0L..<found)
+            pos += byteUnits(input[index + i])
+        return sheetNumber((pos + 1L).toDouble())
+    }
+    val side = name == "LEFTB" || name == "RIGHTB"
+    val n = if (side && args.size == 1L) 1L else arg(if (side) 1L else 2L).number().toLong()
+    val from = if (side)
+        if (name == "LEFTB") 0L else max(0L, size - min(size, n))
+    else
+        arg(1L).number().toLong() - 1L
+    if (from < 0L || n < 0L) formulaError("#VALUE!")
+    fun sub(start: Long, end: Long): String {
+        val out = StringBuilder()
+        var at = 0L
+        for (c in input) {
+            if (at >= end) break
+            val next = at + byteUnits(c)
+            if (next > start) out.append(if (at >= start && next <= end) c else ' ')
+            at = next
+        }
+        return out.toString()
+    }
+    val until = min(from, size) + min(n, size)
+    return SheetValue(
+        "text",
+        if (name == "REPLACEB")
+            sub(0L, from) + arg(3L).stringValue() + sub(until, size)
+        else
+            sub(from, until)
+    )
+}

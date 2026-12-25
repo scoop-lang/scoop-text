@@ -1,0 +1,168 @@
+package scoop.office.pptx
+
+import scoop.collections.*
+import scoop.text.*
+
+private struct ArrangementBox(
+    val id: Long,
+    val x: Double,
+    val y: Double,
+    val width: Double,
+    val height: Double
+)
+
+private fun geometry(s: PptxShape): ArrangementBox = ArrangementBox(
+    s.id,
+    s.x,
+    s.y,
+    s.width,
+    s.height
+)
+
+private fun alignedShape(
+    s: PptxShape,
+    action: String,
+    reference: ArrangementBox,
+    left: Double,
+    top: Double,
+    right: Double,
+    bottom: Double
+): PptxShape = when (action) {
+    case "left" -> s.{x: left}
+    case "right" -> s.{x: right - s.width}
+    case "top" -> s.{y: top}
+    case "bottom" -> s.{y: bottom - s.height}
+    case "centerX" -> s.{x: (left + right - s.width) * 0.5}
+    case "centerY" -> s.{y: (top + bottom - s.height) * 0.5}
+    case "sameWidth" -> s.{width: reference.width}
+    case "sameHeight" -> s.{height: reference.height}
+    case "flipX" -> s.{flipX: !s.flipX}
+    case "flipY" -> s.{flipY: !s.flipY}
+    case "rotateLeft" -> s.{rotation: s.rotation - 90.0}
+    case "rotateRight" -> s.{rotation: s.rotation + 90.0}
+    else -> throw IllegalArgumentException(Some("Unknown arrangement"))
+}
+
+private fun distributedPositions(
+    group: Array<ArrangementBox>,
+    horizontal: Boolean,
+    origin: Double,
+    remaining: Double
+): HashMap<Long, Double> {
+    val positions = HashMap<Long, Double>()
+    val sorted = group.sortedBy { s -> if (horizontal) s.x else s.y }
+    val gap = remaining / (group.size - 1L).toDouble()
+    var cursor = origin
+    for (s in sorted) {
+        positions[s.id] = cursor
+        cursor += gap + (if (horizontal) s.width else s.height)
+    }
+    return positions
+}
+
+/** Arrange only stable shape identifiers. Paint order, attached animation
+ * targets, untouched placeholders and all non-geometry fields are preserved.
+ * Align against selected bounds or against the entire slide. */
+public fun pptxArrange(
+    slide: PptxSlide,
+    ids: Array<Long>,
+    action: String,
+    width: Double = 0.0,
+    height: Double = 0.0
+): PptxSlide {
+    return slide.{shapes: arrangedShapes(slide.shapes, ids, action, width, height)}
+}
+
+private fun arrangedShapes(
+    source: Array<PptxShape>,
+    ids: Array<Long>,
+    action: String,
+    width: Double,
+    height: Double
+): Array<PptxShape> {
+    val selected = HashMap<Long, Boolean>()
+    for (id in ids)
+        if (id > 0L) selected[id] = true
+    val group = ArrayList<ArrangementBox>()
+    var left = 0.0;
+    var top = 0.0;
+    var right = 0.0;
+    var bottom = 0.0
+    var totalW = 0.0;
+    var totalH = 0.0
+    for (i in 0L..<source.size) {
+        val s = geometry(source[i])
+        if (selected[s.id] != Some(true)) continue
+        if (group.size == 0L || s.x < left) left = s.x
+        if (group.size == 0L || s.y < top) top = s.y
+        if (group.size == 0L || s.x + s.width > right) right = s.x + s.width
+        if (group.size == 0L || s.y + s.height > bottom) bottom = s.y + s.height
+        totalW += s.width;
+        totalH += s.height
+        group.add(s)
+    }
+    if (group.size == 0L || group.size != selected.size)
+        throw IllegalArgumentException(Some("Unknown shape in selection"))
+    if (width > 0.0 && height > 0.0) {
+        left = 0.0;
+        top = 0.0;
+        right = width;
+        bottom = height
+    }
+    val horizontal = action == "distributeX"
+    val distribute = horizontal || action == "distributeY"
+    if (distribute && group.size < 3L) return source
+    val positions = if (distribute)
+        distributedPositions(
+            group.toArray(),
+            horizontal,
+            if (horizontal) left else top,
+            if (horizontal) right - left - totalW else bottom - top - totalH
+        )
+    else
+        HashMap<Long, Double>()
+    val x0 = left;
+    val x1 = right;
+    val y0 = top;
+    val y1 = bottom
+    val reference = group[0L]
+    val shapes = Array<PptxShape>(source.size) { i ->
+        val s = source[i]
+        if (selected[s.id] != Some(true))
+            s
+        else if (!distribute)
+            alignedShape(s, action, reference, x0, y0, x1, y1)
+        else if (horizontal) s.{x: positions[s.id] ?: s.x} else s.{y: positions[s.id] ?: s.y}
+    }
+    return shapes
+}
+
+/** Resize a table without flattening the object or changing its identity. */
+public fun pptxResizeTable(shape: PptxShape, rows: Long, columns: Long): PptxShape {
+    if (shape.kind !=
+        "table" ||
+        rows <
+        1L ||
+        columns <
+        1L ||
+        rows >
+        10000L ||
+        columns >
+        1000L ||
+        rows *
+        columns >
+        10000L
+    )
+        throw IllegalArgumentException(Some("Invalid table dimensions"))
+    val lines = shape.text.split('\n')
+    val out = StringBuilder()
+    for (r in 0L..<rows) {
+        if (r > 0L) out.append("\n")
+        val values = if (r < lines.size) lines[r].split('\t').toArray() else []
+        for (c in 0L..<columns) {
+            if (c > 0L) out.append("\t")
+            if (c < values.size) out.append(values[c])
+        }
+    }
+    return shape.{text: out.toString(), paragraphs: []}
+}

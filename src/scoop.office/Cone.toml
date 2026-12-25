@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "Office 文档、电子表格与演示文稿的格式识别和模型交换"
 categories = ["text"]
@@ -18,16 +18,16 @@ readme = "README.md"
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.office.doc" = { path = "../scoop.office.doc", version = "0.1.0" }
-"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.1" }
-"scoop:scoop.office.odt" = { path = "../scoop.office.odt", version = "0.1.0" }
-"scoop:scoop.office.xls" = { path = "../scoop.office.xls", version = "0.1.0" }
-"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.0" }
-"scoop:scoop.office.ods" = { path = "../scoop.office.ods", version = "0.1.0" }
-"scoop:scoop.office.ppt" = { path = "../scoop.office.ppt", version = "0.1.0" }
-"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.1.0" }
-"scoop:scoop.office.odp" = { path = "../scoop.office.odp", version = "0.1.0" }
-"scoop:scoop.office.wps" = { path = "../scoop.office.wps", version = "0.1.0" }
+"scoop:scoop.office.doc" = { path = "../scoop.office.doc", version = "0.1.1" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.2" }
+"scoop:scoop.office.odt" = { path = "../scoop.office.odt", version = "0.1.1" }
+"scoop:scoop.office.xls" = { path = "../scoop.office.xls", version = "0.1.1" }
+"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.1" }
+"scoop:scoop.office.ods" = { path = "../scoop.office.ods", version = "0.1.1" }
+"scoop:scoop.office.ppt" = { path = "../scoop.office.ppt", version = "0.1.1" }
+"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.1.1" }
+"scoop:scoop.office.odp" = { path = "../scoop.office.odp", version = "0.1.1" }
+"scoop:scoop.office.wps" = { path = "../scoop.office.wps", version = "0.1.1" }
 "scoop:scoop.office.cfb" = { path = "../scoop.office.cfb", version = "0.1.0" }
 
 "scoop:scoop.archive" = "0.1.0"

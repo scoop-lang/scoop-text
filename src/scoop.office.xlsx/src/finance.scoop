@@ -1,0 +1,174 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+private fun solveRate(start: Double, value: (Double) -> Double): Double {
+    if (start <= -1.0) formulaError("#NUM!")
+    var rate = start
+    for (_ in 0L..<100L) {
+        val y = value(rate)
+        if (!y.isFinite()) break
+        if (abs(y) < 1.0e-10) return rate
+        val step = min((1.0 + rate) * 0.25, max(1.0, abs(rate)) * 1.0e-6)
+        val slope = (value(rate + step) - value(rate - step)) / (step * 2.0)
+        if (slope == 0.0 || !slope.isFinite()) break
+        val next = rate - y / slope
+        if (!next.isFinite()) break
+        if (abs(next - rate) < 1.0e-12) return next
+        rate = if (next <= -1.0) (rate - 1.0) * 0.5 else next
+    }
+    formulaError("#NUM!")
+}
+
+private fun annuity(rate: Double, periods: Double): Double {
+    if (abs(rate) < 1.0e-8) return periods * (1.0 + (periods - 1.0) * rate * 0.5)
+    return (pow(1.0 + rate, periods) - 1.0) / rate
+}
+
+/** Periodic and dated cash flows use the same sign convention. */
+internal fun cashFlows(
+    name: String,
+    values: ArrayList<Double>,
+    dates: ArrayList<Double>,
+    guess: Double,
+    reinvest: Double
+): SheetValue {
+    val n = values.size
+    if (n == 0L || n > 100000L || (dates.size != 0L && dates.size != n)) formulaError("#NUM!")
+    if (name == "FVSCHEDULE") {
+        var total = guess
+        for (v in values)
+            total *= 1.0 + v
+        return sheetNumber(total)
+    }
+    var positive = false
+    var negative = false
+    for (v in values) {
+        if (v > 0.0) positive = true
+        if (v < 0.0) negative = true
+    }
+    if (!positive || !negative) formulaError("#NUM!")
+    if (name == "MIRR") {
+        if (guess <= -1.0 || reinvest <= -1.0) formulaError("#NUM!")
+        var present = 0.0
+        var future = 0.0
+        for (i in 0L..<n) {
+            val v = values[i]
+            if (v < 0.0)
+                present -= v / pow(1.0 + guess, i.toDouble())
+            else
+                future += v * pow(1.0 + reinvest, (n - i - 1L).toDouble())
+        }
+        return sheetNumber(pow(future / present, 1.0 / (n - 1L).toDouble()) - 1.0)
+    }
+    for (day in dates)
+        if (day < dates[0L] || day > 2958465.0 || day < 0.0) formulaError("#NUM!")
+    fun discounted(rate: Double): Double {
+        var result = 0.0
+        for (i in 0L..<n) {
+            val period = if (dates.size == 0L)
+                i.toDouble()
+            else
+                (floor(dates[i]) - floor(dates[0L])) / 365.0
+            result += values[i] / pow(1.0 + rate, period)
+        }
+        return result
+    }
+    if (name == "XNPV") return sheetNumber(discounted(guess))
+    return sheetNumber(solveRate(guess) { r -> discounted(r) })
+}
+
+internal fun financial(name: String, args: Array<SheetValue>): SheetValue {
+    fun d(i: Long): Double = if (i < args.size) args[i].number() else formulaError("#VALUE!")
+    fun optional(i: Long, f: Double = 0.0): Double = if (i >= args.size || args[i].kind == "blank")
+        f
+    else
+        d(i)
+    val rate = d(0L)
+    val second = d(1L)
+    if (name == "EFFECT" || name == "NOMINAL") {
+        val n = floor(second)
+        if (n < 1.0 || rate <= 0.0) formulaError("#NUM!")
+        return sheetNumber(
+            if (name == "EFFECT")
+                pow(1.0 + rate / n, n) - 1.0
+            else
+                n * (pow(1.0 + rate, 1.0 / n) - 1.0)
+        )
+    }
+    if (name == "DOLLARDE" || name == "DOLLARFR") {
+        val n = floor(second)
+        if (n < 0.0) formulaError("#NUM!")
+        if (n == 0.0) formulaError("#DIV/0!")
+        val unit = pow(10.0, ceil(log10(n)))
+        val whole = rate.toLong().toDouble()
+        return sheetNumber(
+            whole + (rate - whole) * (if (name == "DOLLARDE") unit / n else n / unit)
+        )
+    }
+    val third = d(2L)
+    if (name == "RRI") return sheetNumber(pow(third / second, 1.0 / rate) - 1.0)
+    if (name == "PDURATION") return sheetNumber(log(third / second) / log(1.0 + rate))
+    if (name == "RATE") {
+        if (rate <= 0.0) formulaError("#NUM!")
+        val fv = optional(3L)
+        val type = optional(4L)
+        return sheetNumber(
+            solveRate(optional(5L, 0.1)) { v ->
+                third * pow(1.0 + v, rate) + second * (1.0 + type * v) * annuity(v, rate) + fv
+            }
+        )
+    }
+    val fourth = d(3L)
+    if (name == "ISPMT") return sheetNumber(fourth * rate * (second / third - 1.0))
+    if (name == "DDB") {
+        val factor = optional(4L, 2.0)
+        if (rate <
+            0.0 ||
+            second <
+            0.0 ||
+            third <=
+            0.0 ||
+            fourth <=
+            0.0 ||
+            fourth >
+            third ||
+            factor <=
+            0.0
+        )
+            formulaError("#NUM!")
+        val before = if (fourth == 1.0)
+            rate
+        else
+            rate * pow(max(0.0, 1.0 - factor / third), fourth - 1.0)
+        return sheetNumber(max(0.0, min(before - second, before * factor / third)))
+    }
+    val cumulative = name == "CUMIPMT" || name == "CUMPRINC"
+    val n = if (cumulative) second else third
+    val pv = if (cumulative) third else fourth
+    val type = if (cumulative) d(5L) else optional(5L)
+    val fv = if (cumulative) 0.0 else optional(4L)
+    if (n <= 0.0 || rate <= -1.0 || (type != 0.0 && type != 1.0)) formulaError("#NUM!")
+    val pmt = -(pv * pow(1.0 + rate, n) + fv) / (annuity(rate, n) * (1.0 + rate * type))
+    val start = if (cumulative) floor(fourth) else second
+    val end = if (cumulative) floor(d(4L)) else start
+    if (start < 1.0 || end < start || end > n || end - start > 100000.0) formulaError("#NUM!")
+    fun interest(period: Double): Double {
+        if (type == 1.0 && period == 1.0) return 0.0
+        val elapsed = period - 1.0
+        val balance = pv *
+            pow(1.0 + rate, elapsed) +
+            pmt *
+            (1.0 + rate * type) *
+            annuity(rate, elapsed)
+        return -balance * rate / (1.0 + rate * type)
+    }
+    var total = 0.0
+    for (i in 0L..<(end - start).toLong() + 1L) {
+        val cost = interest(start + i.toDouble())
+        total += if (name == "IPMT" || name == "CUMIPMT") cost else pmt - cost
+    }
+    return sheetNumber(total)
+}

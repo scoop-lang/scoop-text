@@ -1,0 +1,215 @@
+package scoop.office.xlsx
+
+import scoop.text.*
+import scoop.xml.*
+
+private val chartNS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+
+private val graphicNS = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+internal fun XmlWriter.chartFrame(id: String, name: String, w: String, h: String) {
+    startElement("xdr:graphicFrame", [a("macro", "")])
+    startElement("xdr:nvGraphicFramePr")
+    emptyElement("xdr:cNvPr", [a("id", id), a("name", if (name == "") "Chart " + id else name)])
+    emptyElement("xdr:cNvGraphicFramePr")
+    endElement()
+    startElement("xdr:xfrm")
+    emptyElement("a:off", [a("x", "0"), a("y", "0")])
+    emptyElement("a:ext", [a("cx", w), a("cy", h)])
+    endElement()
+    startElement("a:graphic")
+    startElement("a:graphicData", [a("uri", chartNS)])
+    emptyElement("c:chart", [a("xmlns:c", chartNS), a("r:id", "chart" + id)])
+    endElement()
+    endElement()
+    endElement()
+}
+
+private class ChartWriter(private val xml: XmlWriter) {
+    private fun begin(name: String) {
+        xml.startElement("c:" + name)
+    }
+    private fun end() {
+        xml.endElement()
+    }
+    private fun prop(name: String, value: String) {
+        xml.emptyElement("c:" + name, [a("val", value)])
+    }
+    private fun content(name: String, value: String) {
+        begin(name)
+        xml.text(value)
+        end()
+    }
+    private fun title(label: String) {
+        begin("title")
+        begin("tx")
+        begin("rich")
+        xml.emptyElement("a:bodyPr")
+        xml.emptyElement("a:lstStyle")
+        xml.startElement("a:p")
+        xml.startElement("a:r")
+        xml.startElement("a:t")
+        xml.text(label)
+        end()
+        end()
+        end()
+        end()
+        end()
+        prop("overlay", "0")
+        end()
+    }
+    private fun points(ref: String, items: Array<String>, numeric: Boolean) {
+        val tag = if (numeric) "num" else "str"
+        if (ref != "") {
+            begin(tag + "Ref")
+            content("f", ref)
+        }
+        begin(tag + (if (ref != "") "Cache" else "Lit"))
+        if (numeric) content("formatCode", "General")
+        prop("ptCount", items.size.toString())
+        for (i in 0L..<items.size) {
+            val value = items[i]
+            if (numeric && value.toDoubleOrNone()?.isFinite() != Some(true)) continue
+            xml.startElement("c:pt", [a("idx", i.toString())])
+            content("v", value)
+            end()
+        }
+        end()
+        if (ref != "") end()
+    }
+    private fun series(item: XlsxSeries, index: Long, line: Boolean, k: String) {
+        begin("ser")
+        prop("idx", index.toString())
+        prop("order", index.toString())
+        begin("tx")
+        if (item.nameRef == "")
+            content("v", item.name)
+        else
+            points(item.nameRef, [item.name], false)
+        end()
+        if (item.color.byteLength == 6L) {
+            begin("spPr")
+            if (line) xml.startElement("a:ln")
+            xml.startElement("a:solidFill")
+            xml.emptyElement("a:srgbClr", [a("val", item.color)])
+            end()
+            if (line) end()
+            end()
+        }
+        if (line) {
+            begin("marker")
+            prop("symbol", "circle")
+            prop("size", "5")
+            end()
+        }
+        if (item.labelRef != "" || item.labels.size > 0L) {
+            begin(if (k == "scatter") "xVal" else "cat")
+            points(item.labelRef, item.labels, k == "scatter")
+            end()
+        }
+        begin(if (k == "scatter") "yVal" else "val")
+        points(item.valueRef, item.values, true)
+        end()
+        if (line && k != "radar") prop("smooth", "0")
+        end()
+    }
+    private fun axis(category: Boolean, horizontal: Boolean, scatter: Boolean, label: String) {
+        begin(if (category && !scatter) "catAx" else "valAx")
+        prop("axId", if (category) "1" else "2")
+        begin("scaling")
+        prop("orientation", "minMax")
+        end()
+        prop("delete", "0")
+        prop("axPos", if (category != horizontal) "b" else "l")
+        if (!category) xml.emptyElement("c:majorGridlines")
+        if (label != "") title(label)
+        prop("majorTickMark", "none")
+        prop("minorTickMark", "none")
+        prop("tickLblPos", "nextTo")
+        prop("crossAx", if (category) "2" else "1")
+        prop("crosses", "autoZero")
+        if (category && !scatter) {
+            prop("auto", "1")
+            prop("lblAlgn", "ctr")
+        } else if (!scatter) prop("crossBetween", "between")
+        end()
+    }
+    fun write(chart: XlsxChart) {
+        val k = chart.kind
+        val bar = k == "column" || k == "bar" || k == "combo"
+        val scatter = k == "scatter"
+        val radar = k == "radar"
+        val pie = k == "pie" || k == "doughnut"
+        requireSheet(
+            bar || pie || scatter || radar || k == "line" || k == "area",
+            "Unknown chart type"
+        )
+        requireSheet(chart.series.size > 0L && chart.series.size <= 255L, "Invalid chart series")
+        begin("chart")
+        if (chart.title != "") title(chart.title) else prop("autoTitleDeleted", "1")
+        begin("plotArea")
+        xml.emptyElement("c:layout")
+        begin(if (bar) "barChart" else k + "Chart")
+        if (bar) prop("barDir", if (k == "bar") "bar" else "col")
+        if (scatter) prop("scatterStyle", "lineMarker")
+        if (radar) prop("radarStyle", "marker")
+        if (!pie && !scatter && !radar)
+            prop(
+                "grouping",
+                if (chart.grouping == "stacked" || chart.grouping == "percentStacked")
+                    chart.grouping
+                else if (bar) "clustered" else "standard"
+            )
+        prop("varyColors", if (pie) "1" else "0")
+        val split = if (k == "combo" && chart.series.size > 1L)
+            chart.series.size - 1L
+        else
+            chart.series.size
+        for (i in 0L..<split)
+            series(chart.series[i], i, k == "line" || radar || scatter, k)
+        if (chart.dataLabels) {
+            begin("dLbls");
+            prop("showVal", "1");
+            end()
+        }
+        if (k == "doughnut") prop("holeSize", "50")
+        if (!pie) {
+            if (bar && chart.grouping != "standard") prop("overlap", "100")
+            prop("axId", "1")
+            prop("axId", "2")
+        }
+        end()
+        if (!pie) {
+            if (split < chart.series.size) {
+                begin("lineChart");
+                prop("grouping", "standard")
+                series(chart.series[split], split, true, "line")
+                if (chart.dataLabels) {
+                    begin("dLbls");
+                    prop("showVal", "1");
+                    end()
+                }
+                prop("axId", "1");
+                prop("axId", "2");
+                end()
+            }
+            axis(true, k == "bar", scatter, if (k == "bar") chart.yTitle else chart.xTitle)
+            axis(false, k == "bar", scatter, if (k == "bar") chart.xTitle else chart.yTitle)
+        }
+        end()
+        if (chart.legend) {
+            begin("legend")
+            prop("legendPos", chart.legendPosition)
+            prop("overlay", "0")
+            end()
+        }
+        prop("plotVisOnly", "1")
+        prop("dispBlanksAs", "gap")
+        end()
+    }
+}
+
+internal fun writeChart(chart: XlsxChart): Array<Byte> = xmlPart(
+    "c:chartSpace",
+    [a("xmlns:c", chartNS), a("xmlns:a", graphicNS), a("xmlns:r", relNS)]
+) { xml -> ChartWriter(xml).write(chart) }

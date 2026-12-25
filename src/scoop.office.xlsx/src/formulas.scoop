@@ -26,6 +26,41 @@ public fun shiftXlsxFormula(formula: String, rows: Long, columns: Long): String 
             i += 1L
             continue
         }
+        if ((ch == '$' || letter(ch) || digit(ch)) && (i == 0L || !word(chars[i - 1L]))) {
+            val fixed = ch == '$'
+            val start = if (fixed) i + 1L else i
+            var j = start
+            val column = start < chars.size && letter(chars[start])
+            while (j < chars.size && (if (column) letter(chars[j]) else digit(chars[j])))
+                j += 1L
+            val axis = (j < chars.size && chars[j] == ':') || (i > 0L && chars[i - 1L] == ':')
+            if (axis &&
+                j >
+                start &&
+                (j == chars.size || (!word(chars[j]) && chars[j] != '$' && chars[j] != '!'))
+            ) {
+                val part = formula.substring(start, j)
+                val cell = parseXlsxAddress(if (column) part + "1" else "A" + part)
+                if (cell != None) {
+                    val n = if (column)
+                        cell!!.column + (if (fixed) 0L else columns)
+                    else
+                        cell!!.row + (if (fixed) 0L else rows)
+                    if (n < 0L || n >= (if (column) 16384L else 1048576L))
+                        out.append("#REF!")
+                    else {
+                        if (fixed) out.append("$")
+                        if (column) {
+                            val label = xlsxAddress(0L, n);
+                            out.append(label.substring(0L, label.charLength - 1L))
+                        } else
+                            out.append((n + 1L).toString())
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
         if ((ch == '$' || letter(ch)) && (i == 0L || !word(chars[i - 1L]))) {
             val fixedColumn = ch == '$'
             var j = if (fixedColumn) i + 1L else i

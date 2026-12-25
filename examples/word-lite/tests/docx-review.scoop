@@ -1,0 +1,25 @@
+package scoop.examples.wordlite
+
+import scoop.test.*
+import scoop.text.*
+import scoop.office.docx.*
+
+@Test private class CommentsInWord {
+    @Test fun reviewAndRestore() {
+        val e = testEditor("hello world")
+        e.review.author = "Chen"
+        e.select(ByteRange(0L, 5L));
+        e.annotate(NoteKind.Comment, "原批注")
+        e.track();
+        e.select(ByteRange(6L, 11L));
+        e.type("Office")
+        val back = importDocument(readDocx(exportDocument(e.doc)))
+        assertEquals("hello Office", back.text())
+        assertEquals("原批注", back.notes[0L].text)
+        assertEquals("Chen", back.notes[0L].author)
+        assertEquals(1L, back.changes.size)
+        val editor = Editor(back)
+        val _ = editor.resolveReview(false, true)
+        assertEquals("hello world", editor.doc.text())
+    }
+}

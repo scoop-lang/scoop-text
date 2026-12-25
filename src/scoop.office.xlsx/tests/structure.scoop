@@ -1,0 +1,65 @@
+package scoop.office.xlsx
+
+import scoop.test.*
+
+@Test private class SheetStructureTest {
+    @Test fun insertAndDelete() {
+        val c = [
+            XlsxCell(0L, 0L, "2", "number"),
+            XlsxCell(1L, 0L, "3", "number"),
+            XlsxCell(2L, 0L, "4", "number"),
+            XlsxCell(3L, 0L, "", "number", "SUM(\$A\$1:\$A\$3)")
+        ]
+        val view = XlsxSheet(
+            "Totals",
+            [
+                XlsxCell(0L, 0L, "", "number", "'Line items'!A4+1"),
+                XlsxCell(1L, 0L, "", "text", "\"Line items!A4\""),
+                XlsxCell(2L, 0L, "", "number", "'Line items'!A2")
+            ]
+        )
+        val raw = XlsxWorkbook(
+            [
+                XlsxSheet(
+                    "Line items",
+                    c,
+                    merges = [XlsxMerge(0L, 1L, 2L, 2L)],
+                    autoFilter = "A1:D4"
+                ),
+                view
+            ]
+        )
+        val inserted = calculateXlsx(editXlsxSheet(raw, "insertRows", XlsxMerge(1L, 0L, 2L, 0L)))
+        assertEquals("SUM(\$A\$1:\$A\$5)", inserted.sheets[0L].cells[3L].formula)
+        assertEquals("10", inserted.sheets[1L].cells[0L].value)
+        assertEquals("Line items!A4", inserted.sheets[1L].cells[1L].value)
+        assertEquals("A1:D6", inserted.sheets[0L].autoFilter)
+        assertEquals(4L, inserted.sheets[0L].merges[0L].lastRow)
+        val deleted = calculateXlsx(
+            editXlsxSheet(inserted, "deleteRows", XlsxMerge(0L, 0L, 3L, 0L))
+        )
+        assertEquals("5", deleted.sheets[1L].cells[0L].value)
+        assertEquals("#REF!", deleted.sheets[1L].cells[2L].value)
+        assertEquals("3", raw.sheets[0L].cells[1L].value)
+    }
+    @Test fun tabs() {
+        val raw = XlsxWorkbook(
+            [
+                XlsxSheet("Data", [XlsxCell(0L, 0L, "1", "number")]),
+                XlsxSheet("S", [XlsxCell(0L, 0L, "", "number", "Data!A1*2")])
+            ]
+        )
+        val renamed = editXlsxSheet(raw, "rename", title = "O'Brien")
+        assertEquals("'O''Brien'!A1*2", renamed.sheets[1L].cells[0L].formula)
+        val shifted = editXlsxSheet(renamed, "insertColumns")
+        assertEquals("'O''Brien'!B1*2", shifted.sheets[1L].cells[0L].formula)
+        val copied = editXlsxSheet(shifted, "duplicate", title = "Copy")
+        assertEquals("Copy", copied.sheets[1L].name)
+        val moved = editXlsxSheet(copied, "moveLeft")
+        assertEquals(0L, moved.active)
+        assertEquals("Copy", moved.sheets[0L].name)
+        val removed = editXlsxSheet(moved, "remove")
+        val reloaded = calculateXlsx(readXlsx(writeXlsx(removed)))
+        assertEquals("2", reloaded.sheets[1L].cells[0L].value)
+    }
+}

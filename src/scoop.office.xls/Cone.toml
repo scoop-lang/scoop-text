@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.xls"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "Excel 97–2003 BIFF8 二进制工作簿读写"
 categories = ["text"]
@@ -19,7 +19,7 @@ readme = "README.md"
 "scoop:scoop.charset" = "0.1.6"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.0" }
+"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.1" }
 "scoop:scoop.office.cfb" = { path = "../scoop.office.cfb", version = "0.1.0" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
 

@@ -1,0 +1,96 @@
+package scoop.office.pptx
+
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class PresentationShow {
+    @Test fun stableIdentifiersAndTiming() {
+        val section = PptxSection(pptxSectionId(9L), "起始 & 示例")
+        val shapes = [PptxShape("A", id = 41L), PptxShape("B", id = 2L)]
+        val fx = [
+            PptxAnimation(41L, "zoom", "with", 350L),
+            PptxAnimation(41L, "fly", "click", 500L, 100L),
+            PptxAnimation(2L, "wipe", "after", 250L, 50L),
+            PptxAnimation(41L, "fade", "with", 320L, 80L, true)
+        ]
+        val page = PptxSlide(
+            shapes,
+            id = 520L,
+            section = section,
+            layout = "title",
+            layoutName = "封面",
+            transition = PptxTransition("push", "u", 620L, 3000L, false),
+            animations = fx
+        )
+        val palette = PptxTheme("临海", "Georgia", "Tahoma")
+        val original = PptxPresentation(
+            [page, PptxSlide([], id = 401L, section = section)],
+            theme = palette
+        )
+        val data = writePptx(original)
+        val pkg = readOpc(data)
+        val raw = String.fromUtf8(pkg.requireBytes("ppt/slides/slide1.xml"))
+        assertTrue(
+            raw.contains("p:timing") &&
+                raw.contains("spid=\"41\"") &&
+                raw.contains("p14:dur=\"620\"")
+        )
+        assertTrue(
+            String.fromUtf8(pkg.requireBytes("ppt/presentation.xml")).contains("p14:sectionLst")
+        )
+        val back = readPptx(data)
+        val first = back.slides[0L]
+        assertEquals(520L, first.id)
+        assertEquals(41L, first.shapes[0L].id)
+        assertEquals(section, first.section)
+        assertEquals(section, back.slides[1L].section)
+        assertEquals("临海", back.theme.name)
+        assertEquals("Georgia", back.theme.heading)
+        assertEquals("Tahoma", back.theme.body)
+        assertEquals("封面", first.layoutName)
+        assertEquals("title", first.layout)
+        assertEquals(page.transition, first.transition)
+        assertEquals(fx.size, first.animations.size)
+        for (i in 0L..<fx.size)
+            assertEquals(fx[i], first.animations[i])
+        val timing = pptxTimeline(first)
+        assertEquals(0L, timing[0L].group)
+        assertEquals(1L, timing[3L].group)
+        assertEquals(650L, timing[2L].start)
+        assertEquals(730L, timing[3L].start)
+        val swapped = first.{shapes: [first.shapes[1L], first.shapes[0L]]}
+        val again = readPptx(writePptx(back.{slides: [back.slides[1L], swapped]}))
+        assertEquals(520L, again.slides[1L].id)
+        assertEquals(again.slides[1L].shapes[1L].id, again.slides[1L].animations[0L].target)
+    }
+    @Test fun identifiersReserveLaterReferences() {
+        val deck = identifyPresentation(
+            PptxPresentation(
+                [
+                    PptxSlide([PptxShape(), PptxShape(id = 2L), PptxShape(id = 2L)]),
+                    PptxSlide([], id = 256L)
+                ]
+            )
+        )
+        assertEquals(257L, deck.slides[0L].id)
+        assertEquals(3L, deck.slides[0L].shapes[0L].id)
+        assertEquals(2L, deck.slides[0L].shapes[1L].id)
+        assertEquals(4L, deck.slides[0L].shapes[2L].id)
+    }
+    @Test fun danglingTargetsDoNotAttachToGeneratedIds() {
+        val doc = PptxPresentation(
+            [
+                PptxSlide(
+                    [PptxShape("new"), PptxShape("live", id = 9L)],
+                    animations = [PptxAnimation(2L), PptxAnimation(9L)]
+                )
+            ]
+        )
+        val saved = readPptx(writePptx(doc)).slides[0L]
+        assertEquals(2L, saved.shapes[0L].id)
+        assertEquals(1L, saved.animations.size)
+        assertEquals(9L, saved.animations[0L].target)
+    }
+}

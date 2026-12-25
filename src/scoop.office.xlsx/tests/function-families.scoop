@@ -1,0 +1,451 @@
+package scoop.office.xlsx
+
+import scoop.test.*
+
+@Test private class FunctionFamilies {
+    @Test fun newFormulasSurviveExcelStorage() {
+        val inputs = [
+            "CHISQ.INV(0.8,4)",
+            "SUM(GROUPBY({1;2;1},{2;4;8},SUM,0,0))",
+            "ROUND(AVERAGE(MODE.MULT({3,3,4,4})),1)",
+            "IMABS(\"3-4i\")",
+            "SUM(FREQUENCY({1;2;4},{2;3}))"
+        ]
+        val cells = Array<XlsxCell>(inputs.size) { i -> XlsxCell(i, 0L, "", "number", inputs[i]) }
+        val computed = calculateXlsx(XlsxWorkbook([XlsxSheet("Stats", cells)]))
+        val loaded = calculateXlsx(readXlsx(writeXlsx(computed)))
+        assertEquals(inputs.size, loaded.sheets[0L].cells.size)
+        for (c in loaded.sheets[0L].cells) {
+            assertEquals(inputs[c.row], c.formula)
+            assertTrue(c.value != "" && c.kind == "number")
+            assertEquals(computed.sheets[0L].cells[c.row].value, c.value)
+        }
+    }
+    @Test fun readPivotTotals() {
+        val src = XlsxSheet(
+            "Orders",
+            [
+                XlsxCell(0L, 0L, "Product"),
+                XlsxCell(0L, 1L, "Value"),
+                XlsxCell(1L, 0L, "A"),
+                XlsxCell(1L, 1L, "9", "number"),
+                XlsxCell(2L, 0L, "B"),
+                XlsxCell(2L, 1L, "4", "number")
+            ]
+        )
+        val pivot = xlsxPivotSheet(
+            src,
+            XlsxPivot("Sales", "Orders", XlsxMerge(0L, 0L, 2L, 1L), 0L, 1L),
+            "Totals"
+        )
+        val view = XlsxSheet(
+            "Review",
+            [
+                XlsxCell(0L, 0L, "", "number", "GETPIVOTDATA(\"Value\",Totals!A1)"),
+                XlsxCell(
+                    1L,
+                    0L,
+                    "",
+                    "number",
+                    "GETPIVOTDATA(\"Value\",Totals!A1,\"Product\",\"A\")"
+                )
+            ]
+        )
+        val updated = calculateXlsx(XlsxWorkbook([src, pivot, view]))
+        assertEquals("13", updated.sheets[2L].cells[0L].value)
+        assertEquals("9", updated.sheets[2L].cells[1L].value)
+    }
+    @Test fun hiddenAndNested() {
+        val cells = [
+            XlsxCell(0L, 0L, "2", "number"),
+            XlsxCell(1L, 0L, "3", "number"),
+            XlsxCell(2L, 0L, "", "number", "SUBTOTAL(9,A1:A2)"),
+            XlsxCell(3L, 0L, "#DIV/0!", "error"),
+            XlsxCell(0L, 1L, "", "number", "SUBTOTAL(109,A1:A3)"),
+            XlsxCell(1L, 1L, "", "number", "AGGREGATE(9,3,A1:A4)"),
+            XlsxCell(2L, 1L, "", "number", "AGGREGATE(9,6,A1:A4)")
+        ]
+        val book = calculateXlsx(
+            XlsxWorkbook([XlsxSheet("Data", cells, rows = [XlsxRow(1L, hidden = true)])])
+        )
+        for (c in book.sheets[0L].cells)
+            if (c.column == 1L) assertEquals(if (c.row == 2L) "10" else "2", c.value)
+    }
+    @Test fun probabilityTails() {
+        val formulas = [
+            "GAMMA(6)",
+            "ROUND(GAMMA(-0.5),6)",
+            "ROUND(GAMMALN(6),5)",
+            "GAMMA(0)",
+            "ROUND(BETA.DIST(0.5,2,3,TRUE),5)",
+            "ROUND(BETAINV(0.6875,2,3),6)",
+            "ROUND(CHISQ.DIST.RT(2,2),6)",
+            "ROUND(CHISQ.INV(0.95,2),5)",
+            "ROUND(F.INV.RT(0.05,5,10),6)",
+            "ROUND(F.DIST(1,3,3,TRUE),5)",
+            "ROUND(T.INV.2T(0.05,10),6)",
+            "ROUND(T.DIST(-1,1,TRUE),5)",
+            "ROUND(T.DIST.RT(1,1),6)",
+            "ROUND(GAMMA.INV(GAMMA.DIST(6,5,3,TRUE),5,3),5)",
+            "ROUND(NEGBINOM.DIST(1,1,0.5,TRUE),5)",
+            "ROUND(HYPGEOM.DIST(2,3,5,10,TRUE),6)",
+            "BINOM.INV(10,0.5,0.5)",
+            "ROUND(BINOM.DIST.RANGE(3,0.5,1,2),5)"
+        ]
+        val expected = [
+            "120",
+            "-3.544908",
+            "4.78749",
+            "#NUM!",
+            "0.6875",
+            "0.5",
+            "0.367879",
+            "5.99146",
+            "3.325835",
+            "0.5",
+            "2.228139",
+            "0.25",
+            "0.25",
+            "6",
+            "0.75",
+            "0.916667",
+            "5",
+            "0.75"
+        ]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun engineering() {
+        val formulas = [
+            "COMPLEX(3,-1,\"j\")",
+            "IMABS(\"3+4i\")",
+            "IMREAL(\"-2-3j\")",
+            "IMAGINARY(\"1e-3-3i\")",
+            "IMSUM({\"3-i\";\"2+4i\"})",
+            "IMPRODUCT(\"1+i\",\"1-i\")",
+            "IMSUB(\"3-i\",\"2+i\")",
+            "IMCONJUGATE(\"2i\")",
+            "IMSQRT(\"-4\")",
+            "IMDIV(1,0)",
+            "IMPOWER(\"i\",2)",
+            "IMSUM(\"i\",\"j\")",
+            "MULTINOMIAL(2,3,4)",
+            "SERIESSUM(2,0,1,{1,2,3})"
+        ]
+        val expected = [
+            "3-j",
+            "5",
+            "-2",
+            "-3",
+            "5+3i",
+            "2",
+            "1-2i",
+            "-2i",
+            "2i",
+            "#NUM!",
+            "-1",
+            "#VALUE!",
+            "1260",
+            "17"
+        ]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun inference() {
+        val formulas = [
+            "MDETERM({2,1;1,3})",
+            "ROUND(SUM(MINVERSE({2,1;1,3})),4)",
+            "MINVERSE({1,2;2,4})",
+            "SKEW({1;2;3})",
+            "ROUND(KURT({1;2;3;4}),4)",
+            "PROB({1,2,3},{0.25,0.25,0.5},2,3)",
+            "AVERAGEA({1,TRUE,\"text\",2})",
+            "TRIMMEAN({1,2,3,100},0.5)",
+            "PERCENTRANK.INC({1;2;3},1.5)",
+            "SUM(MODE.MULT({1,1;2,2}))",
+            "MAX(FREQUENCY({1;2;2;5;7},{1;3;4}))",
+            "CHISQ.TEST({2,2},{2,2})",
+            "Z.TEST({1,2,3},2)",
+            "T.TEST({1,2,3},{1,2,3},2,2)",
+            "ROUND(F.TEST({1;2;3},{1;2;3}),5)",
+            "STEYX({2;4;6},{1;2;3})"
+        ]
+        val expected = [
+            "5",
+            "0.6",
+            "#NUM!",
+            "0",
+            "-1.2",
+            "0.75",
+            "1",
+            "2.5",
+            "0.25",
+            "3",
+            "2",
+            "1",
+            "0.5",
+            "1",
+            "1",
+            "0"
+        ]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun couponAndDepreciation() {
+        val formulas = [
+            "ROUND(PRICE(DATE(2008,2,15),DATE(2017,11,15),0.0575,0.065,100,2,0),2)",
+            "ROUND(YIELD(DATE(2008,2,15),DATE(2016,11,15),0.0575,95.04287,100,2,0),5)",
+            "ROUND(DURATION(DATE(2018,7,1),DATE(2048,1,1),0.08,0.09,2,1),6)",
+            "COUPNCD(DATE(2024,1,9),DATE(2025,8,31),2)=DATE(2024,2,29)",
+            "COUPNUM(DATE(2024,1,9),DATE(2025,8,31),2)",
+            "COUPDAYS(DATE(2024,1,9),DATE(2025,8,31),2)",
+            "ROUND(ACCRINT(39508,39691,39569,0.1,1000,2,0),5)",
+            "TBILLPRICE(100,280,0.05)",
+            "ROUND(DB(1000000,100000,6,4,7),2)",
+            "ROUND(VDB(2400,300,120,6,18),2)",
+            "VDB(2400,300,10,0,1)",
+            "DURATION(100,50,0.1,0.1,1)"
+        ]
+        val expected = [
+            "94.63",
+            "0.065",
+            "10.919145",
+            "1",
+            "4",
+            "180",
+            "16.66667",
+            "97.5",
+            "120410.64",
+            "396.31",
+            "480",
+            "#NUM!"
+        ]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun unitsAndSpecialFunctions() {
+        val formulas = [
+            "ROUND(BESSELI(1.5,1),6)",
+            "ROUND(BESSELJ(1.9,2),6)",
+            "ROUND(BESSELY(2.5,1),6)",
+            "ROUND(BESSELK(1.5,1),6)",
+            "ROUND(CONVERT(1,\"lbm\",\"kg\"),7)",
+            "ROUND(CONVERT(68,\"F\",\"C\"),5)",
+            "CONVERT(2,\"MiB\",\"byte\")",
+            "CONVERT(1,\"Mibyte\",\"byte\")",
+            "CONVERT(1,\"cm^2\",\"mm2\")",
+            "CONVERT(2,\"kg\",\"m\")",
+            "ROMAN(499,1)",
+            "ROMAN(499,4)",
+            "ARABIC(\"MCMXCIX\")",
+            "ENCODEURL(\"中 &\")",
+            "ASC(\"ＡＢＣ１２３\")",
+            "JIS(\"abc\")"
+        ]
+        val expected = [
+            "0.981666",
+            "0.329926",
+            "0.145918",
+            "0.277388",
+            "0.4535924",
+            "20",
+            "#N/A",
+            "1048576",
+            "100",
+            "#N/A",
+            "LDVLIV",
+            "ID",
+            "1999",
+            "%E4%B8%AD%20%26",
+            "ABC123",
+            "ａｂｃ"
+        ]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun referenceAndAggregate() {
+        val formulas = [
+            "AGGREGATE(9,6,{1;2;3})",
+            "AGGREGATE(14,6,{10;20;30},2)",
+            "AGGREGATE(12,6,{2;3;10})",
+            "ISREF(B3)",
+            "ISREF(43)",
+            "SHEET()",
+            "CELL(\"row\",C19)",
+            "CELL(\"col\",AB3)",
+            "CELL(\"address\",Z22)",
+            "AREAS(C2:D4)"
+        ]
+        val expected = ["6", "20", "3", "1", "0", "1", "19", "28", "\$Z\$22", "1"]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun regressionAndText() {
+        val formulas = [
+            "ROUND(SUM(LINEST({3;5;7},{1;2;3})),6)",
+            "ROUND(SUM(LOGEST({2;4;8},{1;2;3})),6)",
+            "ROUND(SUM(TREND({3;5;7},{1;2;3},{4;5})),6)",
+            "ROUND(SUM(GROWTH({2,4,8},{1,2,3},{4,5})),6)",
+            "ROUND(SUM(TREND({4;6;7;9},{0,0;1,0;0,1;1,1},{2,3})),5)",
+            "ROUND(SUM(LINEST({2;4;6},,FALSE)),5)",
+            "PERCENTOF({2;3},{1;2;3;4})",
+            "ARRAYTOTEXT({1,2;\"A\",TRUE},1)",
+            "VALUETOTEXT(\"tag\",1)",
+            "ARRAYTOTEXT({\"A\",2})"
+        ]
+        val expected = [
+            "3",
+            "3",
+            "20",
+            "48",
+            "17",
+            "2",
+            "0.5",
+            "{1,2;\"A\",TRUE}",
+            "\"tag\"",
+            "A, 2"
+        ]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun groupedAggregation() {
+        val formulas = [
+            "SUM(GROUPBY({\"b\";\"a\";\"a\"},{4;5;6},SUM,0,0))",
+            "SUM(GROUPBY({\"b\";\"a\";\"a\"},{4;5;6},SUM,0,1))",
+            "SUM(GROUPBY({\"x\";\"a\";\"a\"},{4;5;6},AVERAGE,0,0))",
+            "SUM(PIVOTBY({\"b\";\"a\";\"a\"},{\"q\";\"p\";\"q\"},{4;5;6},SUM,0,0,1,0))",
+            "SUM(PIVOTBY({\"b\";\"a\";\"a\"},{\"q\";\"p\";\"q\"},{4;5;6},SUM,0,1,1,1))",
+            "SUM(GROUPBY({\"b\";\"a\";\"a\"},{4;5;6},LAMBDA(x,MAX(x)),0,0))"
+        ]
+        val expected = ["15", "30", "9.5", "15", "60", "10"]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun localizedValues() {
+        val formulas = [
+            "BAHTTEXT(21.25)",
+            "EUROCONVERT(1.95583,\"DEM\",\"EUR\")",
+            "EUROCONVERT(1,\"EUR\",\"FRF\",TRUE)",
+            "SUM(FILTERXML(\"<d><a>1</a><a>2</a></d>\",\"//a\"))",
+            "FILTERXML(\"<d><a>1</a><a>2</a></d>\",\"/d/a[2]\")",
+            "FILTERXML(\"<d q=\"\"x\"\"/>\",\"/d/@q\")",
+            "FILTERXML(\"bad\",\"//d\")"
+        ]
+        val expected = ["ยี่สิบเอ็ดบาทยี่สิบห้าสตางค์", "1", "6.55957", "3", "2", "x", "#VALUE!"]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun stubPeriods() {
+        val formulas = [
+            "ROUND(ODDFPRICE(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,10,15),DATE(2009,3,1),0.0785,0.0625,100,2,1),2)",
+            "ROUND(ODDLPRICE(DATE(2008,2,7),DATE(2008,6,15),DATE(2007,10,15),0.0375,0.0405,100,2,0),2)",
+            "ROUND(ODDFYIELD(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,10,15),DATE(2009,3,1),0.0785,ODDFPRICE(DATE(2008,11,11),DATE(2021,3,1),DATE(2008,10,15),DATE(2009,3,1),0.0785,0.0625,100,2,1),100,2,1),5)",
+            "ROUND(ODDLYIELD(DATE(2008,2,7),DATE(2008,6,15),DATE(2007,10,15),0.0375,ODDLPRICE(DATE(2008,2,7),DATE(2008,6,15),DATE(2007,10,15),0.0375,0.0405,100,2,0),100,2,0),5)"
+        ]
+        val expected = ["113.6", "99.88", "0.0625", "0.0405"]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+    @Test fun legacyTextUnits() {
+        val formulas = [
+            "LENB(\"A计算\")",
+            "LEFTB(\"A计算\",2)",
+            "RIGHTB(\"A计算\",2)",
+            "MIDB(\"A计算\",2,2)",
+            "FINDB(\"算\",\"A计算\")",
+            "SEARCHB(\"X\",\"论坛x\")",
+            "REPLACEB(\"A计算\",2,2,\"运\")"
+        ]
+        val expected = ["5", "A ", "算", "计", "4", "5", "A运算"]
+        val input = Array<XlsxCell>(formulas.size) { i ->
+            XlsxCell(i, 0L, "", "number", formulas[i])
+        }
+        val result = calculateXlsx(XlsxWorkbook([XlsxSheet("Sheet", input)])).sheets[0L].cells
+        assertEquals(expected.size, result.size)
+        for (c in result)
+            assertEquals(
+                formulas[c.row] + " / " + expected[c.row],
+                formulas[c.row] + " / " + c.value
+            )
+    }
+}

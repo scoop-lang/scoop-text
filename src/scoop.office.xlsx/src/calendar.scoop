@@ -1,0 +1,150 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+internal fun timeFraction(input: String): SheetValue {
+    var text = input.trim().uppercaseAscii()
+    val am = text.endsWith("AM")
+    val pm = text.endsWith("PM")
+    if (am || pm) text = text.substring(0L, text.charLength - 2L).trim()
+    val fields = text.split(':').toArray()
+    if (fields.size != 2L && fields.size != 3L) formulaError("#VALUE!")
+    var h = fields[0L].toLongOrNone() ?: formulaError("#VALUE!")
+    val m = fields[1L].toLongOrNone() ?: formulaError("#VALUE!")
+    val s = if (fields.size == 3L) fields[2L].toDoubleOrNone() ?: formulaError("#VALUE!") else 0.0
+    if (h < 0L || h > 23L || m < 0L || m > 59L || !s.isFinite() || s < 0.0 || s >= 60.0)
+        formulaError("#VALUE!")
+    if (am || pm) {
+        if (h > 12L || h < 1L) formulaError("#VALUE!")
+        h = h % 12L + (if (pm) 12L else 0L)
+    }
+    return sheetNumber(((h * 3600L + m * 60L).toDouble() + s) / 86400.0)
+}
+
+private fun weekdayIndex(day: Long, system: Boolean): Long = (day + (if (system) 1467L else 5L)) %
+    7L
+
+internal fun isoWeek(day: Long, system: Boolean): SheetValue {
+    if (day < 1L || day > 2958465L) formulaError("#NUM!")
+    val thursday = day + 3L - weekdayIndex(day, system)
+    val jan = excelDate(excelDay(thursday, system).year, 1L, 1L, system)
+    return sheetNumber((1L + (thursday - jan) / 7L).toDouble())
+}
+
+internal fun dateDistance(
+    name: String,
+    x: Long,
+    y: Long,
+    method: SheetValue,
+    system: Boolean
+): SheetValue {
+    val start = min(x, y)
+    val finish = max(x, y)
+    if (start < 0L || finish > 2958465L) formulaError("#NUM!")
+    val a = excelDay(start, system)
+    val b = excelDay(finish, system)
+    val sign = if (x > y) -1.0 else 1.0
+    if (name == "DATEDIF") {
+        if (x > y) formulaError("#NUM!")
+        val months = (b.year - a.year) * 12L + b.month - a.month - (if (b.day < a.day) 1L else 0L)
+        return sheetNumber(
+            when (method.stringValue().uppercaseAscii()) {
+                case "D" -> finish - start
+                case "Y" -> months / 12L
+                case "M" -> months
+                case "YM" -> months % 12L
+                case "MD" -> finish - excelDate(a.year, a.month + months, a.day, system)
+                case "YD" -> finish - excelDate(a.year + months / 12L, a.month, a.day, system)
+                else -> formulaError("#NUM!")
+            }
+                .toDouble()
+        )
+    }
+    val basis = if (name == "DAYS360") if (method.truth()) 4L else 0L else method.number().toLong()
+    if (basis == 2L || basis == 3L)
+        return sheetNumber((y - x).toDouble() / (if (basis == 2L) 360.0 else 365.0))
+    if (basis == 1L) {
+        val years = b.year - a.year + 1L
+        val span = excelDate(b.year + 1L, 1L, 1L, system) - excelDate(a.year, 1L, 1L, system)
+        var days = span.toDouble() / years.toDouble()
+        if (a.year != b.year && finish <= excelDate(a.year + 1L, a.month, a.day, system)) {
+            val leap = if (a.month <= 2L) a.year else b.year
+            val feb = excelDate(leap, 3L, 0L, system)
+            days = if (feb >= start && feb <= finish && excelDay(feb, system).day == 29L)
+                366.0
+            else
+                365.0
+        }
+        return sheetNumber((y - x).toDouble() / days)
+    }
+    if (basis != 0L && basis != 4L) formulaError("#NUM!")
+    val d1 = if (basis == 0L && start == excelDate(a.year, a.month + 1L, 0L, system))
+        30L
+    else
+        min(a.day, 30L)
+    val d2 = if (basis == 4L || d1 == 30L) min(b.day, 30L) else b.day
+    val days = (b.year - a.year) * 360L + (b.month - a.month) * 30L + d2 - d1
+    return sheetNumber(days.toDouble() * sign / (if (name == "YEARFRAC") 360.0 else 1.0))
+}
+
+internal fun workingDays(
+    network: Boolean,
+    start: Long,
+    end: Long,
+    weekend: SheetValue,
+    holidays: HashMap<Long, Boolean>,
+    system: Boolean
+): SheetValue {
+    if (start < 0L || start > 2958465L || end > 2958465L || end < -2958465L || (network && end < 0L)
+    )
+        formulaError("#NUM!")
+    val days = HashMap<Long, Boolean>()
+    if (weekend.kind == "text") {
+        val raw = weekend.text
+        if (raw.charLength != 7L) formulaError("#VALUE!")
+        for (i in 0L..<7L) {
+            val flag = raw.substring(i, i + 1L)
+            if (flag == "1") days[i] = true else if (flag != "0") formulaError("#VALUE!")
+        }
+    } else {
+        val code = if (weekend.kind == "blank") 1L else weekend.number().toLong()
+        if (code >= 1L && code <= 7L) {
+            days[(code + 4L) % 7L] = true
+            days[(code + 5L) % 7L] = true
+        } else if (code >= 11L && code <= 17L)
+            days[(code + 2L) % 7L] = true
+        else
+            formulaError("#NUM!")
+    }
+    fun work(d: Long): Boolean = days[weekdayIndex(d, system)] != Some(true)
+    val perWeek = 7L - days.size
+    fun total(a: Long, b: Long): Long {
+        val n = b - a + 1L
+        var count = n / 7L * perWeek
+        for (i in 0L..<n % 7L)
+            if (work(a + i)) count += 1L
+        for (d in holidays.keys)
+            if (d >= a && d <= b && work(d)) count -= 1L
+        return count
+    }
+    if (network)
+        return sheetNumber((if (start <= end) total(start, end) else -total(end, start)).toDouble())
+    if (end == 0L) return sheetNumber(start.toDouble())
+    if (perWeek == 0L) formulaError("#VALUE!")
+    val step = if (end < 0L) -1L else 1L
+    val limit = if (end > 0L) 2958465L - start else start
+    fun count(span: Long): Long = if (end > 0L)
+        total(start + 1L, start + span)
+    else
+        total(start - span, start - 1L)
+    var lo = 1L
+    var hi = min(limit, (abs(end) + holidays.size + perWeek - 1L) / perWeek * 7L)
+    if (hi < lo || count(hi) < abs(end)) formulaError("#NUM!")
+    while (lo < hi) {
+        val mid = (lo + hi) / 2L
+        if (count(mid) < abs(end)) lo = mid + 1L else hi = mid
+    }
+    return sheetNumber((start + step * lo).toDouble())
+}

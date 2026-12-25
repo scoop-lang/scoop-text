@@ -1,0 +1,211 @@
+package scoop.examples.wordlite
+
+import scoop.test.*
+import scoop.text.*
+import scoop.document.editing.*
+
+private fun task(e: Editor): StoryTask = StoryTask(
+    e,
+    "a",
+    "service",
+    ByteRange(0L, e.doc.length),
+    EditAccess(write = true, suggest = true)
+)
+
+private fun plan(port: StoryTask, target: String, text: String, id: Long = 1L): StoryPlan =
+    StoryPlan(id, [StoryRequest(port.find(target), text)], [])
+
+private fun blocked(code: String, action: () -> Unit) {
+    var reason = ""
+    try {
+        action()
+    } catch (err: IllegalArgumentException) {
+        reason = err.message ?: ""
+    }
+    assertEquals(code, reason)
+}
+
+@Test private class LiveStoryTests {
+    @Test fun scopedPrefixAndSuffixStayVisibleOnlyToOwner() {
+        val e = testEditor("原编辑区")
+        val a = StoryTask(
+            e,
+            "first",
+            "worker",
+            ByteRange(3L, 9L),
+            EditAccess(suggest = true, write = true)
+        )
+        val b = StoryTask(e, "other", "worker", ByteRange(3L, 9L), EditAccess(suggest = true))
+        val _ = a.submit(plan(a, "编辑", "共同编辑"))
+        val _ = a.decide(1L, true, "local")
+        assertEquals("共同编辑", a.read().text)
+        assertEquals("编辑", b.read().text)
+        e.undo()
+        assertEquals("编辑", a.read().text)
+        val _ = a.submit(plan(a, "编辑", "编辑器", 2L), false)
+        assertEquals("编辑器", a.read().text)
+        assertEquals("编辑", b.read().text)
+        e.select(ByteRange(3L, 3L))
+        e.type("甲")
+        assertEquals("编辑器", a.read().text)
+        blocked("InvalidRange") { val _ = a.visible(a.revision, 6L, 3L) }
+    }
+    @Test fun geometryIsReadOnly() {
+        val e = testEditor("第一段\nA second line")
+        val p = task(e)
+        val proposal = plan(p, "second", "different")
+        val proposed = p.preview(proposal)
+        Studio()
+            .use { studio ->
+                val span = proposal.changes[0L].target.region
+                val clipped = e.doc.visualExcerpt(span)
+                assertEquals("second", clipped.text())
+                assertEquals("", clipped.paper.header)
+                assertEquals(0L, clipped.paper.objects.size)
+                assertTrue(studio.excerptPng(e.doc, span, 0L).size > 10L)
+                val layout = WordLayout(studio.layout)
+                val a = layout.layout(e.doc)
+                val b = layout.layout(proposed.revision.doc)
+                val impact = compareLayout(
+                    a,
+                    b,
+                    proposal.changes[0L].target.region,
+                    proposed.splices[0L].result,
+                    p.revision
+                )
+                assertTrue(impact.original.complete)
+                assertTrue(impact.candidate.boxes.size > 0L)
+                assertTrue(impact.affectedPages.size > 0L)
+                assertFalse(e.canUndo)
+            }
+    }
+    @Test fun projectionAndBoundaries() {
+        val e = Editor(sample())
+        val port = task(e)
+        val t = port.find("河岸树廊")
+        val snap = port.read()
+        val pos = snap.visibleOffset(t.region.start)!!
+        assertEquals(t.region.start, snap.modelOffset(pos)!!)
+        assertTrue(pos != t.region.start)
+        assertEquals(0L, e.range.start)
+        for (item in snap.objects)
+            if (item.visible.end > item.visible.start + 1L)
+                assertEquals(None, snap.modelOffset(item.visible.start + 1L))
+        val small = testEditor("é中👩‍🔧重重")
+        val assistant = task(small)
+        blocked("SplitGrapheme") { val _ = assistant.target(ByteRange(0L, 1L)) }
+        blocked("SplitGrapheme") { val _ = assistant.target(ByteRange(6L, 10L)) }
+        blocked("Ambiguous") { val _ = assistant.find("重") }
+        assertEquals(0L, small.range.end)
+    }
+    @Test fun annotationsAndUndo() {
+        val e = testEditor("请查看文档。")
+        e.select(ByteRange(9L, 15L))
+        val a = Actions(e)
+        a.run("批注", 0L, "初稿")
+        a.run("回复批注", 0L, "保留")
+        val note = e.doc.notes[0L]
+        e.type("新材料")
+        assertEquals("新材料", e.doc.text(e.doc.notes[0L].range))
+        e.undo()
+        assertEquals(note.replies, e.doc.notes[0L].replies)
+        assertEquals(note.range, e.doc.notes[0L].range)
+        val p = task(e)
+        blocked("NoteBoundary") { val _ = p.preview(plan(p, "看文", "阅材")) }
+        val proposal = plan(p, "文档", "材料")
+        val _ = p.submit(proposal)
+        assertEquals("Accepted", p.decide(1L, true, "user").status)
+        assertEquals("材料", e.doc.text(e.doc.notes[0L].range))
+        assertEquals(note.author, e.doc.notes[0L].author)
+        e.undo()
+        assertEquals("请查看文档。", e.doc.text())
+        assertEquals(note.replies, e.doc.notes[0L].replies)
+    }
+    @Test fun dependencyAndScopes() {
+        val e = testEditor("10元\n摘要\n其他")
+        val p = task(e)
+        val pending = StoryPlan(1L, [StoryRequest(p.find("摘要"), "预算10元")], [p.find("10元")])
+        val _ = p.submit(pending)
+        e.select(ByteRange(0L, 2L))
+        e.type("12")
+        assertEquals("Refresh", p.decide(1L, true, "user").status)
+        assertEquals("12元\n摘要\n其他", e.doc.text())
+        val limited = StoryTask(
+            e,
+            "small",
+            "worker",
+            ByteRange(6L, 12L),
+            EditAccess(suggest = true)
+        )
+        assertEquals("摘要", limited.read().text)
+        blocked("MissingTarget") { val _ = limited.find("12") }
+        val q = plan(limited, "摘要", "已更新")
+        val _ = limited.submit(q)
+        limited.cancel()
+        assertEquals("Cancelled", limited.decide(1L, true, "user").status)
+        e.load(testEditor("10元\n摘要\n其他").doc)
+        blocked("Disconnected") { val _ = p.read() }
+    }
+    @Test fun oneHistoryForDisjointChanges() {
+        val e = testEditor("abc xyz tail")
+        val p = task(e)
+        val proposal = plan(p, "xyz", "best")
+        val _ = p.submit(proposal)
+        assertFalse(e.saveHistory.isDirty)
+        e.select(ByteRange(0L, 0L))
+        e.type("!")
+        val _ = p.decide(1L, true, "user")
+        assertEquals("!abc best tail", e.doc.text())
+        val ticket = e.saveHistory.beginSave()
+        val direct = plan(p, "tail", "end", 2L)
+        val _ = p.submit(direct, false)
+        val _ = p.submit(direct, false)
+        val _ = e.saveHistory.finishSave(ticket, true)
+        assertTrue(e.saveHistory.isDirty)
+        assertEquals("!abc best end", e.doc.text())
+        e.undo()
+        assertEquals("!abc xyz end", e.doc.text())
+        e.undo()
+        assertEquals("abc xyz end", e.doc.text())
+        e.redo()
+        e.redo()
+        assertEquals("!abc best end", e.doc.text())
+    }
+    @Test fun proposalGroupIsAtomic() {
+        val e = testEditor("a b c")
+        val p = task(e)
+        val plan = StoryPlan(
+            1L,
+            [StoryRequest(p.find("a"), "alpha"), StoryRequest(p.find("c"), "gamma")],
+            []
+        )
+        val preview = p.preview(plan)
+        assertEquals("alpha b gamma", preview.revision.doc.text())
+        assertFalse(e.canUndo)
+        val _ = p.submit(plan)
+        e.select(ByteRange(2L, 3L))
+        e.type("B")
+        val _ = p.decide(1L, true, "user")
+        assertEquals("alpha B gamma", e.doc.text())
+        e.undo()
+        assertEquals("a B c", e.doc.text())
+    }
+    @Test fun proofRebase() {
+        val e = testEditor("Teh road is clear.\n中文")
+        val proof = ProofSession()
+        val request = proof.begin(e)
+        val report = Inspection(request.index, [Spelling(Vocabulary()), Grammar()])
+        e.select(ByteRange(e.doc.length, e.doc.length))
+        e.type("。")
+        val at = e.range
+        assertTrue(proof.receive(e, request, report))
+        assertEquals(at, e.range)
+        assertTrue(proof.marks(e).size > 0L)
+        val _ = proof.act(e, "应用建议")
+        assertEquals("The road is clear.\n中文。", e.doc.text())
+        e.undo()
+        val _ = proof.check(e, false)
+        e.type("Other")
+        assertEquals(0L, proof.marks(e).size)
+    }
+}

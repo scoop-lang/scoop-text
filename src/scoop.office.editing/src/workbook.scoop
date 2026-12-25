@@ -1,0 +1,297 @@
+package scoop.office.editing
+
+import scoop.collections.*
+import scoop.office.xlsx.*
+import scoop.document.editing.*
+import scoop.text.*
+
+/** IDs are the stable sheetIds, never the visible tab indexes. The owner
+ * advances structure after a sort, row/column edit or document replacement. */
+public struct WorkbookFrame(val book: XlsxWorkbook, val structure: Long = 0L)
+
+public struct WorkbookRegion(val sheet: Long, val bounds: XlsxMerge)
+
+public struct WorkbookWrite(
+    val sheet: Long,
+    val row: Long,
+    val column: Long,
+    val kind: String = "keep",
+    val value: String = "",
+    val style: Long = -1L
+)
+
+private fun containsCell(m: XlsxMerge, r: Long, c: Long): Boolean = r >=
+    m.row &&
+    c >=
+    m.column &&
+    r <=
+    m.lastRow &&
+    c <=
+    m.lastColumn
+
+private fun cellKey(row: Long, col: Long): Long = row * 16384L + col
+
+private fun sameValue(a: XlsxCell, b: XlsxCell): Boolean = a.row ==
+    b.row &&
+    a.column ==
+    b.column &&
+    a.value ==
+    b.value &&
+    a.kind ==
+    b.kind &&
+    a.style ==
+    b.style &&
+    a.formula ==
+    b.formula &&
+    a.arrayRef ==
+    b.arrayRef &&
+    a.spill ==
+    b.spill &&
+    a.hyperlink ==
+    b.hyperlink
+
+private class SheetSnapshot(val sheet: XlsxSheet) {
+    val cells = HashMap<Long, XlsxCell>()
+    init {
+        for (c in sheet.cells)
+            cells[cellKey(c.row, c.column)] = c
+    }
+    fun value(row: Long, col: Long): XlsxCell = cells[cellKey(row, col)] ?:
+        XlsxCell(row, col, kind = "blank")
+}
+
+private class BySheet(val book: XlsxWorkbook) {
+    val mapped = HashMap<Long, SheetSnapshot>()
+    init {
+        val ids = xlsxSheetIds(book.sheets)
+        for (i in 0L..<ids.size)
+            mapped[ids[i]] = SheetSnapshot(book.sheets[i])
+    }
+}
+
+private fun reads(
+    frame: WorkbookFrame,
+    writes: Array<WorkbookWrite>,
+    user: Array<WorkbookRegion>
+): Array<WorkbookRegion> {
+    val out = ArrayList<WorkbookRegion>()
+    for (item in user)
+        out.add(item)
+    val pages = frame.book.sheets
+    val ids = xlsxSheetIds(pages)
+    for (w in writes)
+        if (w.kind == "formula") {
+            for (i in 0L..<ids.size)
+                if (ids[i] == w.sheet)
+                    for (ref in xlsxFormulaReads(w.value, pages[i].name))
+                        for (j in 0L..<pages.size)
+                            if (ref.sheet ==
+                                "" ||
+                                pages[j].name.lowercaseAscii() ==
+                                ref.sheet.lowercaseAscii()
+                            )
+                                out.add(WorkbookRegion(ids[j], ref.range))
+        }
+    return out.toArray()
+}
+
+public class WorkbookPatch public constructor(
+    public val before: WorkbookFrame,
+    public val writes: Array<WorkbookWrite>,
+    extraReads: Array<WorkbookRegion> = [],
+    public val localMillis: Long? = None
+) {
+    public val dependencies: Array<WorkbookRegion> = reads(before, writes, extraReads)
+}
+
+/** Optimistic cell transactions preserve foreign edits and compute all derived
+ * values before publication. Only typed user values, never caches, are written. */
+public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, WorkbookPatch> {
+    public override fun same(first: WorkbookPatch, second: WorkbookPatch): Boolean {
+        if (first === second) return true
+        if (first.before.book.sheets !==
+            second.before.book.sheets ||
+            first.before.structure !=
+            second.before.structure ||
+            first.localMillis !=
+            second.localMillis ||
+            first.writes.size !=
+            second.writes.size ||
+            first.dependencies.size !=
+            second.dependencies.size
+        )
+            return false
+        for (i in 0L..<first.writes.size)
+            if (first.writes[i] != second.writes[i]) return false
+        for (i in 0L..<first.dependencies.size)
+            if (first.dependencies[i] != second.dependencies[i]) return false
+        return true
+    }
+    public override fun mapFocus(operation: WorkbookPatch, over: WorkbookPatch): WorkbookPatch =
+        operation
+    public override fun rebase(operation: WorkbookPatch, over: WorkbookPatch): WorkbookPatch? {
+        if (operation.before.structure != over.before.structure) return None
+        for (c in over.writes) {
+            for (w in operation.writes)
+                if (c.sheet == w.sheet && c.row == w.row && c.column == w.column) return None
+            for (r in operation.dependencies)
+                if (c.sheet == r.sheet && containsCell(r.bounds, c.row, c.column)) return None
+        }
+        return Some(operation)
+    }
+    public override fun inspect(document: WorkbookFrame, operation: WorkbookPatch): EditExcerpt? {
+        if (operation.writes.size == 0L) return None
+        val w = operation.writes[0L]
+        if (w.row < 0L || w.column < 0L || w.row >= 1048576L || w.column >= 16384L) return None
+        val cell = BySheet(document.book).mapped[w.sheet]?.value(w.row, w.column) ?: return None
+        val text = if (cell.formula != "") "=" + cell.formula else cell.value
+        val value = if (text.charLength > 512L) text.substring(0L, 512L) else text
+        return Some(
+            EditExcerpt(
+                "sheet/" + w.sheet.toString() + "/" + xlsxAddress(w.row, w.column),
+                0L,
+                text.byteLength,
+                "",
+                value,
+                "",
+                value != text
+            )
+        )
+    }
+    public override fun validate(document: WorkbookFrame, operation: WorkbookPatch): EditCode? {
+        if (operation.before.structure != document.structure) return Some(EditCode.HistoryExpired)
+        if (operation.writes.size == 0L) return Some(EditCode.NoChange)
+        if (operation.writes.size > 50000L || operation.dependencies.size > 50000L)
+            return Some(EditCode.InvalidRange)
+        val old = BySheet(operation.before.book)
+        val current = BySheet(document.book)
+        val keys = HashMap<String, Boolean>()
+        for (w in operation.writes) {
+            if (w.row <
+                0L ||
+                w.column <
+                0L ||
+                w.row >=
+                1048576L ||
+                w.column >=
+                16384L ||
+                w.style <
+                -1L ||
+                w.style >=
+                document.book.styles.size
+            )
+                return Some(EditCode.InvalidRange)
+            val sheet = current.mapped[w.sheet] ?: return Some(EditCode.MissingTarget)
+            val before = old.mapped[w.sheet] ?: return Some(EditCode.MissingTarget)
+            val path = w.sheet.toString() + "/" + cellKey(w.row, w.column).toString()
+            if (keys[path] == Some(true)) return Some(EditCode.Overlap)
+            keys[path] = true
+            val cell = sheet.value(w.row, w.column)
+            if (!sameValue(cell, before.value(w.row, w.column)))
+                return Some(EditCode.PreconditionFailed)
+            if (cell.spill != "") return Some(EditCode.Overlap)
+            for (m in sheet.sheet.merges)
+                if (containsCell(m, w.row, w.column) && (m.row != w.row || m.column != w.column))
+                    return Some(EditCode.InvalidRange)
+            if (w.kind == "number" && w.value.toDoubleOrNone()?.isFinite() != Some(true))
+                return Some(EditCode.InvalidRange)
+            if (w.kind == "boolean" && w.value != "0" && w.value != "1")
+                return Some(EditCode.InvalidRange)
+            if (w.kind ==
+                "formula" &&
+                (w.value == "" || w.value.startsWith("=") || w.value.byteLength > 32768L)
+            )
+                return Some(EditCode.InvalidRange)
+            if (!"|keep|blank|text|number|boolean|error|formula|".contains("|" + w.kind + "|"))
+                return Some(EditCode.Unsupported)
+        }
+        for (r in operation.dependencies) {
+            val a = old.mapped[r.sheet] ?: return Some(EditCode.MissingTarget)
+            val b = current.mapped[r.sheet] ?: return Some(EditCode.MissingTarget)
+            val m = r.bounds
+            if (m.row <
+                0L ||
+                m.column <
+                0L ||
+                m.lastRow >=
+                1048576L ||
+                m.lastColumn >=
+                16384L ||
+                m.row >
+                m.lastRow ||
+                m.column >
+                m.lastColumn
+            )
+                return Some(EditCode.InvalidRange)
+            if (a.sheet.cells === b.sheet.cells) continue
+            for (c in a.sheet.cells)
+                if (containsCell(m, c.row, c.column) && !sameValue(c, b.value(c.row, c.column)))
+                    return Some(EditCode.PreconditionFailed)
+            for (c in b.sheet.cells)
+                if (containsCell(m, c.row, c.column) && !sameValue(c, a.value(c.row, c.column)))
+                    return Some(EditCode.PreconditionFailed)
+        }
+        return None
+    }
+    public override fun apply(document: WorkbookFrame, operation: WorkbookPatch): EditResult<
+        WorkbookFrame,
+        WorkbookPatch
+    >? {
+        if (validate(document, operation) != None) return None
+        val data = BySheet(document.book)
+        val inverse = ArrayList<WorkbookWrite>()
+        for (w in operation.writes) {
+            val p = data.mapped[w.sheet]!!
+            val old = p.value(w.row, w.column)
+            val next = old.{style: if (w.style < 0L) old.style else w.style}
+            val formula = w.kind == "formula"
+            val item = if (w.kind == "keep")
+                next
+            else
+                next.{
+                    kind: if (formula) "number" else w.kind,
+                    value: if (formula || w.kind == "blank") "" else w.value,
+                    formula: if (formula) w.value else "",
+                    arrayRef: "",
+                    tokens: []
+                }
+            p.cells[cellKey(w.row, w.column)] = item
+            inverse
+                .add(
+                    WorkbookWrite(
+                        w.sheet,
+                        w.row,
+                        w.column,
+                        if (old.formula != "") "formula" else old.kind,
+                        if (old.formula != "") old.formula else old.value,
+                        old.style
+                    )
+                )
+        }
+        val ids = xlsxSheetIds(document.book.sheets)
+        val sheets = Array<XlsxSheet>(ids.size) { i ->
+            val source = data.mapped[ids[i]]!!
+            val cells = ArrayList<XlsxCell>()
+            for (k in source.cells.keys) {
+                val c = source.cells[k]!!
+                if (c.kind != "blank" || c.style != 0L || c.hyperlink != "") cells.add(c)
+            }
+            val s = source.sheet.{id: ids[i], cells: cells.toArray()}
+            s.{cells: xlsxCells(s)}
+        }
+        val book = calculateXlsx(document.book.{sheets: sheets}, operation.localMillis)
+        val after = BySheet(book)
+        for (w in operation.writes)
+            if (w.kind == "formula") {
+                val c = after.mapped[w.sheet]!!.value(w.row, w.column)
+                if ((c.kind == "number" && c.value == "") || c.kind == "error") return None
+            }
+        val frame = document.{book: book}
+        return Some(
+            EditResult(
+                frame,
+                WorkbookPatch(frame, inverse.toArray(), localMillis = operation.localMillis)
+            )
+        )
+    }
+}

@@ -643,6 +643,14 @@ private fun storyData(doc: Story): JsonValue {
                     )
             }
         )
+        if (doc.notes.size > 0L)
+            add(
+                "noteAuthors",
+                jsonArray {
+                    for (n in doc.notes)
+                        add(str(n.author))
+                }
+            )
         add(
             "notes",
             jsonArray {
@@ -783,6 +791,7 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             NoteDivider(loadLines(rule[0L])[0L], rule[1L].asBoolean(), rule[2L].asBoolean())
         }
     )
+    val authors = v["noteAuthors"]
     val list = v.field("notes")
     val notes = Array<Note>(list.size) { i ->
         val r = list[i].range()
@@ -793,7 +802,12 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             list[i][3L].asString(),
             if (list[i].size > 4L) list[i][4L].asString() else "",
             if (list[i].size > 5L) list[i][5L].asBoolean() else false,
-            if (list[i].size > 6L) Some(readStyle(list[i][6L])) else None
+            if (list[i].size > 6L) Some(readStyle(list[i][6L])) else None, if (i <
+                (authors?.size ?: 0L)
+            )
+                authors!![i].asString()
+            else
+                ""
         )
     }
     val storedTabs = v["cellTabs"]

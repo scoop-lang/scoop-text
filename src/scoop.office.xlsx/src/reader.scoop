@@ -19,6 +19,7 @@ private class WorkbookReader(
     val limits: XlsxLimits,
     val links: Array<OpcRelationship>
 ) {
+    private var dxfs: Array<XmlElement> = []
     private var count = 0L
     private var objects = 0L
     private val strings = ArrayList<String>()
@@ -38,7 +39,7 @@ private class WorkbookReader(
     ): XlsxCell {
         val raw = n.child("v").textContent
         val f = n.child("f")
-        var formula = f.textContent
+        var formula = arrayFormula(f.textContent, false)
         val si = f.number("si", -1L)
         if (f.attr("t") == "shared" && formula == "") {
             val original = formulas[si] ?:
@@ -75,7 +76,17 @@ private class WorkbookReader(
         }
         val style = n.number("s")
         requireSheet(style >= 0L && style < styles.size, "Cell style index out of range")
-        val cell = XlsxCell(row, col, value, kind, formula, style, link)
+        val cell = XlsxCell(
+            row,
+            col,
+            value,
+            kind,
+            formula,
+            style,
+            link,
+            [],
+            if (f.attr("t") == "array") f.attr("ref") else ""
+        )
         if (f.attr("t") == "shared" && f.textContent != "") formulas[si] = cell
         return cell
     }
@@ -158,12 +169,14 @@ private class WorkbookReader(
         val shapes = readDrawings(pkg, sheet, relationships, limits.objects - objects)
         objects += shapes.size
         return XlsxSheet(
-            name, cells.toArray(), merges.toArray(), columns.toArray(), rows.toArray(), hidden,
+            name, restoreSpills(cells.toArray(), limits.cells), merges.toArray(), columns.toArray(),
+            rows.toArray(), hidden,
             shapes,
             if (frozen) pane.measure("ySplit").toLong() else 0L, if (frozen)
                 pane.measure("xSplit").toLong()
             else
-                0L, sheet.child("autoFilter").attr("ref")
+                0L, sheet.child("autoFilter").attr("ref"), 0L, readConditions(sheet, dxfs),
+            readReports(pkg, relationships)
         )
     }
 
@@ -173,7 +186,9 @@ private class WorkbookReader(
         requireSheet(workbook.ss("workbook"), "Expected SpreadsheetML")
         val sheets = ArrayList<XlsxSheet>()
         val tabs = workbook.child("sheets").elements()
-        styles = readStyles(part("styles"), part("theme"), limits)
+        val stylePart = part("styles")
+        dxfs = stylePart.child("dxfs").elements().toArray()
+        styles = readStyles(stylePart, part("theme"), limits)
         val sharedStrings = part("sharedStrings").elements()
         for (s in sharedStrings) {
             if (!s.ss("si")) continue
@@ -193,7 +208,7 @@ private class WorkbookReader(
                 decodeString(s.attr("name")),
                 s.attr("state", "visible") != "visible"
             )
-            sheets.add(entry)
+            sheets.add(entry.{id: s.number("sheetId")})
         }
         requireSheet(sheets.size > 0L, "No worksheets")
         val active = workbook.child("bookViews").child("workbookView").number("activeTab")

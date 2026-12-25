@@ -1,0 +1,140 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+/** Dense operations are bounded independently of sparse range evaluation. */
+internal class SheetElimination(n: Long, element: (Long, Long) -> SheetValue) {
+    private val stride = n * 2L
+    private val block = MutableArray<Double>(n * stride) { i ->
+        val r = i / stride
+        val c = i % stride
+        if (c < n) {
+            val x = element(r, c)
+            if (x.kind != "number" && x.kind != "error") formulaError("#VALUE!")
+            x.number()
+        } else if (c == n + r) 1.0 else 0.0
+    }
+    var determinant = 1.0
+    init {
+        for (j in 0L..<n) {
+            var pivot = j
+            for (i in j + 1L..<n)
+                if (abs(block[i * stride + j]) > abs(block[pivot * stride + j])) pivot = i
+            if (pivot != j) {
+                for (c in 0L..<stride) {
+                    val t = block[j * stride + c]
+                    block[j * stride + c] = block[pivot * stride + c]
+                    block[pivot * stride + c] = t
+                }
+                determinant = -determinant
+            }
+            val diag = block[j * stride + j]
+            determinant *= diag
+            if (diag == 0.0) break
+            for (c in j..<stride)
+                block[j * stride + c] = block[j * stride + c] / diag
+            for (i in 0L..<n)
+                if (i != j) {
+                    val factor = block[i * stride + j]
+                    if (factor == 0.0) continue
+                    for (c in j..<stride)
+                        block[i * stride + c] = block[i * stride + c] -
+                            factor *
+                            block[j * stride + c]
+                }
+        }
+    }
+    fun inverse(r: Long, c: Long): Double = block[r * stride + stride / 2L + c]
+}
+
+internal class SampleData(val items: Array<Double>) {
+    val n = items.size.toDouble()
+    var avg = 0.0
+    var total = 0.0
+    init {
+        for (i in 0L..<items.size) {
+            val t = items[i] - avg
+            avg += t / (i + 1L).toDouble()
+            total += t * (items[i] - avg)
+        }
+    }
+    fun variance(pop: Boolean = false): Double {
+        val count = if (pop) n else n - 1.0
+        if (count <= 0.0) formulaError("#DIV/0!")
+        return total / count
+    }
+    fun moment(name: String): Double {
+        val excess = name == "KURT"
+        val pop = name == "SKEW.P"
+        if (n < 3.0 || (excess && n < 4.0) || total <= 0.0) formulaError("#DIV/0!")
+        val scale = sqrt(variance(pop))
+        var sum = 0.0
+        for (x in items) {
+            val z = (x - avg) / scale
+            sum += if (excess) z * z * z * z else z * z * z
+        }
+        if (excess)
+            return n *
+                (n + 1.0) *
+                sum /
+                ((n - 1.0) * (n - 2.0) * (n - 3.0)) -
+                3.0 *
+                (n - 1.0) *
+                (n - 1.0) /
+                ((n - 2.0) * (n - 3.0))
+        return if (pop) sum / n else n * sum / ((n - 1.0) * (n - 2.0))
+    }
+    fun trim(pct: Double): Double {
+        if (pct < 0.0 || pct >= 1.0) formulaError("#NUM!")
+        if (n == 0.0) formulaError("#DIV/0!")
+        val k = floor(pct * n * 0.5).toLong()
+        val sorted = items.sortedBy { v -> v }
+        var sum = 0.0
+        for (i in k..<items.size - k)
+            sum += sorted[i]
+        return sum / (items.size - 2L * k).toDouble()
+    }
+    fun percentRank(x: Double, places: Long, exclusive: Boolean): Double {
+        if (places <= 0L || n == 0.0) formulaError("#NUM!")
+        val sorted = items.sortedBy { v -> v }
+        var k = 0L
+        while (k < items.size && sorted[k] < x)
+            k += 1L
+        if (k == items.size || (k == 0L && x < sorted[0L])) formulaError("#N/A")
+        if (n == 1.0 && !exclusive) return 1.0
+        var rank = k.toDouble()
+        if (sorted[k] != x) rank -=(sorted[k] - x) / (sorted[k] - sorted[k - 1L])
+        val q = if (exclusive) (rank + 1.0) / (n + 1.0) else rank / (n - 1.0)
+        val scale = pow(10.0, min(15L, places).toDouble())
+        return floor(q * scale) / scale
+    }
+    fun probabilityAgainst(b: SampleData, tails: Long, mode: Long): Double {
+        if ((tails != 1L && tails != 2L) || mode < 0L || mode > 3L) formulaError("#NUM!")
+        val two = if (mode == 0L) 2.0 else tails.toDouble()
+        if (mode == 1L) {
+            if (n != b.n) formulaError("#N/A")
+            val differences = SampleData(Array<Double>(items.size) { i -> items[i] - b.items[i] })
+            val variance = differences.variance()
+            if (variance == 0.0) formulaError("#DIV/0!")
+            return studentTail(abs(differences.avg) * sqrt(n / variance), n - 1.0) * two * 0.5
+        }
+        val ax = variance()
+        val by = b.variance()
+        if (mode == 0L) {
+            if (ax == 0.0 || by == 0.0) formulaError("#DIV/0!")
+            val p = varianceTail(ax / by, n - 1.0, b.n - 1.0)
+            return 2.0 * min(p, 1.0 - p)
+        }
+        val da = ax / n;
+        val db = by / b.n
+        if (da + db == 0.0) formulaError("#DIV/0!")
+        val df = if (mode == 2L)
+            n + b.n - 2.0
+        else
+            (da + db) * (da + db) / (da * da / (n - 1.0) + db * db / (b.n - 1.0))
+        val sem = if (mode == 2L) (total + b.total) / df * (1.0 / n + 1.0 / b.n) else da + db
+        return studentTail(abs(avg - b.avg) / sqrt(sem), df) * two * 0.5
+    }
+}

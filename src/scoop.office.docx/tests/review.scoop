@@ -1,0 +1,38 @@
+package scoop.office.docx
+
+import scoop.test.*
+
+@Test private class ReviewRoundTrip {
+    @Test fun markers() {
+        fun boundary(kind: String, id: String, body: String = ""): DocxRun = DocxRun(
+            "",
+            marker = Some(DocxMarker(kind, id, body, "张三", "", "同意", true))
+        )
+        val runs = [
+            boundary("commentStart", "1", "两行\n内容"),
+            boundary("bookmarkStart", "2", "target"),
+            boundary("delete", "3", "旧"),
+            boundary("insertStart", "4"),
+            DocxRun("新"),
+            boundary("insertEnd", "4"),
+            boundary("bookmarkEnd", "2"),
+            boundary("commentEnd", "1")
+        ]
+        val doc = DocxDocument([DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), runs))])
+        val back = readDocx(writeDocx(doc))
+        when (back.blocks[0L]) {
+            case Paragraph(val p) -> {
+                assertEquals(8L, p.runs.size)
+                val c = p.runs[0L].marker!!
+                assertEquals("张三", c.author);
+                assertEquals("两行\n内容", c.text)
+                assertEquals("同意", c.replies);
+                assertEquals(true, c.resolved)
+                assertEquals("旧", p.runs[2L].marker!!.text)
+                assertEquals("新", p.runs[4L].text)
+            }
+
+            else -> assertEquals(true, false)
+        }
+    }
+}

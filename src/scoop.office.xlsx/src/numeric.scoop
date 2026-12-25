@@ -1,0 +1,261 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+private fun numericAt(values: Array<SheetValue>, i: Long): Double {
+    if (i >= values.size) formulaError("#VALUE!")
+    return values[i].number()
+}
+
+private fun encoded(value: Long, base: Long, places: Long): String {
+    if (value < 0L || base < 2L || base > 36L || places < 0L || places > 255L) formulaError("#NUM!")
+    val digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var v = value
+    var result = ""
+    while (v > 0L || result == "") {
+        val i = v % base
+        result = digits.substring(i, i + 1L) + result
+        v /= base
+    }
+    while (result.charLength < places)
+        result = "0" + result
+    return result
+}
+
+private fun decoded(raw: String, base: Long): Long {
+    if (base < 2L || base > 36L || raw.charLength > 255L) formulaError("#NUM!")
+    val digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    var result = 0L
+    for (c in raw.uppercaseAscii().toMutableCharArray()) {
+        val digit = digits.indexOf(c.toString())
+        if (digit < 0L || digit >= base || result > (9007199254740991L - digit) / base)
+            formulaError("#NUM!")
+        result = result * base + digit
+    }
+    return result
+}
+
+private fun radix(code: String): Long = when (code) {
+    case "BIN" -> 2L
+    case "HEX" -> 16L
+    case "OCT" -> 8L
+    else -> 10L
+}
+
+private fun radixFormula(name: String, args: Array<SheetValue>): SheetValue {
+    if (args.size == 0L) formulaError("#VALUE!")
+    val input = args[0L]
+    if (name == "BASE") {
+        val v = input.number()
+        if (v < 0.0 || v >= 9007199254740992.0) formulaError("#NUM!")
+        return SheetValue(
+            "text",
+            encoded(
+                v.toLong(),
+                numericAt(args, 1L).toLong(),
+                if (args.size > 2L) numericAt(args, 2L).toLong() else 0L
+            )
+        )
+    }
+    if (name == "DECIMAL")
+        return sheetNumber(decoded(input.stringValue(), numericAt(args, 1L).toLong()).toDouble())
+    val from = radix(name.substring(0L, 3L))
+    val to = radix(name.substring(4L))
+    val value = if (from == 10L) {
+        val v = input.number()
+        if (abs(v) > 549755813888.0) formulaError("#NUM!")
+        v.toLong()
+    } else {
+        val raw = input.stringValue()
+        if (raw.charLength > 10L) formulaError("#NUM!")
+        val number = decoded(raw, from)
+        val sign = pow(from.toDouble(), 10.0).toLong()
+        if (number >= sign / 2L) number - sign else number
+    }
+    if (to == 10L) return sheetNumber(value.toDouble())
+    val sign = pow(to.toDouble(), 10.0).toLong()
+    if (value >= sign / 2L || value < -sign / 2L) formulaError("#NUM!")
+    val width = if (args.size > 1L && value >= 0L) numericAt(args, 1L).toLong() else 1L
+    if (width < 1L || width > 10L) formulaError("#NUM!")
+    val result = encoded(if (value < 0L) value + sign else value, to, width)
+    if (value >= 0L && args.size > 1L && result.charLength > width) formulaError("#NUM!")
+    return SheetValue("text", result)
+}
+
+private fun integerBits(name: String, args: Array<SheetValue>): SheetValue {
+    val a = numericAt(args, 0L)
+    val b = numericAt(args, 1L)
+    if (a < 0.0 || a >= 281474976710656.0) formulaError("#NUM!")
+    if (name == "BITLSHIFT" || name == "BITRSHIFT") {
+        if (abs(b) > 53.0) formulaError("#NUM!")
+        val shift = (if (name == "BITLSHIFT") 1.0 else -1.0) * b.toLong().toDouble()
+        val value = floor(floor(a) * pow(2.0, shift))
+        if (value >= 281474976710656.0) formulaError("#NUM!")
+        return sheetNumber(value)
+    }
+    if (b < 0.0 || b >= 281474976710656.0) formulaError("#NUM!")
+    var x = a.toLong()
+    var y = b.toLong()
+    var mask = 1L
+    var result = 0L
+    while (x > 0L || y > 0L) {
+        val count = x % 2L + y % 2L
+        if ((name == "BITAND" && count == 2L) ||
+            (name == "BITOR" && count > 0L) ||
+            (name == "BITXOR" && count == 1L)
+        )
+            result += mask
+        x /= 2L
+        y /= 2L
+        mask *= 2L
+    }
+    return sheetNumber(result.toDouble())
+}
+
+// Integrate the standard normal density via its positive-term series.
+// Summing the series before multiplying by the density avoids cancellation.
+private fun gaussian(x: Double): Double = exp(-0.5 * x * x) / sqrt(6.283185307179586)
+
+internal fun cumulativeNormal(x: Double): Double {
+    if (x <= -8.3) return 0.0
+    if (x >= 8.3) return 1.0
+    var term = x
+    var sum = x
+    for (i in 1L..<181L) {
+        term *= x * x / (2L * i + 1L).toDouble()
+        sum += term
+        if (abs(term) <= abs(sum) * 1.0e-17) break
+    }
+    return max(0.0, min(1.0, 0.5 + gaussian(x) * sum))
+}
+
+private fun normalQuantile(p: Double): Double {
+    if (p <= 0.0 || p >= 1.0) formulaError("#NUM!")
+    if (p == 0.5) return 0.0
+    var low = -8.3
+    var high = 8.3
+    for (_ in 0L..<64L) {
+        val x = (low + high) * 0.5
+        if (cumulativeNormal(x) < p) low = x else high = x
+    }
+    return (low + high) * 0.5
+}
+
+private fun logCombination(n: Long, k: Long): Double {
+    if (k < 0L || k > n || n > 1000000L) formulaError("#NUM!")
+    var sum = 0.0
+    for (i in 1L..<min(k, n - k) + 1L)
+        sum += log((n - i + 1L).toDouble() / i.toDouble())
+    return sum
+}
+
+private fun distribution(name: String, args: Array<SheetValue>): Double {
+    fun d(i: Long): Double = numericAt(args, i)
+    fun positive(i: Long): Double {
+        val v = d(i)
+        if (v <= 0.0) formulaError("#NUM!")
+        return v
+    }
+    fun cumulative(i: Long): Boolean = if (i < args.size)
+        args[i].truth()
+    else
+        formulaError("#VALUE!")
+    val x = d(0L)
+    when (name) {
+        case "PHI" -> return gaussian(x)
+        case "GAUSS" -> return cumulativeNormal(x) - 0.5
+        case "ERFC" -> return 2.0 * cumulativeNormal(-x * sqrt(2.0))
+        case "ERFC.PRECISE" -> return 2.0 * cumulativeNormal(-x * sqrt(2.0))
+        case "ERF.PRECISE" -> return 2.0 * cumulativeNormal(x * sqrt(2.0)) - 1.0
+        case "ERF" ->
+            return 2.0 *
+                (
+                    if (args.size > 1L)
+                        cumulativeNormal(d(1L) * sqrt(2.0)) - cumulativeNormal(x * sqrt(2.0))
+                    else
+                        cumulativeNormal(x * sqrt(2.0)) - 0.5
+                )
+        case "NORMSDIST" -> return cumulativeNormal(x)
+        case "NORM.S.DIST" -> return if (cumulative(1L)) cumulativeNormal(x) else gaussian(x)
+        case "NORMSINV" -> return normalQuantile(x)
+        case "NORM.S.INV" -> return normalQuantile(x)
+        case _ -> Unit
+    }
+    if (name == "CONFIDENCE.NORM" || name == "CONFIDENCE") {
+        if (x <= 0.0 || x >= 1.0 || d(2L) < 1.0) formulaError("#NUM!")
+        return normalQuantile(1.0 - x * 0.5) * positive(1L) / sqrt(floor(d(2L)))
+    }
+    if (name.startsWith("NORM") || name.startsWith("LOG")) {
+        val ln = name.startsWith("LOG")
+        val dev = positive(2L)
+        if (name.endsWith("INV")) {
+            val v = d(1L) + normalQuantile(x) * dev
+            return if (ln) exp(v) else v
+        }
+        if (ln && x <= 0.0) formulaError("#NUM!")
+        val z = ((if (ln) log(x) else x) - d(1L)) / dev
+        return if (name == "LOGNORMDIST" || cumulative(3L))
+            cumulativeNormal(z)
+        else
+            gaussian(z) / dev / (if (ln) x else 1.0)
+    }
+    if (name == "COMBINA") {
+        val n = floor(x)
+        val k = floor(d(1L))
+        if (n < 0.0 || k < 0.0 || n + k > 1000001.0) formulaError("#NUM!")
+        return if (k == 0.0)
+            1.0
+        else
+            floor(exp(logCombination((n + k - 1.0).toLong(), k.toLong())) + 0.5)
+    }
+    if (x < 0.0) formulaError("#NUM!")
+    if (name.startsWith("EXPON")) {
+        val rate = positive(1L)
+        return if (cumulative(2L)) 1.0 - exp(-rate * x) else rate * exp(-rate * x)
+    }
+    if (name.startsWith("WEIBULL")) {
+        val a = positive(1L)
+        val b = positive(2L)
+        val q = exp(-pow(x / b, a))
+        return if (cumulative(3L)) 1.0 - q else (a / b) * pow(x / b, a - 1.0) * q
+    }
+    if (x > 100000.0) formulaError("#NUM!")
+    val k = floor(x).toLong()
+    val poisson = name.startsWith("POISSON")
+    val mean = d(1L)
+    if (mean < 0.0 || (!poisson && mean > 100000.0)) formulaError("#NUM!")
+    val trials = floor(mean).toLong()
+    val p = if (poisson) mean else d(2L)
+    if (!poisson && (p < 0.0 || p > 1.0 || k > trials)) formulaError("#NUM!")
+    val all = cumulative(if (poisson) 2L else 3L)
+    if (p == 0.0) return if (k == 0L || all) 1.0 else 0.0
+    if (!poisson && p == 1.0) return if (k == trials) 1.0 else 0.0
+    var term = if (poisson) -p else trials.toDouble() * log(1.0 - p)
+    var total = exp(term)
+    for (i in 0L..<k) {
+        val ratio = if (poisson) p else (trials - i).toDouble() * p / (1.0 - p)
+        term += log(ratio / (i + 1L).toDouble())
+        if (all) total += exp(term)
+    }
+    return min(1.0, if (all) total else exp(term))
+}
+
+internal fun extraNumeric(name: String, args: Array<SheetValue>): SheetValue {
+    if ("|GAMMA|GAMMALN|GAMMALN.PRECISE|GAMMA.DIST|GAMMADIST|GAMMA.INV|GAMMAINV|BETA.DIST|BETADIST|BETA.INV|BETAINV|BINOM.DIST.RANGE|BINOM.INV|CRITBINOM|HYPGEOM.DIST|HYPGEOMDIST|NEGBINOM.DIST|NEGBINOMDIST|T.DIST|T.DIST.RT|T.DIST.2T|TDIST|T.INV|T.INV.2T|TINV|CONFIDENCE.T|F.DIST|F.DIST.RT|FDIST|F.INV|F.INV.RT|FINV|CHISQ.DIST|CHISQ.DIST.RT|CHIDIST|CHISQ.INV|CHISQ.INV.RT|CHIINV|"
+        .contains("|" + name + "|")
+    )
+        return sheetNumber(probability(name, args))
+    if ("|BASE|DECIMAL|HEX2DEC|BIN2DEC|OCT2DEC|DEC2HEX|DEC2OCT|DEC2BIN|HEX2BIN|HEX2OCT|BIN2HEX|BIN2OCT|OCT2HEX|OCT2BIN|"
+        .contains("|" + name + "|")
+    )
+        return radixFormula(name, args)
+    if ("|BITAND|BITOR|BITXOR|BITLSHIFT|BITRSHIFT|".contains("|" + name + "|"))
+        return integerBits(name, args)
+    if ("|NORM.DIST|NORM.S.DIST|NORM.INV|NORM.S.INV|NORMDIST|NORMSDIST|NORMINV|NORMSINV|LOGNORM.DIST|LOGNORM.INV|LOGNORMDIST|LOGINV|CONFIDENCE|CONFIDENCE.NORM|PHI|GAUSS|EXPON.DIST|EXPONDIST|WEIBULL.DIST|WEIBULL|ERF|ERFC|ERF.PRECISE|ERFC.PRECISE|POISSON.DIST|POISSON|BINOM.DIST|BINOMDIST|COMBINA|"
+        .contains("|" + name + "|")
+    )
+        return sheetNumber(distribution(name, args))
+    unsupportedFormula()
+}

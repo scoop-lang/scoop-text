@@ -1,0 +1,106 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.test.*
+
+@Test
+private class CalculateTest {
+    @Test fun evaluateWorkbook() {
+        assertEquals("SUM(B:$C,$1:6,B$5)", shiftXlsxFormula("SUM(A:$C,$1:4,A$5)", 2L, 1L))
+        val formulas = [
+            "IF(B2>=5,\"高\",\"低\")",
+            "IF(TRUE,B2,D2)",
+            "IFERROR(1/0,\"-\")",
+            "SUMIF(A2:A4,\"甲\",B2:B4)",
+            "COUNTIF(B2:B4,\">=5\")",
+            "AVERAGEIF(A2:A4,\"甲\",B2:B4)",
+            "SUMIFS(B2:B4,A2:A4,\"甲\",B2:B4,\"<7\")",
+            "COUNTIFS(A2:A4,\"甲\",B2:B4,\">3\")",
+            "COUNTBLANK(A1:A5)",
+            "COUNTA(A1:A5)",
+            "VLOOKUP(\"乙\",A2:B4,2,FALSE)",
+            "MATCH(\"乙\",A2:A4,0)",
+            "INDEX(B2:B4,3)",
+            "XLOOKUP(8,B2:B4,A2:A4)",
+            "ROUND(-2.675,2)",
+            "MOD(-3,2)",
+            "AND(B2=5,NOT(FALSE))",
+            "\"季度\"&MID(\"一二三\",2,2)",
+            "TEXT(DATE(2024,2,29),\"yyyy-mm-dd\")",
+            "MONTH(DATE(2024,13,2))",
+            "TIME(12,0,0)",
+            "PRODUCT(B2:B4)",
+            "IFERROR(D23,1)",
+            "UNKNOWN(A1)",
+            "2^3^2",
+            "-2^2",
+            "AVERAGEIFS(B2:B4,A2:A4,\"甲\")",
+            "IFNA(MATCH(3,B2:B4,0),\"无\")",
+            "SUM(B:B)",
+            "SUM($B:$B)",
+            "SUM(101:102)",
+            "SUMIF(A:A,\"甲\",B:B)",
+            "COUNTIF(A:A,\"\")",
+            "COUNTIFS(A:A,\"<>\",B:B,\">4\")",
+            "AVERAGEIFS(B:B,A:A,\"甲\")",
+            "MEDIAN(B:B)",
+            "LARGE(B2:B4,2)",
+            "SMALL(B2:B4,1)",
+            "SUMPRODUCT(B2:B4,B2:B4)"
+        ]
+        val expected = [
+            "高",
+            "5",
+            "-",
+            "13",
+            "2",
+            "6.5",
+            "5",
+            "2",
+            "2",
+            "3",
+            "2",
+            "2",
+            "8",
+            "甲",
+            "-2.68",
+            "1",
+            "1",
+            "季度二三",
+            "2024-02-29",
+            "1",
+            "0.5",
+            "80",
+            "#CIRC!",
+            "117",
+            "64",
+            "4",
+            "6.5",
+            "无",
+            "15",
+            "15",
+            "0",
+            "13",
+            "1048573",
+            "2",
+            "6.5",
+            "5",
+            "5",
+            "2",
+            "93"
+        ]
+        val cells = ArrayList<XlsxCell>()
+        for (i in 0L..<formulas.size)
+            cells.add(XlsxCell(i, 3L, "117", "number", formulas[i]))
+        for (i in 0L..<3L) {
+            cells.add(XlsxCell(i + 1L, 0L, ["甲", "乙", "甲"][i]))
+            cells.add(XlsxCell(i + 1L, 1L, ["5", "2", "8"][i], "number"))
+        }
+        val book = XlsxWorkbook([XlsxSheet("统计", cells.toArray())])
+        val result = calculateXlsx(book)
+        for (c in result.sheets[0L].cells)
+            if (c.column == 3L)
+                assertEquals(c.formula + " => " + expected[c.row], c.formula + " => " + c.value)
+        assertEquals("117", book.sheets[0L].cells[0L].value)
+    }
+}

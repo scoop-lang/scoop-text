@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.pptx"
-version = "0.1.0"
+version = "0.1.1"
 kind = "library"
 description = "PresentationML 演示文稿模型及 PPTX 读写"
 categories = ["text"]

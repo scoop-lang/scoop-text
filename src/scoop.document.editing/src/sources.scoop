@@ -58,7 +58,7 @@ public class EditEvent<O> internal constructor(
 )
 
 public enum ReviewState {
-    Pending, Accepted, Rejected
+    Pending, Accepted, Rejected, Refresh, Cancelled
 }
 
 public class EditProposal<O> internal constructor(
@@ -66,7 +66,8 @@ public class EditProposal<O> internal constructor(
     public val id: Long,
     public val source: EditSource,
     public val base: Long,
-    public val operation: O
+    public val operation: O,
+    public val dependencies: Array<O> = []
 ) {
     internal var result: EditReceipt<O>? = None
     public val outcome: EditReceipt<O>? get() = result
@@ -75,6 +76,12 @@ public class EditProposal<O> internal constructor(
     public val state: ReviewState get() = decision
     public val decidedBy: EditSource? get() = reviewer
 }
+
+public class ReviewEvent<O> internal constructor(
+    public val serial: Long,
+    public val revision: Long,
+    public val proposal: EditProposal<O>
+)
 
 internal class Inverse<O>(val base: Long, val operation: O)
 
@@ -120,6 +127,26 @@ public class EditPort<M, O> internal constructor(
         None
     public fun submit(sequence: Long, base: Long, operation: O): EditReceipt<O> = owner
         .applyEdit(this, sequence, base, operation, EditIntent.Change, 0L, None)
+    /** Read operations supply the model's normal comparison and relocation
+     * rules. They are preconditions only, never executed or added to undo. */
+    public fun submitReading(
+        sequence: Long,
+        base: Long,
+        operation: O,
+        dependencies: Array<O>
+    ): EditReceipt<O> = owner
+        .applyEdit(this, sequence, base, operation, EditIntent.Change, 0L, None, dependencies)
+    public fun suggestReading(
+        base: Long,
+        operation: O,
+        dependencies: Array<O>,
+        request: Long = nextSuggestion
+    ): EditReceipt<O> = owner.propose(this, base, operation, request, dependencies)
+    public fun reviewsSince(after: Long): Array<ReviewEvent<O>>? = if (active)
+        owner.reviewsSince(this, after)
+    else
+        None
+    public val reviewVersion: Long get() = owner.reviewVersion
     public fun undo(sequence: Long): EditReceipt<O> = owner.replay(this, sequence, true)
     public fun redo(sequence: Long): EditReceipt<O> = owner.replay(this, sequence, false)
     public fun suggest(base: Long, operation: O, request: Long = nextSuggestion): EditReceipt<O> =
@@ -132,7 +159,7 @@ public class EditPort<M, O> internal constructor(
             proposal.operation,
             EditIntent.Accept,
             0L,
-            Some(proposal)
+            Some(proposal), proposal.dependencies
         )
     public fun reject(proposal: EditProposal<O>): EditReceipt<O> = owner.reject(this, proposal)
     public fun view(): EditView<M, O> = EditView(this)
@@ -162,6 +189,34 @@ public class EditSession<M, O> public constructor(
     private val results = ArrayList<EditReceipt<O>>()
     private val ports = ArrayList<EditPort<M, O>>()
     private val pending = ArrayList<EditProposal<O>>()
+    private val decisions = ArrayList<ReviewEvent<O>>()
+    private var decisionCount = 0L
+    public val reviewVersion: Long get() = decisionCount
+    internal fun reviewsSince(port: EditPort<M, O>, after: Long): Array<ReviewEvent<O>>? {
+        if (after < decisionCount - decisions.size || after > decisionCount) return None
+        val events = ArrayList<ReviewEvent<O>>()
+        for (event in decisions)
+            if (event.serial > after && (event.proposal.source == port.source || port.access.review)
+            )
+                events.add(event)
+        return Some(events.toArray())
+    }
+    private fun matchesReads(first: Array<O>, second: Array<O>): Boolean {
+        if (first.size != second.size) return false
+        for (i in 0L..<first.size)
+            if (!model.same(first[i], second[i])) return false
+        return true
+    }
+    private fun readsValid(dependencies: Array<O>, base: Long): Boolean {
+        for (read in dependencies) {
+            var op = read
+            for (i in (base - oldestBase)..<log.size)
+                op = model.rebase(op, log[i].operation) ?: return false
+            val reason = model.validate(value, op)
+            if (reason != None && reason != Some(EditCode.NoChange)) return false
+        }
+        return true
+    }
     private val used = HashMap<String, Boolean>()
     init {
         if (capacity < 1L || documentId == "")
@@ -210,6 +265,18 @@ public class EditSession<M, O> public constructor(
     }
     internal fun disconnect(port: EditPort<M, O>) {
         idle()
+        var left = pending.size
+        while (left > 0L) {
+            left -= 1L
+            val p = pending[left]
+            if (p.source == port.source)
+                decide(
+                    left,
+                    port.source,
+                    ReviewState.Cancelled,
+                    failure(port, 0L, p.base, Some(p.operation), EditCode.Disconnected)
+                )
+        }
         port.active = false
         port.back.clear()
         port.forward.clear()
@@ -249,7 +316,8 @@ public class EditSession<M, O> public constructor(
         port: EditPort<M, O>,
         base: Long,
         operation: O,
-        request: Long
+        request: Long,
+        dependencies: Array<O> = []
     ): EditReceipt<O> {
         idle()
         fun failed(code: EditCode): EditReceipt<O> = failure(
@@ -265,9 +333,13 @@ public class EditSession<M, O> public constructor(
         if (request <= port.draftSequence) {
             for (draft in port.drafts)
                 if (draft.sequence == request) {
-                    if (draft.base != base || !model.same(operation, draft.requested!!))
+                    if (draft.base !=
+                        base ||
+                        !model.same(operation, draft.requested!!) ||
+                        !matchesReads(draft.proposal!!.dependencies, dependencies)
+                    )
                         return failed(EditCode.ReusedSequence)
-                    return draft.duplicate()
+                    return (draft.proposal!!.outcome ?: draft).duplicate()
                 }
             return failed(EditCode.ReceiptExpired)
         }
@@ -276,6 +348,7 @@ public class EditSession<M, O> public constructor(
         if (pending.size >= capacity || serial == Long.MAX_VALUE) return failed(EditCode.QueueFull)
         applying = true
         try {
+            if (!readsValid(dependencies, base)) return failed(EditCode.PreconditionFailed)
             var op = operation
             for (i in (base - oldestBase)..<log.size) {
                 val event = log[i]
@@ -298,7 +371,14 @@ public class EditSession<M, O> public constructor(
             }
             val before = context(op)
             serial += 1L
-            val proposal = EditProposal(lifetime, serial, port.source, base, operation)
+            val proposal = EditProposal(
+                lifetime,
+                serial,
+                port.source,
+                base,
+                operation,
+                dependencies
+            )
             pending.add(proposal)
             val reply = EditReceipt(
                 documentId, port.source, request, base, Some(operation), EditCode.PendingReview,
@@ -324,6 +404,9 @@ public class EditSession<M, O> public constructor(
         proposal.reviewer = Some(who)
         proposal.decision = state
         proposal.result = Some(result)
+        decisionCount += 1L
+        decisions.add(ReviewEvent(decisionCount, result.revision, proposal))
+        if (decisions.size > capacity) decisions.removeAt(0L)
     }
     internal fun reject(port: EditPort<M, O>, proposal: EditProposal<O>): EditReceipt<O> {
         idle()
@@ -403,7 +486,8 @@ public class EditSession<M, O> public constructor(
         operation: O,
         intent: EditIntent,
         compensates: Long,
-        proposal: EditProposal<O>?
+        proposal: EditProposal<O>?,
+        dependencies: Array<O> = []
     ): EditReceipt<O> {
         val status = check(port, sequence, base, Some(operation), intent, proposal)
         when (status) {
@@ -433,6 +517,11 @@ public class EditSession<M, O> public constructor(
         }
         applying = true
         try {
+            if (!readsValid(dependencies, base)) {
+                val response = failed(EditCode.PreconditionFailed)
+                if (index >= 0L) decide(index, port.source, ReviewState.Refresh, response)
+                return response
+            }
             var op = operation
             val through = ArrayList<EditEvent<O>>()
             for (i in (base - oldestBase)..<log.size) {
@@ -448,7 +537,8 @@ public class EditSession<M, O> public constructor(
                         port, sequence, base, Some(operation),
                         EditCode.Overlap, projectedContext(base, operation), event.revision
                     )
-            if (!allow(port.source, value, op)) return failed(EditCode.NoPermission)
+            if (!allow(port.source, value, op) || (index >= 0L && !allow(author, value, op)))
+                return failed(EditCode.NoPermission)
             val before = context(op)
             when (model.validate(value, op)) {
                 case Some(val reason) ->
@@ -484,6 +574,22 @@ public class EditSession<M, O> public constructor(
             if (log.size > capacity) {
                 log.removeAt(0L)
                 results.removeAt(0L)
+            }
+            var pos = pending.size
+            while (pos > 0L) {
+                pos -= 1L
+                val draft = pending[pos]
+                if (draft.base < oldestBase)
+                    decide(
+                        pos, draft.source, ReviewState.Refresh,
+                        failure(
+                            port,
+                            0L,
+                            draft.base,
+                            Some(draft.operation),
+                            EditCode.HistoryExpired
+                        )
+                    )
             }
             val undo = intent == EditIntent.Undo
             if (undo)

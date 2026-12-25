@@ -126,48 +126,30 @@ private fun XmlWriter.masterColors() {
     )
 }
 
-private fun defaultTheme(): Array<Byte> = xml("a:theme", [a("name", "Scoop")]) { w ->
+private fun defaultTheme(design: PptxTheme): Array<Byte> = xml(
+    "a:theme",
+    [a("name", design.name)]
+) { w ->
     w.startElement("a:themeElements")
-    w.startElement("a:clrScheme", [a("name", "Scoop")])
-    val labels = [
-        "dk1",
-        "lt1",
-        "dk2",
-        "lt2",
-        "accent1",
-        "accent2",
-        "accent3",
-        "accent4",
-        "accent5",
-        "accent6",
-        "hlink",
-        "folHlink"
-    ]
-    val colors = [
-        "000000",
-        "FFFFFF",
-        "203444",
-        "F2F5F6",
-        "0A7365",
-        "BD643F",
-        "4866A3",
-        "AA852D",
-        "7064AA",
-        "538EAA",
-        "005EA0",
-        "653988"
-    ]
+    w.startElement("a:clrScheme", [a("name", design.name)])
+    val labels = schemeKeys
+    val colors = design.colors
+    if (colors.size != labels.size) throw IllegalArgumentException(Some("invalid theme palette"))
     for (i in 0L..<labels.size) {
         w.startElement("a:" + labels[i])
         w.emptyElement("a:srgbClr", [a("val", colors[i])])
         w.endElement()
     }
     w.endElement()
-    w.startElement("a:fontScheme", [a("name", "Scoop")])
+    w.startElement("a:fontScheme", [a("name", design.name)])
     for (key in ["majorFont", "minorFont"]) {
         w.startElement("a:" + key)
         for (font in ["latin", "ea", "cs"])
-            w.emptyElement("a:" + font, [a("typeface", "Arial")])
+            w
+                .emptyElement(
+                    "a:" + font,
+                    [a("typeface", if (key == "majorFont") design.heading else design.body)]
+                )
         w.endElement()
     }
     w.endElement()
@@ -426,13 +408,25 @@ private class PowerPoint(private val deck: PptxPresentation) {
 
     private fun layoutFor(page: PptxSlide): String {
         val key = StringBuilder()
+        key.append(page.layout + "|" + page.layoutName + "|")
         val slots = ArrayList<PptxShape>()
         for (t in page.shapes) {
             if (t.placeholder == "") continue
             key.append(t.placeholder)
             key.append(":")
             key.append(t.placeholderIndex.toString())
-            key.append("/")
+            key
+                .append(
+                    "/" +
+                        units(t.x) +
+                        "/" +
+                        units(t.y) +
+                        "/" +
+                        units(t.width) +
+                        "/" +
+                        units(t.height) +
+                        "/"
+                )
             slots
                 .add(
                     PptxShape(
@@ -450,12 +444,15 @@ private class PowerPoint(private val deck: PptxPresentation) {
         val previous = layouts[signature] ?: ""
         if (previous != "") return previous
         val path = "ppt/slideLayouts/slideLayout" + (layoutPaths.size + 1L).toString() + ".xml"
-        val kind = if (slots.size == 0L) "blank" else "cust"
+        val kind = if (page.layout == "cust" && slots.size == 0L && page.layoutName == "")
+            "blank"
+        else
+            page.layout
         content(
             path,
             "slideLayout",
             xml("p:sldLayout", [a("type", kind), a("preserve", "1")]) { w ->
-                template(w, path, slots.toArray())
+                template(w, path, slots.toArray(), page.layoutName)
                 w.colorMap()
             }
         )
@@ -481,10 +478,12 @@ private class PowerPoint(private val deck: PptxPresentation) {
             w.startElement("p:spTree")
             w.group()
             for (i in 0L..<page.shapes.size)
-                shape(w, path, page.shapes[i], i + 2L)
+                shape(w, path, page.shapes[i], page.shapes[i].id)
             w.endElement()
             w.endElement()
             w.colorMap()
+            w.transition(page.transition)
+            w.timing(page)
         }
         content(path, "slide", data)
         val _ = relate(path, "slideLayout", slideLayout)
@@ -504,8 +503,8 @@ private class PowerPoint(private val deck: PptxPresentation) {
         }
     }
 
-    private fun template(w: XmlWriter, path: String, slots: Array<PptxShape>) {
-        w.startElement("p:cSld")
+    private fun template(w: XmlWriter, path: String, slots: Array<PptxShape>, name: String = "") {
+        w.startElement("p:cSld", [a("name", name)])
         w.startElement("p:spTree")
         w.group()
         for (i in 0L..<slots.size)
@@ -542,7 +541,7 @@ private class PowerPoint(private val deck: PptxPresentation) {
             }
         )
         val themeMime = "application/vnd.openxmlformats-officedocument.theme+xml"
-        val themeBytes = defaultTheme()
+        val themeBytes = defaultTheme(deck.theme)
         pkg.add(theme, themeMime, themeBytes)
         val _ = relate(main, "theme", theme)
         val _ = relate(master, "theme", theme)
@@ -585,17 +584,24 @@ private class PowerPoint(private val deck: PptxPresentation) {
                     w
                         .emptyElement(
                             "p:sldId",
-                            [a("id", (256L + i).toString()), a("r:id", relate(main, "slide", path))]
+                            [
+                                a("id", pages[i].id.toString()),
+                                a("r:id", relate(main, "slide", path))
+                            ]
                         )
                     slide(path, pages[i], i + 1L, pageLayouts[i])
                 }
                 w.endElement()
                 w.emptyElement("p:sldSz", [a("cx", units(deck.width)), a("cy", units(deck.height))])
                 w.emptyElement("p:notesSz", [a("cx", "6858000"), a("cy", "9144000")])
+                w.sections(pages)
             }
         )
         return pkg.build()
     }
 }
 
-public fun writePptx(presentation: PptxPresentation): Array<Byte> = PowerPoint(presentation).write()
+public fun writePptx(presentation: PptxPresentation): Array<Byte> = PowerPoint(
+    identifyPresentation(presentation)
+)
+    .write()

@@ -1,0 +1,308 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private val prefix = "application/vnd.openxmlformats-officedocument.spreadsheetml."
+
+private class FieldValues {
+    val index = HashMap<String, Long>()
+    val values = ArrayList<XlsxCell>()
+    fun add(c: XlsxCell): Long {
+        val key = c.kind + c.value.uppercaseAscii()
+        val old = index[key]
+        if (old != None) return old!!
+        val id = values.size
+        index[key] = id
+        values.add(c)
+        return id
+    }
+}
+
+private fun XmlWriter.cached(c: XlsxCell) {
+    val tag = when (c.kind) {
+        case "number" -> "n";
+        case "boolean" -> "b";
+        case "error" -> "e";
+        case "blank" -> "m";
+        else -> "s"
+    }
+    if (tag == "m") emptyElement("m") else emptyElement(tag, [a("v", encodeString(c.value))])
+}
+
+private fun XmlWriter.items(axis: String, field: Long, count: Long) {
+    val grouped = field >= 0L
+    if (grouped) {
+        startElement(axis + "Fields", [a("count", "1")]);
+        emptyElement("field", [a("x", field.toString())]);
+        endElement()
+    }
+    startElement(axis + "Items", [a("count", (count + 1L).toString())])
+    for (i in 0L..<count) {
+        startElement("i");
+        emptyElement("x", [a("v", i.toString())]);
+        endElement()
+    }
+    if (grouped) startElement("i", [a("t", "grand")]) else startElement("i")
+    emptyElement("x");
+    endElement();
+    endElement()
+}
+
+private fun writeReport(
+    builder: OpcBuilder,
+    source: XlsxSheet,
+    p: XlsxPivot,
+    sheetPath: String,
+    id: String
+) {
+    val src = PivotSource(source, p)
+    val def = "xl/pivotCache/pivotCacheDefinition" + id + ".xml"
+    val rec = "xl/pivotCache/pivotCacheRecords" + id + ".xml"
+    val tbl = "xl/pivotTables/pivotTable" + id + ".xml"
+    val fields = Array<FieldValues>(src.width) { _ -> FieldValues() }
+    val records = xmlPart(
+        "pivotCacheRecords",
+        [a("xmlns", spreadsheetNS), a("count", src.height.toString())]
+    ) { xml ->
+        for (i in 1L..src.height) {
+            xml.startElement("r")
+            for (j in 0L..<src.width) {
+                val c = src.cell(i, j)
+                if (j == p.rowField || j == p.columnField)
+                    xml.emptyElement("x", [a("v", fields[j].add(c).toString())])
+                else
+                    xml.cached(c)
+            }
+            xml.endElement()
+        }
+    }
+    builder.add(rec, prefix + "pivotCacheRecords+xml", records)
+    builder.relate(def, OpcRelationship("rId1", relNS + "/pivotCacheRecords", rec))
+    val cache = xmlPart(
+        "pivotCacheDefinition",
+        [
+            a("xmlns", spreadsheetNS),
+            a("xmlns:r", relNS),
+            a("r:id", "rId1"),
+            a("recordCount", src.height.toString()),
+            a("createdVersion", "6"),
+            a("refreshedVersion", "6"),
+            a("minRefreshableVersion", "3")
+        ]
+    ) { xml ->
+        xml.startElement("cacheSource", [a("type", "worksheet")]);
+        xml.emptyElement("worksheetSource", [a("ref", boxName(p.range)), a("sheet", p.source)]);
+        xml.endElement()
+        xml.startElement("cacheFields", [a("count", src.width.toString())])
+        for (j in 0L..<src.width) {
+            val f = fields[j]
+            xml.startElement("cacheField", [a("name", src.caption(j)), a("numFmtId", "0")])
+            if (f.values.size == 0L)
+                xml.emptyElement("sharedItems")
+            else {
+                var nums = false;
+                var blank = false;
+                var strings = false
+                for (c in f.values) {
+                    if (c.kind == "number")
+                        nums = true
+                    else if (c.kind == "blank") blank = true else strings = true
+                }
+                xml
+                    .startElement(
+                        "sharedItems",
+                        [
+                            a("count", f.values.size.toString()),
+                            a("containsNumber", if (nums) "1" else "0"),
+                            a("containsBlank", if (blank) "1" else "0"),
+                            a("containsString", if (strings) "1" else "0"),
+                            a("containsMixedTypes", if (nums && strings) "1" else "0")
+                        ]
+                    )
+                for (c in f.values)
+                    xml.cached(c)
+                xml.endElement()
+            }
+            xml.endElement()
+        }
+        xml.endElement()
+    }
+    builder.add(def, prefix + "pivotCacheDefinition+xml", cache)
+    builder
+        .relate(
+            "xl/workbook.xml",
+            OpcRelationship("pivot" + id, relNS + "/pivotCacheDefinition", def)
+        )
+    builder.relate(tbl, OpcRelationship("rId1", relNS + "/pivotCacheDefinition", def))
+    builder.relate(sheetPath, OpcRelationship("pivot" + id, relNS + "/pivotTable", tbl))
+    val nr = fields[p.rowField].values.size
+    val nc = if (p.columnField >= 0L) fields[p.columnField].values.size else 0L
+    val bounds = XlsxMerge(
+        p.row,
+        p.column,
+        p.row + nr + (if (nc > 0L) 2L else 1L),
+        p.column + nc + 1L
+    )
+    val table = xmlPart(
+        "pivotTableDefinition",
+        [
+            a("xmlns", spreadsheetNS),
+            a("name", p.name),
+            a("cacheId", id),
+            a("dataCaption", "Values"),
+            a("updatedVersion", "6"),
+            a("createdVersion", "6"),
+            a("minRefreshableVersion", "3"),
+            a("useAutoFormatting", "1"),
+            a("compact", "1")
+        ]
+    ) { xml ->
+        xml
+            .emptyElement(
+                "location",
+                [
+                    a("ref", boxName(bounds)),
+                    a("firstHeaderRow", "1"),
+                    a("firstDataRow", if (nc > 0L) "2" else "1"),
+                    a("firstDataCol", "1")
+                ]
+            )
+        xml.startElement("pivotFields", [a("count", src.width.toString())])
+        for (j in 0L..<src.width) {
+            val attrs = ArrayList<XmlAttribute>()
+            attrs.add(a("showAll", "0"))
+            if (j == p.valueField) attrs.add(a("dataField", "1"))
+            if (j == p.rowField || j == p.columnField)
+                attrs.add(a("axis", if (j == p.rowField) "axisRow" else "axisCol"))
+            xml.startElement("pivotField", attrs.toArray())
+            val size = fields[j].values.size
+            if (size > 0L) {
+                xml.startElement("items", [a("count", (size + 1L).toString())])
+                for (i in 0L..<size)
+                    xml.emptyElement("item", [a("x", i.toString())])
+                xml.emptyElement("item", [a("t", "default")]);
+                xml.endElement()
+            }
+            xml.endElement()
+        }
+        xml.endElement()
+        xml.items("row", p.rowField, nr);
+        xml.items("col", p.columnField, nc)
+        xml.startElement("dataFields", [a("count", "1")])
+        xml
+            .emptyElement(
+                "dataField",
+                [
+                    a("name", p.operation + " · " + src.caption(p.valueField)),
+                    a("fld", p.valueField.toString()),
+                    a("subtotal", p.operation)
+                ]
+            )
+        xml.endElement()
+        xml
+            .emptyElement(
+                "pivotTableStyleInfo",
+                [
+                    a("name", "PivotStyleLight16"),
+                    a("showRowHeaders", "1"),
+                    a("showColHeaders", "1"),
+                    a("showRowStripes", "0"),
+                    a("showColStripes", "0"),
+                    a("showLastColumn", "1")
+                ]
+            )
+    }
+    builder.add(tbl, prefix + "pivotTable+xml", table)
+}
+
+internal fun writeReports(builder: OpcBuilder, book: XlsxWorkbook, xml: XmlWriter) {
+    var count = 0L
+    for (i in 0L..<book.sheets.size)
+        for (p in book.sheets[i].pivots) {
+            for (src in book.sheets)
+                if (src.name == p.source) {
+                    if (count == 0L) xml.startElement("pivotCaches")
+                    count += 1L
+                    val id = count.toString()
+                    xml.emptyElement("pivotCache", [a("cacheId", id), a("r:id", "pivot" + id)])
+                    writeReport(
+                        builder,
+                        src,
+                        p,
+                        "xl/worksheets/sheet" + (i + 1L).toString() + ".xml",
+                        id
+                    )
+                    break
+                }
+        }
+    if (count > 0L) xml.endElement()
+}
+
+internal fun readReports(pkg: OpcPackage, rels: Array<OpcRelationship>): Array<XlsxPivot> {
+    val out = ArrayList<XlsxPivot>()
+    for (rel in rels) {
+        if (rel.external || !rel.type.endsWith("/pivotTable")) continue
+        val path = target(pkg.relationships(rel.target), "pivotCacheDefinition")
+        if (path == "") continue
+        val src = Xml
+            .parse(pkg.requireBytes(path))
+            .root
+            .child("cacheSource")
+            .child("worksheetSource")
+        val box = cellRange(src.attr("ref")) ?: continue
+        val report = Xml.parse(pkg.requireBytes(rel.target)).root
+        val loc = cellRange(report.child("location").attr("ref")) ?: continue
+        if (report.child("dataFields").elements().size !=
+            1L ||
+            report.child("rowFields").elements().size !=
+            1L ||
+            report.child("colFields").elements().size >
+            1L
+        )
+            continue
+        val row = report.child("rowFields").child("field").number("x", -1L)
+        val col = report.child("colFields").child("field").number("x", -1L)
+        val data = report.child("dataFields").child("dataField")
+        val value = data.number("fld", -1L)
+        val op = data.attr("subtotal", "sum")
+        val width = box.lastColumn - box.column + 1L
+        if (row <
+            0L ||
+            value <
+            0L ||
+            row >=
+            width ||
+            value >=
+            width ||
+            col >=
+            width ||
+            col ==
+            row ||
+            box.lastRow <=
+            box.row ||
+            width *
+            (box.lastRow - box.row) >
+            1000000L ||
+            !"|sum|average|count|countNums|min|max|product|".contains("|" + op + "|")
+        )
+            continue
+        out
+            .add(
+                XlsxPivot(
+                    report.attr("name"),
+                    src.attr("sheet"),
+                    box,
+                    row,
+                    value,
+                    col,
+                    op,
+                    loc.row,
+                    loc.column
+                )
+            )
+    }
+    return out.toArray()
+}

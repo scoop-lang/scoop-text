@@ -1,0 +1,286 @@
+package scoop.office.xlsx
+
+import scoop.collections.HashMap
+import scoop.office.objects.OfficeObject
+import scoop.text.*
+import scoop.xml.*
+
+/** The three references are A1 formulas without '='. Literal series use only
+ * name/labels/values. An empty numeric point is a gap, not a zero. */
+public struct XlsxSeries(
+    val name: String,
+    val values: Array<String>,
+    val labels: Array<String> = [],
+    val nameRef: String = "",
+    val valueRef: String = "",
+    val labelRef: String = "",
+    val color: String = ""
+)
+
+public struct XlsxChart(
+    val kind: String,
+    val title: String,
+    val series: Array<XlsxSeries>,
+    val legend: Boolean = true,
+    val grouping: String = "standard",
+    val dataLabels: Boolean = false,
+    val legendPosition: String = "b",
+    val xTitle: String = "",
+    val yTitle: String = ""
+)
+
+private fun absolute(row: Long, col: Long): String {
+    val suffix = (row + 1L).toString()
+    val address = xlsxAddress(row, col)
+    return "$" + address.substring(0L, address.charLength - suffix.charLength) + "$" + suffix
+}
+
+/** Bind adjacent columns to a chart. First column contains categories by default. */
+public fun xlsxChartDrawing(
+    name: String,
+    box: XlsxMerge,
+    kind: String,
+    title: String,
+    header: Boolean = true,
+    categories: Boolean = true
+): XlsxDrawing {
+    val start = if (header) box.row + 1L else box.row
+    val first = if (categories) box.column + 1L else box.column
+    val count = box.lastColumn - first + 1L
+    requireSheet(
+        count >
+            0L &&
+            count <=
+            255L &&
+            start <=
+            box.lastRow &&
+            (box.lastRow - start + 1L) *
+            count <=
+            100000L,
+        "Invalid chart source"
+    )
+    val prefix = "'" + name.replace("'", "''") + "'!"
+    fun ref(c: Long): String = prefix + absolute(start, c) + ":" + absolute(box.lastRow, c)
+    val labels = if (categories) ref(box.column) else ""
+    val n = if (kind == "pie" || kind == "doughnut") 1L else count
+    val series = Array<XlsxSeries>(n) { i ->
+        val col = first + i
+        val key = if (header) prefix + absolute(box.row, col) else ""
+        XlsxSeries("系列 " + (i + 1L).toString(), [], [], key, ref(col), labels)
+    }
+    val column = if (box.lastColumn < 16378L) box.lastColumn + 1L else box.column
+    return XlsxDrawing(
+        box.row,
+        column,
+        OfficeObject("chart", title),
+        342.0,
+        207.0,
+        Some(XlsxChart(kind, title, series, n > 1L || kind == "pie" || kind == "doughnut"))
+    )
+}
+
+private fun points(
+    ref: String,
+    current: String,
+    original: Array<String>,
+    numeric: Boolean,
+    lookup: (String, Long, Long) -> XlsxCell?
+): Array<String> {
+    if (ref == "" || ref.contains('[')) return original
+    val parts = ref.split('!')
+    var name = current
+    var address = ref
+    if (parts.size > 1L) {
+        address = parts[parts.size - 1L]
+        name = ref.substring(0L, ref.charLength - address.charLength - 1L)
+        if (name.startsWith("'") && name.endsWith("'") && name.charLength >= 2L)
+            name = name.substring(1L, name.charLength - 1L).replace("''", "'")
+    }
+    val coordinates = address.split(':')
+    val a = parseXlsxAddress(coordinates[0L]) ?: return original
+    val b = parseXlsxAddress(coordinates[coordinates.size - 1L]) ?: return original
+    val dr = b.row - a.row
+    val dc = b.column - a.column
+    if (dr < 0L || dc < 0L || (dr != 0L && dc != 0L) || dr + dc >= 100000L) return original
+    val sheet = name
+    return Array<String>(dr + dc + 1L) { i ->
+        val cell = lookup(
+            sheet,
+            a.row + (if (dr > 0L) i else 0L),
+            a.column + (if (dc > 0L) i else 0L)
+        )
+        if (numeric && cell?.kind != Some("number")) "" else cell?.value ?: ""
+    }
+}
+
+public fun resolveXlsxChart(
+    chart: XlsxChart,
+    sheet: String,
+    lookup: (String, Long, Long) -> XlsxCell?
+): XlsxChart {
+    val rows = ArrayList<XlsxSeries>()
+    var count = 0L
+    for (s in chart.series) {
+        val titles = points(s.nameRef, sheet, [s.name], false, lookup)
+        val values = points(s.valueRef, sheet, s.values, true, lookup)
+        val labels = points(s.labelRef, sheet, s.labels, false, lookup)
+        count += values.size + labels.size
+        requireSheet(count <= 1000000L, "Chart is too large")
+        rows
+            .add(
+                s.{
+                    name: if (titles.size == 0L || titles[0L] == "") s.name else titles[0L],
+                    labels: labels,
+                    values: values
+                }
+            )
+    }
+    return chart.{series: rows.toArray()}
+}
+
+internal class ChartCells(private val book: XlsxWorkbook) {
+    private val tables = HashMap<String, HashMap<Long, XlsxCell>>()
+    private fun cell(name: String, row: Long, col: Long): XlsxCell? {
+        val key = name.lowercaseAscii()
+        if (!tables.containsKey(key)) {
+            val table = HashMap<Long, XlsxCell>()
+            for (sheet in book.sheets)
+                if (sheet.name.lowercaseAscii() == key)
+                    for (c in sheet.cells)
+                        table[c.row * 16384L + c.column] = c
+            tables[key] = table
+        }
+        return tables[key]!![row * 16384L + col]
+    }
+    fun refresh(chart: XlsxChart, sheet: String): XlsxChart = resolveXlsxChart(chart, sheet) {
+        n,
+        r,
+        c
+        ->
+        cell(n, r, c)
+    }
+}
+
+internal fun chartAnchor(node: XmlElement): Boolean = node.first("chart").id() != ""
+
+internal fun anchorExtent(
+    emu: Double,
+    start: Long,
+    delta: Double,
+    to: XmlElement,
+    axis: String,
+    unit: Double,
+    fallback: Double
+): Double {
+    if (emu > 0.0) return emu / 12700.0
+    val end = to.child(axis).textContent.toLongOrNone() ?: return fallback
+    val n = (end - start).toDouble() *
+        unit +
+        ((to.child(axis + "Off").textContent.toDoubleOrNone() ?: 0.0) - delta) /
+        12700.0
+    return if (n > 0.0) n else fallback
+}
+
+private class ChartReader {
+    private var total = 0L
+    private fun cache(node: XmlElement): Array<String> {
+        val items = HashMap<Long, String>()
+        var length = node.first("ptCount").number("val")
+        for (k in ["strCache", "numCache", "strLit", "numLit"]) {
+            for (p in node.first(k).elements()) {
+                if (p.localName != "pt") continue
+                val i = p.number("idx")
+                if (i < 0L || i >= 100000L) return []
+                items[i] = p.child("v").textContent
+                if (i >= length) length = i + 1L
+            }
+        }
+        if (length < 0L || length > 100000L || length + total > 1000000L) return []
+        total += length
+        return Array<String>(length) { i -> items[i] ?: "" }
+    }
+    fun read(root: XmlElement): XlsxChart? {
+        val chart = root.child("chart")
+        val plot = chart.child("plotArea")
+        var data = missing
+        var line = missing
+        for (child in plot.elements()) {
+            if (!child.localName.endsWith("Chart")) continue
+            if (data === missing)
+                data = child
+            else if (data.localName ==
+                "barChart" &&
+                child.localName ==
+                "lineChart" &&
+                line ===
+                missing
+            )
+                line = child
+            else
+                return None
+        }
+        val kind = when (data.localName) {
+            case "scatterChart" -> "scatter"
+            case "radarChart" -> "radar"
+            case "barChart" ->
+                if (line !== missing)
+                    "combo"
+                else if (data.child("barDir").attr("val") == "bar") "bar" else "column"
+            case "lineChart" -> "line"
+            case "areaChart" -> "area"
+            case "pieChart" -> "pie"
+            case "doughnutChart" -> "doughnut"
+            else -> return None
+        }
+        val title = chart.child("title").child("tx")
+        val titleText = if (title.child("rich") !== missing)
+            title.child("rich").textContent.trim()
+        else
+            title.first("v").textContent
+        val series = ArrayList<XlsxSeries>()
+        for (group in [data, line])
+            for (s in group.elements()) {
+                if (s.localName != "ser") continue
+                if (series.size >= 255L) return None
+                val label = s.child(if (kind == "scatter") "xVal" else "cat")
+                val values = s.child(if (kind == "scatter") "yVal" else "val")
+                val name = s.child("tx")
+                val color = s.child("spPr").first("srgbClr").attr("val")
+                series
+                    .add(
+                        XlsxSeries(
+                            name.first("v").textContent,
+                            cache(values),
+                            cache(label),
+                            name.first("f").textContent,
+                            values.first("f").textContent,
+                            label.first("f").textContent,
+                            color
+                        )
+                    )
+            }
+        if (series.size == 0L) return None
+        var xt = "";
+        var yt = ""
+        for (axis in plot.elements())
+            if (axis.localName == "catAx" || axis.localName == "valAx") {
+                val title = axis.child("title").child("tx").textContent.trim()
+                if (axis.child("axPos").attr("val") == "b") xt = title else yt = title
+            }
+        val g = data.child("grouping").attr("val", "standard")
+        return Some(
+            XlsxChart(
+                kind,
+                titleText,
+                series.toArray(),
+                chart.child("legend") !== missing,
+                if (g == "clustered") "standard" else g, data
+                    .child("dLbls")
+                    .child("showVal")
+                    .has("val"), chart.child("legend").child("legendPos").attr("val", "b"), xt, yt
+            )
+        )
+    }
+}
+
+internal fun readChart(data: Array<Byte>): XlsxChart? = ChartReader().read(Xml.parse(data).root)

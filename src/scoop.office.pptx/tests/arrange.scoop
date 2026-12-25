@@ -1,0 +1,19 @@
+package scoop.office.pptx
+
+import scoop.test.*
+
+@Test private class ArrangeTest {
+    @Test fun keepIdentity() {
+        val a = PptxShape("a", 40.0, 3.0, 20.0, 12.0, id = 5L)
+        val b = a.{id: 2L, x: 100.0, y: 5.0}
+        val c = a.{id: 3L, x: 10.0, y: 12.0}
+        val slide = PptxSlide([a, b, c])
+        val spaced = pptxArrange(slide, [2L, 3L, 5L], "distributeX")
+        assertEquals(55.0, spaced.shapes[0L].x)
+        assertEquals(5L, spaced.shapes[0L].id)
+        val aligned = pptxArrange(spaced, [3L, 5L], "bottom")
+        assertEquals(12.0, aligned.shapes[0L].y)
+        assertEquals(5.0, aligned.shapes[1L].y)
+        assertEquals("x\ty\t\n\t\t", pptxResizeTable(a.{kind: "table", text: "x\ty"}, 2L, 3L).text)
+    }
+}

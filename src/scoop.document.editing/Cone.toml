@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.document.editing"
-version = "0.1.1"
+version = "0.1.2"
 kind = "library"
 description = "保存点、撤销组、多来源协作、审批与操作回执"
 categories = ["text"]

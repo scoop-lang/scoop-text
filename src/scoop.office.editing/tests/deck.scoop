@@ -1,0 +1,158 @@
+package scoop.office.editing
+
+import scoop.document.editing.*
+import scoop.office.pptx.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class PresentationCollaboration {
+    private val start = identifyPresentation(
+        PptxPresentation([PptxSlide([PptxShape("A"), PptxShape("B")]), PptxSlide([])])
+    )
+    private val a = start.slides[0L]
+    private val b = start.slides[1L]
+    private fun edit(page: PptxSlide): PresentationPatch = PresentationPatch(
+        start,
+        start.{slides: [page, b]}
+    )
+    @Test fun notesDependOnBodyButNotGeometry() {
+        val notes = edit(a.{notes: "Based on A"})
+        val moved = a.{shapes: [a.shapes[0L].{x: 70.0}, a.shapes[1L]]}
+        val changed = a.{shapes: [a.shapes[0L].{text: "New"}, a.shapes[1L]]}
+        val model = PresentationEdits()
+        assertEquals(None, model.validate(start.{slides: [moved, b]}, notes))
+        assertEquals(
+            Some(EditCode.PreconditionFailed),
+            model.validate(start.{slides: [changed, b]}, notes)
+        )
+    }
+    @Test fun concurrentReorderContentAndUndo() {
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "slides",
+            start,
+            PresentationEdits()
+        )
+        val local = session
+            .connect(
+                EditSource("writer", "local", ActorKind.Human, "desktop"),
+                EditAccess(write = true)
+            )
+        val agent = session
+            .connect(EditSource("bot", "job", ActorKind.Agent, "service"), EditAccess(write = true))
+        val move = PresentationPatch(start, start.{slides: [b, a]})
+        assertTrue(local.submit(1L, 0L, move).applied)
+        val changed = edit(a.{shapes: [a.shapes[0L].{text: "review"}, a.shapes[1L]]})
+        val saved = agent.submit(1L, 0L, changed)
+        assertTrue(saved.applied)
+        assertTrue(saved.before!!.selected.contains(" A"))
+        assertTrue(saved.after!!.selected.contains("review"))
+        assertEquals("review", session.current.slides[1L].shapes[0L].text)
+        assertTrue(agent.submit(1L, 0L, changed).replayed)
+        assertEquals(EditCode.Overlap, local.submit(2L, 0L, changed).code)
+        assertTrue(local.undo(2L).applied)
+        assertEquals("review", session.current.slides[0L].shapes[0L].text)
+        assertTrue(agent.undo(2L).applied)
+        assertEquals("A", session.current.slides[0L].shapes[0L].text)
+        assertTrue(local.redo(3L).applied)
+        assertTrue(agent.redo(3L).applied)
+        assertEquals("review", session.current.slides[1L].shapes[0L].text)
+    }
+    @Test fun moveAndTextCanShareAShape() {
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "deck",
+            start,
+            PresentationEdits()
+        )
+        val author = session
+            .connect(
+                EditSource("lee", "local", ActorKind.Human, "native"),
+                EditAccess(write = true)
+            )
+        val peer = session
+            .connect(EditSource("bot", "other", ActorKind.Agent, "batch"), EditAccess(write = true))
+        val original = a.shapes[0L]
+        val move = edit(a.{shapes: [original.{x: 333.0}, a.shapes[1L]]})
+        val label = edit(a.{shapes: [original.{text: "Hello"}, a.shapes[1L]]})
+        val drop = edit(a.{shapes: [a.shapes[1L]]})
+        assertTrue(author.submit(1L, 0L, move).applied)
+        assertTrue(peer.submit(1L, 0L, label).applied)
+        assertEquals(333.0, session.current.slides[0L].shapes[0L].x)
+        assertEquals("Hello", session.current.slides[0L].shapes[0L].text)
+        assertEquals(EditCode.Overlap, author.submit(2L, 0L, drop).code)
+        assertTrue(author.undo(2L).applied)
+        assertEquals(original.x, session.current.slides[0L].shapes[0L].x)
+        assertEquals("Hello", session.current.slides[0L].shapes[0L].text)
+    }
+    @Test fun multipleFieldsAndConflicts() {
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "slides",
+            start,
+            PresentationEdits()
+        )
+        val local = session
+            .connect(
+                EditSource("author", "1", ActorKind.Human, "web"),
+                EditAccess(write = true, review = true)
+            )
+        val agent = session
+            .connect(
+                EditSource("bot", "2", ActorKind.Agent, "service"),
+                EditAccess(write = true, suggest = true)
+            )
+        val reader = session
+            .connect(EditSource("viewer", "3", ActorKind.Human, "app"), EditAccess())
+        val group = edit(
+            a.{section: PptxSection(pptxSectionId(1L), "开场"), transition: PptxTransition("fade")}
+        )
+        val animation = edit(a.{animations: [PptxAnimation(a.shapes[1L].id, "wipe", "after")]})
+        assertEquals(EditCode.NoPermission, reader.submit(1L, 0L, group).code)
+        val proposal = agent.suggest(0L, animation)
+        assertTrue(local.submit(1L, 0L, group).applied)
+        assertTrue(local.accept(2L, proposal.proposal!!).applied)
+        assertEquals("开场", session.current.slides[0L].section.name)
+        assertEquals("wipe", session.current.slides[0L].animations[0L].effect)
+        assertEquals(EditCode.Overlap, agent.submit(1L, 0L, group).code)
+        assertEquals(
+            EditCode.MissingTarget,
+            agent.submit(1L, 0L, edit(a.{shapes: [a.shapes[0L]]})).code
+        )
+        assertTrue(agent.submit(1L, 0L, edit(a.{notes: "保留备注"})).applied)
+        assertTrue(local.undo(3L).applied)
+        assertTrue(local.undo(4L).applied)
+        assertEquals("保留备注", session.current.slides[0L].notes)
+        assertEquals(0L, session.current.slides[0L].animations.size)
+    }
+
+    @Test fun invalidEffectAndSplitSectionAreRejectedAtomically() {
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "slides",
+            start,
+            PresentationEdits()
+        )
+        val agent = session
+            .connect(EditSource("agent", "x", ActorKind.Agent, "api"), EditAccess(write = true))
+        val unknown = edit(
+            a.{notes: "not applied", animations: [PptxAnimation(a.shapes[0L].id, "unknown")]}
+        )
+        assertEquals(EditCode.Unsupported, agent.submit(1L, 0L, unknown).code)
+        assertEquals(
+            EditCode.Unsupported,
+            agent.submit(1L, 0L, edit(a.{transition: PptxTransition("push", "invalid")})).code
+        )
+        val section = PptxSection(pptxSectionId(7L), "一起")
+        val split = start.{slides: [a.{section: section}, b, b.{id: 992L, section: section}]}
+        assertEquals(
+            EditCode.InvalidRange,
+            agent.submit(1L, 0L, PresentationPatch(start, split)).code
+        )
+        val mismatch = start.{slides: [a.{section: section}, b.{section: section.{name: "另一个名称"}}]}
+        assertEquals(
+            EditCode.InvalidRange,
+            agent.submit(1L, 0L, PresentationPatch(start, mismatch)).code
+        )
+        assertEquals(0L, session.revision)
+        assertEquals("", session.current.slides[0L].notes)
+        assertTrue(agent.submit(1L, 0L, edit(a.{section: section})).applied)
+    }
+}

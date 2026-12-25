@@ -3,14 +3,96 @@ package scoop.examples.wordlite
 import scoop.text.*
 import scoop.document.editing.*
 
+/** The worker reads only the immutable inspection input. The receiving
+ * editor owns rebasing and chooses when to navigate to a surviving item. */
+internal class ProofTicket(val owner: StoryJournal, val version: Long, val index: TextIndex)
+
+private class KeptFindings(private val values: Array<Finding>) : TextInspector {
+    public override fun inspect(source: TextIndex): Array<Finding> = values
+}
+
 internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
     private var data: Inspection? = None
+    private var ticket: ProofTicket? = None
+    private var relocated = false
+    fun begin(e: Editor): ProofTicket = ProofTicket(
+        e.journal,
+        e.journal.revision,
+        e.doc.input.index
+    )
+    fun receive(e: Editor, base: ProofTicket, result: Inspection): Boolean {
+        if (e.journal !==
+            base.owner ||
+            e.marked !=
+            None ||
+            base.index !==
+            result.source ||
+            base.version <
+            e.journal.oldest
+        )
+            return false
+        clear()
+        ticket = Some(base)
+        data = Some(result)
+        current = if (result.findings.size == 0L) -1L else 0L
+        relocated = true
+        return refresh(e)
+    }
+    private fun refresh(e: Editor): Boolean {
+        val before = ticket ?: return false
+        val scan = data ?: return false
+        if (e.marked != None) return false
+        if (before.owner !== e.journal || before.version < e.journal.oldest) {
+            clear();
+            return false
+        }
+        if (before.version == e.journal.revision && before.index === e.doc.input.index) return true
+        val valid = ArrayList<Finding>()
+        val earlier = before.index.fields('\n')
+        var index = 0L
+        var item = -1L
+        val kept = ArrayList<ByteRange>()
+        for (i in 0L..<scan.findings.size) {
+            val old = scan.findings[i]
+            while (index + 1L < earlier.size && earlier[index].end < old.range.start)
+                index += 1L
+            val line = earlier[index]
+            val target = e.journal.range(before.version, old.range) ?: continue
+            val basis = e.journal.range(before.version, line) ?: continue
+            val now = e.doc.input.index
+            if (!now.isGrapheme(target.start) ||
+                !now.isGrapheme(target.end) ||
+                !now.isBoundary(basis.start) ||
+                !now.isBoundary(basis.end)
+            )
+                continue
+            if (now.slice(target) !=
+                before.index.slice(old.range) ||
+                now.slice(basis) !=
+                before.index.slice(line)
+            )
+                continue
+            if (ignoredAt(old.range)) kept.add(target)
+            if (i == current) item = valid.size
+            valid.add(old.{range: target})
+        }
+        ignored.clear()
+        for (r in kept)
+            ignored.add(r)
+        current = item
+        relocated = true
+        ticket = Some(begin(e))
+        data = Some(Inspection(e.doc.input.index, [KeptFindings(valid.toArray())]))
+        return item >= 0L || valid.size > 0L
+    }
     private val ignored = ArrayList<ByteRange>()
     private var current = -1L
     private var choice = 0L
 
     fun clear() {
         data = None
+        ticket = None
+        relocated = false
         current = -1L
         choice = 0L
         ignored.clear()
@@ -22,6 +104,7 @@ internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
         return false
     }
     fun marks(editor: Editor): Array<SourceMark> {
+        if (!refresh(editor)) return []
         val scan = data ?: return []
         if (scan.source !== editor.doc.input.index) return []
         val marks = ArrayList<SourceMark>()
@@ -41,6 +124,8 @@ internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
         if (loadLocal) dictionary.local()
         val scan = Inspection(editor.doc.input.index, [Spelling(dictionary), Grammar()])
         data = Some(scan)
+        ticket = Some(begin(editor))
+        relocated = false
         for (i in 0L..<scan.findings.size)
             if (scan.findings[i].range.start < from) current = i
         val message = jump(editor, 1L)
@@ -68,6 +153,7 @@ internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
     }
 
     fun jump(e: Editor, step: Long): String {
+        val _ = refresh(e)
         val scan = data ?: return check(e)
         if (scan.source !== e.doc.input.index) return check(e, false, e.range.start)
         val n = scan.findings.size
@@ -76,6 +162,7 @@ internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
             val issue = scan.get(e.doc.input.index, current)
             if (ignoredAt(issue.range)) continue
             choice = 0L
+            relocated = false
             e.select(issue.range)
             return describe(scan)
         }
@@ -84,6 +171,7 @@ internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
     }
 
     fun act(e: Editor, action: String): String {
+        if (!refresh(e)) return "请先检查文档"
         val scan = data ?: return "请先检查文档"
         if (current < 0L) return "没有待处理的校对建议"
         if (scan.source !== e.doc.input.index) {
@@ -91,6 +179,7 @@ internal class ProofSession(val dictionary: Vocabulary = Vocabulary()) {
             return "正文已变化，请重新检查"
         }
         val item = scan.get(e.doc.input.index, current)
+        if (e.range != item.range && relocated && action == "应用建议") e.select(item.range)
         if (e.range != item.range) {
             e.select(item.range)
             return describe(scan)

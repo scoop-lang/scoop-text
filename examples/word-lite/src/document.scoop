@@ -93,7 +93,8 @@ internal struct Note(
     val text: String,
     val replies: String = "",
     val resolved: Boolean = false,
-    val face: RunStyle? = None
+    val face: RunStyle? = None,
+    val author: String = ""
 )
 
 internal struct Embed(val key: ObjectKey, val kind: String)
@@ -378,8 +379,11 @@ internal fun Story.replace(
         else if (r.start >= cut.end)
             notesOut.add(note.{range: r.plusBytes(delta)})
         else if (r.start < cut.start || r.end > cut.end) {
-            val end = if (r.end > cut.end) r.end + delta else cut.start
+            val end = if (r.end > cut.end) r.end + delta else replacement
             notesOut.add(note.{range: ByteRange(minSize(r.start, cut.start), end)})
+        } else if (!removeAnchors && replacement > cut.start) {
+            val first = if (r.start == r.end) replacement else cut.start
+            notesOut.add(note.{range: ByteRange(first, replacement)})
         }
     }
     for (note in rich?.notes ?: [])

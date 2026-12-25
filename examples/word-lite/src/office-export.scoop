@@ -182,6 +182,28 @@ private class Exporter(private val doc: Story) {
         )
     }
 
+    private var revision = 0L
+    private fun boundaries(out: ArrayList<DocxRun>, at: Long, open: Boolean) {
+        for (i in 0L..<doc.notes.size) {
+            val n = doc.notes[i]
+            if (n.kind != NoteKind.Comment && n.kind != NoteKind.Bookmark) continue
+            if ((if (open) n.range.start else n.range.end) != at) continue
+            if (!open && n.range.start == n.range.end) continue
+            val kind = if (n.kind == NoteKind.Comment) "comment" else "bookmark"
+            val m = DocxMarker(
+                kind + (if (open) "Start" else "End"),
+                i.toString(),
+                n.text,
+                n.author,
+                "",
+                n.replies,
+                n.resolved
+            )
+            out.add(DocxRun("", marker = Some(m)))
+            if (open && n.range.start == n.range.end)
+                out.add(DocxRun("", marker = Some(m.{kind: kind + "End"})))
+        }
+    }
     private fun content(
         range: ByteRange,
         f: Format,
@@ -199,6 +221,7 @@ private class Exporter(private val doc: Story) {
         var pos = range.start
         val spans = doc.input.runs
         while (pos < range.end) {
+            boundaries(runs, pos, true)
             while (styleRun < spans.size && spans[styleRun].range.end <= pos)
                 styleRun += 1L
             var stop = range.end
@@ -223,6 +246,42 @@ private class Exporter(private val doc: Story) {
                     note = n.text
                     if (n.face?.language != None) noteFont = Some(docxFont(n.face!!))
                     endnote = n.kind == NoteKind.Endnote
+                }
+            }
+            var insert = ""
+            for (change in doc.changes) {
+                if (change.formatting) continue
+                val span = change.range
+                if (span.start == pos && change.before.length != 0L) {
+                    revision += 1L
+                    runs
+                        .add(
+                            DocxRun(
+                                "",
+                                docxFont(change.before.input.styleAt(0L)),
+                                marker = Some(
+                                    DocxMarker(
+                                        "delete",
+                                        revision.toString(),
+                                        change.before.text(),
+                                        change.author
+                                    )
+                                )
+                            )
+                        )
+                }
+                if (span.start > pos) stop = minSize(stop, span.start)
+                if (span.start <= pos && span.end > pos) {
+                    stop = minSize(stop, span.end)
+                    revision += 1L;
+                    insert = revision.toString()
+                    runs
+                        .add(
+                            DocxRun(
+                                "",
+                                marker = Some(DocxMarker("insertStart", insert, "", change.author))
+                            )
+                        )
                 }
             }
             var embedded = false
@@ -275,8 +334,31 @@ private class Exporter(private val doc: Story) {
                         )
                     )
             }
+            if (insert != "") runs.add(DocxRun("", marker = Some(DocxMarker("insertEnd", insert))))
             pos = stop
+            boundaries(runs, pos, false)
         }
+        boundaries(runs, range.end, true)
+        for (change in doc.changes)
+            if (!change.formatting && change.range.start == range.end && change.before.length > 0L
+            ) {
+                revision += 1L
+                runs
+                    .add(
+                        DocxRun(
+                            "",
+                            docxFont(change.before.input.styleAt(0L)),
+                            marker = Some(
+                                DocxMarker(
+                                    "delete",
+                                    revision.toString(),
+                                    change.before.text(),
+                                    change.author
+                                )
+                            )
+                        )
+                    )
+            }
         val alignment = when (p.alignment) {
             case End -> "right"
             case Center -> "center"

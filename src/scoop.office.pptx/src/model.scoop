@@ -46,7 +46,8 @@ public struct PptxShape(
     val description: String = "",
     val placeholderIndex: Long = 0L,
     val flipX: Boolean = false,
-    val flipY: Boolean = false
+    val flipY: Boolean = false,
+    val id: Long = 0L
 )
 
 public struct PptxSlide(
@@ -54,13 +55,20 @@ public struct PptxSlide(
     val name: String = "",
     val background: String = "FFFFFF",
     val notes: String = "",
-    val hidden: Boolean = false
+    val hidden: Boolean = false,
+    val id: Long = 0L,
+    val section: PptxSection = PptxSection(),
+    val layout: String = "cust",
+    val layoutName: String = "",
+    val transition: PptxTransition = PptxTransition(),
+    val animations: Array<PptxAnimation> = []
 )
 
 public struct PptxPresentation(
     val slides: Array<PptxSlide>,
     val width: Double = 960.0,
-    val height: Double = 540.0
+    val height: Double = 540.0,
+    val theme: PptxTheme = PptxTheme()
 )
 
 public fun pptxText(paragraphs: Array<PptxParagraph>): String {

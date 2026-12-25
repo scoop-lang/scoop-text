@@ -1,0 +1,432 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+private fun identifierChar(c: Char): Boolean = (c >= 'A' && c <= 'Z') ||
+    (c >= 'a' && c <= 'z') ||
+    (c >= '0' && c <= '9') ||
+    c ==
+    '_' ||
+    c ==
+    '$' ||
+    c ==
+    '.' ||
+    c.code >
+    127
+
+private fun addressLike(token: String, axis: Boolean): XlsxAddress? {
+    if (axis) {
+        val raw = token.replace("$", "")
+        if (raw == "") return None
+        return parseXlsxAddress(if (raw.toLongOrNone() != None) "A" + raw else raw + "1")
+    }
+    return parseXlsxAddress(token)
+}
+
+private fun relocated(raw: String, cell: XlsxAddress, axis: Boolean): String {
+    val row = (cell.row + 1L).toString()
+    val address = xlsxAddress(cell.row, cell.column)
+    val col = address.substring(0L, address.charLength - row.charLength)
+    val prefix = if (raw.startsWith("$")) "$" else ""
+    if (axis) return prefix + (if (raw.replace("$", "").toLongOrNone() != None) row else col)
+    return prefix + col + (if (raw.substring(prefix.charLength).contains("$")) "$" else "") + row
+}
+
+/** A formula's ordinary A1 read set. Dynamic selectors conservatively read
+ * the whole workbook. Bounds are inclusive and use the worksheet's name. */
+public struct XlsxReadRange(val sheet: String, val range: XlsxMerge)
+
+public fun xlsxFormulaReads(formula: String, home: String): Array<XlsxReadRange> {
+    val scanner = SheetEdit(home, home, "scan", XlsxMerge(0L, 0L, 0L, 0L))
+    val _ = scanner.rewrite(formula, true)
+    return scanner.references.toArray()
+}
+
+private class SheetEdit(
+    private val old: String,
+    private val name: String,
+    private val command: String,
+    area: XlsxMerge
+) {
+    val references = ArrayList<XlsxReadRange>()
+    val rows = command.endsWith("Rows")
+    val insert = command.startsWith("insert")
+    val structural = rows || command.endsWith("Columns")
+    val first = if (rows) area.row else area.column
+    val last = if (rows) area.lastRow else area.lastColumn
+    val count = last - first + 1L
+    private val limit = if (rows) 1048576L else 16384L
+    private fun same(s: String): Boolean = old.lowercaseAscii() == s.lowercaseAscii()
+    fun point(x: Long): Long {
+        if (x < first || !structural) return x
+        if (insert) return x + count
+        if (x <= last) return -1L
+        return x - count
+    }
+    private fun interval(a: Long, b: Long): XlsxAddress? {
+        if (!structural || b < first) return Some(XlsxAddress(a, b))
+        if (!insert && a >= first && b <= last) return None
+        val begin = if (point(a) < 0L) first else point(a)
+        val end = if (point(b) < 0L) first - 1L else min(limit - 1L, point(b))
+        if (begin > end) return None
+        return Some(XlsxAddress(begin, end))
+    }
+    fun box(m: XlsxMerge): XlsxMerge? {
+        val part = if (rows) interval(m.row, m.lastRow) else interval(m.column, m.lastColumn)
+        val bounds = part ?: return None
+        return Some(
+            if (rows)
+                m.{row: bounds.row, lastRow: bounds.column}
+            else
+                m.{column: bounds.row, lastColumn: bounds.column}
+        )
+    }
+    // Sheet qualifiers and A1 operands are separate tokens. Quoted strings,
+    // defined names, external workbooks and structured references remain opaque.
+    fun rewrite(raw: String, local: Boolean): String {
+        if (raw == "") return raw
+        val data = raw.toMutableCharArray()
+        val out = StringBuilder()
+        var i = 0L
+        while (i < data.size) {
+            val start = i
+            val ch = data[i]
+            if (ch == '"' || ch == '[') {
+                val stop = if (ch == '[') ']' else '"'
+                i += 1L
+                while (i < data.size) {
+                    i += 1L
+                    if (data[i - 1L] != stop) continue
+                    if (stop == '"' && i < data.size && data[i] == '"') {
+                        i += 1L;
+                        continue
+                    }
+                    break
+                }
+                if (ch == '[') {
+                    var end = i
+                    while (end < data.size && identifierChar(data[end]))
+                        end += 1L
+                    if (end < data.size && data[end] == '!') {
+                        i = end + 1L
+                        while (i < data.size && (identifierChar(data[i]) || data[i] == ':'))
+                            i += 1L
+                    }
+                }
+                out.append(raw.substring(start, i));
+                continue
+            }
+            if (ch == '\'') {
+                i += 1L
+                while (i < data.size) {
+                    i += 1L
+                    if (data[i - 1L] != '\'') continue
+                    if (i < data.size && data[i] == '\'') {
+                        i += 1L;
+                        continue
+                    }
+                    break
+                }
+            } else if (identifierChar(ch)) {
+                while (i < data.size && identifierChar(data[i]))
+                    i += 1L
+            } else {
+                out.append(ch);
+                i += 1L;
+                continue
+            }
+            val qualified = i < data.size && data[i] == '!'
+            var affected = local
+            var source = old
+            if (qualified) {
+                val label = if (ch == '\'' && i - start >= 2L)
+                    raw.substring(start + 1L, i - 1L).replace("''", "'")
+                else
+                    raw.substring(start, i)
+                source = label
+                affected = same(label)
+                i += 1L
+            }
+            val begin = if (qualified) i else start
+            if (qualified)
+                while (i < data.size && identifierChar(data[i]))
+                    i += 1L
+            val ref = raw.substring(begin, i)
+            var tail = ""
+            if (i < data.size && data[i] == ':') {
+                i += 1L
+                val at = i
+                while (i < data.size && identifierChar(data[i]))
+                    i += 1L
+                tail = raw.substring(at, i)
+            }
+            if (command == "scan") {
+                if (i < data.size && data[i] == '(') {
+                    if (ref.uppercaseAscii().endsWith("INDIRECT") ||
+                        ref.uppercaseAscii().endsWith("OFFSET") ||
+                        ref.uppercaseAscii().endsWith("GETPIVOTDATA")
+                    )
+                        references.add(XlsxReadRange("", XlsxMerge(0L, 0L, 1048575L, 16383L)))
+                } else {
+                    val axis = tail != "" && parseXlsxAddress(ref) == None
+                    val a = addressLike(ref, axis)
+                    val b = if (tail == "") a else addressLike(tail, axis)
+                    if (a != None && b != None) {
+                        val horizontal = axis && ref.replace("$", "").toLongOrNone() != None
+                        val region = XlsxMerge(
+                            min(a!!.row, b!!.row),
+                            min(a!!.column, b!!.column),
+                            if (axis && !horizontal) 1048575L else max(a!!.row, b!!.row),
+                            if (horizontal) 16383L else max(a!!.column, b!!.column)
+                        )
+                        references.add(XlsxReadRange(source, region))
+                    }
+                }
+                continue
+            }
+            if (!affected || (i < data.size && data[i] == '(')) {
+                out.append(raw.substring(start, i));
+                continue
+            }
+            if (!structural) {
+                if (qualified && command == "remove")
+                    out.append("#REF!")
+                else if (qualified)
+                    out.append("'" + name.replace("'", "''") + "'!" + raw.substring(begin, i))
+                else
+                    out.append(raw.substring(start, i))
+                continue
+            }
+            val axis = tail != "" && parseXlsxAddress(ref) == None
+            val a = addressLike(ref, axis)
+            val b = if (tail == "") a else addressLike(tail, axis)
+            if (a ==
+                None ||
+                b ==
+                None ||
+                a!!.row >
+                b!!.row ||
+                a!!.column >
+                b!!.column ||
+                (axis && rows != (ref.replace("$", "").toLongOrNone() != None))
+            ) {
+                out.append(raw.substring(start, i));
+                continue
+            }
+            val shifted = box(XlsxMerge(a!!.row, a!!.column, b!!.row, b!!.column))
+            if (shifted == None) {
+                out.append("#REF!");
+                continue
+            }
+            val m = shifted!!
+            if (qualified) out.append(raw.substring(start, begin))
+            out.append(relocated(ref, XlsxAddress(m.row, m.column), axis))
+            if (tail != "")
+                out.append(":" + relocated(tail, XlsxAddress(m.lastRow, m.lastColumn), axis))
+        }
+        return out.toString()
+    }
+    private fun translateDrawing(d: XlsxDrawing, local: Boolean): XlsxDrawing {
+        val row = if (local && rows) point(d.row) else d.row
+        val col = if (local && !rows) point(d.column) else d.column
+        val placed = d.{
+            row: if (row < 0L) first else min(1048575L, row),
+            column: if (col < 0L) first else min(16383L, col)
+        }
+        val chart = d.chart ?: return placed
+        val series = Array<XlsxSeries>(chart.series.size) { i ->
+            val s = chart.series[i]
+            s.{
+                nameRef: rewrite(s.nameRef, local),
+                valueRef: rewrite(s.valueRef, local),
+                labelRef: rewrite(s.labelRef, local)
+            }
+        }
+        return placed.{chart: Some(chart.{series: series})}
+    }
+    private fun translatePivot(p: XlsxPivot, local: Boolean): XlsxPivot {
+        if (local && structural && last >= (if (rows) p.row else p.column))
+            throw IllegalArgumentException(Some("请先移开数据透视表"))
+        if (!same(p.source)) return p
+        if (command == "remove") throw IllegalArgumentException(Some("此工作表仍是数据透视表的数据源"))
+        if (command == "rename") return p.{source: name}
+        if (!structural) return p
+        val range = box(p.range) ?: throw IllegalArgumentException(Some("不能删除数据透视表的数据源"))
+        if (rows && !insert && point(p.range.row) < 0L)
+            throw IllegalArgumentException(Some("不能删除数据透视表的标题行"))
+        fun field(id: Long): Long {
+            if (rows || id < 0L) return id
+            val col = point(p.range.column + id)
+            if (col < 0L) throw IllegalArgumentException(Some("不能删除数据透视表使用的字段"))
+            return col - range.column
+        }
+        return p.{
+            range: range,
+            rowField: field(p.rowField),
+            valueField: field(p.valueField),
+            columnField: field(p.columnField)
+        }
+    }
+    fun apply(page: XlsxSheet, local: Boolean): XlsxSheet {
+        val resize = local && structural
+        val cells = ArrayList<XlsxCell>()
+        for (c in page.cells) {
+            val row = if (resize && rows) point(c.row) else c.row
+            val col = if (resize && !rows) point(c.column) else c.column
+            if (row < 0L || col < 0L) continue
+            if (row >= 1048576L || col >= 16384L)
+                throw IllegalArgumentException(Some("操作会将非空单元格移出工作表"))
+            val next = rewrite(c.formula, local)
+            val link = if (c.hyperlink.startsWith("#"))
+                "#" + rewrite(c.hyperlink.substring(1L), local)
+            else
+                c.hyperlink
+            val anchor = if (resize) rewrite(c.spill, true) else c.spill
+            val region = if (resize) rewrite(c.arrayRef, true) else c.arrayRef
+            val updated = c.{
+                row: row,
+                column: col,
+                formula: next,
+                hyperlink: link,
+                tokens: if (next != c.formula) [] else c.tokens,
+                spill: anchor,
+                arrayRef: region
+            }
+            if (anchor != "#REF!")
+                cells.add(updated)
+            else if (c.style != 0L) cells.add(updated.{spill: "", kind: "blank", value: ""})
+        }
+        val merged = ArrayList<XlsxMerge>()
+        for (m in page.merges) {
+            val next = if (resize) box(m) ?: continue else m
+            if (next.row != next.lastRow || next.column != next.lastColumn) merged.add(next)
+        }
+        val rules = ArrayList<XlsxRule>()
+        for (r in page.rules) {
+            val next = if (resize) box(r.range) ?: continue else r.range
+            if (r.kind == "expression")
+                rules.add(r.{range: next, value: rewrite(r.value, local)})
+            else
+                rules.add(r.{range: next})
+        }
+        val heights = ArrayList<XlsxRow>()
+        for (r in page.rows) {
+            val index = if (resize && rows) point(r.index) else r.index
+            if (index >= 0L && index < 1048576L) heights.add(r.{index: index})
+        }
+        val widths = ArrayList<XlsxColumn>()
+        for (c in page.columns) {
+            if (resize && !rows) {
+                val bounds = interval(c.first, c.last) ?: continue
+                widths.add(c.{first: bounds.row, last: bounds.column})
+            } else
+                widths.add(c)
+        }
+        val filter = if (resize) rewrite(page.autoFilter, true) else page.autoFilter
+        val drawings = Array<XlsxDrawing>(page.drawings.size) { i ->
+            translateDrawing(page.drawings[i], local)
+        }
+        val pivots = Array<XlsxPivot>(page.pivots.size) { i ->
+            translatePivot(page.pivots[i], local)
+        }
+        return page.{
+            name: if (local && !structural) name else page.name,
+            cells: cells.toArray(),
+            merges: merged.toArray(),
+            rules: rules.toArray(),
+            rows: heights.toArray(),
+            columns: widths.toArray(),
+            drawings: drawings,
+            pivots: pivots,
+            autoFilter: if (filter == "#REF!") "" else filter
+        }
+    }
+}
+
+/** Immutable edit of the active worksheet. Active and reference indexes are
+ * zero-based. Recalculate the returned snapshot once per committed transaction.
+ * Supported operations are rename, duplicate, remove, moveLeft, moveRight,
+ * insertRows, deleteRows, insertColumns and deleteColumns. */
+public fun editXlsxSheet(
+    book: XlsxWorkbook,
+    operation: String,
+    area: XlsxMerge = XlsxMerge(0L, 0L, 0L, 0L),
+    title: String = ""
+): XlsxWorkbook {
+    val index = book.active
+    requireSheet(index >= 0L && index < book.sheets.size, "Missing active sheet")
+    val current = book.sheets[index]
+    val result = ArrayList<XlsxSheet>()
+    val name = title.trim()
+    if (operation == "rename" || operation == "duplicate") {
+        if (name == "" || name.charLength > 31L || name.startsWith("'") || name.endsWith("'"))
+            throw IllegalArgumentException(Some("表名须为 1 至 31 个字符，首尾不能是单引号"))
+        for (mark in ["[", "]", "/", "\\", ":", "?", "*", "\r", "\n"])
+            if (name.contains(mark)) throw IllegalArgumentException(Some("工作表名称包含非法字符"))
+        for (i in 0L..<book.sheets.size)
+            if ((operation == "duplicate" || i != index) &&
+                book.sheets[i].name.lowercaseAscii() ==
+                name.lowercaseAscii()
+            )
+                throw IllegalArgumentException(Some("已有同名工作表"))
+    }
+    if (operation == "moveLeft" || operation == "moveRight") {
+        val step = if (operation == "moveLeft") -1L else 1L
+        var next = index + step
+        while (next >= 0L && next < book.sheets.size && book.sheets[next].hidden)
+            next += step
+        if (next < 0L || next >= book.sheets.size) return book
+        val other = next
+        val pages = Array<XlsxSheet>(book.sheets.size) { i ->
+            if (i == index) book.sheets[other] else if (i == other) current else book.sheets[i]
+        }
+        return book.{sheets: pages, active: other}
+    }
+    val edit = SheetEdit(current.name, name, operation, area)
+    if (operation == "duplicate") {
+        if (book.sheets.size >= 1024L) throw IllegalArgumentException(Some("工作表数量已达上限"))
+        if (current.pivots.size > 0L) throw IllegalArgumentException(Some("暂不支持复制包含透视表的工作表"))
+        for (i in 0L..<book.sheets.size) {
+            result.add(book.sheets[i])
+            if (i == index) result.add(edit.apply(current, true).{id: 0L})
+        }
+        return book.{sheets: result.toArray(), active: index + 1L}
+    }
+    requireSheet(
+        "|rename|remove|insertRows|deleteRows|insertColumns|deleteColumns|"
+            .contains("|" + operation + "|"),
+        "Invalid sheet operation"
+    )
+    requireSheet(
+        area.row >=
+            0L &&
+            area.column >=
+            0L &&
+            area.row <=
+            area.lastRow &&
+            area.column <=
+            area.lastColumn &&
+            area.lastRow <
+            1048576L &&
+            area.lastColumn <
+            16384L,
+        "Invalid sheet interval"
+    )
+    for (i in 0L..<book.sheets.size) {
+        if (operation == "remove" && i == index) continue
+        result.add(edit.apply(book.sheets[i], i == index))
+    }
+    var active = min(index, result.size - 1L)
+    if (active >= 0L && result[active].hidden) {
+        active = -1L
+        for (i in 0L..<result.size)
+            if (!result[i].hidden) {
+                active = i;
+                break
+            }
+    }
+    if (active < 0L) throw IllegalArgumentException(Some("至少保留一张可见工作表"))
+    return book.{sheets: result.toArray(), active: active}
+}

@@ -47,7 +47,7 @@ fun presenter(): ObjectPresenter {
 
 ## 边界
 
-读取兼容常用 Transitional 与 Strict 命名空间。支持 PAGE、NUMPAGES 和常用编号格式，其他复杂域使用已保存的结果。批注与修订历史、复杂域更新、嵌套表、任意 DrawingML 形状、通用 VML 图形、宏和活动控件不在当前往返范围。正文按接受修订后的可见文字读取。脚注内容保留为文本，图片紧密轮廓写回时简化为矩形。该库没有实现完整 ECMA-376 校验。
+读取兼容常用 Transitional 与 Strict 命名空间。支持 PAGE、NUMPAGES 和常用编号格式，其他复杂域使用已保存的结果。`DocxRun.marker` 表示批注、书签、插入范围和删除内容。支持常规文字批注、按行回复、解决标记和文字增删修订。格式修订、多层回复作者、复杂域更新、嵌套表、任意 DrawingML 形状、通用 VML 图形、宏和活动控件不在当前往返范围。正文中的普通文本仍是最终可见文字。删除的文字只保存在标记内。脚注内容保留为文本，图片紧密轮廓写回时简化为矩形。该库没有实现完整 ECMA-376 校验。
 
 [Word Lite 适配器](../../examples/word-lite/src/office.scoop) 负责磅与显示单位的转换、选取本地字体、恢复组件、编辑偏移和分页。[导出适配器](../../examples/word-lite/src/office-export.scoop) 从编辑后的文档重建模型。[DOC](../scoop.office.doc/README.md) 和 [ODT](../scoop.office.odt/README.md) 共用本文档模型。
 

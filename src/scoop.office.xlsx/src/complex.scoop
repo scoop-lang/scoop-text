@@ -1,0 +1,133 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+private struct Cartesian(val re: Double, val im: Double, val suffix: String = "") {
+    fun norm(): Double {
+        val a = max(abs(re), abs(im))
+        val b = min(abs(re), abs(im))
+        if (a == 0.0) return 0.0
+        return a * sqrt(1.0 + (b / a) * (b / a))
+    }
+    fun angle(): Double = if (re == 0.0 && im == 0.0) formulaError("#DIV/0!") else atan2(im, re)
+    fun unitOf(b: Cartesian): String {
+        if (suffix != "" && b.suffix != "" && suffix != b.suffix) formulaError("#VALUE!")
+        return if (suffix == "") b.suffix else suffix
+    }
+    fun multiply(b: Cartesian): Cartesian = Cartesian(
+        re * b.re - im * b.im,
+        re * b.im + im * b.re,
+        unitOf(b)
+    )
+    fun divide(b: Cartesian): Cartesian {
+        val magnitude = b.norm()
+        if (magnitude == 0.0) formulaError("#NUM!")
+        val r = b.re / magnitude;
+        val t = b.im / magnitude
+        return Cartesian((re * r + im * t) / magnitude, (im * r - re * t) / magnitude, unitOf(b))
+    }
+    fun rendered(): SheetValue {
+        if (!re.isFinite() || !im.isFinite()) formulaError("#NUM!")
+        val left = if (re != 0.0 || im == 0.0) sheetDecimal(re) else ""
+        if (im == 0.0) return SheetValue("text", left)
+        val sign = if (im < 0.0) "-" else if (re != 0.0) "+" else ""
+        val digits = if (abs(im) == 1.0) "" else sheetDecimal(abs(im))
+        return SheetValue("text", left + sign + digits + (if (suffix == "") "i" else suffix))
+    }
+}
+
+private fun asComplex(value: SheetValue): Cartesian {
+    val raw = value.stringValue().trim()
+    fun number(t: String): Double {
+        val x = t.toDoubleOrNone() ?: formulaError("#NUM!")
+        if (!x.isFinite()) formulaError("#NUM!")
+        return x
+    }
+    if (!raw.endsWith("i") && !raw.endsWith("j")) return Cartesian(number(raw), 0.0)
+    val chars = raw.toMutableCharArray()
+    var split = 0L
+    for (i in 1L..<chars.size - 1L)
+        if ((chars[i] == '+' || chars[i] == '-') && chars[i - 1L] != 'E' && chars[i - 1L] != 'e')
+            split = i
+    val real = if (split > 0L) number(raw.substring(0L, split)) else 0.0
+    val part = raw.substring(split, chars.size - 1L)
+    val imag = if (part == "" || part == "+") 1.0 else if (part == "-") -1.0 else number(part)
+    return Cartesian(real, imag, raw.substring(chars.size - 1L))
+}
+
+internal fun imaginary(name: String, args: Array<SheetValue>): SheetValue {
+    fun arg(i: Long): SheetValue = if (i < args.size) args[i] else formulaError("#VALUE!")
+    if (name == "COMPLEX") {
+        val suffix = if (args.size > 2L) arg(2L).stringValue() else "i"
+        if (suffix != "i" && suffix != "j") formulaError("#VALUE!")
+        return Cartesian(arg(0L).number(), arg(1L).number(), suffix).rendered()
+    }
+    var z = asComplex(arg(0L))
+    val a = z.re;
+    val b = z.im;
+    val tag = z.suffix
+    if (name == "IMREAL") return sheetNumber(a)
+    if (name == "IMAGINARY") return sheetNumber(b)
+    if (name == "IMABS") return sheetNumber(z.norm())
+    if (name == "IMARGUMENT") return sheetNumber(z.angle())
+    if (name == "IMCONJUGATE") return Cartesian(a, -b, tag).rendered()
+    if (name == "IMDIV") return z.divide(asComplex(arg(1L))).rendered()
+    if (name == "IMSUM" || name == "IMSUB" || name == "IMPRODUCT") {
+        for (i in 1L..<args.size) {
+            val q = asComplex(args[i])
+            val sign = if (name == "IMSUM") 1.0 else -1.0
+            z = if (name == "IMPRODUCT")
+                z.multiply(q)
+            else
+                Cartesian(z.re + sign * q.re, z.im + sign * q.im, z.unitOf(q))
+        }
+        return z.rendered()
+    }
+    if (name == "IMLN" || name == "IMLOG2" || name == "IMLOG10") {
+        val d = if (name == "IMLN")
+            1.0
+        else if (name == "IMLOG2") 0.6931471805599453 else 2.302585092994046
+        if (z.norm() == 0.0) formulaError("#NUM!")
+        return Cartesian(log(z.norm()) / d, z.angle() / d, tag).rendered()
+    }
+    if (name == "IMPOWER" || name == "IMSQRT" || name == "IMEXP") {
+        var radius = exp(a)
+        var angle = b
+        if (name != "IMEXP") {
+            val power = if (name == "IMSQRT") 0.5 else arg(1L).number()
+            if (z.norm() == 0.0)
+                return if (power > 0.0) SheetValue("text", "0") else formulaError("#NUM!")
+            radius = pow(z.norm(), power)
+            angle = z.angle() * power
+        }
+        val x = cos(angle);
+        val y = sin(angle)
+        return Cartesian(
+            if (abs(x) < 1.0e-15) 0.0 else radius * x,
+            if (abs(y) < 1.0e-15) 0.0 else radius * y,
+            tag
+        )
+            .rendered()
+    }
+    val sine = Cartesian(sin(a) * cosh(b), cos(a) * sinh(b), tag)
+    val cosine = Cartesian(cos(a) * cosh(b), -sin(a) * sinh(b), tag)
+    val sh = Cartesian(sinh(a) * cos(b), cosh(a) * sin(b), tag)
+    val ch = Cartesian(cosh(a) * cos(b), sinh(a) * sin(b), tag)
+    val one = Cartesian(1.0, 0.0)
+    return when (name) {
+        case "IMSIN" -> sine
+        case "IMCOS" -> cosine
+        case "IMTAN" -> sine.divide(cosine)
+        case "IMCOT" -> cosine.divide(sine)
+        case "IMSEC" -> one.divide(cosine)
+        case "IMCSC" -> one.divide(sine)
+        case "IMSINH" -> sh
+        case "IMCOSH" -> ch
+        case "IMSECH" -> one.divide(ch)
+        case "IMCSCH" -> one.divide(sh)
+        else -> unsupportedFormula()
+    }
+        .rendered()
+}

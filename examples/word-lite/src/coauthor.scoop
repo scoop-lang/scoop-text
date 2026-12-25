@@ -1,0 +1,633 @@
+package scoop.examples.wordlite
+
+import scoop.collections.*
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.host.*
+
+/** Deliberately carries no document snapshot or deleted revision contents. */
+internal class StoryEvent(
+    val version: Long,
+    val actor: String,
+    val kind: String,
+    val changes: Array<TextSplice>,
+    val affected: ByteRange,
+    val author: String
+)
+
+internal class StoryJournal {
+    private val log = ArrayList<StoryEvent>()
+    private val tasks = ArrayList<StoryTask>()
+    fun attach(task: StoryTask) {
+        var i = tasks.size
+        while (i > 0L) {
+            i -= 1L;
+            if (!tasks[i].connected) tasks.removeAt(i)
+        }
+        if (tasks.size >= 128L) throw IllegalArgumentException(Some("QueueFull"))
+        tasks.add(task)
+    }
+    fun revoke() {
+        for (task in tasks)
+            task.cancel();
+        tasks.clear()
+    }
+    var active = true
+    var revision = 0L
+    val oldest: Long get() = revision - log.size
+    fun record(
+        actor: String,
+        kind: String,
+        edits: Array<TextSplice>,
+        affected: ByteRange,
+        author: String
+    ) {
+        revision += 1L
+        log.add(StoryEvent(revision, actor, kind, edits, affected, author))
+        if (log.size > 256L) log.removeAt(0L)
+        for (task in tasks)
+            task.observe()
+    }
+    fun range(
+        base: Long,
+        r: ByteRange,
+        scope: Boolean = false,
+        ownInsertion: Boolean = false
+    ): ByteRange? {
+        if (!active || base < oldest || base > revision) return None
+        var at = r
+        for (i in base - oldest..<log.size)
+            for (d in log[i].changes) {
+                if (!scope)
+                    at = d.untouched(at) ?: return None
+                // Only this task may extend its grant at an insertion boundary.
+                // An adjacent keystroke or a peer's text must stay outside.
+                else if (ownInsertion &&
+                    d.removed.start ==
+                    d.removed.end &&
+                    d.removed.start >=
+                    at.start &&
+                    d.removed.end <=
+                    at.end
+                )
+                    at = ByteRange(at.start, at.end + d.delta)
+                else if (at.end <= d.removed.start)
+                    continue
+                else if (at.start >= d.removed.end)
+                    at = at.plusBytes(d.delta)
+                else if (d.removed.start >= at.start && d.removed.end <= at.end)
+                    at = ByteRange(at.start, at.end + d.delta)
+                else
+                    return None
+            }
+        return Some(at)
+    }
+    fun events(base: Long): Array<StoryEvent>? {
+        if (base < oldest || base > revision) return None
+        return Some(Array<StoryEvent>(revision - base) { i -> log[i + base - oldest] })
+    }
+}
+
+private fun sharedEdges(a: TextIndex, b: TextIndex): TextSplice {
+    val left = a.graphemes
+    val right = b.graphemes
+    var i = 0L
+    var j = left.size - 1L
+    var k = right.size - 1L
+    while (
+        i <
+            j &&
+            i <
+            k &&
+            left[i + 1L] ==
+            right[i + 1L] &&
+            a.slice(ByteRange(left[i], left[i + 1L])) ==
+            b.slice(ByteRange(right[i], right[i + 1L]))
+    )
+        i += 1L
+    while (
+        j >
+            i &&
+            k >
+            i &&
+            a.slice(ByteRange(left[j - 1L], left[j])) ==
+            b.slice(ByteRange(right[k - 1L], right[k]))
+    ) {
+        j -= 1L;
+        k -= 1L
+    }
+    return TextSplice(ByteRange(left[i], left[j]), right[k] - right[i])
+}
+
+internal fun storyDelta(before: Story, after: Story): Array<TextSplice> {
+    if (before.input === after.input) return []
+    val next = after.edit
+    if (next?.cut != None && next!!.before === before.input && next!!.after === after.input) {
+        val r = next!!.cut
+        return [TextSplice(r, r.end - r.start + after.length - before.length)]
+    }
+    val prev = before.edit
+    if (prev?.cut != None && prev!!.before === after.input && prev!!.after === before.input) {
+        val r = prev!!.cut
+        return [
+            TextSplice(ByteRange(r.start, r.end + before.length - after.length), r.end - r.start)
+        ]
+    }
+    if (before.input.text == after.input.text) return []
+    return [sharedEdges(before.input.index, after.input.index)]
+}
+
+/** Offsets within a projection are visible UTF-8 bytes. All other offsets are
+ * in the committed source. Interior bytes of inline objects have no mapping. */
+internal struct VisibleObject(val source: ByteRange, val visible: ByteRange, val kind: String)
+
+internal class VisibleStory(
+    val version: Long,
+    val start: Long,
+    val end: Long,
+    val text: String,
+    val objects: Array<VisibleObject>
+) {
+    fun modelOffset(at: Long): Long? {
+        if (at < 0L || at > text.byteLength) return None
+        var delta = start
+        for (o in objects) {
+            if (at < o.visible.start) break
+            if (o.visible.start == o.visible.end && at == o.visible.start) return None
+            if (at == o.visible.start) return Some(o.source.start)
+            if (at < o.visible.end) return None
+            delta = o.source.end - o.visible.end
+        }
+        return Some(at + delta)
+    }
+    fun visibleOffset(at: Long): Long? {
+        if (at < start || at > end) return None
+        var delta = -start
+        for (o in objects) {
+            if (at < o.source.start) break
+            if (at == o.source.start) return Some(o.visible.start)
+            if (at < o.source.end) return None
+            delta = o.visible.end - o.source.end
+        }
+        return Some(at + delta)
+    }
+}
+
+internal fun Story.projection(range: ByteRange, version: Long): VisibleStory {
+    input.index.check(range)
+    if (!input.index.isGrapheme(range.start) || !input.index.isGrapheme(range.end))
+        throw IllegalArgumentException(Some("SplitGrapheme"))
+    var offset = -range.start
+    val parts = ArrayList<VisibleObject>()
+    for (o in input.objects) {
+        if (o.range.start < range.start || o.range.end > range.end) continue
+        val start = o.range.start + offset
+        val span = ByteRange(start, start + o.alternateText.byteLength)
+        parts.add(VisibleObject(o.range, span, objectKind(o.key)))
+        offset = span.end - o.range.end
+    }
+    return VisibleStory(version, range.start, range.end, text(range), parts.toArray())
+}
+
+/** Build an isolated excerpt, not a crop of a page that might contain
+ * overlapping private content. Never carry a header, float, sidebar, hidden
+ * revision payload, section decoration, table row or neighbouring paragraph. */
+internal fun Story.visualExcerpt(range: ByteRange): Story {
+    requireStory(
+        range.start >=
+            0L &&
+            range.end <=
+            length &&
+            range.end >
+            range.start &&
+            range.end -
+            range.start <=
+            65536L,
+        "InvalidRange"
+    )
+    val part = sliceStory(range, true)
+    val clean = Array<Format>(part.formats.size) { i ->
+        val f = part.formats[i]
+        Format(
+            paragraph = f.paragraph,
+            before = f.before,
+            after = f.after,
+            shaded = f.shaded,
+            heading = f.heading
+        )
+    }
+    return Story(
+        part.input,
+        clean,
+        Paper(header = "", footer = "", margin = 24.0),
+        embeds = part.embeds
+    )
+}
+
+internal fun Studio.excerptPng(doc: Story, range: ByteRange, page: Long): Array<Byte> {
+    val book = WordLayout(layout).layout(doc.visualExcerpt(range))
+    requireStory(page >= 0L && page < book.count, "InvalidRange")
+    return png(book, page)
+}
+
+internal class StoryTarget(
+    val owner: StoryTask,
+    val base: Long,
+    val region: ByteRange,
+    val expected: String
+)
+
+internal struct StoryReplacement(val range: ByteRange, val expected: String, val text: String)
+
+internal class StoryRequest(val target: StoryTarget, val text: String)
+
+internal class StoryPlan(
+    val request: Long,
+    val changes: Array<StoryRequest>,
+    val reads: Array<StoryTarget>,
+    val group: String = ""
+) {
+    var proposed = true
+    var status = "PendingReview"
+    var version = 0L
+    var reviewer = ""
+    var reason = ""
+}
+
+internal class StoryCandidate(
+    val revision: Revision,
+    val patches: Array<StoryReplacement>,
+    val splices: Array<TextSplice>
+)
+
+private fun requireStory(ok: Boolean, code: String) {
+    if (!ok) throw IllegalArgumentException(Some(code))
+}
+
+internal fun storyCheck(doc: Story, r: ByteRange, text: String) {
+    val input = doc.input
+    requireStory(r.start >= 0L && r.end >= r.start && r.end <= doc.length, "InvalidRange")
+    requireStory(input.index.isGrapheme(r.start) && input.index.isGrapheme(r.end), "SplitGrapheme")
+    for (o in input.objects)
+        requireStory(intersect(o.range, r) == None, "InlineObject")
+    for (o in input.ruby)
+        requireStory(intersect(o.range, r) == None, "Ruby")
+    for (o in input.combined)
+        requireStory(intersect(o.range, r) == None, "CombinedText")
+    for (o in doc.changes)
+        requireStory(
+            intersect(o.range, r) ==
+                None &&
+                !(
+                    o.range.start ==
+                        o.range.end &&
+                        o.range.start >=
+                        r.start &&
+                        o.range.start <=
+                        r.end
+                ),
+            "ExistingRevision"
+        )
+    val old = input.index.slice(r)
+    for (ch in ["\r", "\n", "\t", "￼"])
+        requireStory(!old.contains(ch) && !text.contains(ch), "StructuralEdit")
+    if (r.start < r.end) {
+        for (piece in input.runs)
+            if (intersect(piece.range, r) != None)
+                requireStory(
+                    piece.range.start <= r.start && piece.range.end >= r.end,
+                    "MixedStyles"
+                )
+    }
+    for (note in doc.notes) {
+        val range = note.range
+        if (range.start == range.end && range.start > r.start && range.start < r.end)
+            requireStory(false, "AnchoredNote")
+        if (intersect(range, r) == None) continue
+        requireStory(
+            text != "" && (range == r || (range.start <= r.start && range.end >= r.end)),
+            "NoteBoundary"
+        )
+    }
+}
+
+private fun minimal(doc: Story, r: ByteRange, next: String): StoryReplacement {
+    val raw = doc.input.index.slice(r)
+    requireStory(next != raw, "NoChange")
+    val old = plainParagraph(doc.input.stamp, raw, doc.input.base)
+    val fresh = plainParagraph(doc.input.stamp, next, doc.input.base)
+    val splice = sharedEdges(old.index, fresh.index)
+    val target = splice.removed.plusBytes(r.start)
+    val value = fresh.index.slice(splice.result)
+    storyCheck(doc, target, value)
+    return StoryReplacement(target, doc.input.index.slice(target), value)
+}
+
+internal fun reviseStory(
+    start: Revision,
+    patches: Array<StoryReplacement>,
+    author: String,
+    tracking: Boolean,
+    stamp: Long
+): StoryCandidate {
+    val recorder = ReviewSession()
+    recorder.tracking = tracking
+    recorder.author = author
+    var doc = start.doc
+    var selection = start.selection
+    var right = doc.length + 1L
+    val splices = ArrayList<TextSplice>()
+    var serial = stamp
+    for (p in patches) {
+        requireStory(p.range.end <= right && p.range.start < right, "Overlap")
+        right = p.range.start
+        storyCheck(doc, p.range, p.text)
+        requireStory(doc.input.index.slice(p.range) == p.expected, "PreconditionFailed")
+        val input = plainParagraph(doc.input.stamp, p.text, typingAt(doc, p.range.start))
+        val delta = TextSplice(p.range, p.text.byteLength)
+        serial += 1L
+        doc = doc.replace(p.range, input, serial, recorder = Some(recorder))
+        requireStory(
+            doc.input.index.isGrapheme(delta.result.start) &&
+                doc.input.index.isGrapheme(delta.result.end),
+            "SplitGrapheme"
+        )
+        selection = EditorSelection(
+            doc.input.index.snap(Position(delta.map(selection.anchor.offset))),
+            doc.input.index.snap(Position(delta.map(selection.cursor.offset)))
+        )
+        splices.add(delta)
+    }
+    return StoryCandidate(start.{doc: doc, selection: selection}, patches, splices.toArray())
+}
+
+/** Project a foreign commit through disjoint local undo/redo entries. A
+ * conflicting historical entry stops that branch instead of reverting others. */
+internal class StoryProjection(
+    private val root: Revision,
+    private val patches: Array<StoryReplacement>,
+    private val actor: String,
+    private val tracked: Boolean,
+    private val stamp: Long
+) {
+    private var previous = patches
+    fun apply(from: Revision, to: Revision): Revision? {
+        val prior = if (from.doc.input === root.doc.input) patches else previous
+        val edits = storyDelta(from.doc, to.doc)
+        val mapped = ArrayList<StoryReplacement>()
+        for (p in prior) {
+            var at = p.range
+            for (d in edits)
+                at = d.untouched(at) ?: return None
+            mapped.add(p.{range: at})
+        }
+        previous = mapped.toArray()
+        return try {
+            Some(reviseStory(to, previous, actor, tracked, stamp).revision)
+        } catch (_: IllegalArgumentException) {
+            None
+        }
+    }
+}
+
+/** Issued by the host for one document lifetime and one read/write scope.
+ * Keep this capability in the host, and expose only the bounded results. */
+internal class StoryTask(
+    private val editor: Editor,
+    val id: String,
+    val source: String,
+    initial: ByteRange,
+    val access: EditAccess
+) {
+    private val owner = editor.journal
+    private var area = initial
+    private var committing = false
+    private fun commit(value: StoryCandidate, accepted: Boolean) {
+        committing = true
+        try {
+            editor.commitStory(value, source, accepted)
+        } finally {
+            committing = false
+        }
+    }
+    private var active = true
+    private var serial = 0L
+    private val plans = ArrayList<StoryPlan>()
+    val connected: Boolean get() = active && owner === editor.journal && owner.active
+    val revision: Long get() = owner.revision
+    init {
+        requireStory(id != "" && source != "" && owner.active, "Disconnected")
+        editor.doc.input.index.check(initial)
+        requireStory(
+            editor.doc.input.index.isGrapheme(initial.start) &&
+                editor.doc.input.index.isGrapheme(initial.end),
+            "SplitGrapheme"
+        )
+        owner.attach(this)
+    }
+    fun cancel() {
+        active = false
+        for (p in plans)
+            if (p.status == "PendingReview") {
+                p.status = "Cancelled";
+                p.version = revision
+            }
+    }
+    fun observe() {
+        if (!connected) return
+        val moved = owner.range(revision - 1L, area, true, committing)
+        if (moved == None) {
+            cancel();
+            return
+        }
+        area = moved!!
+        for (p in plans)
+            if (p.status == "PendingReview" && p.version < owner.oldest) {
+                p.status = "Refresh";
+                p.reason = "HistoryExpired"
+            }
+    }
+    private fun check() {
+        requireStory(connected, "Disconnected")
+        requireStory(editor.marked == None, "Composing")
+    }
+    fun scope(): ByteRange {
+        check();
+        return area
+    }
+    fun read(): VisibleStory {
+        check();
+        return editor.doc.projection(area, revision)
+    }
+    fun target(r: ByteRange): StoryTarget {
+        check()
+        requireStory(r.start >= area.start && r.end <= area.end && r.start <= r.end, "NoPermission")
+        val doc = editor.doc
+        requireStory(
+            doc.input.index.isGrapheme(r.start) && doc.input.index.isGrapheme(r.end),
+            "SplitGrapheme"
+        )
+        return StoryTarget(this, revision, r, doc.input.index.slice(r))
+    }
+    fun visible(base: Long, from: Long, to: Long): StoryTarget {
+        val view = read()
+        requireStory(from >= 0L && from <= to && to <= view.text.byteLength, "InvalidRange")
+        requireStory(base == revision, "Refresh")
+        val start = view.modelOffset(from) ?: throw IllegalArgumentException(Some("InlineObject"))
+        val end = view.modelOffset(to) ?: throw IllegalArgumentException(Some("InlineObject"))
+        return target(ByteRange(start, end))
+    }
+    fun find(query: String): StoryTarget {
+        check()
+        requireStory(query != "", "InvalidRange")
+        val input = editor.doc.input
+        var match: ByteRange? = None
+        for (i in input.index.graphemes) {
+            if (i < area.start) continue
+            val end = i + query.byteLength
+            if (end > area.end) break
+            if (!input.index.isGrapheme(end)) continue
+            val r = ByteRange(i, end)
+            if (input.index.slice(r) != query) continue
+            requireStory(match == None, "Ambiguous")
+            match = Some(r)
+        }
+        return target(match ?: throw IllegalArgumentException(Some("MissingTarget")))
+    }
+    fun locate(ref: StoryTarget): ByteRange {
+        check()
+        requireStory(ref.owner === this, "Disconnected")
+        requireStory(ref.base >= owner.oldest, "HistoryExpired")
+        val r = owner.range(ref.base, ref.region) ?: throw IllegalArgumentException(Some("Overlap"))
+        requireStory(r.start >= area.start && r.end <= area.end, "NoPermission")
+        val doc = editor.doc
+        requireStory(
+            doc.input.index.isGrapheme(r.start) && doc.input.index.isGrapheme(r.end),
+            "SplitGrapheme"
+        )
+        requireStory(doc.input.index.slice(r) == ref.expected, "PreconditionFailed")
+        return r
+    }
+    fun events(after: Long): Array<StoryEvent>? {
+        check()
+        val log = owner.events(after) ?: return None
+        val out = ArrayList<StoryEvent>()
+        for (e in log) {
+            if (e.actor == source || e.author == source) continue
+            val r = owner.range(e.version, e.affected, true) ?: continue
+            if (r.end < area.start || r.start > area.end) continue
+            out
+                .add(
+                    StoryEvent(
+                        e.version,
+                        e.actor,
+                        e.kind,
+                        [],
+                        ByteRange(maxSize(area.start, r.start), minSize(area.end, r.end)),
+                        e.author
+                    )
+                )
+        }
+        return Some(out.toArray())
+    }
+    fun status(id: Long): StoryPlan? {
+        for (plan in plans)
+            if (plan.request == id) return Some(plan)
+        return None
+    }
+    fun preview(plan: StoryPlan): StoryCandidate {
+        check()
+        requireStory(
+            plan.changes.size > 0L && plan.changes.size <= 256L && plan.reads.size <= 1024L,
+            "InvalidRange"
+        )
+        for (read in plan.reads) {
+            val _ = locate(read)
+        }
+        val changes = ArrayList<StoryReplacement>()
+        for (item in plan.changes) {
+            requireStory(item.text.byteLength <= 1048576L, "InvalidRange")
+            val r = locate(item.target)
+            val doc = editor.doc
+            for (o in doc.input.objects)
+                requireStory(intersect(o.range, r) == None, "InlineObject")
+            changes.add(minimal(doc, r, item.text))
+        }
+        val sorted = changes.toArray().sortedBy { x -> -x.range.start }
+        return editor.preview(Array<StoryReplacement>(sorted.size) { i -> sorted[i] }, source)
+    }
+    fun submit(plan: StoryPlan, propose: Boolean = true): StoryPlan {
+        val prior = status(plan.request)
+        if (prior?.request != None) {
+            val p = prior!!
+            requireStory(
+                p.changes.size ==
+                    plan.changes.size &&
+                    p.reads.size ==
+                    plan.reads.size &&
+                    p.group ==
+                    plan.group &&
+                    p.proposed ==
+                    propose,
+                "ReusedSequence"
+            )
+            for (i in 0L..<p.changes.size)
+                requireStory(
+                    p.changes[i].target ===
+                        plan.changes[i].target &&
+                        p.changes[i].text ==
+                        plan.changes[i].text,
+                    "ReusedSequence"
+                )
+            for (i in 0L..<p.reads.size)
+                requireStory(p.reads[i] === plan.reads[i], "ReusedSequence")
+            return p
+        }
+        check()
+        requireStory(if (propose) access.suggest else access.write, "NoPermission")
+        requireStory(plan.request > serial, "ReceiptExpired")
+        requireStory(plan.request == serial + 1L, "SequenceGap")
+        val candidate = preview(plan)
+        plan.proposed = propose
+        plan.version = revision
+        if (plans.size >= 256L) {
+            var at = 0L
+            while (at < plans.size && plans[at].status == "PendingReview")
+                at += 1L
+            requireStory(at < plans.size, "QueueFull")
+            plans.removeAt(at)
+        }
+        if (!propose) {
+            commit(candidate, false)
+            plan.status = "Applied"
+            plan.version = revision
+        }
+        serial = plan.request
+        plans.add(plan)
+        return plan
+    }
+    /** Called only by the owning user interface. The task producer has no
+  * access to the review entry point in the transport. */
+    fun decide(request: Long, accept: Boolean, reviewer: String): StoryPlan {
+        val plan = status(request) ?: throw IllegalArgumentException(Some("UnknownProposal"))
+        if (plan.status != "PendingReview") return plan
+        check()
+        requireStory(reviewer != "", "NoPermission")
+        if (!accept)
+            plan.status = "Rejected"
+        else {
+            try {
+                val candidate = preview(plan)
+                commit(candidate, true)
+                plan.status = "Accepted"
+            } catch (err: IllegalArgumentException) {
+                plan.status = "Refresh"
+                plan.reason = err.message ?: "PreconditionFailed"
+            }
+        }
+        plan.reviewer = reviewer
+        plan.version = revision
+        return plan
+    }
+}

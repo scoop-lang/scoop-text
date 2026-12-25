@@ -42,6 +42,65 @@ private class Reader(val pkg: OpcPackage) {
         return None
     }
     private val separators = ArrayList<DocxNoteSeparator>()
+    private val comments = HashMap<String, DocxMarker>()
+    private val marked = HashMap<String, Boolean>()
+    private fun readComments() {
+        val parent = HashMap<String, String>()
+        val done = HashMap<String, Boolean>()
+        val ns = "http://schemas.microsoft.com/office/word/2012/wordml"
+        for (rel in links)
+            if (!rel.external && rel.type.endsWith("/commentsExtended")) {
+                for (e in Xml.parse(pkg.requireBytes(rel.target)).root.elements()) {
+                    val id = e.attributeNS(Some(ns), "paraId") ?: continue
+                    parent[id] = e.attributeNS(Some(ns), "paraIdParent") ?: ""
+                    done[id] = e.attributeNS(Some(ns), "done") == Some("1")
+                }
+            }
+        val byPara = HashMap<String, String>()
+        val ids = ArrayList<String>()
+        for (c in part("comments").elements()) {
+            if (!c.isWord() || c.localName != "comment") continue
+            val key = c.attr("id")
+            val text = StringBuilder()
+            var para = "";
+            var first = true
+            for (p in c.elements())
+                if (p.localName == "p") {
+                    if (!first) text.append("\n")
+                    first = false
+                    para = p
+                        .attributeNS(
+                            Some("http://schemas.microsoft.com/office/word/2010/wordml"),
+                            "paraId"
+                        ) ?:
+                        ""
+                    for (r in p.elements())
+                        if (r.localName == "r" || r.localName == "hyperlink")
+                            text.append(r.textContent)
+                }
+            comments[key] = DocxMarker(
+                "commentStart",
+                key,
+                text.toString(),
+                c.attr("author"),
+                c.attr("date"),
+                "",
+                done[para] == Some(true)
+            )
+            if (para != "") {
+                byPara[para] = key;
+                ids.add(para)
+            }
+        }
+        for (para in ids) {
+            val root = byPara[parent[para] ?: ""] ?: continue
+            val item = comments[root] ?: continue
+            val response = comments[byPara[para]!!] ?: continue
+            comments[root] = item.{
+                replies: item.replies + (if (item.replies == "") "" else "\n") + response.text
+            }
+        }
+    }
     private val footnotes = HashMap<String, NoteBody>()
     private val endnotes = HashMap<String, NoteBody>()
     private val sections = ArrayList<DocxSection>()
@@ -222,7 +281,109 @@ private class Reader(val pkg: OpcPackage) {
                 case "fldChar" -> out.add(DocxRun("", font, field = e.attr("fldCharType")))
                 case "instrText" ->
                     out.add(DocxRun("", font, field = e.textContent.trim().substringBefore(' ')))
-                case "ins" -> inlineContent(e, font, rels, out, url, tag)
+
+                case "commentRangeStart" -> {
+                    val id = e.attr("id");
+                    val c = comments[id] ?: continue
+                    marked[id] = true
+                    out.add(DocxRun("", font, marker = Some(c)))
+                }
+
+                case "commentRangeEnd" ->
+                    if (comments[e.attr("id")]?.id != None)
+                        out
+                            .add(
+                                DocxRun(
+                                    "",
+                                    font,
+                                    marker = Some(DocxMarker("commentEnd", e.attr("id")))
+                                )
+                            )
+
+                case "commentReference" -> {
+                    val id = e.attr("id");
+                    val c = comments[id] ?: continue
+                    if (marked[id] != Some(true)) {
+                        out.add(DocxRun("", font, marker = Some(c)))
+                        out.add(DocxRun("", font, marker = Some(DocxMarker("commentEnd", id))))
+                    }
+                }
+
+                case "bookmarkStart" ->
+                    if (e.attr("name") != "_GoBack")
+                        out
+                            .add(
+                                DocxRun(
+                                    "",
+                                    font,
+                                    marker = Some(
+                                        DocxMarker("bookmarkStart", e.attr("id"), e.attr("name"))
+                                    )
+                                )
+                            )
+                case "bookmarkEnd" ->
+                    out
+                        .add(
+                            DocxRun(
+                                "",
+                                font,
+                                marker = Some(DocxMarker("bookmarkEnd", e.attr("id")))
+                            )
+                        )
+
+                case "ins" -> {
+                    val id = e.attr("id")
+                    out
+                        .add(
+                            DocxRun(
+                                "",
+                                font,
+                                marker = Some(
+                                    DocxMarker(
+                                        "insertStart",
+                                        id,
+                                        "",
+                                        e.attr("author"),
+                                        e.attr("date")
+                                    )
+                                )
+                            )
+                        )
+                    inlineContent(e, font, rels, out, url, tag)
+                    out.add(DocxRun("", font, marker = Some(DocxMarker("insertEnd", id))))
+                }
+
+                case "del" -> {
+                    val removed = StringBuilder()
+                    var face = font
+                    for (r in e.elements())
+                        if (r.localName == "r") {
+                            face = styles.font(font, r.child("rPr"))
+                            for (child in r.elements()) {
+                                if (child.localName == "delText") removed.append(child.textContent)
+                                if (child.localName == "tab") removed.append("\t")
+                                if (child.localName == "br") removed.append("\n")
+                            }
+                        }
+                    if (removed.toString() != "")
+                        out
+                            .add(
+                                DocxRun(
+                                    "",
+                                    face,
+                                    marker = Some(
+                                        DocxMarker(
+                                            "delete",
+                                            e.attr("id"),
+                                            removed.toString(),
+                                            e.attr("author"),
+                                            e.attr("date")
+                                        )
+                                    )
+                                )
+                            )
+                }
+
                 case "smartTag" -> inlineContent(e, font, rels, out, url, tag)
                 case "customXml" -> inlineContent(e, font, rels, out, url, tag)
                 case "moveTo" -> inlineContent(e, font, rels, out, url, tag)
@@ -404,6 +565,7 @@ private class Reader(val pkg: OpcPackage) {
         val content = doc.child("body")
         if (!doc.isWord() || doc.localName != "document" || content.name == "_")
             throw IllegalArgumentException(Some("missing WordprocessingML body"))
+        readComments()
         collectNotes(part("footnotes"), footnotes, false)
         collectNotes(part("endnotes"), endnotes, true)
         body(content)

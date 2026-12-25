@@ -145,7 +145,11 @@ private class StyleReader(sheet: XmlElement, theme: XmlElement) {
             alignment.attr("horizontal"), alignment.attr("vertical"), alignment.has("wrapText"),
             formats[format] ?: xlsxNumberFormat(format),
             border.child("left").attr("style"), border.child("right").attr("style"),
-            border.child("top").attr("style"), border.child("bottom").attr("style")
+            border.child("top").attr("style"), border.child("bottom").attr("style"),
+            color(border.child("left").child("color")), color(border.child("right").child("color")),
+            color(border.child("top").child("color")), color(border.child("bottom").child("color")),
+            alignment.number("indent"), alignment.has("shrinkToFit"), alignment
+                .number("textRotation")
         )
     }
 }
@@ -171,8 +175,14 @@ private fun XmlWriter.fill(kind: String, color: String = "") {
     endElement()
 }
 
-private fun XmlWriter.edge(side: String, style: String) {
-    if (style == "") emptyElement(side) else emptyElement(side, [a("style", style)])
+private fun XmlWriter.edge(side: String, style: String, color: String) {
+    if (style == "")
+        emptyElement(side)
+    else {
+        startElement(side, [a("style", style)])
+        if (color.byteLength == 6L) emptyElement("color", [a("rgb", "FF" + color)])
+        endElement()
+    }
 }
 
 private fun XmlWriter.font(s: XlsxStyle) {
@@ -187,7 +197,7 @@ private fun XmlWriter.font(s: XlsxStyle) {
     endElement()
 }
 
-internal fun writeStyles(styles: Array<XlsxStyle>): Array<Byte> = xmlPart(
+internal fun writeStyles(styles: Array<XlsxStyle>, rules: Array<XlsxRule>): Array<Byte> = xmlPart(
     "styleSheet",
     [a("xmlns", spreadsheetNS)]
 ) { xml ->
@@ -233,10 +243,10 @@ internal fun writeStyles(styles: Array<XlsxStyle>): Array<Byte> = xmlPart(
     xml.startElement("borders", count)
     for (s in styles) {
         xml.startElement("border")
-        xml.edge("left", s.left)
-        xml.edge("right", s.right)
-        xml.edge("top", s.top)
-        xml.edge("bottom", s.bottom)
+        xml.edge("left", s.left, s.leftColor)
+        xml.edge("right", s.right, s.rightColor)
+        xml.edge("top", s.top, s.topColor)
+        xml.edge("bottom", s.bottom, s.bottomColor)
         xml.emptyElement("diagonal")
         xml.endElement()
     }
@@ -271,6 +281,9 @@ internal fun writeStyles(styles: Array<XlsxStyle>): Array<Byte> = xmlPart(
         if (s.alignment != "") attrs.add(a("horizontal", s.alignment))
         if (s.vertical != "") attrs.add(a("vertical", s.vertical))
         if (s.wrap) attrs.add(a("wrapText", "1"))
+        if (s.indent > 0L) attrs.add(a("indent", s.indent.toString()))
+        if (s.shrink) attrs.add(a("shrinkToFit", "1"))
+        if (s.rotation != 0L) attrs.add(a("textRotation", s.rotation.toString()))
         if (attrs.size > 0L) xml.emptyElement("alignment", attrs.toArray())
         xml.endElement()
     }
@@ -278,4 +291,5 @@ internal fun writeStyles(styles: Array<XlsxStyle>): Array<Byte> = xmlPart(
     xml.startElement("cellStyles", [a("count", "1")])
     xml.emptyElement("cellStyle", [a("name", "Normal"), a("xfId", "0"), a("builtinId", "0")])
     xml.endElement()
+    writeRuleStyles(xml, rules)
 }

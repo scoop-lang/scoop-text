@@ -156,7 +156,7 @@ def prepare_project(project):
     desktop = HERE.parent / "word-lite/src"
     shared = project / "src/shared"
     for name in (
-        "actions", "commands", "document", "drawing", "editor", "objects",
+        "actions", "commands", "document", "drawing", "editor", "coauthor", "objects",
         "office-export", "office", "office-files", "passive", "pages", "pictures", "sample", "search",
         "storage", "styles", "visible", "reading-anchor", "formula/controller", "formula/layout",
         "formula/source", "proofing/inspectors", "proofing/session",

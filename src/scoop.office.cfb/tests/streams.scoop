@@ -30,6 +30,41 @@ private class Streams {
         assertEquals(data[size - 1L], back[0L].data[size - 1L])
     }
     @Test
+    fun acceptsUnpaddedStreamButRequiresAllPayloadAndMetadata() {
+        // The writer places the FAT last. Swap it with the last payload
+        // sector to simulate an unpadded file without storing a fixture.
+        val payload = Array<Byte>(4096L + 37L) { i -> (i + 1L).toByte() }
+        val raw = writeCfb([CfbStream("Data", payload)])
+        val tail = 8L
+        val fat = raw[76L].toLong()
+        val base = (tail + 1L) * 512L
+        val end = (fat + 1L) * 512L
+        assertEquals(raw.size, end + 512L)
+        val moved = MutableArray<Byte>(end + 37L) { i ->
+            if (i >= end)
+                raw[base + i - end]
+            else if (i >= base && i < base + 512L) raw[end + i - base] else raw[i]
+        }
+        moved[76L] = tail.toByte()
+        moved[base + (tail - 1L) * 4L] = fat.toByte()
+        moved[base + tail * 4L] = (-3).toByte()
+        moved[base + fat * 4L] = (-2).toByte()
+        val bytes = readCfb(moved.toArray())[0L].data
+        assertEquals(payload.size, bytes.size)
+        for (i in 0L..<bytes.size)
+            assertEquals(payload[i], bytes[i])
+        assertFailsWith<IllegalArgumentException> {
+            readCfb(Array<Byte>(moved.size - 1L) { i -> moved[i] })
+        }
+        assertFailsWith<IllegalArgumentException> {
+            readCfb(Array<Byte>(raw.size - 1L) { i -> raw[i] })
+        }
+        assertFailsWith<IllegalArgumentException> {
+            readCfb(Array<Byte>(raw.size + 1L) { i -> if (i < raw.size) raw[i] else 0.toByte() })
+        }
+    }
+
+    @Test
     fun rejectsAliasCyclesAndTruncation() {
         assertFailsWith<IllegalArgumentException> {
             writeCfb([CfbStream("A", []), CfbStream("a", [])])

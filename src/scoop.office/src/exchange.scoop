@@ -41,7 +41,8 @@ private fun binary(data: Array<Byte>): OfficeInfo {
         )
             macros = true
     }
-    val text = cfbStream(streams, "WordDocument")?.size != None
+    val word = cfbStream(streams, "WordDocument")
+    val text = word?.size != None
     val book = cfbStream(streams, "Workbook")?.size !=
         None ||
         cfbStream(streams, "Book")?.size !=
@@ -49,7 +50,9 @@ private fun binary(data: Array<Byte>): OfficeInfo {
     val slides = cfbStream(streams, "PowerPoint Document")?.size != None
     if (text && !book && !slides)
         return OfficeInfo(
-            if (cfbStream(streams, "WpsCustomData")?.size != None) "wps" else "doc",
+            if (cfbStream(streams, "WpsCustomData")?.size == None)
+                "doc"
+            else if (word!!.size > 10L && (word!![10L].toInt() and 1) != 0) "wpt" else "wps",
             "text",
             macros
         )
@@ -63,9 +66,48 @@ private fun binary(data: Array<Byte>): OfficeInfo {
     return unknown()
 }
 
+/** Templates open as editable documents. This maps only the working
+ * format, never the output file name or the type of a requested write. */
+public fun officeDocumentFormat(format: String): String {
+    val ext = format.lowercaseAscii()
+    return when (ext) {
+        case "wpt" -> "wps"
+        case "ett" -> "et"
+        case "dpt" -> "dps"
+        else -> ext
+    }
+}
+
+/** Resolve WPS-compatible variants only after identifying the file family.
+ * The hint is the extension without a dot. A mismatched hint never changes
+ * the family or masks an invalid compound file or ZIP. */
+public fun inspectOffice(data: Array<Byte>, formatHint: String = ""): OfficeInfo {
+    val info = detectOffice(data)
+    val hint = formatHint.lowercaseAscii()
+    val family = when (officeDocumentFormat(hint)) {
+        case "wps" -> "text"
+        case "et" -> "sheet"
+        case "dps" -> "slide"
+        else -> return info
+    }
+    if (info.family !=
+        family ||
+        info.format ==
+        "wpt" ||
+        info.format ==
+        "odt" ||
+        info.format ==
+        "ods" ||
+        info.format ==
+        "odp"
+    )
+        return info
+    return info.{format: hint}
+}
+
 /** Probe only the ZIP directory and two small metadata parts. No URI is fetched.
  * A compatible DPS without vendor metadata is indistinguishable from PPT. */
-public fun inspectOffice(data: Array<Byte>): OfficeInfo {
+private fun detectOffice(data: Array<Byte>): OfficeInfo {
     if (isCfb(data)) return binary(data)
     var mime = ""
     var types = ""
@@ -121,7 +163,7 @@ public fun inspectOffice(data: Array<Byte>): OfficeInfo {
 }
 
 public fun readOffice(data: Array<Byte>, format: String = ""): OfficeFile {
-    val key = if (format == "") inspectOffice(data).format else format.lowercaseAscii()
+    val key = officeDocumentFormat(if (format == "") inspectOffice(data).format else format)
     return when (key) {
         case "docx" -> OfficeFile.Document(readDocx(data))
         case "doc" -> OfficeFile.Document(readDoc(data))

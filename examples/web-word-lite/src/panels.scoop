@@ -180,7 +180,18 @@ private fun saveBook(w: XlsxWorkbook, v: JsonValue): XlsxWorkbook {
     return XlsxWorkbook(sheets, styles, v.number("active"), v.flag("date1904"))
 }
 
+// Keep shared media outside the JSON snapshots and the UI's undo history.
+private fun indexImage(media: ArrayList<Array<Byte>>, image: Array<Byte>): Long {
+    for (i in 0L..<media.size)
+        if (media[i] === image) return i
+    val index = media.size
+    media.add(image)
+    outputSlideImage(image)
+    return index
+}
+
 private fun slideData(deck: PptxPresentation): JsonValue = jsonObject {
+    val media = ArrayList<Array<Byte>>()
     add("width", measure(deck.width))
     add("height", measure(deck.height))
     add(
@@ -221,7 +232,7 @@ private fun slideData(deck: PptxPresentation): JsonValue = jsonObject {
                                 a.image
                             else
                                 a.embedded?.preview ?: []
-                            if (image.size > 0L) add("image", stringValue(imageUrl(image)))
+                            if (image.size > 0L) add("media", integer(indexImage(media, image)))
                         }
                     }
                 )

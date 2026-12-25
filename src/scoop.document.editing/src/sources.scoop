@@ -1,0 +1,505 @@
+package scoop.document.editing
+
+import scoop.collections.HashMap
+
+/** The owner authenticates and binds these fields before giving out a port.
+ * Origin is a producer chosen by the host, never an authorization rule. */
+public enum ActorKind {
+    Human, Agent, Service
+}
+
+public struct EditSource(
+    val actor: String,
+    val instance: String,
+    val kind: ActorKind,
+    val origin: String,
+    val onBehalfOf: String = ""
+)
+
+public struct EditAccess(
+    val write: Boolean = false,
+    val suggest: Boolean = false,
+    val review: Boolean = false
+)
+
+public enum EditIntent {
+    Change, Accept, Undo, Redo
+}
+
+/** One immutable operation can represent an entire domain transaction. */
+public class EditResult<M, O> public constructor(
+    public val document: M,
+    public val inverse: O
+)
+
+/** Pure functions. None rejects the entire operation without consuming a sequence. */
+public interface EditModel<M, O> {
+    public fun apply(document: M, operation: O): EditResult<M, O>?
+    public fun rebase(operation: O, over: O): O?
+    /** Project the inspection range only. Never apply this approximation. */
+    public fun mapFocus(operation: O, over: O): O
+    public fun same(first: O, second: O): Boolean
+    public fun inspect(document: M, operation: O): EditExcerpt?
+    public fun validate(document: M, operation: O): EditCode?
+}
+
+public class EditEvent<O> internal constructor(
+    public val revision: Long,
+    public val source: EditSource,
+    public val author: EditSource,
+    public val sequence: Long,
+    public val base: Long,
+    public val operation: O,
+    public val intent: EditIntent,
+    public val compensates: Long,
+    public val proposalId: Long,
+    public val before: EditExcerpt?,
+    public val after: EditExcerpt?
+)
+
+public enum ReviewState {
+    Pending, Accepted, Rejected
+}
+
+public class EditProposal<O> internal constructor(
+    internal val lifetime: HistoryEpoch,
+    public val id: Long,
+    public val source: EditSource,
+    public val base: Long,
+    public val operation: O
+) {
+    internal var result: EditReceipt<O>? = None
+    public val outcome: EditReceipt<O>? get() = result
+    internal var decision = ReviewState.Pending
+    internal var reviewer: EditSource? = None
+    public val state: ReviewState get() = decision
+    public val decidedBy: EditSource? get() = reviewer
+}
+
+internal class Inverse<O>(val base: Long, val operation: O)
+
+/** A port carries capabilities for precisely one producer in one session.
+ * Sequence numbers cover successful mutations, including undo and approval. */
+public class EditPort<M, O> internal constructor(
+    internal val owner: EditSession<M, O>,
+    public val source: EditSource,
+    internal val access: EditAccess
+) {
+    internal var active = true
+    internal var sequence = 0L
+    internal val back = ArrayList<Inverse<O>>()
+    internal val forward = ArrayList<Inverse<O>>()
+    internal val drafts = ArrayList<EditReceipt<O>>()
+    internal var draftSequence = 0L
+    public val nextSuggestion: Long get() = draftSequence + 1L
+    public val connected: Boolean get() = active
+    public val nextSequence: Long get() = sequence + 1L
+    public val revision: Long get() = owner.revision
+    public val canUndo: Boolean
+        get() = active && back.size > 0L && back[back.size - 1L].base >= owner.oldestBase
+    public val canRedo: Boolean
+        get() = active && forward.size > 0L && forward[forward.size - 1L].base >= owner.oldestBase
+    public fun receipt(sequence: Long): EditReceipt<O>? = if (active)
+        owner.receipt(this, sequence)
+    else
+        None
+    /** Recover pending or decided suggestions using their own request sequence. */
+    public fun suggestion(request: Long): EditReceipt<O>? {
+        if (!active) return None
+        for (draft in drafts)
+            if (draft.sequence == request) {
+                val proposal = draft.proposal!!
+                return Some(proposal.outcome ?: draft)
+            }
+        return None
+    }
+    public fun context(operation: O): EditExcerpt? = if (active) owner.context(operation) else None
+    public fun around(revision: Long, radius: Long = 2L): Array<EditEvent<O>>? = if (active)
+        owner.around(revision, radius)
+    else
+        None
+    public fun submit(sequence: Long, base: Long, operation: O): EditReceipt<O> = owner
+        .applyEdit(this, sequence, base, operation, EditIntent.Change, 0L, None)
+    public fun undo(sequence: Long): EditReceipt<O> = owner.replay(this, sequence, true)
+    public fun redo(sequence: Long): EditReceipt<O> = owner.replay(this, sequence, false)
+    public fun suggest(base: Long, operation: O, request: Long = nextSuggestion): EditReceipt<O> =
+        owner.propose(this, base, operation, request)
+    public fun accept(sequence: Long, proposal: EditProposal<O>): EditReceipt<O> = owner
+        .applyEdit(
+            this,
+            sequence,
+            proposal.base,
+            proposal.operation,
+            EditIntent.Accept,
+            0L,
+            Some(proposal)
+        )
+    public fun reject(proposal: EditProposal<O>): EditReceipt<O> = owner.reject(this, proposal)
+    public fun view(): EditView<M, O> = EditView(this)
+    internal var cursor: EditPresence? = None
+    public fun presence(base: Long, selection: EditSelection?): Boolean = owner
+        .publish(this, base, selection)
+    public fun close() {
+        owner.disconnect(this)
+    }
+}
+
+/** Single serialized owner per document lifetime. Producers use EditPort.
+ * Persist or forward accepted events before trimming the bounded in-memory log. */
+public class EditSession<M, O> public constructor(
+    public val documentId: String,
+    initial: M,
+    private val model: EditModel<M, O>,
+    private val capacity: Long = 256L,
+    private val allow: (EditSource, M, O) -> Boolean = { _, _, _ -> true }
+) {
+    private var value = initial
+    private var version = 0L
+    private val lifetime = HistoryEpoch()
+    private var serial = 0L
+    private var applying = false
+    private val log = ArrayList<EditEvent<O>>()
+    private val results = ArrayList<EditReceipt<O>>()
+    private val ports = ArrayList<EditPort<M, O>>()
+    private val pending = ArrayList<EditProposal<O>>()
+    private val used = HashMap<String, Boolean>()
+    init {
+        if (capacity < 1L || documentId == "")
+            throw IllegalArgumentException(Some("invalid session"))
+    }
+    public val current: M get() = value
+    public val revision: Long get() = version
+    public val oldestBase: Long get() = version - log.size
+    public val proposals: Array<EditProposal<O>> get() = pending.toArray()
+    private fun idle() {
+        if (applying) throw IllegalStateException(Some("reentrant edit"))
+    }
+    public fun connect(source: EditSource, access: EditAccess): EditPort<M, O> {
+        idle()
+        if (source.actor ==
+            "" ||
+            source.instance ==
+            "" ||
+            source.origin ==
+            "" ||
+            used.containsKey(source.instance)
+        )
+            throw IllegalArgumentException(Some("invalid or reused source instance"))
+        val port = EditPort(this, source, access)
+        ports.add(port)
+        used.put(source.instance, true)
+        return port
+    }
+    internal fun publish(port: EditPort<M, O>, base: Long, selection: EditSelection?): Boolean {
+        idle()
+        if (!port.active || base != version) return false
+        port.cursor = when (selection) {
+            case Some(val value) -> Some(EditPresence(port.source, version, value))
+            case None -> None
+        }
+        return true
+    }
+    internal fun others(port: EditPort<M, O>): Array<EditPresence> {
+        val cursors = ArrayList<EditPresence>()
+        for (p in ports)
+            if (p !== port) {
+                val cursor = p.cursor ?: continue
+                if (cursor.revision >= oldestBase) cursors.add(cursor)
+            }
+        return cursors.toArray()
+    }
+    internal fun disconnect(port: EditPort<M, O>) {
+        idle()
+        port.active = false
+        port.back.clear()
+        port.forward.clear()
+        port.drafts.clear()
+        for (i in 0L..<ports.size)
+            if (ports[i] === port) {
+                ports.removeAt(i)
+                return
+            }
+    }
+    /** None means that a consistent checkpoint is required. */
+    public fun changesSince(base: Long): Array<EditEvent<O>>? {
+        if (base < oldestBase || base > version) return None
+        return Some(Array<EditEvent<O>>(version - base) { i -> log[base - oldestBase + i] })
+    }
+    internal fun receipt(port: EditPort<M, O>, seq: Long): EditReceipt<O>? {
+        for (item in results)
+            if (item.sequence == seq && item.source.instance == port.source.instance)
+                return Some(item)
+        return None
+    }
+    internal fun context(operation: O): EditExcerpt? = model.inspect(value, operation)
+    internal fun around(rev: Long, radius: Long): Array<EditEvent<O>>? {
+        if (rev <= oldestBase || rev > version || radius < 0L || radius > capacity) return None
+        val index = rev - oldestBase - 1L
+        val start = if (index < radius) 0L else index - radius
+        val end = if (radius >= log.size - index) log.size else index + radius + 1L
+        return Some(Array<EditEvent<O>>(end - start) { i -> log[start + i] })
+    }
+    private fun projectedContext(base: Long, operation: O): EditExcerpt? {
+        var focus = operation
+        for (i in (base - oldestBase)..<log.size)
+            focus = model.mapFocus(focus, log[i].operation)
+        return context(focus)
+    }
+    internal fun propose(
+        port: EditPort<M, O>,
+        base: Long,
+        operation: O,
+        request: Long
+    ): EditReceipt<O> {
+        idle()
+        fun failed(code: EditCode): EditReceipt<O> = failure(
+            port,
+            request,
+            base,
+            Some(operation),
+            code
+        )
+        if (!port.active) return failed(EditCode.Disconnected)
+        if (!port.access.suggest) return failed(EditCode.NoPermission)
+        if (request < 1L || request > port.nextSuggestion) return failed(EditCode.SequenceGap)
+        if (request <= port.draftSequence) {
+            for (draft in port.drafts)
+                if (draft.sequence == request) {
+                    if (draft.base != base || !model.same(operation, draft.requested!!))
+                        return failed(EditCode.ReusedSequence)
+                    return draft.duplicate()
+                }
+            return failed(EditCode.ReceiptExpired)
+        }
+        if (base < oldestBase) return failed(EditCode.HistoryExpired)
+        if (base > version) return failed(EditCode.FutureRevision)
+        if (pending.size >= capacity || serial == Long.MAX_VALUE) return failed(EditCode.QueueFull)
+        applying = true
+        try {
+            var op = operation
+            for (i in (base - oldestBase)..<log.size) {
+                val event = log[i]
+                op = model.rebase(op, event.operation) ?:
+                    return failure(
+                        port,
+                        request,
+                        base,
+                        Some(operation),
+                        EditCode.Overlap,
+                        projectedContext(base, operation),
+                        event.revision
+                    )
+            }
+            val reason = model.validate(value, op)
+            when (reason) {
+                case Some(val code) ->
+                    return failure(port, request, base, Some(operation), code, context(op))
+                case None -> Unit
+            }
+            val before = context(op)
+            serial += 1L
+            val proposal = EditProposal(lifetime, serial, port.source, base, operation)
+            pending.add(proposal)
+            val reply = EditReceipt(
+                documentId, port.source, request, base, Some(operation), EditCode.PendingReview,
+                EditAdvice.AwaitReview, version, before, None, proposal = Some(proposal)
+            )
+            port.draftSequence = request
+            port.drafts.add(reply)
+            if (port.drafts.size > capacity) port.drafts.removeAt(0L)
+            return reply
+        } catch (_: Throwable) {
+            return failed(EditCode.ModelFailure)
+        } finally {
+            applying = false
+        }
+    }
+    private fun find(proposal: EditProposal<O>): Long {
+        for (i in 0L..<pending.size)
+            if (pending[i] === proposal) return i
+        return -1L
+    }
+    private fun decide(at: Long, who: EditSource, state: ReviewState, result: EditReceipt<O>) {
+        val proposal = pending.removeAt(at)
+        proposal.reviewer = Some(who)
+        proposal.decision = state
+        proposal.result = Some(result)
+    }
+    internal fun reject(port: EditPort<M, O>, proposal: EditProposal<O>): EditReceipt<O> {
+        idle()
+        val i = find(proposal)
+        val code = if (!port.active)
+            EditCode.Disconnected
+        else if (!port.access.review)
+            EditCode.NoPermission
+        else if (i < 0L) EditCode.UnknownProposal else EditCode.Rejected
+        val result = failure(port, 0L, proposal.base, Some(proposal.operation), code)
+        if (code == EditCode.Rejected) decide(i, port.source, ReviewState.Rejected, result)
+        return result
+    }
+    private fun failure(
+        port: EditPort<M, O>,
+        seq: Long,
+        base: Long,
+        requested: O?,
+        code: EditCode,
+        before: EditExcerpt? = None,
+        conflict: Long = 0L
+    ): EditReceipt<O> = EditReceipt(
+        documentId, port.source, seq, base, requested, code, editAdvice(code), version, before,
+        None,
+        conflictRevision = conflict
+    )
+    private fun check(
+        port: EditPort<M, O>,
+        sequence: Long,
+        base: Long,
+        requested: O?,
+        intent: EditIntent,
+        proposal: EditProposal<O>?
+    ): EditReceipt<O>? {
+        idle()
+        fun failed(code: EditCode): EditReceipt<O>? = Some(
+            failure(port, sequence, base, requested, code)
+        )
+        if (!port.active) return failed(EditCode.Disconnected)
+        if (!port.access.write) return failed(EditCode.NoPermission)
+        if (sequence < 1L) return failed(EditCode.SequenceGap)
+        if (sequence <= port.sequence) {
+            val old = receipt(port, sequence) ?: return failed(EditCode.ReceiptExpired)
+            val event = old.event!!
+            if (event.intent != intent) return failed(EditCode.ReusedSequence)
+            if (intent ==
+                EditIntent.Change &&
+                (old.base != base || !model.same(old.requested!!, requested!!))
+            )
+                return failed(EditCode.ReusedSequence)
+            if (intent ==
+                EditIntent.Accept &&
+                (proposal!!.lifetime !== lifetime || proposal!!.id != event.proposalId)
+            )
+                return failed(EditCode.ReusedSequence)
+            return Some(old.duplicate())
+        }
+        if (sequence != port.nextSequence) return failed(EditCode.SequenceGap)
+        return None
+    }
+    internal fun replay(port: EditPort<M, O>, sequence: Long, undo: Boolean): EditReceipt<O> {
+        val intent = if (undo) EditIntent.Undo else EditIntent.Redo
+        val status = check(port, sequence, version, None, intent, None)
+        when (status) {
+            case Some(val prior) -> return prior
+            case None -> Unit
+        }
+        val stack = if (undo) port.back else port.forward
+        if (stack.size == 0L) return failure(port, sequence, version, None, EditCode.NoHistory)
+        val step = stack[stack.size - 1L]
+        return applyEdit(port, sequence, step.base, step.operation, intent, step.base, None)
+    }
+    internal fun applyEdit(
+        port: EditPort<M, O>,
+        sequence: Long,
+        base: Long,
+        operation: O,
+        intent: EditIntent,
+        compensates: Long,
+        proposal: EditProposal<O>?
+    ): EditReceipt<O> {
+        val status = check(port, sequence, base, Some(operation), intent, proposal)
+        when (status) {
+            case Some(val prior) -> return prior
+            case None -> Unit
+        }
+        fun failed(code: EditCode): EditReceipt<O> = failure(
+            port,
+            sequence,
+            base,
+            Some(operation),
+            code
+        )
+        if (base < oldestBase || version == Long.MAX_VALUE) return failed(EditCode.HistoryExpired)
+        if (base > version) return failed(EditCode.FutureRevision)
+        var index = -1L
+        var author = port.source
+        when (proposal) {
+            case Some(val p) -> {
+                index = find(p)
+                if (!port.access.review) return failed(EditCode.NoPermission)
+                if (index < 0L) return failed(EditCode.UnknownProposal)
+                author = p.source
+            }
+
+            case None -> Unit
+        }
+        applying = true
+        try {
+            var op = operation
+            val through = ArrayList<EditEvent<O>>()
+            for (i in (base - oldestBase)..<log.size) {
+                val event = log[i]
+                if (through.size > 0L && through[through.size - 1L].revision == event.compensates)
+                    through.removeAt(through.size - 1L)
+                else
+                    through.add(event)
+            }
+            for (event in through)
+                op = model.rebase(op, event.operation) ?:
+                    return failure(
+                        port, sequence, base, Some(operation),
+                        EditCode.Overlap, projectedContext(base, operation), event.revision
+                    )
+            if (!allow(port.source, value, op)) return failed(EditCode.NoPermission)
+            val before = context(op)
+            when (model.validate(value, op)) {
+                case Some(val reason) ->
+                    return failure(port, sequence, base, Some(operation), reason, before)
+                case None -> Unit
+            }
+            val result = model.apply(value, op) ?:
+                return failure(port, sequence, base, Some(operation), EditCode.ModelFailure, before)
+            val after = model.inspect(result.document, result.inverse)
+            val event = EditEvent(
+                version + 1L,
+                port.source,
+                author,
+                sequence,
+                base,
+                op,
+                intent,
+                compensates,
+                proposal?.id ?: 0L,
+                before,
+                after
+            )
+            val reply = EditReceipt(
+                documentId, port.source, sequence, base, Some(operation), EditCode.Applied,
+                EditAdvice.Done, event.revision, before, after, Some(event)
+            )
+            if (index >= 0L) decide(index, port.source, ReviewState.Accepted, reply)
+            value = result.document
+            version = event.revision
+            port.sequence = sequence
+            log.add(event)
+            results.add(reply)
+            if (log.size > capacity) {
+                log.removeAt(0L)
+                results.removeAt(0L)
+            }
+            val undo = intent == EditIntent.Undo
+            if (undo)
+                port.back.removeAt(port.back.size - 1L)
+            else if (intent == EditIntent.Redo)
+                port.forward.removeAt(port.forward.size - 1L)
+            else
+                port.forward.clear()
+            val stack = if (undo) port.forward else port.back
+            stack.add(Inverse(version, result.inverse))
+            if (stack.size > capacity) stack.removeAt(0L)
+            return reply
+        } catch (_: Throwable) {
+            return failed(EditCode.ModelFailure)
+        } finally {
+            applying = false
+        }
+    }
+}

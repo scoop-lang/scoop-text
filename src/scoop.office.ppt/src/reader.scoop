@@ -190,6 +190,8 @@ private class Directory(private val stream: Array<Byte>, user: Array<Byte>) {
 
 private class Pictures(doc: Record, private val bytes: Array<Byte>) {
     private val entries = ArrayList<Record>()
+    // Every reference to one blip shares its immutable compressed payload.
+    private val images = HashMap<Long, Array<Byte>>()
     init {
         val store = doc
             .child(1035L)
@@ -215,7 +217,9 @@ private class Pictures(doc: Record, private val bytes: Array<Byte>) {
         }
         if (mime == "") return box
         val skip = if ((image.instance and 1L) == 0L) 17L else 33L
-        return box.{kind: "picture", mime: mime, image: image.bytes(skip)}
+        val payload = images[offset] ?: image.bytes(skip)
+        images[offset] = payload
+        return box.{kind: "picture", mime: mime, image: payload}
     }
 }
 

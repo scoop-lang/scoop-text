@@ -31,3 +31,15 @@ val marks = kit.marks(next, TextIndex(next))
 [独立测试](tests/framework.scoop)使用自定义上下文和检查器。[Word Lite 接入](../../examples/word-lite/src/actions.scoop)展示如何从扩展生成工具栏并在用户操作中调用命令。[应用模块说明](../../examples/word-lite/EDITING.md)列出每层的职责和验收方法。
 
 在仓库根目录执行 `scoop test src/scoop.document.editing --release`。该包的测试无需图形环境。
+
+## 保存与撤销
+
+- `currentPoint` 表示当前历史节点，`savePoint` 保存最近一次确认的节点。按节点身份计算 `isDirty`。同一深度的新分支拥有不同身份。光标和预编辑可用 amend，正文修改必须 commit。
+- 文件写入前获取不可变快照并调用 beginSave，完成后调用 finishSave(ticket, success)。失败、重复确认、过期写入以及旧文档的票据都不能推进保存点。写入期间继续打字仍会保持未保存状态。同一路径的写入由宿主串行执行。
+- markSaved 用于同步保存，invalidateSavePoint 表示失去持久基准。clearHistory 只释放撤销和重做数据。reset 开始新文档生命周期。
+- `group("粘贴") { ... }` 合并为一个步骤，异常自动回滚。跨事件手势可用 beginGroup、endGroup、cancelGroup 和返回的令牌，按后进先出关闭。嵌套组以最外层名称记录。组内不允许撤销、重做或建立新保存点。
+- undoLabel、redoLabel、undoCount、redoCount 供菜单与状态栏使用。容量淘汰不会把当前状态错误地标为已保存。
+
+## 多来源编辑
+
+[EditSession 与 EditPort](src/sources.scoop) 提供多个独立来源、按实例撤销、审批与去重。[回执](src/receipts.scoop) 提供结果码、下一步建议、实际操作和两侧摘录。详见[调用示例与冲突处理](../../docs/09-collaboration.md)。

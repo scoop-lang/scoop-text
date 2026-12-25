@@ -1,0 +1,199 @@
+package scoop.document.editing
+
+import scoop.text.*
+import scoop.test.*
+
+private fun human(id: String): EditSource = EditSource("user", id, ActorKind.Human, "keyboard")
+
+private fun agent(): EditSource = EditSource("assistant", "run42", ActorKind.Agent, "tool", "user")
+
+private fun insert(at: Long, s: String): TextPatch = TextPatch(ByteRange(at, at), s)
+
+private fun session(s: String): EditSession<String, TextPatch> = EditSession("file", s, TextEdits())
+
+@Test
+private class CollaborationTest {
+    @Test
+    fun concurrentProducersAndUndo() {
+        val doc = session("ab")
+        val a = doc.connect(human("native"), EditAccess(write = true))
+        val b = doc.connect(human("web"), EditAccess(write = true))
+        val bot = doc
+            .connect(
+                EditSource("job", "server", ActorKind.Service, "import"),
+                EditAccess(write = true)
+            )
+        assertTrue(a.submit(1L, 0L, insert(1L, "人")).applied)
+        val reply = b.submit(1L, 0L, insert(1L, "B"))
+        assertEquals(4L, reply.effective!!.range.start)
+        assertEquals("a人", reply.before!!.prefix)
+        assertEquals("b", reply.before!!.suffix)
+        assertEquals("B", reply.after!!.selected)
+        assertEquals("a人Bb", doc.current)
+        assertTrue(bot.submit(1L, 0L, insert(0L, "#")).applied)
+        assertTrue(a.undo(2L).applied)
+        assertEquals("#aBb", doc.current)
+        assertTrue(a.redo(3L).applied)
+        assertEquals("#a人Bb", doc.current)
+        assertEquals(3L, b.around(3L, 1L)!!.size)
+        assertEquals(EditIntent.Undo, b.around(4L, 0L)!![0L].intent)
+        assertTrue(b.undo(2L).applied)
+        assertEquals("#a人b", doc.current)
+    }
+    @Test
+    fun aiCanVerifyCommitAndReplayWithoutRepeatingIt() {
+        val doc = session("net 100 USD")
+        val writer = doc.connect(agent(), EditAccess(write = true))
+        val op = TextPatch(ByteRange(4L, 7L), "125", Some("100"))
+        val reply = writer.submit(1L, 0L, op)
+        assertTrue(reply.applied)
+        assertEquals("net ", reply.before!!.prefix)
+        assertEquals("100", reply.before!!.selected)
+        assertEquals(" USD", reply.after!!.suffix)
+        assertEquals("125", reply.after!!.selected)
+        assertEquals(0L, reply.beforeRevision)
+        assertEquals(1L, reply.revision)
+        assertEquals(1L, writer.receipt(1L)!!.revision)
+        val retry = writer.submit(1L, 0L, op)
+        assertTrue(retry.replayed && retry.applied)
+        assertEquals("125", retry.after!!.selected)
+        assertEquals(EditCode.ReusedSequence, writer.submit(1L, 0L, insert(0L, "x")).code)
+        assertEquals(EditCode.SequenceGap, writer.submit(3L, 1L, op).code)
+        val bad = writer.submit(2L, 1L, op)
+        assertEquals(EditCode.PreconditionFailed, bad.code)
+        assertEquals(EditAdvice.Refresh, bad.advice)
+        assertEquals("125", bad.before!!.selected)
+        assertFalse(bad.applied)
+        assertEquals(1L, doc.revision)
+        assertEquals(EditCode.Overlap, writer.submit(2L, 0L, op).code)
+        assertEquals(1L, writer.submit(2L, 0L, op).conflictRevision)
+        assertTrue(writer.submit(2L, 1L, op.{expected: Some("125"), replacement: "200"}).applied)
+        assertEquals("net 200 USD", doc.current)
+    }
+    @Test
+    fun suggestionDoesNotMutateUntilReviewed() {
+        val doc = session("base")
+        val ai = doc.connect(agent(), EditAccess(suggest = true))
+        val reviewer = doc.connect(human("desk"), EditAccess(write = true, review = true))
+        val op = TextPatch(ByteRange(0L, 4L), "text", Some("base"))
+        assertEquals(EditCode.NoPermission, ai.submit(1L, 0L, op).code)
+        val proposed = ai.suggest(0L, op)
+        assertFalse(proposed.applied)
+        assertEquals(EditCode.PendingReview, proposed.code)
+        assertTrue(ai.suggest(0L, op, 1L).replayed)
+        assertEquals(1L, doc.proposals.size)
+        assertEquals(0L, doc.revision)
+        val p = proposed.proposal!!
+        assertEquals(EditCode.NoPermission, ai.accept(1L, p).code)
+        assertTrue(reviewer.submit(1L, 0L, insert(0L, "my ")).applied)
+        val accepted = reviewer.accept(2L, p)
+        assertTrue(accepted.applied)
+        assertEquals("my text", doc.current)
+        assertEquals("my ", accepted.before!!.prefix)
+        assertEquals("assistant", accepted.event!!.author.actor)
+        assertEquals("user", accepted.event!!.source.actor)
+        assertEquals(ReviewState.Accepted, p.state)
+        assertEquals("text", p.outcome!!.after!!.selected)
+        assertTrue(ai.suggestion(1L)!!.applied)
+        assertEquals("text", ai.suggestion(1L)!!.after!!.selected)
+        assertTrue(reviewer.accept(2L, p).replayed)
+        assertEquals(EditCode.UnknownProposal, reviewer.accept(3L, p).code)
+        assertTrue(reviewer.undo(3L).applied)
+        assertEquals("my base", doc.current)
+        val other = ai.suggest(3L, insert(0L, "x")).proposal!!
+        assertEquals(EditCode.Rejected, reviewer.reject(other).code)
+        assertEquals(EditCode.Rejected, other.outcome!!.code)
+        assertEquals(EditCode.Rejected, ai.suggestion(2L)!!.code)
+        assertEquals(0L, doc.proposals.size)
+        assertEquals(3L, doc.revision)
+    }
+    @Test
+    fun overlapShowsCurrentContextAfterMoreEdits() {
+        val doc = session("cat")
+        val a = doc.connect(agent(), EditAccess(write = true))
+        val b = doc.connect(human("desk"), EditAccess(write = true))
+        b.submit(1L, 0L, TextPatch(ByteRange(0L, 3L), "tiger"))
+        b.submit(2L, 1L, insert(0L, "the "))
+        val reply = a.submit(1L, 0L, TextPatch(ByteRange(0L, 3L), "dog"))
+        assertEquals(EditCode.Overlap, reply.code)
+        assertEquals(1L, reply.conflictRevision)
+        assertEquals("tiger", reply.before!!.selected)
+        assertEquals("the ", reply.before!!.prefix)
+        assertEquals("cat", a.around(1L)!![0L].before!!.selected)
+        assertEquals("tiger", a.around(1L)!![0L].after!!.selected)
+        assertEquals("the tiger", doc.current)
+    }
+    @Test
+    fun conflictingUndoPreservesOtherWriters() {
+        val doc = session("a")
+        val a = doc.connect(human("a"), EditAccess(write = true))
+        val b = doc.connect(human("b"), EditAccess(write = true))
+        a.submit(1L, 0L, insert(1L, "word"))
+        b.submit(1L, 1L, TextPatch(ByteRange(2L, 4L), "B"))
+        assertEquals(EditCode.Overlap, a.undo(2L).code)
+        assertEquals("awBd", doc.current)
+        assertTrue(a.canUndo)
+        assertTrue(b.undo(2L).applied)
+        assertTrue(a.undo(2L).applied)
+        assertEquals("a", doc.current)
+    }
+    @Test
+    fun viewCursorAndPresenceDoNotMutateDocument() {
+        val doc = session("foo")
+        val a = doc.connect(human("native"), EditAccess(write = true))
+        val b = doc.connect(human("browser"), EditAccess())
+        val first = b.view()
+        val second = b.view()
+        assertTrue(first.read().reload)
+        first.acknowledge(0L)
+        a.presence(0L, Some(EditSelection("para", 2L, 1L)))
+        assertEquals(0L, doc.revision)
+        a.submit(1L, 0L, insert(0L, "前"))
+        val update = first.read()
+        assertFalse(update.reload)
+        assertTrue(second.read().reload)
+        assertFalse(first.isLocal(update.changes[0L]))
+        assertEquals(1L, update.peers.size)
+        val selection = first.locate(update.peers[0L]) { sel, edit -> Some(edit.map(sel)) }
+        assertEquals(5L, selection!!.anchor)
+        assertEquals(4L, selection!!.head)
+        assertFalse(a.presence(0L, None))
+        first.acknowledge(1L)
+        assertEquals(0L, first.read().changes.size)
+        a.close()
+        assertEquals(0L, first.read().peers.size)
+        assertEquals(EditCode.Disconnected, a.submit(2L, 1L, insert(0L, "!")).code)
+        assertFailsWith<IllegalArgumentException> { doc.connect(human("native"), EditAccess()) }
+    }
+    @Test
+    fun unicodeAndBoundedExcerpts() {
+        val doc = EditSession<String, TextPatch>("doc", "e你AB", TextEdits(1L, 2L))
+        val a = doc.connect(agent(), EditAccess(write = true))
+        assertEquals(EditCode.SplitGrapheme, a.submit(1L, 0L, insert(2L, "!")).code)
+        assertEquals(EditCode.InvalidRange, a.submit(1L, 0L, insert(12L, "!")).code)
+        val excerpt = a.context(TextPatch(ByteRange(1L, 4L), ""))!!
+        assertTrue(excerpt.clipped)
+        assertEquals("", excerpt.selected)
+        assertEquals("A", excerpt.suffix)
+        assertTrue(a.submit(1L, 0L, insert(1L, "\u{301}")).applied)
+        assertTrue(a.undo(2L).applied)
+        assertEquals("e你AB", doc.current)
+    }
+    @Test
+    fun replayWindowForcesRefreshWithoutDuplicatingWrites() {
+        val doc = EditSession<String, TextPatch>("doc", "", TextEdits(), 2L) { _, _, op ->
+            op.replacement != "x"
+        }
+        val a = doc.connect(agent(), EditAccess(write = true))
+        val view = a.view()
+        view.acknowledge(0L)
+        assertEquals(EditCode.NoPermission, a.submit(1L, 0L, insert(0L, "x")).code)
+        assertEquals(EditCode.FutureRevision, a.submit(1L, 3L, insert(0L, "y")).code)
+        for (i in 1L..3L)
+            assertTrue(a.submit(i, i - 1L, insert(0L, "y")).applied)
+        assertEquals(EditCode.ReceiptExpired, a.submit(1L, 0L, insert(0L, "y")).code)
+        assertEquals(EditCode.HistoryExpired, a.submit(4L, 0L, insert(0L, "y")).code)
+        assertTrue(view.read().reload)
+        assertEquals("yyy", doc.current)
+    }
+}

@@ -28,9 +28,17 @@ ASSETS = {
 }
 
 
-def release_id(bundle):
+OFFICE_ASSETS = ASSETS | {
+    "type-controls.mjs", "art.svg", "home.mjs", "office.css",
+    "engine.web/DejaVuSans.ttf",
+    "engine.web/DejaVuSerif.ttf",
+    "engine.web/DejaVuSansMono.ttf",
+}
+
+
+def release_id(bundle, assets=ASSETS):
     digest = hashlib.sha256()
-    for name in sorted(ASSETS):
+    for name in sorted(assets):
         digest.update(name.encode() + b"\0")
         digest.update(hashlib.sha256((bundle / name).read_bytes()).digest())
     return digest.hexdigest()[:24]

@@ -2,6 +2,11 @@ name: Publish Office Lite
 
 on:
   workflow_dispatch:
+    inputs:
+      office_version:
+        description: 'Scoop Office release version (e.g. 0.1.2). Leave blank to build the Lite example.'
+        type: string
+        required: false
   pull_request:
     paths:
       - .github/workflows/publish-word-lite.yml
@@ -36,11 +41,14 @@ jobs:
         with:
           node-version: '26'
       - uses: scoop-lang/scoop-base-cones/.github/actions/install-scoop@151c2248196a7ef5790cd40433bb9788330a51d84f6126f37c95fb919e4df7b3
+        if: inputs.office_version == ''
         with:
           version: ${{ steps.toolchain.outputs.version }}
           target: wasm32-unknown-wasmgc
       - uses: scoop-lang/scoop-base-cones/.github/actions/install-emscripten@151c2248196a7ef5790cd40433bb9788330a51d84f6126f37c95fb919e4df7b3
+        if: inputs.office_version == ''
       - name: Build Office Lite and run the linked engine
+        if: inputs.office_version == ''
         working-directory: examples/web-word-lite
         run: |
           scoop fmt --check src/*.scoop
@@ -49,6 +57,23 @@ jobs:
           python publish.py "$RUNNER_TEMP/site"
           node check.mjs "$RUNNER_TEMP/site"
           python -m unittest discover -s ../office-lite -p 'test_*.py'
+      - name: Verify the published Scoop Office browser distribution
+        if: inputs.office_version != ''
+        env:
+          VERSION: ${{ inputs.office_version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          base="https://github.com/windoze/scoop-office/releases/download/v$VERSION"
+          archive="Scoop-Office-$VERSION-wasm.zip"
+          (
+            cd "$RUNNER_TEMP"
+            curl -fsSL --retry 4 "$base/SHA256SUMS" -o SHA256SUMS
+            curl -fsSL --retry 4 "$base/$archive" -o "$archive"
+            awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum --strict --check -
+            unzip -q "$archive" -d site
+          )
+          python examples/web-word-lite/publish.py "$RUNNER_TEMP/site" --office
       - uses: actions/upload-artifact@v7
         with:
           name: office-lite
@@ -79,5 +104,5 @@ jobs:
           R2_ENDPOINT_URL: ${{ vars.R2_ENDPOINT_URL }}
           R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
         run: |
-          python3 examples/web-word-lite/publish.py "$RUNNER_TEMP/site" --publish
+          python3 examples/web-word-lite/publish.py "$RUNNER_TEMP/site" --publish ${{ inputs.office_version != '' && '--office' || '' }}
           echo "[打开 Office Lite](https://registry.scoop-lang.org/artifacts/office-lite/index.html)" >> "$GITHUB_STEP_SUMMARY"

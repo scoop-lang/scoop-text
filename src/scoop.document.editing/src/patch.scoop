@@ -1,0 +1,148 @@
+package scoop.document.editing
+
+import scoop.text.*
+
+/** Replace a grapheme-aligned UTF-8 range in one text node. */
+public struct TextPatch(
+    val range: ByteRange,
+    val replacement: String,
+    val expected: String? = None
+) {
+    public val splice: TextSplice get() = TextSplice(range, replacement.byteLength)
+    public fun map(selection: EditSelection): EditSelection = EditSelection(
+        selection.target,
+        splice.map(selection.anchor),
+        splice.map(selection.head)
+    )
+}
+
+/** Conservative server-order transform. Concurrent insertions at the same
+ * boundary use acceptance order. Overlaps require a fresh user decision. */
+public class TextEdits public constructor(
+    private val radius: Long = 96L,
+    private val selectionLimit: Long = 512L
+) : EditModel<String, TextPatch> {
+    init {
+        if (radius < 0L || selectionLimit < 0L || radius > 4096L || selectionLimit > 65536L)
+            throw IllegalArgumentException(Some("invalid excerpt limits"))
+    }
+    private var cached: TextIndex? = None
+    private fun indexFor(source: String): TextIndex {
+        when (cached) {
+            case Some(val value) -> if (value.text == source) return value
+            case None -> Unit
+        }
+        val value = TextIndex(source)
+        cached = Some(value)
+        return value
+    }
+    public override fun mapFocus(operation: TextPatch, over: TextPatch): TextPatch {
+        val span = operation.range
+        if (span.start < 0L || span.start > span.end) return operation
+        val exact = over.splice.untouched(span)
+        val bounds = exact ?:
+            ByteRange(over.splice.map(span.start, Affinity.Upstream), over.splice.map(span.end))
+        return operation.{range: bounds}
+    }
+    public override fun same(first: TextPatch, second: TextPatch): Boolean = first.range.start ==
+        second.range.start &&
+        first.range.end ==
+        second.range.end &&
+        first.replacement ==
+        second.replacement &&
+        first.expected ==
+        second.expected
+    public override fun validate(document: String, operation: TextPatch): EditCode? {
+        val span = operation.range
+        if (span.start < 0L || span.start > span.end || span.end > document.byteLength)
+            return Some(EditCode.InvalidRange)
+        val index = indexFor(document)
+        if (!index.isGrapheme(span.start) || !index.isGrapheme(span.end))
+            return Some(EditCode.SplitGrapheme)
+        val old = index.slice(span)
+        when (operation.expected) {
+            case Some(val expected) -> if (expected != old) return Some(EditCode.PreconditionFailed)
+            case None -> Unit
+        }
+        return if (old == operation.replacement) Some(EditCode.NoChange) else None
+    }
+    public override fun inspect(document: String, operation: TextPatch): EditExcerpt? {
+        val span = operation.range
+        if (span.start < 0L || span.start > span.end || span.start > document.byteLength)
+            return None
+        val index = indexFor(document)
+        var start = span.start
+        var end = if (span.end > document.byteLength) document.byteLength else span.end
+        while (!index.isGrapheme(start))
+            start -= 1L
+        while (!index.isGrapheme(end))
+            end += 1L
+        var left = if (start < radius) 0L else start - radius
+        while (!index.isGrapheme(left))
+            left += 1L
+        var right = if (document.byteLength - end < radius) document.byteLength else end + radius
+        while (!index.isGrapheme(right))
+            right -= 1L
+        var middle = if (end - start > selectionLimit) start + selectionLimit else end
+        while (!index.isGrapheme(middle))
+            middle -= 1L
+        return Some(
+            EditExcerpt(
+                "text", start, end, index.slice(ByteRange(left, start)),
+                index.slice(ByteRange(start, middle)), index.slice(ByteRange(end, right)), middle !=
+                    end
+            )
+        )
+    }
+    public override fun rebase(operation: TextPatch, over: TextPatch): TextPatch? {
+        val span = operation.range
+        if (span.start < 0L || span.start > span.end) return None
+        if (span.start ==
+            span.end &&
+            span.start ==
+            over.range.start &&
+            over.range.start ==
+            over.range.end
+        ) {
+            val after = over.splice.result.end
+            return Some(
+                TextPatch(ByteRange(after, after), operation.replacement, operation.expected)
+            )
+        }
+        val moved = over.splice.untouched(span) ?: return None
+        return Some(TextPatch(moved, operation.replacement, operation.expected))
+    }
+    public override fun apply(document: String, operation: TextPatch): EditResult<
+        String,
+        TextPatch
+    >? {
+        when (validate(document, operation)) {
+            case Some(_) -> return None
+            case None -> Unit
+        }
+        val before = indexFor(document)
+        val span = operation.range
+        if (span.start > span.end || !before.isGrapheme(span.start) || !before.isGrapheme(span.end))
+            return None
+        val next = before.slice(ByteRange(0L, span.start)) +
+            operation.replacement +
+            before.slice(ByteRange(span.end, before.utf8Length))
+        if (next == document) return None
+        // A combining mark or regional indicator can join a neighboring cluster.
+        // Expand the inverse to the nearest common boundaries in both snapshots.
+        val after = indexFor(next)
+        var left = span.start
+        var right = span.end
+        val delta = operation.splice.delta
+        while (!after.isGrapheme(left) || !before.isGrapheme(left))
+            left -= 1L
+        while (!after.isGrapheme(right + delta) || !before.isGrapheme(right))
+            right += 1L
+        return Some(
+            EditResult(
+                next,
+                TextPatch(ByteRange(left, right + delta), before.slice(ByteRange(left, right)))
+            )
+        )
+    }
+}

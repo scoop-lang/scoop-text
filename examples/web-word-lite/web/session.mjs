@@ -27,7 +27,10 @@ class Channel {
     return new Promise((resolve, reject) => {
       const id = ++this.next;
       this.pending.set(id, { resolve, reject });
-      this.worker.postMessage({ ...input, id });
+      // Only panel imports have one consumer. Text imports are replayed by both pagers.
+      const transfer = input.kind === "panelOpen" && input.data instanceof Uint8Array
+        ? [input.data.buffer] : [];
+      this.worker.postMessage({ ...input, id }, transfer);
     });
   }
 

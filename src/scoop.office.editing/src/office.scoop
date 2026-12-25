@@ -1,0 +1,204 @@
+package scoop.office.editing
+
+import scoop.document.editing.*
+import scoop.office.*
+import scoop.office.docx.*
+import scoop.office.xlsx.*
+import scoop.office.pptx.*
+import scoop.text.*
+
+/** Coordinates are valid for one structural epoch. Reopen the session
+ * after structural changes unless the host supplies a persistent ID mapping. */
+public enum OfficeTarget {
+    Run(val block: Long, val run: Long),
+    Cell(val sheet: Long, val row: Long, val column: Long),
+    SlideRun(val slide: Long, val shape: Long, val paragraph: Long, val run: Long),
+    Notes(val slide: Long)
+}
+
+public fun targetKey(target: OfficeTarget): String = when (target) {
+    case Run(val b, val r) -> "block/" + b.toString() + "/run/" + r.toString()
+    case Cell(val s, val r, val c) ->
+        "sheet/" + s.toString() + "/" + r.toString() + "/" + c.toString()
+    case SlideRun(val s, val i, val p, val r) ->
+        "slide/" + s.toString() + "/shape/" + i.toString() + "/" + p.toString() + "/" + r.toString()
+    case Notes(val s) -> "slide/" + s.toString() + "/notes"
+}
+
+public struct OfficePatch(val target: OfficeTarget, val text: TextPatch) {
+    public fun map(selection: EditSelection): EditSelection = if (targetKey(target) ==
+        selection.target
+    )
+        text.map(selection)
+    else
+        selection
+}
+
+private fun <T> updated(items: Array<T>, index: Long, next: T): Array<T> = Array<T>(items.size) {
+    i
+    ->
+    if (i == index) next else items[i]
+}
+
+private class Field(val value: String, val writable: Boolean, val change: (String) -> OfficeFile)
+
+private fun invalid(index: Long, count: Long): Boolean = index < 0L || index >= count
+
+/** Only ordinary text leaves are replaceable. Rich payloads and cached
+ * formula results must never be implicitly flattened or evaluated. */
+private fun leaf(file: OfficeFile, target: OfficeTarget): Field? {
+    when (file) {
+        case Document(val doc) ->
+            when (target) {
+                case Run(val b, val r) -> {
+                    if (invalid(b, doc.blocks.size)) return None
+                    when (doc.blocks[b]) {
+                        case Paragraph(val p) -> {
+                            if (invalid(r, p.runs.size)) return None
+                            val run = p.runs[r]
+                            if (run.picture?.width !=
+                                None ||
+                                run.embedded?.kind !=
+                                None ||
+                                run.field !=
+                                "" ||
+                                run.note !=
+                                "" ||
+                                run.breakType !=
+                                ""
+                            )
+                                return Some(Field(run.text, false) { _ -> file })
+                            return Some(
+                                Field(run.text, true) { text ->
+                                    val next = DocxBlock
+                                        .Paragraph(p.{runs: updated(p.runs, r, run.{text: text})})
+                                    OfficeFile.Document(doc.{blocks: updated(doc.blocks, b, next)})
+                                }
+                            )
+                        }
+
+                        case _ -> return None
+                    }
+                }
+
+                case _ -> return None
+            }
+        case Workbook(val book) ->
+            when (target) {
+                case Cell(val s, val r, val c) -> {
+                    if (invalid(s, book.sheets.size) || invalid(r, 1048576L) || invalid(c, 16384L))
+                        return None
+                    val sheet = book.sheets[s]
+                    for (i in 0L..<sheet.cells.size) {
+                        val cell = sheet.cells[i]
+                        if (cell.row != r || cell.column != c) continue
+                        if (cell.kind != "text" || cell.formula != "" || cell.tokens.size != 0L)
+                            return Some(Field(cell.value, false) { _ -> file })
+                        val at = i
+                        return Some(
+                            Field(cell.value, true) { text ->
+                                val next = sheet.{
+                                    cells: updated(sheet.cells, at, cell.{value: text})
+                                }
+                                OfficeFile.Workbook(book.{sheets: updated(book.sheets, s, next)})
+                            }
+                        )
+                    }
+                    return None
+                }
+
+                case _ -> return None
+            }
+        case Presentation(val deck) ->
+            when (target) {
+                case Notes(val s) -> {
+                    if (invalid(s, deck.slides.size)) return None
+                    val slide = deck.slides[s]
+                    return Some(
+                        Field(slide.notes, true) { text ->
+                            OfficeFile
+                                .Presentation(
+                                    deck.{slides: updated(deck.slides, s, slide.{notes: text})}
+                                )
+                        }
+                    )
+                }
+
+                case SlideRun(val s, val i, val p, val r) -> {
+                    if (invalid(s, deck.slides.size)) return None
+                    val slide = deck.slides[s]
+                    if (invalid(i, slide.shapes.size)) return None
+                    val shape = slide.shapes[i]
+                    if (shape.embedded?.kind != None || shape.image.size > 0L)
+                        return Some(Field(shape.text, false) { _ -> file })
+                    val paras = pptxParagraphs(shape)
+                    if (invalid(p, paras.size) || invalid(r, paras[p].runs.size)) return None
+                    val para = paras[p]
+                    val run = para.runs[r]
+                    return Some(
+                        Field(run.text, true) { text ->
+                            val next = updated(
+                                paras,
+                                p,
+                                para.{runs: updated(para.runs, r, run.{text: text})}
+                            )
+                            val item = shape.{text: pptxText(next), paragraphs: next}
+                            val page = slide.{shapes: updated(slide.shapes, i, item)}
+                            OfficeFile.Presentation(deck.{slides: updated(deck.slides, s, page)})
+                        }
+                    )
+                }
+
+                case _ -> return None
+            }
+    }
+}
+
+public class OfficeEdits public constructor(private val text: TextEdits = TextEdits()) :
+    EditModel<OfficeFile, OfficePatch> {
+    public override fun inspect(document: OfficeFile, operation: OfficePatch): EditExcerpt? {
+        val field = leaf(document, operation.target) ?: return None
+        val excerpt = text.inspect(field.value, operation.text) ?: return None
+        return Some(excerpt.{target: targetKey(operation.target)})
+    }
+    public override fun validate(document: OfficeFile, operation: OfficePatch): EditCode? {
+        val field = leaf(document, operation.target) ?: return Some(EditCode.MissingTarget)
+        if (!field.writable) return Some(EditCode.Unsupported)
+        when (operation.target) {
+            case SlideRun(_, _, _, _) ->
+                if (operation.text.replacement.contains("\n") ||
+                    operation.text.replacement.contains("\r")
+                )
+                    return Some(EditCode.Unsupported)
+            case _ -> Unit
+        }
+        return text.validate(field.value, operation.text)
+    }
+    public override fun same(first: OfficePatch, second: OfficePatch): Boolean = targetKey(
+        first.target
+    ) ==
+        targetKey(second.target) &&
+        text.same(first.text, second.text)
+    public override fun mapFocus(operation: OfficePatch, over: OfficePatch): OfficePatch =
+        if (targetKey(operation.target) == targetKey(over.target))
+            operation.{text: text.mapFocus(operation.text, over.text)}
+        else
+            operation
+    public override fun rebase(operation: OfficePatch, over: OfficePatch): OfficePatch? {
+        if (targetKey(operation.target) != targetKey(over.target)) return Some(operation)
+        val op = text.rebase(operation.text, over.text) ?: return None
+        return Some(operation.{text: op})
+    }
+    public override fun apply(document: OfficeFile, operation: OfficePatch): EditResult<
+        OfficeFile,
+        OfficePatch
+    >? {
+        when (validate(document, operation)) {
+            case Some(_) -> return None
+            case None -> Unit
+        }
+        val field = leaf(document, operation.target) ?: return None
+        val change = text.apply(field.value, operation.text) ?: return None
+        return Some(EditResult(field.change(change.document), operation.{text: change.inverse}))
+    }
+}

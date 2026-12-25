@@ -302,22 +302,49 @@ private fun ByteArrayBuilder.shape(
     }
 }
 
+private class PictureEntry(
+    val bytes: Array<Byte>,
+    val kind: Long,
+    val uid: Array<Byte>,
+    val offset: Long
+) {
+    var uses = 1L
+    fun write(out: ByteArrayBuilder) {
+        out
+            .record(61447L, 2L, kind) { entry ->
+                entry.short(kind * 257L)
+                entry.put(uid)
+                entry.short(255L)
+                entry.word(bytes.size + 25L)
+                entry.word(uses)
+                entry.word(offset)
+                entry.word(0L)
+            }
+    }
+}
+
 private class Drawings {
     private val sizes = ArrayList<Long>()
-    private val entries = ByteArrayBuilder()
+    private val images = ArrayList<PictureEntry>()
     val pictures = ByteArrayBuilder()
-    private var imageCount = 0L
     private var shapeCount = 0L
     private var maxId = 0L
 
     private fun image(shape: PptxShape): Long {
         if (shape.image.size == 0L || (shape.mime != "image/png" && shape.mime != "image/jpeg"))
             return 0L
-        if (imageCount >= 4095L) throw IllegalArgumentException(Some("PPT picture store full"))
         val png = shape.mime == "image/png"
         val kind = if (png) 6L else 5L
+        for (i in 0L..<images.size) {
+            val item = images[i]
+            if (item.kind == kind && item.bytes === shape.image) {
+                item.uses += 1L
+                return i + 1L
+            }
+        }
+        if (images.size >= 4095L) throw IllegalArgumentException(Some("PPT picture store full"))
         val offset = pictures.size
-        imageCount += 1L
+        val imageCount = images.size + 1L
         // A stable file-local UID links the store entry to its blip.
         val uid = ByteArrayBuilder()
         uid.word(imageCount)
@@ -334,16 +361,7 @@ private class Drawings {
         pictures.put(uid.toByteArray())
         val _ = pictures.append(255.toByte())
         pictures.put(shape.image)
-        entries
-            .record(61447L, 2L, kind) { entry ->
-                entry.short(kind * 257L)
-                entry.put(uid.toByteArray())
-                entry.short(255L)
-                entry.word(shape.image.size + 25L)
-                entry.word(1L)
-                entry.word(offset)
-                entry.word(0L)
-            }
+        images.add(PictureEntry(shape.image, kind, uid.toByteArray(), offset))
         return imageCount
     }
 
@@ -464,9 +482,12 @@ private class Drawings {
                                     header.word(sizes[i])
                                 }
                             }
-                        if (imageCount > 0L) {
-                            group.header(61441L, entries.size, 15L, imageCount)
-                            group.put(entries.toByteArray())
+                        if (images.size > 0L) {
+                            group
+                                .record(61441L, 15L, images.size) { store ->
+                                    for (entry in images)
+                                        entry.write(store)
+                                }
                         }
                         group
                             .record(61451L, 3L, 2L) { props ->

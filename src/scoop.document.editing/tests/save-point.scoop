@@ -1,0 +1,160 @@
+package scoop.document.editing
+
+import scoop.test.*
+
+@Test
+private class SavePointTest {
+    @Test
+    fun undoToOpenedAndSavedDocument() {
+        val h = EditHistory("a")
+        val point = h.currentPoint
+        h.amend("a with caret")
+        assertFalse(h.isDirty)
+        assertTrue(point === h.currentPoint)
+        h.commit("ab", "input")
+        h.commit("abc")
+        assertTrue(h.isDirty)
+        h.markSaved()
+        assertFalse(h.isDirty)
+        assertTrue(h.undo())
+        assertTrue(h.isDirty)
+        assertTrue(h.redo())
+        assertFalse(h.isDirty)
+        h.undo()
+        h.undo()
+        assertTrue(h.isDirty)
+        assertEquals("a with caret", h.current)
+        h.reset("open")
+        h.commit("new")
+        assertTrue(h.undo())
+        assertFalse(h.isDirty)
+        assertTrue(h.redo())
+        assertTrue(h.isDirty)
+    }
+    @Test
+    fun differentBranchAtSameDepthIsDirty() {
+        val h = EditHistory("base")
+        h.commit("first")
+        h.markSaved()
+        val saved = h.currentPoint
+        h.undo()
+        h.commit("branch")
+        assertTrue(h.currentPoint !== saved)
+        assertFalse(h.canRedo)
+        assertTrue(h.isDirty)
+        h.clearHistory()
+        assertTrue(h.isDirty)
+        assertFalse(h.canUndo)
+        h.markSaved()
+        h.invalidateSavePoint()
+        assertTrue(h.isDirty)
+        assertEquals(None, h.savePoint?.id)
+    }
+    @Test
+    fun saveDoesNotClearLaterEdits() {
+        val h = EditHistory("start")
+        h.commit("written")
+        val ticket = h.beginSave()
+        h.commit("typed during write")
+        assertTrue(h.finishSave(ticket, true))
+        assertTrue(h.isDirty)
+        assertFalse(h.finishSave(ticket, true))
+        h.undo()
+        assertFalse(h.isDirty)
+        h.redo()
+        val failed = h.beginSave()
+        assertFalse(h.finishSave(failed, false))
+        assertFalse(h.finishSave(failed, true))
+        assertTrue(h.isDirty)
+        val old = h.beginSave()
+        h.commit("newer")
+        h.markSaved()
+        assertFalse(h.finishSave(old, true))
+        assertFalse(h.isDirty)
+        val stale = h.beginSave()
+        h.reset("new document")
+        h.commit("unsaved")
+        assertFalse(h.finishSave(stale, true))
+        assertTrue(h.isDirty)
+        val other = EditHistory("second")
+        val own = other.beginSave()
+        assertFalse(h.finishSave(own, true))
+        assertTrue(other.finishSave(own, true))
+    }
+    @Test
+    fun nestedGroupsAreAtomicAndNamed() {
+        val h = EditHistory("a")
+        h
+            .group("paste") {
+                h.commit("b")
+                assertTrue(h.isDirty)
+                assertFalse(h.undo())
+                assertFailsWith<IllegalStateException> { h.beginSave() }
+                h
+                    .group {
+                        h.commit("c")
+                        h.commit("d")
+                    }
+            }
+        assertEquals(1L, h.undoCount)
+        assertEquals(Some("paste"), h.undoLabel)
+        h.undo()
+        assertEquals("a", h.current)
+        assertFalse(h.isDirty)
+        assertEquals(Some("paste"), h.redoLabel)
+        h.group { h.amend("selection") }
+        assertFalse(h.isDirty)
+        assertTrue(h.redo())
+        assertEquals("d", h.current)
+    }
+    @Test
+    fun cancelRollbackAndOrderPreserveRedo() {
+        val h = EditHistory("a")
+        h.commit("before")
+        h.undo()
+        val drag = h.beginGroup("drag")
+        h.commit("moving")
+        val child = h.beginGroup()
+        h.commit("snap")
+        assertFailsWith<IllegalStateException> { h.endGroup(drag) }
+        h.cancelGroup(child)
+        assertEquals("moving", h.current)
+        h.cancelGroup(drag)
+        assertEquals("a", h.current)
+        assertFailsWith<IllegalStateException> {
+            h
+                .group {
+                    h.commit("temporary")
+                    h.beginGroup()
+                    h.commit("unbalanced")
+                }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            h
+                .group {
+                    h.commit("temporary")
+                    throw IllegalArgumentException(Some("aborted"))
+                }
+        }
+        assertEquals(0L, h.groupDepth)
+        assertFalse(h.isDirty)
+        assertTrue(h.redo())
+        assertEquals("before", h.current)
+    }
+    @Test
+    fun boundedStackNeverConfusesEvictionWithSavedState() {
+        val h = EditHistory("a", 2L)
+        h.commit("b")
+        h.commit("c")
+        h.commit("d")
+        h.undo()
+        h.undo()
+        assertFalse(h.undo())
+        assertTrue(h.isDirty)
+        h.markSaved()
+        h.redo()
+        h.undo()
+        assertFalse(h.isDirty)
+        assertEquals("b", h.current)
+    }
+}

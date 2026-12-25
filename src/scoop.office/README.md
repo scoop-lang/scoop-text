@@ -17,7 +17,8 @@ fun convert(source: Array<Byte>, target: String): Array<Byte> {
 }
 ```
 
-- `inspectOffice(bytes)` 按复合文件的流、包内的内容类型或 ODF 媒体类型返回格式、类型和已识别的宏标记。该标记只作提示。兼容格式可能没有可辨别的厂商特征。
+- `inspectOffice(bytes)` 按复合文件的流、包内的内容类型或 ODF 媒体类型返回格式、类型和已识别的宏标记。该标记只作提示。兼容格式可能没有可辨别的厂商特征。可用 `inspectOffice(bytes, "dps")` 传入不带点的后缀，在内容匹配的类型内区分 WPS 兼容格式。后缀不会将文字识别为演示，也不会覆盖 ODF 类型。
+- `readOffice` 可读 WPT、ETT、DPT 模板。应用应当新建副本，用 `officeDocumentFormat` 得到 WPS、ET、DPS 工作格式并另存。`writeOffice` 不支持模板输出。
 - `readOffice(bytes)` 自动识别。已知格式时可传无点后缀作为第二个参数，例如 `readOffice(bytes, "odt")`。返回 `OfficeFile.Document`、`OfficeFile.Workbook` 或 `OfficeFile.Presentation`。跨类型写出会报错。
 - `writeOffice(file, "xlsx")` 等均按目标规范生成新文件。各格式共有的模型字段可以转换，未建模的结构、厂商私有字段以及宏可能在生成时丢失。始终保留原件。
 - [OPC](../scoop.office.opc/README.md)、[CFB](../scoop.office.cfb/README.md) 和 [ODF 包](../scoop.office.odf/README.md) 负责容器。[嵌入对象](../scoop.office.objects/README.md) 独立传递未执行的数据。[WPS](../scoop.office.wps/README.md) 有单独的兼容范围。

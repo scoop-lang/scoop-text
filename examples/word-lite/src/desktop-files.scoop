@@ -5,7 +5,8 @@ import scoop.platform.fs.*
 import scoop.text.*
 
 internal fun readDocument(path: Path): Story {
-    val ext = textFormat(path.decodeUtf8Lossy())
+    val name = path.decodeUtf8Lossy()
+    val ext = if (name.lowercaseAscii().endsWith(".wpt")) "wpt" else textFormat(name)
     if (ext != "") return importDocument(officeText(path.readAllBytes(), ext))
     return readStory(path.readText())
 }

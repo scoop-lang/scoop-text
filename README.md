@@ -11,6 +11,7 @@
 | [scoop.text](src/scoop.text/README.md) | 原文索引、字素、词句边界、双向分析、脚本与断行。无需图形后端。 |
 | [scoop.text.layout](src/scoop.text.layout/README.md) | 增量排版、断词与最优分行、绕排分页、竖排、注音、编辑和办公宿主。 |
 | [scoop.office](src/scoop.office/README.md) | 识别、打开、生成和同类格式转换。文字、工作簿与演示文稿各有独立模型。 |
+| [scoop.office.editing](src/scoop.office.editing/README.md) | 三类 Office 模型的[多来源协作、AI 回执、建议审批及协作视图](docs/09-collaboration.md)。 |
 | [scoop.office.objects](src/scoop.office.objects/README.md) | 嵌入项的原始数据、预览与宿主自定义呈现。 |
 | [scoop.office.cfb](src/scoop.office.cfb/README.md) | 二进制复合文件容器，供 DOC、XLS、PPT 和 [WPS 兼容文件](src/scoop.office.wps/README.md)使用。 |
 | [scoop.office.odf](src/scoop.office.odf/README.md) | ODT、ODS、ODP 共享的 OpenDocument 包。 |
@@ -20,7 +21,7 @@
 | [scoop.office.docx](src/scoop.office.docx/README.md) | 独立解析和生成 DOCX，提供不依赖排版引擎或应用的文档模型。 |
 | [scoop.document.layout](src/scoop.document.layout/README.md) | 文档流、样式和编号、分节多栏、表格分片、浮动锚点、脚注尾注、目录和增量分页。 |
 | [scoop.document.view](src/scoop.document.view/README.md) | 可见页绘制、矢量页面缓存和只读 UI 组件。 |
-| [scoop.document.editing](src/scoop.document.editing/README.md) | 可复用的编辑历史、区域映射、命令与检查器扩展，和具体应用解耦。 |
+| [scoop.document.editing](src/scoop.document.editing/README.md) | 保存点、撤销组、来源与权限、操作变换、回执、命令和检查器。 |
 | [scoop.text.layout.skia](src/scoop.text.layout.skia/README.md) | 字体包与系统快照、HarfBuzz 塑形、Skia 绘制、字形和源映射。 |
 | [scoop.text.layout.compat](src/scoop.text.layout.compat/README.md) | 同源字体、新旧富文本同步构建、旧样式、位置和几何转换。 |
 | [scoop.text.layout.ui](src/scoop.text.layout.ui/README.md) | 将 `scoop.ui` 的 `inlineView` 作为真实子控件测量、排版、绘制和交互。 |

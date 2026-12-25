@@ -16,7 +16,7 @@
 
 - `build.py` 在独立项目中按清单复用桌面版的 Story、Editor、Actions、WordLayout、Studio、应用扩展和 DOCX 映射。格式库来自同一提交下的 `src/scoop.office*`，其余依赖从 registry 解析并校验来源。浏览器入口不需要桌面的文件系统、词典文件或窗口事件循环。
 - [格式 API](../../src/scoop.office/README.md) 负责容器、模型与生成。[表格和演示适配器](src/panels.scoop)把原模型留在编辑 Worker，界面只接收编辑数据和预览。应用提供[表格](web/sheet.mjs)、[公式重算](web/calculate.mjs)与[演示画布](web/slides.mjs)。表格支持 A1 引用、基础算术、SUM、AVERAGE、MIN、MAX、COUNT 等，超出范围的公式可能只显示原缓存。
-- 限制单个文件 64 MiB。复杂母版、图表、动画、旧二进制格式的版式和未建模的私有属性可能简化或丢失。[WPS 兼容格式](../../src/scoop.office.wps/README.md)仅覆盖已支持的 OOXML 和二进制变体。嵌入控件使用[静态展示接口](../../src/scoop.office.objects/README.md)，不执行[宏](../office-lite/MACROS.md)。
+- 限制单个文件 128 MiB。WPT、ETT、DPT 模板按 WPS、ET、DPS 副本打开。复杂母版、图表、动画、旧二进制格式的版式和未建模的私有属性可能简化或丢失。[WPS 兼容格式](../../src/scoop.office.wps/README.md)仅覆盖已支持的 OOXML 和二进制变体。嵌入控件使用[静态展示接口](../../src/scoop.office.objects/README.md)，不执行[宏](../office-lite/MACROS.md)。
 - [浏览器会话](web/session.mjs)分配三个独立的 Wasm Worker。编辑线程持有文档和历史，另外两个线程按顺序重放已接受的命令，并核对版本与选区。输入、撤销、保存都无需等待整篇分页。连续输入合并后台排版请求，迟到的旧版本结果会被丢弃。每个线程各自保留引擎和文档副本，会增加内存占用。
 - [可见页与后台分页](src/pagination.scoop)复用桌面版的 `WordLayout`、`VisiblePages` 和阅读锚点。视口线程先取首屏，远跳时根据单表行索引、分节或正文密度定位。后台线程分批报告已经排好的页数。页码框允许跳到尚未排好的位置。总页数显示为「…」时，滚动范围和预览页码均为估算值，正式结果就绪时按阅读位置交接。全局目录、脚注和尾注仍需后台完成全篇排版才能显示。
 - [界面](web/editor.mjs)优先绘制当前页、视口内其他页和相邻页，再处理左侧可见的缩略图。缩略图容器按纸张比例留白，只有图片成功解码才显示。只读和编辑模式共用这套调度。
@@ -73,3 +73,7 @@ work=$(mktemp -d)
 ## 部署
 
 在主线通过 CI 后运行 [Publish Office Lite](../../.github/workflows/publish-word-lite.yml)。流程构建发布目录，检查文件清单，运行 Node 引擎回归和桌面启动器测试，再上传 `artifacts/office-lite/releases/<内容摘要>/`。从公网验证字节和 MIME 类型后，更新 `artifacts/office-lite/index.html`、[原 Word Lite 地址](https://registry.scoop-lang.org/artifacts/word-lite/index.html)及两个目录入口。旧资源保留，已打开的标签页仍能加载。
+
+### 部署 Scoop Office 发布包
+
+在 main 手动运行 [Publish Office Lite](https://github.com/scoop-lang/scoop-text/actions/workflows/publish-word-lite.yml) 时，填入 `office_version`（例如 `0.1.2`）即可复用 [Scoop Office](https://github.com/windoze/scoop-office/releases) 同版本的 WASM 包。流程先核对 SHA256SUMS、文件清单和资源目录标识，再逐个上传、验证并切换 Office Lite 与 Word Lite 的入口。留空则构建本仓库示例。

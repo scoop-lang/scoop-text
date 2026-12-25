@@ -1,4 +1,4 @@
-import { createWorkspace, familyOf } from "./workspace.mjs";
+import { createWorkspace, documentFormat, documentName, familyOf } from "./workspace.mjs";
 import { Session, screenCachePages } from "./session.mjs";
 import { decorate } from "./icons.mjs";
 
@@ -9,6 +9,7 @@ const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 for (const element of document.querySelectorAll("[data-icon]")) decorate(element);
 
+let savedHistoryId = "0";
 let state, changed = false, reading = false, current = 0, scale = 1;
 let fit = small.matches, timer, fileBusy = false, composing = false;
 let stopped = false;
@@ -73,7 +74,9 @@ function status() {
 function apply(next, reset = false, reveal = false) {
   const redraw = next.generation !== state?.generation;
   const wasDirty = changed;
-  changed = !reset && (changed || redraw);
+  // Raster generations are monotonic even when undo returns to the saved node.
+  if (reset || !state) savedHistoryId = next.historyId;
+  changed = next.historyId !== savedHistoryId;
   next.count = reset ? 1 : state.count;
   // A new file has no trusted extent. An edit does: retain the last
   // committed count until the pager has closed more pages or finished.
@@ -783,9 +786,10 @@ $("files").onclick = () => menu($("fileMenu").hidden);
 document.addEventListener("pointerdown", e => {
   if (!e.target.closest("#files,#fileMenu")) menu(false);
 });
+const maxFileBytes = 128 * 1024 * 1024;
 async function replaceDocument(kind, file, ext = "") {
   if (!state || fileBusy) return;
-  if (file && file.size > 64 * 1024 * 1024) return notify("请选择小于 64 MiB 的文件");
+  if (file && file.size > maxFileBytes) return notify("请选择不超过 128 MiB 的文件");
   if (changed && !confirm("当前文档的更改尚未下载，继续打开会丢失这些更改。继续吗？")) return;
   fileBusy = true;
   status();
@@ -793,9 +797,9 @@ async function replaceDocument(kind, file, ext = "") {
     const data = file ? new Uint8Array(await file.arrayBuffer()) : "";
     const next = await call(kind, ext, [], data);
     if (workspace.current !== "text") workspace.show("text");
-    $("formats").value = kind === "open" ? ext : "docx";
+    $("formats").value = kind === "open" ? documentFormat(ext) : "docx";
     $("formats").onchange();
-    $("name").value = file ? file.name.slice(0, file.name.lastIndexOf(".")) :
+    $("name").value = file ? documentName(file, ext) :
       kind === "new" ? "未命名文档" : "河岸街区观察笔记";
     apply(next, true);
   } catch (error) {
@@ -810,13 +814,13 @@ function openFile(file) {
   if (!file) return;
   if (!state || fileBusy || workspace.busy) return notify("请稍等，准备就绪后再打开文件");
   if (workspace.current !== "text") document.activeElement.blur();
-  if (file.size > 64 * 1024 * 1024) return notify("请选择小于 64 MiB 的文件");
+  if (file.size > maxFileBytes) return notify("请选择不超过 128 MiB 的文件");
   const ext = file.name.split(".").pop().toLowerCase();
   if (ext === "json" || ext === "wordlite") return replaceDocument("load", file);
   const family = familyOf(ext);
   if (family === "text") return replaceDocument("open", file, ext);
   if (family) return workspace.open(family, file, ext);
-  notify("支持 DOCX、XLSX、PPTX、DOC、XLS、PPT、ODT、ODS、ODP、WPS、ET、DPS 与 Word Lite 源文件");
+  notify("支持 DOCX、XLSX、PPTX、DOC、XLS、PPT、ODT、ODS、ODP、WPS、ET、DPS、WPT、ETT、DPT 与 Word Lite 源文件");
 }
 async function save(kind) {
   if (workspace.current !== "text") return workspace.download();
@@ -837,7 +841,10 @@ async function save(kind) {
     a.download = ($("name").value.trim() || "未命名文档") + extension;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    if (!png && generation === state.generation) changed = false;
+    if (!png) {
+      savedHistoryId = result.historyId;
+      changed = state.historyId !== savedHistoryId;
+    }
     notify("已请求下载 " + a.download);
   } catch (error) { notify("下载失败，" + error.message); }
   finally { fileBusy = false; status(); focusEditor(); }

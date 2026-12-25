@@ -8,7 +8,8 @@ from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import run
-from release_tree import ASSETS, release_id
+from publish import validate
+from release_tree import ASSETS, OFFICE_ASSETS, release_id
 
 
 class Desktop(unittest.TestCase):
@@ -29,6 +30,35 @@ class Desktop(unittest.TestCase):
         )
         self.local = root / "项目 01#.odt"
         self.local.write_bytes(b"selected")
+
+    def test_office_ports_must_be_in_the_release_digest(self):
+        bundle = self.site / "releases" / self.prefix
+        for name in OFFICE_ASSETS - ASSETS:
+            path = bundle / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        assets = set(OFFICE_ASSETS)
+        for entrypoint, module in (
+            ("slides.mjs", "presentation.mjs"),
+            ("sheet.mjs", "charts.mjs"),
+            ("editor.mjs", "text-sources.mjs"),
+            ("workspace.mjs", "workbook-sources.mjs"),
+        ):
+            (bundle / entrypoint).write_text(f'import "./{module}";')
+            with self.assertRaisesRegex(ValueError, "Missing or unexpected"):
+                validate(self.site, OFFICE_ASSETS)
+            (bundle / module).write_text(module)
+            assets.add(module)
+            new = bundle.parent / release_id(bundle, assets)
+            bundle.rename(new)
+            bundle = new
+            (self.site / "index.html").write_text(
+                f'<script src="./releases/{bundle.name}/editor.mjs"></script>'
+            )
+            self.assertEqual(len(validate(self.site, OFFICE_ASSETS)), len(assets))
+        (bundle / "text-sources.mjs").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "contents changed"):
+            validate(self.site, OFFICE_ASSETS)
 
     def request(self, url, path, headers=None, method="GET"):
         with self.subTest(path=path):

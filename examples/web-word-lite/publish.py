@@ -33,10 +33,15 @@ def validate(site, assets=ASSETS):
     if not re.fullmatch(r"[a-f0-9]{24}", release.name):
         raise ValueError("Expected a content-addressed release")
     prefix = f"releases/{release.name}/"
-    # Office 0.2.0 predates the separate presentation module. Require it
-    # exactly when the browser entry imports it, and hash it with the release.
+    # New Office modules are part of the content hash whenever imported.
+    # Older Office releases and the standalone Lite editor remain valid.
     if assets == OFFICE_ASSETS:
-        for entrypoint, module in (("slides.mjs", "presentation.mjs"), ("sheet.mjs", "charts.mjs")):
+        for entrypoint, module in (
+            ("slides.mjs", "presentation.mjs"),
+            ("sheet.mjs", "charts.mjs"),
+            ("editor.mjs", "text-sources.mjs"),
+            ("workspace.mjs", "workbook-sources.mjs"),
+        ):
             if f'"./{module}"' in (release / entrypoint).read_text():
                 assets = assets | {module}
     expected = {prefix + name for name in assets}

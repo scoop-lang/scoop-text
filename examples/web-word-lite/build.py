@@ -129,7 +129,7 @@ def office_members():
     workspace = tomllib.loads((ROOT / "Cone.toml").read_text())["workspace"]
     return [
         Path(d).name for d in workspace["members"]
-        if d in ("src/scoop.office", "src/scoop.document.editing")
+        if d in ("src/scoop.office", "src/scoop.document.editing", "src/scoop.document.view")
         or (d.startswith("src/scoop.office.") and d != "src/scoop.office.editing")
     ]
 
@@ -149,6 +149,14 @@ def prepare_project(project):
     version = tomllib.loads(editing.read_text())["dependencies"]["scoop:scoop.text"]["version"]
     editing.write_text(editing.read_text().replace(
         '{ path = "../scoop.text", version = "' + version + '" }', '"' + version + '"'))
+    # Match the registry layout used by the Wasm host. The view's tests
+    # and their local-only dependencies aren't staged in the release tree.
+    view = project.parent / "scoop.document.view" / "Cone.toml"
+    source = view.read_text().partition("[test-dependencies]")[0]
+    layout = tomllib.loads(source)["dependencies"]["scoop:scoop.document.layout"]
+    view.write_text(source.replace(
+        '{ path = "' + layout["path"] + '", version = "' + layout["version"] + '" }',
+        '"' + layout["version"] + '"'))
     for subdir in ("src", "native"):
         shutil.copytree(HERE / subdir, project / subdir)
     # Reuse the desktop application's model, commands and renderer verbatim.

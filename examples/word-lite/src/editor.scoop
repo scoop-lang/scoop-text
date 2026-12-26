@@ -14,10 +14,19 @@ internal fun collapsed(offset: Long): EditorSelection = EditorSelection(
     Position(offset)
 )
 
+/** Metadata for one local history edge, without a link to earlier snapshots. */
+internal struct StoryStep(
+    val depth: Long = 0L,
+    val splices: Array<TextSplice> = [],
+    val span: ByteRange? = None,
+    val origin: StoryOrigin? = None
+)
+
 internal struct Revision(
     val doc: Story,
     val selection: EditorSelection,
-    val typing: RunStyle? = None
+    val typing: RunStyle? = None,
+    val step: StoryStep = StoryStep()
 )
 
 /** Snapshots own text and styles. A selection change never creates a document undo step. */
@@ -36,6 +45,7 @@ internal class Editor(initial: Story) {
     private var occurrence = 0L
     private var composition: Revision? = None
     private var markedBytes: Utf8Range? = None
+    private var preeditSteps: Array<TextSplice> = []
     val marked: Utf8Range? get() = markedBytes
     val tracking: Boolean get() = review.tracking
     val doc: Story get() = state.doc
@@ -47,23 +57,24 @@ internal class Editor(initial: Story) {
         return serial
     }
     private fun notifyCommit(
-        before: Revision,
+        step: StoryStep,
         kind: String,
         actor: String = "local",
         author: String = "local",
-        splices: Array<TextSplice>? = None,
-        span: ByteRange? = None
+        origin: StoryOrigin? = None
     ) {
-        val edits = splices ?: storyDelta(before.doc, doc)
-        val area = span ?:
-            if (edits.size > 0L) edits[edits.size - 1L].result else before.selection.range
         changes += 1L
-        journal.record(actor, kind, edits, area, author)
+        journal.record(actor, kind, step.splices, step.span, author, origin, step.origin)
     }
-    private fun publish(next: Revision, kind: String = "edit", span: ByteRange? = None) {
-        val before = state
-        history.commit(next, kind)
-        notifyCommit(before, kind, span = span)
+    private fun publish(
+        next: Revision,
+        kind: String = "edit",
+        span: ByteRange? = None,
+        splices: Array<TextSplice>? = None
+    ) {
+        val step = StoryStep(state.step.depth + 1L, splices ?: storyDelta(doc, next.doc), span)
+        history.commit(next.{step: step}, kind)
+        notifyCommit(step, kind)
     }
     fun preview(patches: Array<StoryReplacement>, author: String): StoryCandidate = reviseStory(
         state,
@@ -72,22 +83,28 @@ internal class Editor(initial: Story) {
         tracking,
         serial
     )
-    fun commitStory(candidate: StoryCandidate, author: String, accepted: Boolean) {
+    fun commitStory(
+        candidate: StoryCandidate,
+        author: String,
+        accepted: Boolean,
+        origin: StoryOrigin? = None
+    ) {
         val before = state
         val next = candidate.revision
+        val step = StoryStep(state.step.depth + 1L, candidate.splices, origin = origin)
         if (accepted)
-            history.commit(next, "接受建议")
+            history.commit(next.{step: step}, "接受建议")
         else {
             val projection = StoryProjection(before, candidate.patches, author, tracking, serial)
-            history.integrate(next) { from, to, _ -> projection.apply(from, to) }
+            history
+                .integrate(next.{step: projection.rootStep()}) { from, to, _ ->
+                    projection.apply(from, to)
+                }
         }
         serial += candidate.patches.size
         notifyCommit(
-            before,
-            if (accepted) "accept" else "direct",
-            if (accepted) "local" else author,
-            author,
-            Some(candidate.splices)
+            step, if (accepted) "accept" else "direct", if (accepted) "local" else author,
+            author, origin
         )
     }
 
@@ -118,13 +135,12 @@ internal class Editor(initial: Story) {
             cancelPreedit();
             return
         }
-        val before = state
-        if (history.undo()) notifyCommit(before, "undo")
+        val step = state.step
+        if (history.undo()) notifyCommit(step.{splices: step.splices.inverseSplices()}, "undo")
     }
     fun redo() {
         cancelPreedit()
-        val before = state
-        if (history.redo()) notifyCommit(before, "redo")
+        if (history.redo()) notifyCommit(state.step, "redo")
     }
     fun track() {
         review.tracking = true
@@ -133,7 +149,17 @@ internal class Editor(initial: Story) {
         cancelPreedit()
         if (doc.changes.size == 0L) return "没有待处理的修订"
         val result = review.decide(doc, range, accept, all, version())
-        publish(Revision(result.doc, collapsed(result.offset)))
+        val edits = ArrayList<TextSplice>()
+        if (!accept) {
+            val first = if (all) 0L else review.current(doc, range)
+            var i = if (all) doc.changes.size else first + 1L
+            while (i > first) {
+                i -= 1L
+                val item = doc.changes[i]
+                if (!item.formatting) edits.add(TextSplice(item.range, item.before.length))
+            }
+        }
+        publish(Revision(result.doc, collapsed(result.offset)), splices = Some(edits.toArray()))
         return (if (accept) "已接受" else "已拒绝") + "，剩余 " + doc.changes.size.toString() + " 处"
     }
     fun updateNotes(notes: Array<Note>) {
@@ -371,7 +397,10 @@ internal class Editor(initial: Story) {
             val inserted = plainParagraph(doc.input.stamp, value, doc.input.styleAt(r.start))
             result = result.replace(r, inserted, version(), recorder = Some(review))
         }
-        publish(Revision(result, collapsed(0L)))
+        val edits = Array<TextSplice>(ranges.size) { j ->
+            TextSplice(ranges[ranges.size - j - 1L], value.byteLength)
+        }
+        publish(Revision(result, collapsed(0L)), splices = Some(edits))
         return ranges.size
     }
 
@@ -379,6 +408,7 @@ internal class Editor(initial: Story) {
         history.amend(composition ?: return)
         composition = None
         markedBytes = None
+        preeditSteps = []
     }
     fun nativeState(revision: Long): TextInputState = TextInputState(
         doc.input.text,
@@ -392,16 +422,31 @@ internal class Editor(initial: Story) {
         doc: Story,
         snapshot: TextInputState,
         text: String,
-        target: scoop.window.TextReplacement
+        target: scoop.window.TextReplacement,
+        edits: ArrayList<TextSplice>
     ): Story {
         val range = when (target) {
             case CurrentSelection -> snapshot.markedRange ?: snapshot.selection.range
             case Range(val r) -> r
         }
         val format = state.typing ?: typingAt(doc, range.start)
+        val cut = ByteRange(range.start, range.end)
+        // Successive updates to one composition represent a single committed
+        // replacement. Do not expose the preedit's transient extent.
+        if (snapshot.markedRange ==
+            Some(range) &&
+            edits.size >
+            0L &&
+            edits[edits.size - 1L].result ==
+            cut
+        ) {
+            val prior = edits.removeAt(edits.size - 1L)
+            edits.add(TextSplice(prior.removed, text.byteLength))
+        } else
+            edits.add(TextSplice(cut, text.byteLength))
         return doc
             .replace(
-                ByteRange(range.start, range.end),
+                cut,
                 plainParagraph(doc.input.stamp, text, format),
                 version(), recorder = Some(review)
             )
@@ -424,6 +469,9 @@ internal class Editor(initial: Story) {
             Position(applied.selection.cursor)
         )
         val original = composition ?: state
+        val edits = ArrayList<TextSplice>()
+        for (step in preeditSteps)
+            edits.add(step)
         var next = doc
         var snapshot = before
         // Operations are relative to successive snapshots. Do not infer one edit by
@@ -434,41 +482,40 @@ internal class Editor(initial: Story) {
             when (operation) {
                 case DeleteSurrounding(val left, val right) -> {
                     val empty = plainParagraph(next.input.stamp, "", current)
-                    if (right != 0L)
-                        next = next
-                            .replace(
-                                ByteRange(selected.end, selected.end + right),
-                                empty,
-                                version(), recorder = Some(review)
-                            )
-                    if (left != 0L)
-                        next = next
-                            .replace(
-                                ByteRange(selected.start - left, selected.start),
-                                empty,
-                                version(), recorder = Some(review)
-                            )
+                    if (right != 0L) {
+                        val cut = ByteRange(selected.end, selected.end + right)
+                        next = next.replace(cut, empty, version(), recorder = Some(review))
+                        edits.add(TextSplice(cut, 0L))
+                    }
+                    if (left != 0L) {
+                        val cut = ByteRange(selected.start - left, selected.start)
+                        next = next.replace(cut, empty, version(), recorder = Some(review))
+                        edits.add(TextSplice(cut, 0L))
+                    }
                 }
 
                 case Preedit(val text, _, val target) ->
-                    next = inputEdit(next, snapshot, text, target)
-                case Commit(val text, val target) -> next = inputEdit(next, snapshot, text, target)
+                    next = inputEdit(next, snapshot, text, target, edits)
+                case Commit(val text, val target) ->
+                    next = inputEdit(next, snapshot, text, target, edits)
                 case _ -> Unit
             }
             snapshot = stage
         }
-        val result = Revision(next, aim, state.typing)
+        val result = Revision(next, aim, state.typing, original.step)
         markedBytes = applied.markedRange
         if (markedBytes != None) {
             composition = Some(original)
+            preeditSteps = edits.toArray()
             history.amend(result)
         } else {
             composition = None
+            preeditSteps = []
             history.amend(original)
             if (next.input === original.doc.input)
                 history.amend(result)
             else
-                publish(result, "input")
+                publish(result, "input", splices = Some(edits.toArray()))
         }
     }
 }

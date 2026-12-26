@@ -68,3 +68,52 @@ private class FrameworkTest {
         assertFailsWith<IllegalArgumentException> { Inspection(TextIndex("e\u{301}"), [Probe()]) }
     }
 }
+
+@Test private class SpliceBatchTest {
+    @Test fun fixedGrantsAndSensitiveEdges() {
+        val span = ByteRange(3L, 8L)
+        val prefix = TextSplice(ByteRange(3L, 3L), 2L)
+        val suffix = TextSplice(ByteRange(8L, 8L), 2L)
+        assertEquals(Some(ByteRange(5L, 10L)), prefix.follow(span))
+        assertEquals(Some(span), suffix.follow(span))
+        for (d in [prefix, suffix]) {
+            assertEquals(RangeChange.Boundary, d.changeAt(span))
+            assertEquals(None, d.untouchedStrict(span))
+            assertEquals(Some(ByteRange(3L, 10L)), d.follow(span, true))
+        }
+        val empty = ByteRange(3L, 3L)
+        assertEquals(Some(ByteRange(3L, 5L)), prefix.follow(empty, true))
+        assertEquals(Some(empty), prefix.follow(empty))
+        assertEquals(None, TextSplice(ByteRange(2L, 3L), 0L).untouchedStrict(span))
+        val before = TextSplice(ByteRange(1L, 2L), 0L)
+        assertEquals(RangeChange.Outside, before.changeAt(span))
+        assertEquals(Some(ByteRange(2L, 7L)), before.untouchedStrict(span))
+        val inside = TextSplice(ByteRange(5L, 7L), 3L)
+        assertEquals(RangeChange.Inside, inside.changeAt(span))
+        assertEquals(Some(ByteRange(3L, 9L)), inside.follow(span))
+        assertEquals(None, TextSplice(ByteRange(2L, 5L), 2L).follow(span))
+    }
+
+    @Test fun forwardAndReverseUseSuccessiveCoordinates() {
+        val edits = [TextSplice(ByteRange(7L, 8L), 2L), TextSplice(ByteRange(1L, 2L), 2L)]
+        val ranges = edits.resultRanges()
+        assertEquals(2L, ranges.size)
+        assertEquals(ByteRange(1L, 3L), ranges[0L])
+        assertEquals(ByteRange(8L, 10L), ranges[1L])
+        val inverse = edits.inverseSplices()
+        assertEquals(ByteRange(1L, 3L), inverse[0L].removed)
+        assertEquals(ByteRange(7L, 9L), inverse[1L].removed)
+        assertEquals(1L, inverse[1L].inserted)
+        val restored = inverse.resultRanges()
+        assertEquals(ByteRange(1L, 2L), restored[0L])
+        assertEquals(ByteRange(7L, 8L), restored[1L])
+        val mixed = [
+            TextSplice(ByteRange(3L, 4L), 2L),
+            TextSplice(ByteRange(0L, 1L), 0L),
+            TextSplice(ByteRange(3L, 5L), 2L)
+        ].resultRanges()
+        assertEquals(ByteRange(0L, 0L), mixed[0L])
+        assertEquals(ByteRange(2L, 5L), mixed[1L])
+        assertEquals(ByteRange(3L, 5L), mixed[2L])
+    }
+}

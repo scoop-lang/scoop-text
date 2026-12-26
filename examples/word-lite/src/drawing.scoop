@@ -4,6 +4,7 @@ import scoop.graphics.*
 import scoop.collections.LinkedHashMap
 import scoop.document.layout.*
 import scoop.document.editing.*
+import scoop.document.view.PrintDocument
 import scoop.text.*
 import scoop.text.layout.*
 import scoop.text.layout.host.*
@@ -216,7 +217,8 @@ internal class Studio(
         selection: EditorSelection?,
         marked: ByteRange?,
         proof: Boolean,
-        marks: Array<SourceMark> = []
+        marks: Array<SourceMark> = [],
+        showAnnotations: Boolean = true
     ) {
         val p = book.story.paper
         val edge = p.width - p.right
@@ -391,6 +393,7 @@ internal class Studio(
                     label(c, item.marker, markerX, box.y + 1.5, 15.0, teal, true)
             }
             for (note in book.story.notes) {
+                if (!showAnnotations && note.kind != NoteKind.Link) continue
                 if (note.resolved || note.kind == NoteKind.Footnote || note.kind == NoteKind.Endnote
                 )
                     continue
@@ -508,6 +511,16 @@ internal class Studio(
         }
     }
 
+    /** Borrow a sealed layout. Never print pending pagination, the user's
+     * selection, preedit, comment highlights or proofreading overlays. */
+    fun printDocument(book: Book): PrintDocument {
+        if (!book.complete || book.preview || book.unavailable)
+            throw IllegalArgumentException(Some("IncompleteLayout"))
+        val paper = book.story.paper
+        return PrintDocument(book.count, { _ -> Size(paper.width, paper.height) }) { c, page ->
+            sheet(c, book, page, None, None, true, showAnnotations = false)
+        }
+    }
     fun png(book: Book, page: Long): Array<Byte> {
         val paper = book.story.paper
         return RasterSurface(paper.width.toInt() * 2, paper.height.toInt() * 2, 2.0)

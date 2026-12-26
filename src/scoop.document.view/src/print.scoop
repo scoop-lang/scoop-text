@@ -1,0 +1,68 @@
+package scoop.document.view
+
+import scoop.graphics.*
+import scoop.pdf.PdfPageSize
+import scoop.pdf.writer.PdfWriteOptions
+import scoop.pdf.writer.writePdf
+
+/** A stable, fully paginated document. Pages are zero based. Sizes and
+ * drawing coordinates are logical pixels (96 per inch), origin at top left.
+ * Keep the source layout, fonts and images alive for the synchronous calls.
+ * The drawing callback borrows its canvas and supplies only printable content. */
+public class PrintDocument public constructor(
+    public val pageCount: Long,
+    size: (Long) -> Size,
+    draw: (Canvas, Long) -> Unit
+) {
+    private val dimensions = size
+    private val paintPage = draw
+    init {
+        if (pageCount <= 0L) throw IllegalArgumentException(Some("empty print document"))
+    }
+
+    public fun size(page: Long): Size {
+        if (page < 0L || page >= pageCount)
+            throw IllegalArgumentException(Some("invalid print page"))
+        val paper = dimensions(page)
+        if (!validLength(paper.width) || !validLength(paper.height))
+            throw IllegalArgumentException(Some("invalid paper size"))
+        return paper
+    }
+    private fun validLength(value: Double): Boolean = value.toFloat().isFinite() &&
+        value.toFloat() >
+        0.0f
+
+    /** Draw one page into a host-transformed print or preview canvas.
+     * The clip and transforms are restored even if rendering fails. */
+    public fun draw(canvas: Canvas, page: Long) {
+        render(canvas, page, size(page))
+    }
+    private fun render(canvas: Canvas, page: Long, paper: Size) {
+        canvas
+            .withState { c ->
+                val bounds = Rect(0.0, 0.0, paper.width, paper.height)
+                c.clipRect(bounds)
+                c.drawRect(bounds, Paint(Color.White))
+                paintPage(c, page)
+            }
+    }
+
+    /** Emit a complete PDF or propagate the rendering error. Draw directly to
+     * SkPDF one page at a time. Only unsupported effects need rasterization. */
+    public fun pdf(): Array<Byte> {
+        val points = 72.0 / 96.0
+        return writePdf(PdfWriteOptions(rasterDpi = 288.0)) { writer ->
+            for (page in 0L..<pageCount) {
+                val paper = size(page)
+                val media = PdfPageSize(paper.width * points, paper.height * points)
+                writer
+                    .page(media) { sheet ->
+                        val canvas = sheet.canvas
+                        canvas.scale(points, points)
+                        render(canvas, page, paper)
+                    }
+            }
+        }
+            .bytes
+    }
+}

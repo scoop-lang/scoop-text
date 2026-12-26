@@ -1,0 +1,51 @@
+package scoop.examples.wordlite
+
+import scoop.document.view.PrintDocument
+import scoop.graphics.*
+import scoop.test.*
+import scoop.text.ByteRange
+
+private fun previewPixels(print: PrintDocument): Array<Byte> = RasterSurface(384, 288)
+    .use { surface ->
+        surface.draw { c -> print.draw(c, 0L) }
+        surface.readPixels()
+    }
+
+@Test private class StoryPrintTest {
+    @Test fun sealedPagesUseTheSameLayoutWithoutInteractiveAnnotations() {
+        val source = testEditor("第一章 介绍\n第二章 结论")
+        val doc = source
+            .doc.{
+                paper: Paper(384.0, 288.0, 48.0, header = "页眉", footer = "页脚"),
+                formats: [Format(), Format(start = Start.Page)]
+            }
+        val e = Editor(doc)
+        e.select(ByteRange(0L, 9L))
+        e.annotate(NoteKind.Comment, "Private comment")
+        val before = e.journal.revision
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val book = layout.layout(e.doc)
+                val print = studio.printDocument(book)
+                assertEquals(2L, print.pageCount)
+                assertEquals(Size(384.0, 288.0), print.size(1L))
+                val bytes = print.pdf()
+                assertTrue(bytes.size > 100L)
+                assertEquals(37.toByte(), bytes[0L])
+                val clean = studio.printDocument(layout.layout(doc))
+                val expected = previewPixels(clean)
+                val actual = previewPixels(print)
+                assertEquals(expected.size, actual.size)
+                for (i in 0L..<expected.size)
+                    if (expected[i] != actual[i]) assertEquals(expected[i], actual[i])
+                val pending = Book(e.doc, book.pieces, book.layout, book.borders, waiting = true)
+                assertFailsWith<IllegalArgumentException> { studio.printDocument(pending) }
+                val bad = Book(e.doc, book.pieces, book.layout, book.borders, unavailable = true)
+                assertFailsWith<IllegalArgumentException> { studio.printDocument(bad) }
+            }
+        assertEquals(before, e.journal.revision)
+        assertEquals(ByteRange(0L, 9L), e.range)
+        assertEquals("Private comment", e.doc.notes[0L].text)
+    }
+}

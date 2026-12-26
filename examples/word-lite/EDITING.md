@@ -33,3 +33,19 @@
 - 查找的忽略大小写模式只折叠 ASCII 英文字母，全词边界由文本索引确定。当前没有多人实时协作、权限管理或完整语言模型校对。
 
 验证入口包括[框架](../../src/scoop.document.editing/tests/framework.scoop)、[公式](tests/formula.scoop)、[逐条修订](tests/review.scoop)、[应用集成](tests/editing.scoop)和[文件交换](tests/office.scoop)。
+
+## 有限授权的文字任务
+
+[StoryTask](src/coauthor.scoop) 由宿主在编辑器队列创建。每次附加选区分配独立任务，保留到接受、拒绝或撤销授权。即使选区恰好覆盖全文，默认也排除用户或其他任务在两端的插入。明确的全文授权需要传入整篇的初始字节范围和 `document = true`，可跟随空稿首次输入与文首文末的增删。
+
+- `events(after)` 按提交返回事件，过滤本任务的回声。共用作者名称的其他任务仍能收到通知。每个事件的 `ranges` 使用该版本提交后的 UTF-8 坐标，逐项按当时的授权裁剪。兼容字段 `affected` 只取第一项。不能用空事件列表判断正文未变。
+- `since(base)` 包含本任务自己的修改。`outside` 表示没有涉及本范围的修改，`inside` 表示范围内有变化，`boundary` 表示触碰边界。历史过期、跨任务时段、组合输入期间或变动无法判断时返回 `unknown`。先核对版本，发生边界变化时重新确认范围。
+- `boundary(ref)` 将引用转换为首尾敏感的依据。`paragraph(ref)` 在当前版本取得引用所在的完整段落，要求整段都在授权范围内。将它们加入 `StoryPlan.reads`。提交和决定时都重新验证，段尾追加、拆段和合段会使旧依据失效。
+- 宿主预览后可调用 `acceptChecked(request, expectedRevision)`。这需要审核权限。若版本又发生变化，抛出 `Recheck` 并保持待审。已决定的请求重试只返回原决定。旧接口 `decide` 仍由可信宿主检查权限。
+- `reviews(after)` 和 `reviewVersion` 记录审批终态。取消、拒绝及历史过期均主动追加回执。正文和审批各保留最近 256 条，游标越界返回 `None`。当变换日志开始淘汰提案依赖的记录，提案变为 `Refresh / HistoryExpired`。撤销授权后仍可核对回执。
+
+## 打印文字
+
+输入法完成提交后，宿主用 `WordLayout(studio.layout).layout(editor.doc)` 取得完整布局，再调用 `studio.printDocument(book)`。局部预览、等待分页和排版失败均返回 `IncompleteLayout` 错误。打印沿用正文、页眉页脚、表格和行内对象的实际布局，省略选择、光标、批注高亮、临时校对和修订标记。直到预览或 PDF 生成结束，宿主都应保持 `Studio` 有效。
+
+[授权和审批回归](tests/coauthor.scoop) · [打印回归](tests/print.scoop) · [公共打印接口](../../src/scoop.document.view/README.md)

@@ -1,0 +1,76 @@
+package scoop.document.view
+
+import scoop.graphics.*
+import scoop.test.*
+
+private fun hasPdfToken(data: Array<Byte>, token: String): Boolean {
+    val value = token.toByteArray()
+    for (start in 0L..(data.size - value.size)) {
+        var i = 0L
+        while (i < value.size && data[start + i] == value[i])
+            i += 1L
+        if (i == value.size) return true
+    }
+    return false
+}
+
+@Test private class PrintTests {
+    @Test fun physicalSizesAndPageOrder() {
+        val calls = ArrayList<Long>()
+        val portrait = Size(192.0, 288.0)
+        val landscape = Size(384.0, 192.0)
+        val document = PrintDocument(2L, { i -> if (i == 0L) portrait else landscape }) { c, i ->
+            calls.add(i)
+            c.drawRect(Rect(8.0, 10.0, 12.0, 16.0), Paint(Color.Black))
+        }
+        assertEquals(2L, document.pageCount)
+        assertEquals(portrait, document.size(0L))
+        assertEquals(landscape, document.size(1L))
+        assertEquals(0L, calls.size)
+        val pdf = document.pdf()
+        assertEquals(2L, calls.size)
+        assertEquals(0L, calls[0L])
+        assertEquals(1L, calls[1L])
+        assertTrue(hasPdfToken(pdf, "%PDF-"))
+        assertTrue(hasPdfToken(pdf, "/Count 2"))
+        assertTrue(hasPdfToken(pdf, "/MediaBox [0 0 144 216]"))
+        assertTrue(hasPdfToken(pdf, "/MediaBox [0 0 288 144]"))
+        assertTrue(hasPdfToken(pdf, "%%EOF"))
+    }
+    @Test fun previewClipsAndRestoresCanvas() {
+        val doc = PrintDocument(1L, { _ -> Size(10.0, 8.0) }) { c, _ ->
+            c.drawRect(Rect(0.0, 0.0, 30.0, 4.0), Paint(Color.Black))
+            c.translate(100.0, 0.0)
+        }
+        RasterSurface(30, 20)
+            .use { surface ->
+                surface
+                    .draw { c ->
+                        c.clear(Color.Black)
+                        doc.draw(c, 0L)
+                        c.drawRect(Rect(22.0, 1.0, 5.0, 5.0), Paint(Color.White))
+                    }
+                val pixels = surface.readPixels()
+                assertEquals(0.toByte(), pixels[4L * (30L + 1L)])
+                assertEquals(255.toByte(), pixels[4L * (6L * 30L + 1L)])
+                assertEquals(0.toByte(), pixels[4L * (6L * 30L + 15L)])
+                assertEquals(255.toByte(), pixels[4L * (2L * 30L + 24L)])
+            }
+    }
+    @Test fun invalidPagesAndAbortedDraw() {
+        assertFailsWith<IllegalArgumentException> {
+            PrintDocument(0L, { _ -> Size(90.0, 60.0) }) { _, _ -> Unit }
+        }
+        val invalid = PrintDocument(1L, { _ -> Size(0.0, 60.0) }) { _, _ -> Unit }
+        assertFailsWith<IllegalArgumentException> { invalid.pdf() }
+        val calls = ArrayList<Long>()
+        val doc = PrintDocument(3L, { _ -> Size(10.0, 15.0) }) { _, i ->
+            calls.add(i)
+            if (i == 1L) throw IllegalArgumentException(Some("paint failure"))
+        }
+        assertFailsWith<IllegalArgumentException> { doc.size(-1L) }
+        assertFailsWith<IllegalArgumentException> { doc.size(3L) }
+        assertFailsWith<IllegalArgumentException> { doc.pdf() }
+        assertEquals(2L, calls.size)
+    }
+}

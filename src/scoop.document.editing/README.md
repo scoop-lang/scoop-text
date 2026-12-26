@@ -43,3 +43,23 @@ val marks = kit.marks(next, TextIndex(next))
 ## 多来源编辑
 
 [EditSession 与 EditPort](src/sources.scoop) 提供多个独立来源、按实例撤销、审批与去重。[回执](src/receipts.scoop) 提供结果码、下一步建议、实际操作和两侧摘录。详见[调用示例与冲突处理](../../docs/09-collaboration.md)。
+
+## 授权范围与批量修改
+
+[区间变换](src/splices.scoop)使用当前步骤执行前的 UTF-8 字节坐标。以 `A1 B2 C3` 为例，先在右侧把 `3` 换成 `67`，再在左侧把 `1` 换成 `54`。
+
+```scoop
+val edits = [
+    TextSplice(ByteRange(7L, 8L), 2L),
+    TextSplice(ByteRange(1L, 2L), 2L)
+]
+val changes = edits.resultRanges()
+val undo = edits.inverseSplices()
+```
+
+- `resultRanges()` 把每一步投影到最终正文，按起点排列。这里得到 `[1, 3)` 和 `[8, 10)`。删除产生空区间。同一次提交中相交的后续修改可能让结果重叠。
+- `inverseSplices()` 按撤销执行顺序返回反向变换。它只记录位置和长度。正文、样式和选区仍由宿主的撤销快照恢复。
+- `d.follow(range)` 跟随范围内的替换，排除两端的插入。跨过授权边界的替换返回 `None`，应停止原授权。只有明确授权跟随全文或允许本任务在边界追加时才传 `includeEdges = true`。
+- `d.changeAt(range)` 区分范围外、内部和边界变化。普通文本引用用 `untouched`。依赖完整段落时，对段落正文使用 `untouchedStrict`，可检测首尾插入和删除相邻换行符。两者都需在每次变换后使用更新后的区间。
+
+[测试](tests/framework.scoop)覆盖固定范围、空文档、段落边界、正反向多步变换和不同执行顺序。

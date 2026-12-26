@@ -3,6 +3,10 @@ package scoop.examples.wordlite
 import scoop.test.*
 import scoop.text.*
 import scoop.document.editing.*
+import scoop.window.TextInputBatch
+import scoop.window.TextInputOperation
+import scoop.window.TextReplacement
+import scoop.window.Utf8Range
 
 private fun task(e: Editor): StoryTask = StoryTask(
     e,
@@ -207,5 +211,287 @@ private fun blocked(code: String, action: () -> Unit) {
         val _ = proof.check(e, false)
         e.type("Other")
         assertEquals(0L, proof.marks(e).size)
+    }
+}
+
+private fun trusted(e: Editor, region: ByteRange, document: Boolean = false): StoryTask = StoryTask(
+    e, "host", "service", region, EditAccess(suggest = true, review = true, write = true),
+    document
+)
+
+private fun pair(p: StoryTask): StoryPlan = StoryPlan(
+    1L, [StoryRequest(p.find("1"), "54"), StoryRequest(p.find("3"), "67")], [], "two"
+)
+
+@Test private class StoryGrantTests {
+    @Test fun explicitDocumentTracksBothEdgesAndFirstInput() {
+        val e = testEditor("ABC")
+        val doc = trusted(e, ByteRange(0L, 3L), true)
+        val fixed = task(e)
+        blocked("InvalidRange") { val _ = trusted(e, ByteRange(0L, 2L), true) }
+        e.move(Position(3L))
+        e.type("D")
+        assertEquals("ABCD", doc.read().text)
+        assertEquals("ABC", fixed.read().text)
+        assertEquals(ByteRange(3L, 4L), doc.events(0L)!![0L].affected)
+        assertEquals(ByteRange(3L, 3L), fixed.events(0L)!![0L].affected)
+        e.move(Position(0L))
+        e.type("前")
+        assertEquals("前ABCD", doc.read().text)
+        assertEquals("ABC", fixed.read().text)
+        assertEquals("boundary", fixed.since(0L))
+        e.undo()
+        e.undo()
+        assertEquals("ABC", doc.read().text)
+        e.redo()
+        e.redo()
+        assertEquals("前ABCD", doc.read().text)
+        assertEquals("ABC", fixed.read().text)
+        val empty = testEditor("")
+        val blank = trusted(empty, ByteRange(0L, 0L), true)
+        val point = task(empty)
+        empty.type("首")
+        assertEquals("首", blank.read().text)
+        assertEquals("", point.read().text)
+        empty.undo()
+        assertEquals("", blank.read().text)
+        empty.redo()
+        assertEquals("首", blank.read().text)
+    }
+    @Test fun twoChangesAreClippedIndependentlyAcrossUndoAndRedo() {
+        val e = testEditor("A1 B2 C3")
+        val host = trusted(e, ByteRange(0L, e.doc.length), true)
+        val all = task(e)
+        val left = StoryTask(e, "left", "service", ByteRange(0L, 2L), EditAccess())
+        val mid = StoryTask(e, "mid", "service", ByteRange(3L, 5L), EditAccess())
+        val right = StoryTask(e, "right", "service", ByteRange(6L, 8L), EditAccess())
+        val _ = host.submit(pair(host))
+        assertEquals("Accepted", host.acceptChecked(1L, 0L).status)
+        assertEquals(0L, host.events(0L)!!.size)
+        assertEquals("inside", host.since(0L))
+        assertEquals("A54 B2 C67", all.read().text)
+        assertEquals("C67", right.read().text)
+        assertEquals("outside", mid.since(0L))
+        assertEquals("inside", right.since(0L))
+        assertEquals("inside", left.since(0L))
+        e.undo()
+        assertEquals("A1 B2 C3", all.read().text)
+        assertEquals("B2", mid.read().text)
+        assertEquals("C3", right.read().text)
+        e.redo()
+        assertEquals("A54 B2 C67", all.read().text)
+        assertEquals("B2", mid.read().text)
+        assertEquals(0L, mid.events(0L)!!.size)
+        val log = all.events(0L)!!
+        assertEquals(3L, log.size)
+        for (i in 0L..<3L) {
+            val a = if (i == 1L) ByteRange(1L, 2L) else ByteRange(1L, 3L)
+            val b = if (i == 1L) ByteRange(7L, 8L) else ByteRange(8L, 10L)
+            val changes = log[i].ranges
+            assertEquals(2L, changes.size)
+            assertEquals(a, changes[0L])
+            assertEquals(b, changes[1L])
+            assertEquals(0L, log[i].changes.size)
+            val first = left.events(0L)!![i]
+            val last = right.events(0L)!![i]
+            assertEquals(1L, first.ranges.size)
+            assertEquals(1L, last.ranges.size)
+            assertEquals(a, first.affected)
+            assertEquals(b, last.affected)
+        }
+        assertEquals(2L, host.events(0L)!!.size)
+        assertEquals(1L, host.reviewVersion)
+    }
+    @Test fun directWriterProjectsBothBranchesOfBatchHistory() {
+        val e = testEditor("A1 B2 C3")
+        val a = task(e)
+        val _ = a.submit(pair(a))
+        val _ = a.decide(1L, true, "local")
+        val b = trusted(e, ByteRange(0L, e.doc.length), true)
+        val _ = b.submit(plan(b, "B2", "Test"), false)
+        val mid = StoryTask(e, "mid", "peer", ByteRange(4L, 8L), EditAccess())
+        e.undo()
+        assertEquals("A1 Test C3", e.doc.text())
+        assertEquals("Test", mid.read().text)
+        val _ = b.submit(plan(b, "Test", "Middle", 2L), false)
+        e.redo()
+        assertEquals("A54 Middle C67", e.doc.text())
+        assertEquals("Middle", mid.read().text)
+        e.undo()
+        assertEquals("A1 Middle C3", e.doc.text())
+        assertEquals("Middle", mid.read().text)
+        assertEquals(1L, mid.events(2L)!!.size)
+    }
+    @Test fun localReplaceAllPreservesMiddleScope() {
+        val e = testEditor("X mid X")
+        val mid = trusted(e, ByteRange(2L, 5L))
+        assertEquals(2L, e.replaceAll("X", "XYZ"))
+        assertEquals("mid", mid.read().text)
+        e.undo()
+        e.redo()
+        assertEquals("mid", mid.read().text)
+        assertEquals("outside", mid.since(0L))
+    }
+    @Test fun nativeBatchAndReviewReversalUseEverySplice() {
+        val e = testEditor("A B C")
+        val middle = trusted(e, ByteRange(2L, 3L))
+        val all = task(e)
+        e.track()
+        e
+            .native(
+                TextInputBatch(
+                    None,
+                    [
+                        TextInputOperation.Commit("AA", TextReplacement.Range(Utf8Range(0L, 1L))),
+                        TextInputOperation.Commit("ZZZ", TextReplacement.Range(Utf8Range(5L, 6L)))
+                    ]
+                ),
+                1L
+            )
+        assertEquals("AA B ZZZ", e.doc.text())
+        assertEquals("B", middle.read().text)
+        assertEquals(2L, all.events(0L)!![0L].ranges.size)
+        e.resolveReview(false, true)
+        assertEquals("A B C", e.doc.text())
+        assertEquals("B", middle.read().text)
+        assertEquals(2L, all.events(1L)!![0L].ranges.size)
+        e.undo()
+        e.undo()
+        assertEquals("A B C", e.doc.text())
+        assertEquals("outside", middle.since(0L))
+    }
+    @Test fun compositionHasOneCommittedExtentAndBlocksDecisions() {
+        val e = testEditor("T")
+        val p = trusted(e, ByteRange(0L, 1L), true)
+        val _ = p.submit(plan(p, "T", "The"))
+        e.move(Position(1L))
+        val at = TextReplacement.CurrentSelection
+        e.native(TextInputBatch(None, [TextInputOperation.Preedit("zh", None, at)]), 1L)
+        blocked("Composing") { val _ = p.acceptChecked(1L, 0L) }
+        blocked("Composing") { val _ = task(e) }
+        assertEquals(0L, p.revision)
+        assertEquals(0L, p.reviewVersion)
+        e.native(TextInputBatch(None, [TextInputOperation.Preedit("zhong", None, at)]), 2L)
+        e.native(TextInputBatch(None, [TextInputOperation.Commit("中", at)]), 3L)
+        val ranges = p.events(0L)!![0L].ranges
+        assertEquals(1L, ranges.size)
+        assertEquals(ByteRange(1L, 4L), ranges[0L])
+        e.undo()
+        assertEquals("T", p.read().text)
+        e.redo()
+        assertEquals("T中", p.read().text)
+    }
+    @Test fun paragraphEvidenceIncludesSeparatorsAndFinalBoundary() {
+        val e = testEditor("预算10万元\n摘要")
+        val p = trusted(e, ByteRange(0L, e.doc.length), true)
+        val basis = p.paragraph(p.find("10"))
+        assertEquals("预算10万元", basis.expected)
+        val draft = StoryPlan(1L, [StoryRequest(p.find("摘要"), "预算为10万元")], [basis])
+        val _ = p.submit(draft)
+        e.move(Position(basis.region.end))
+        e.type("，现改为12万元")
+        assertEquals("Refresh", p.acceptChecked(1L, p.revision).status)
+        assertEquals("Overlap", p.reviews(0L)!![0L].reason)
+        assertEquals("预算10万元，现改为12万元\n摘要", e.doc.text())
+
+        val other = testEditor("A\nsource\nsummary")
+        val port = trusted(other, ByteRange(0L, other.doc.length), true)
+        val limited = StoryTask(other, "tiny", "peer", ByteRange(3L, 5L), EditAccess())
+        blocked("NoPermission") { val _ = limited.paragraph(limited.find("ou")) }
+        val finalLine = port.paragraph(port.find("summary"))
+        other.move(Position(other.doc.length))
+        other.type("!")
+        blocked("Overlap") { val _ = port.locate(finalLine) }
+        for (cut in [ByteRange(2L, 2L), ByteRange(1L, 2L), ByteRange(8L, 9L), ByteRange(4L, 4L)]) {
+            val line = port.paragraph(port.find("source"))
+            other.select(cut)
+            other.type(if (cut.start == cut.end) "\n" else "")
+            blocked("Overlap") { val _ = port.locate(line) }
+            other.undo()
+        }
+        val source = port.paragraph(port.find("source"))
+        other.move(Position(0L))
+        other.type("before")
+        assertEquals(ByteRange(8L, 14L), port.locate(source))
+    }
+    @Test fun checkedReviewAndBoundarySensitiveEvidence() {
+        val e = testEditor("a essay z")
+        val p = trusted(e, ByteRange(2L, 7L))
+        val target = p.find("essay")
+        val strict = p.boundary(target)
+        val _ = p.submit(StoryPlan(1L, [StoryRequest(target, "article")], [strict]))
+        e.move(Position(0L))
+        e.type("!")
+        assertEquals("outside", p.since(0L))
+        blocked("Recheck") { val _ = p.acceptChecked(1L, 0L) }
+        assertEquals("PendingReview", p.status(1L)!!.status)
+        assertEquals(0L, p.reviewVersion)
+        assertEquals("Accepted", p.acceptChecked(1L, 1L).status)
+        assertEquals("Accepted", p.acceptChecked(1L, 1L).status)
+        assertEquals("!a article z", e.doc.text())
+        assertEquals(1L, p.reviewVersion)
+        val read = p.find("article")
+        val ref = p.boundary(read)
+        e.move(Position(read.region.start))
+        e.type("extra")
+        assertEquals("boundary", p.since(2L))
+        assertEquals("article", p.read().text)
+        assertEquals(p.scope(), p.locate(read))
+        blocked("Overlap") { val _ = p.locate(ref) }
+        blocked("Overlap") { val _ = p.boundary(read) }
+        assertEquals("unknown", p.since(p.revision + 1L))
+        p.cancel()
+        assertEquals("unknown", p.since(2L))
+    }
+    @Test fun proactiveExpiryAndSeparateDecisionWindow() {
+        val e = testEditor("A B")
+        val p = trusted(e, ByteRange(0L, e.doc.length), true)
+        val _ = p.submit(plan(p, "A", "Q"))
+        val _ = p.submit(plan(p, "B", "T", 2L))
+        e.move(Position(e.doc.length))
+        for (_ in 0L..<256L)
+            e.type(".")
+        assertEquals(0L, p.reviews(0L)!!.size)
+        assertEquals("PendingReview", p.status(1L)!!.status)
+        assertEquals(256L, p.events(0L)!!.size)
+        // The acceptance itself is the 257th commit. Only the other plan expires.
+        assertEquals("Accepted", p.acceptChecked(1L, 256L).status)
+        assertEquals(None, p.events(0L)?.size)
+        assertEquals("unknown", p.since(0L))
+        val list = p.reviews(0L)!!
+        assertEquals(2L, list.size)
+        assertEquals(2L, list[0L].request)
+        assertEquals("Refresh", list[0L].status)
+        assertEquals(257L, list[0L].version)
+        assertEquals("HistoryExpired", list[0L].reason)
+        assertEquals("Accepted", list[1L].status)
+        assertEquals(1L, list[1L].request)
+        assertEquals(0L, p.reviews(2L)!!.size)
+        assertEquals("Refresh", p.status(2L)!!.status)
+        assertEquals(2L, p.reviewVersion)
+    }
+    @Test fun rejectionCancellationAndReviewCursorLimit() {
+        val e = testEditor("read")
+        val p = trusted(e, ByteRange(0L, 4L))
+        for (id in 1L..256L) {
+            val _ = p.submit(plan(p, "read", "past", id))
+            val _ = p.decide(id, false, "human")
+        }
+        val _ = p.submit(plan(p, "read", "past", 257L))
+        assertEquals(256L, p.reviews(0L)!!.size)
+        assertEquals("Rejected", p.reviews(255L)!![0L].status)
+        assertEquals(0L, p.revision)
+        e.journal.revoke()
+        p.cancel()
+        assertEquals(257L, p.reviewVersion)
+        assertEquals(None, p.reviews(0L)?.size)
+        assertEquals(None, p.reviews(258L)?.size)
+        assertEquals(256L, p.reviews(1L)!!.size)
+        assertEquals("Cancelled", p.reviews(256L)!![0L].status)
+        assertEquals("Cancelled", p.acceptChecked(257L, 0L).status)
+        assertEquals("read", e.doc.text())
+        val denied = task(e)
+        val _ = denied.submit(plan(denied, "read", "past"))
+        blocked("NoPermission") { val _ = denied.acceptChecked(1L, 0L) }
     }
 }

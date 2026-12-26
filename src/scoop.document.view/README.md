@@ -1,6 +1,6 @@
 # scoop.document.view
 
-这个包把已完成分页的不可变快照显示在只读窗口中。依赖 `scoop.document.layout`、`scoop.graphics` 和 `scoop.ui`。纯排版或服务端查询只需使用 [文档布局包](../scoop.document.layout/README.md)。
+这个包提供只读分页视图、打印绘制和 PDF 导出。视图使用 `scoop.document.layout`、`scoop.graphics` 和 `scoop.ui`，PDF 生成使用 `scoop.pdf.writer`。纯排版或服务端查询只需使用 [文档布局包](../scoop.document.layout/README.md)。
 
 ## 接入
 
@@ -42,3 +42,25 @@ fun pageStack(pages: ReadOnlyPages, offset: Double, height: Double): View {
 ## 协作标记
 
 [CollaborationLayer](src/collaboration.scoop) 在现有画布上单独绘制协作者选区与光标。传入布局版本和针对实际文档的几何投影。只有会话、已采纳视图、布局的版本一致时才会绘制。详见[多来源视图约定](../../docs/09-collaboration.md)。
+
+## 打印和导出 PDF
+
+[PrintDocument](src/print.scoop) 接受稳定的页数、逐页尺寸和页内绘制函数。页号从 0 开始。纸张尺寸和绘制坐标按每英寸 96 个逻辑像素计算，原点在左上角。下例生成一页纵向、一页横向的 Letter 纸。
+
+```scoop
+import scoop.document.view.PrintDocument
+import scoop.graphics.*
+
+fun printPages(paint: (Canvas, Long) -> Unit): PrintDocument =
+    PrintDocument(2L, { page ->
+        if (page == 0L) Size(816.0, 1056.0) else Size(1056.0, 816.0)
+    }, paint)
+```
+
+调用 `doc.size(page)` 查询纸张，`doc.draw(canvas, page)` 在已变换到页面原点及缩放比例的画布上预览或打印单页。绘制先裁剪到纸张并填白底。回调结束后还原画布。页数、页号或尺寸无效时抛出 `IllegalArgumentException`。
+
+`doc.pdf()` 按页绘制到 SkPDF，返回完整的 `Array<Byte>`。尺寸会从逻辑像素换算为 PDF 点。文字和图形按渲染器提供的绘制命令输出，需栅格化的效果使用 288 dpi。生成时无需为每页保留整张位图。输出仍在内存中，沿用 writer 默认上限 1 万页和 128 MiB。生成失败或绘制抛错时调用方不会收到半份文件。
+
+宿主在同步绘制结束前保留字体、图像和排版快照，只在回调内使用借来的画布。文字文档、工作表和幻灯片各自决定分页并提供静态绘制。文件保存、系统打印对话框以及浏览器下载由宿主处理。
+
+[尺寸、裁剪及异常测试](tests/print.scoop) · [文字排版接入](../../examples/word-lite/src/drawing.scoop)

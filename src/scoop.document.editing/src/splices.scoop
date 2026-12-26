@@ -1,0 +1,100 @@
+package scoop.document.editing
+
+import scoop.collections.sortedBy
+import scoop.text.*
+
+/** Relation to a half-open UTF-8 span in the source, before applying the splice.
+ * Adjacent edits (including inserting at either end) touch a boundary. */
+public enum RangeChange {
+    Outside, Inside, Boundary
+}
+
+public fun TextSplice.changeAt(span: ByteRange): RangeChange {
+    if (span.start < 0L || span.end < span.start)
+        throw IllegalArgumentException(Some("invalid source range"))
+    if (removed.end < span.start || removed.start > span.end) return RangeChange.Outside
+    if (removed.end <=
+        span.start ||
+        removed.start >=
+        span.end ||
+        removed.start <
+        span.start ||
+        removed.end >
+        span.end
+    )
+        return RangeChange.Boundary
+    return RangeChange.Inside
+}
+
+/** Like untouched, but invalidate a dependency if either edge was touched.
+ * This also detects removing an adjacent paragraph separator. */
+public fun TextSplice.untouchedStrict(span: ByteRange): ByteRange? = if (changeAt(span) ==
+    RangeChange.Outside
+)
+    untouched(span)
+else
+    None
+
+/** Follow a grant through an edit. A replacement crossing a grant boundary
+ * has no safe image. Keep insertions at its edges outside by default. */
+public fun TextSplice.follow(span: ByteRange, includeEdges: Boolean = false): ByteRange? {
+    if (span.start < 0L || span.end < span.start)
+        throw IllegalArgumentException(Some("invalid source range"))
+    if (includeEdges &&
+        removed.start ==
+        removed.end &&
+        removed.start >=
+        span.start &&
+        removed.start <=
+        span.end
+    )
+        return Some(ByteRange(span.start, map(span.end)))
+    if (span.end <= removed.start || span.start >= removed.end) return untouched(span)
+    if (removed.start < span.start || removed.end > span.end) return None
+    return Some(ByteRange(span.start, map(span.end)))
+}
+
+/** Invert the coordinate transform of a sequence in application order.
+ * No text is retained. The owner restores the content from its own history. */
+public fun Array<TextSplice>.inverseSplices(): Array<TextSplice> {
+    val steps = this
+    return Array<TextSplice>(size) { i ->
+        val d = steps[steps.size - i - 1L]
+        TextSplice(d.result, d.removed.end - d.removed.start)
+    }
+}
+
+/** Each splice is relative to the previous result. Return one affected
+ * range per splice in the final document's UTF-8 coordinates, left to right.
+ * A later overlapping edit includes its replacement in the affected area. */
+public fun Array<TextSplice>.resultRanges(): Array<ByteRange> {
+    if (size == 0L) return []
+    var descending = true
+    var ascending = true
+    for (i in 1L..<size) {
+        if (this[i].removed.end > this[i - 1L].removed.start) descending = false
+        if (this[i].removed.start < this[i - 1L].result.end) ascending = false
+    }
+    val steps = this
+    if (ascending) return Array<ByteRange>(size) { i -> steps[i].result }
+    val spans = ArrayList<ByteRange>()
+    if (descending) {
+        var offset = 0L
+        for (i in 0L..<size) {
+            val d = this[size - i - 1L]
+            val r = d.result
+            spans.add(ByteRange(r.start + offset, r.end + offset))
+            offset += d.delta
+        }
+        return spans.toArray()
+    }
+    for (i in 0L..<size) {
+        var r = this[i].result
+        for (j in i + 1L..<size) {
+            val d = this[j]
+            r = d.untouched(r) ?: ByteRange(d.map(r.start, Affinity.Upstream), d.map(r.end))
+        }
+        spans.add(r)
+    }
+    return spans.sortedBy<ByteRange, Long> { r -> r.start }.toArray()
+}

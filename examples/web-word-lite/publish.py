@@ -44,6 +44,16 @@ def validate(site, assets=ASSETS):
         ):
             if f'"./{module}"' in (release / entrypoint).read_text():
                 assets = assets | {module}
+        editor = (release / "editor.mjs").read_text()
+        if '"./print.mjs"' in editor:
+            assets = assets | {"print.mjs"}
+        if '"./assistant.mjs"' in editor:
+            assistant = (release / "assistant.mjs").read_text()
+            if (f'href="./{prefix}assistant.css"' not in entry
+                    or '"./assistant-chat.mjs"' not in assistant
+                    or '"./assistant-port.mjs"' not in assistant):
+                raise ValueError("Incomplete Office assistant resources")
+            assets = assets | {"assistant.mjs", "assistant-chat.mjs", "assistant-port.mjs", "assistant.css"}
     expected = {prefix + name for name in assets}
     actual = set()
     for path in site.rglob("*"):

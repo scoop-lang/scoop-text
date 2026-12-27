@@ -28,14 +28,6 @@ ASSETS = {
 }
 
 
-OFFICE_ASSETS = ASSETS | {
-    "type-controls.mjs", "art.svg", "home.mjs", "office.css",
-    "engine.web/DejaVuSans.ttf",
-    "engine.web/DejaVuSerif.ttf",
-    "engine.web/DejaVuSansMono.ttf",
-}
-
-
 def release_id(bundle, assets=ASSETS):
     digest = hashlib.sha256()
     for name in sorted(assets):

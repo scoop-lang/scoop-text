@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 
-from release_tree import ASSETS, OFFICE_ASSETS, release_id
+from release_tree import ASSETS, release_id
 
 PREFIX = "artifacts/office-lite/"
 LEGACY = "artifacts/word-lite/"
@@ -27,33 +27,19 @@ TYPES = {
 }
 
 
-def validate(site, assets=ASSETS):
+def validate(site, *, office=False):
     entry = (site / "index.html").read_text()
     (release,) = (site / "releases").iterdir()
     if not re.fullmatch(r"[a-f0-9]{24}", release.name):
         raise ValueError("Expected a content-addressed release")
     prefix = f"releases/{release.name}/"
-    # New Office modules are part of the content hash whenever imported.
-    # Older Office releases and the standalone Lite editor remain valid.
-    if assets == OFFICE_ASSETS:
-        for entrypoint, module in (
-            ("slides.mjs", "presentation.mjs"),
-            ("sheet.mjs", "charts.mjs"),
-            ("editor.mjs", "text-sources.mjs"),
-            ("workspace.mjs", "workbook-sources.mjs"),
-        ):
-            if f'"./{module}"' in (release / entrypoint).read_text():
-                assets = assets | {module}
-        editor = (release / "editor.mjs").read_text()
-        if '"./print.mjs"' in editor:
-            assets = assets | {"print.mjs"}
-        if '"./assistant.mjs"' in editor:
-            assistant = (release / "assistant.mjs").read_text()
-            if (f'href="./{prefix}assistant.css"' not in entry
-                    or '"./assistant-chat.mjs"' not in assistant
-                    or '"./assistant-port.mjs"' not in assistant):
-                raise ValueError("Incomplete Office assistant resources")
-            assets = assets | {"assistant.mjs", "assistant-chat.mjs", "assistant-port.mjs", "assistant.css"}
+    # Office defines its own module layout. Its content address covers the
+    # entire distribution, including nested bundles and resources.
+    assets = ASSETS
+    if office:
+        assets = {p.relative_to(release).as_posix() for p in release.rglob("*") if p.is_file()}
+        if not assets or any(Path(name).suffix not in TYPES for name in assets):
+            raise ValueError("Missing release files or unsupported content type")
     expected = {prefix + name for name in assets}
     actual = set()
     for path in site.rglob("*"):
@@ -174,6 +160,6 @@ if __name__ == "__main__":
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--office", action="store_true", help="Require a Scoop Office release bundle")
     args = parser.parse_args()
-    assets = validate(args.site, OFFICE_ASSETS if args.office else ASSETS)
+    assets = validate(args.site, office=args.office)
     if args.publish:
         publish(args.site, assets)

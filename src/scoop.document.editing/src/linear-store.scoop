@@ -1,0 +1,196 @@
+package scoop.document.editing
+
+import scoop.json.*
+import scoop.text.*
+
+/** Versioned, portable checkpoint. The root is written once. Each commit
+ * carries a net patch; only pending work and a bounded mapping window need
+ * live event ids. A persisted commit's edits are a single composed batch. */
+private fun packPatches(patches: Array<TextPatch>): JsonValue = jsonArray {
+    for (p in patches)
+        add(
+            jsonArray {
+                add(JsonValue.fromLong(p.range.start))
+                add(JsonValue.fromString(p.expected!!))
+                add(JsonValue.fromString(p.replacement))
+            }
+        )
+}
+
+private fun packEdits(items: ArrayList<LinearEdit>): JsonValue = jsonArray {
+    for (e in items)
+        add(
+            jsonArray {
+                add(JsonValue.fromLong(e.id))
+                add(JsonValue.fromString(e.actor))
+                add(JsonValue.fromString(e.name))
+                add(JsonValue.fromBoolean(e.opaque))
+                add(packPatches(e.patches))
+            }
+        )
+}
+
+private fun packCommit(c: LinearCommit): JsonValue {
+    var opaque = false
+    for (e in c.edits)
+        if (e.opaque) opaque = true
+    val format = opaque
+    return jsonArray {
+        add(JsonValue.fromLong(c.id))
+        add(JsonValue.fromLong(c.parent))
+        add(JsonValue.fromString(c.actor))
+        add(JsonValue.fromString(c.name))
+        add(JsonValue.fromString(c.message))
+        add(JsonValue.fromString(c.time))
+        add(
+            jsonArray {
+                for (cue in c.cues)
+                    add(
+                        jsonArray {
+                            add(JsonValue.fromString(cue.ref))
+                            add(JsonValue.fromString(cue.reason))
+                            add(JsonValue.fromString(cue.description))
+                        }
+                    )
+            }
+        )
+        add(packPatches(c.patches))
+        add(JsonValue.fromBoolean(format))
+        add(JsonValue.fromLong(c.edits[c.edits.size - 1L].id))
+    }
+}
+
+internal fun saveLinear(h: LinearHistory): String = Json
+    .stringify(
+        jsonArray {
+            add(JsonValue.fromLong(1L))
+            add(JsonValue.fromString(h.repo))
+            add(JsonValue.fromLong(h.revision))
+            add(JsonValue.fromString(h.log[0L].text))
+            add(
+                jsonArray {
+                    for (i in 1L..<h.log.size)
+                        add(packCommit(h.log[i]))
+                }
+            )
+            add(packEdits(h.draft))
+            add(packEdits(h.recent))
+            add(
+                jsonArray {
+                    for (c in h.kept)
+                        add(
+                            jsonArray {
+                                add(JsonValue.fromLong(c.id))
+                                add(JsonValue.fromString(c.text))
+                            }
+                        )
+                }
+            )
+        }
+    )
+
+private fun expectLinear(ok: Boolean) {
+    if (!ok) throw IllegalArgumentException(Some("修订历史损坏或版本不受支持"))
+}
+
+private fun unpackPatches(value: JsonValue): Array<TextPatch> {
+    val patches = ArrayList<TextPatch>()
+    for (p in value.elements()) {
+        expectLinear(p.size == 3L)
+        val at = p[0L].asLong()
+        val old = p[1L].asString()
+        expectLinear(at >= 0L && at <= Long.MAX_VALUE - old.byteLength)
+        patches.add(TextPatch(ByteRange(at, at + old.byteLength), p[2L].asString(), Some(old)))
+    }
+    return patches.toArray()
+}
+
+private fun unpackEdits(rows: JsonValue, events: ArrayList<LinearEdit>, limit: Long) {
+    var last = 0L
+    for (v in rows.elements()) {
+        expectLinear(v.size == 5L)
+        val id = v[0L].asLong()
+        val actor = v[1L].asString()
+        expectLinear(id > last && id <= limit && actor != "")
+        events.add(LinearEdit(id, actor, v[2L].asString(), unpackPatches(v[4L]), v[3L].asBoolean()))
+        last = id
+    }
+}
+
+private fun unpackCommit(h: LinearHistory, v: JsonValue) {
+    expectLinear(v.size == 10L)
+    val id = v[0L].asLong()
+    val parent = v[1L].asLong()
+    val actor = v[2L].asString()
+    val name = v[3L].asString()
+    val last = v[9L].asLong()
+    expectLinear(parent == h.head && id > parent && actor != "" && last > 0L && last <= h.revision)
+    val refs = ArrayList<LinearCue>()
+    for (row in v[6L].elements()) {
+        expectLinear(row.size == 3L)
+        val cue = LinearCue(row[0L].asString(), row[1L].asString(), row[2L].asString())
+        expectLinear(cue.reason != "" && h.preview(cue.ref) != None)
+        refs.add(cue)
+    }
+    val net = unpackPatches(v[7L])
+    val batch = [LinearEdit(last, actor, name, net, v[8L].asBoolean())]
+    val text = replayLinear(h.log[h.log.size - 1L].text, batch)
+    h
+        .log
+        .add(
+            LinearCommit(
+                id,
+                parent,
+                actor,
+                name,
+                text,
+                batch,
+                net,
+                v[4L].asString(),
+                refs.toArray(),
+                v[5L].asString()
+            )
+        )
+}
+
+/** Reconstruct once, checking parentage, content preconditions, cue targets,
+ * pending ownership and the live mapping window before exposing the result. */
+public fun restoreLinearHistory(data: String): LinearHistory {
+    val root = Json.parse(data)
+    expectLinear(root.size == 8L && root[0L].asLong() == 1L)
+    val h = LinearHistory(root[3L].asString(), root[1L].asString())
+    h.clock = root[2L].asLong()
+    expectLinear(h.clock >= 0L)
+    for (v in root[7L].elements()) {
+        expectLinear(v.size == 2L)
+        val id = v[0L].asLong()
+        expectLinear(id > 0L && h.materialize(id) == None)
+        h.kept.add(LinearCommit(id, -1L, "", "", v[1L].asString(), [], [], "", [], ""))
+    }
+    for (v in root[4L].elements())
+        unpackCommit(h, v)
+    for (c in h.kept) {
+        expectLinear(c.id < h.head)
+        for (entry in h.log)
+            expectLinear(c.id != entry.id)
+    }
+    unpackEdits(root[5L], h.draft, h.clock)
+    unpackEdits(root[6L], h.recent, h.clock)
+    expectLinear(h.recent.size <= 256L)
+    h.current = replayLinear(h.log[h.log.size - 1L].text, h.pending)
+    val reverse = ArrayList<TextPatch>()
+    var n = h.recent.size
+    while (n > 0L) {
+        n -= 1L
+        val e = h.recent[n]
+        expectLinear(e.id == h.oldest + n + 1L)
+        var k = e.patches.size
+        while (k > 0L) {
+            k -= 1L
+            val p = e.patches[k]
+            reverse.add(TextPatch(p.splice.result, p.expected!!, Some(p.replacement)))
+        }
+    }
+    val _ = replayLinear(h.text, [LinearEdit(0L, "", "", reverse.toArray())])
+    return h
+}

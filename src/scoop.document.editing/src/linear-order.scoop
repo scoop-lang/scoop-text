@@ -1,0 +1,241 @@
+package scoop.document.editing
+
+/** Transpose a pair only when both can be re-expressed using disjoint slices.
+ * The second edit's coordinates are relative to the first edit's OUTPUT. */
+private struct Swapped(val first: LinearEdit, val second: LinearEdit)
+
+private fun exchange(a: LinearEdit, b: LinearEdit): Swapped? {
+    if (a.opaque || b.opaque || a.actor == b.actor) return None
+    val first = ArrayList<TextPatch>()
+    val last = ArrayList<TextPatch>()
+    for (p in a.patches)
+        last.add(p)
+    for (item in b.patches) {
+        var q = item
+        var n = last.size
+        while (n > 0L) {
+            n -= 1L
+            val p = last[n]
+            val span = p.splice.result
+            if (q.range.end <= span.start)
+                last[n] = movedPatch(p, q.splice.delta)
+            else if (q.range.start >= span.end) q = movedPatch(q, -p.splice.delta) else return None
+        }
+        first.add(q)
+    }
+    return Some(Swapped(b.{patches: first.toArray()}, a.{patches: last.toArray()}))
+}
+
+internal struct LinearOrder(val chosen: Array<LinearEdit>, val rest: Array<LinearEdit>)
+
+/** Linear fast path for authors editing separate parts of a large document.
+ * Track the two boundaries in live coordinates. Only a strictly positive gap
+ * proves independence, otherwise fall back to the exact pairwise transform. */
+private fun separateRuns(events: Array<LinearEdit>, actor: String, left: String): LinearOrder? {
+    var lowEnd = -1L
+    var highStart = -1L
+    var total = 0L
+    var right = ""
+    for (e in events) {
+        if (e.opaque) return None
+        if (e.actor != left) {
+            if (right != "" && right != e.actor) return None
+            right = e.actor
+        }
+        for (p in e.patches) {
+            if (e.actor == left) {
+                if (highStart >= 0L && p.range.end >= highStart) return None
+                if (p.range.end > lowEnd) lowEnd = p.range.end
+                val delta = p.splice.delta
+                lowEnd += delta
+                if (highStart >= 0L) highStart += delta
+                total += delta
+            } else {
+                if (p.range.start <= lowEnd) return None
+                if (highStart == -1L || p.range.start < highStart) highStart = p.range.start
+            }
+        }
+    }
+    if (right == "") return None
+    val first = if (actor == "") events[0L].actor else actor
+    if (first != left && first != right) return Some(LinearOrder([], events))
+    val before = ArrayList<LinearEdit>()
+    val after = ArrayList<LinearEdit>()
+    var delta = if (first == left) total else 0L
+    for (e in events) {
+        val dest = if (e.actor == first) before else after
+        if (e.actor == left) {
+            dest.add(e)
+            for (p in e.patches)
+                delta -= p.splice.delta
+        } else {
+            val amount = delta
+            val patches = Array<TextPatch>(e.patches.size) { i -> movedPatch(e.patches[i], amount) }
+            dest.add(e.{patches: patches})
+        }
+    }
+    if (actor != "") return Some(LinearOrder(before.toArray(), after.toArray()))
+    for (e in after)
+        before.add(e)
+    return Some(LinearOrder(before.toArray(), []))
+}
+
+/** The end of the current log is an inclusive event cutoff. Collect any
+ * necessary predecessors. A failed transposition leaves the whole run intact. */
+internal fun orderLinear(
+    events: Array<LinearEdit>,
+    actor: String,
+    cut: Long,
+    reorder: Boolean
+): LinearOrder {
+    if (reorder && events.size > 64L && events[events.size - 1L].id <= cut) {
+        val first = events[0L].actor
+        for (e in events)
+            if (e.actor != first) {
+                when (separateRuns(events, actor, first)) {
+                    case Some(val result) -> return result
+                    case None -> Unit
+                }
+                when (separateRuns(events, actor, e.actor)) {
+                    case Some(val result) -> return result
+                    case None -> Unit
+                }
+                break
+            }
+    }
+    val chosen = ArrayList<LinearEdit>()
+    val rest = ArrayList<LinearEdit>()
+    var n = events.size
+    while (n > 0L) {
+        n -= 1L
+        val e = events[n]
+        if (e.id <= cut && (actor == "" || e.actor == actor)) {
+            chosen.add(e)
+        } else if (chosen.size == 0L) {
+            rest.add(e)
+        } else if (!reorder) {
+            chosen.add(e)
+        } else {
+            // chosen is in reverse order. Try moving e past *every* selected
+            // edit. If one needs e, keep e in front, with its own signature.
+            var moved = e
+            var i = chosen.size
+            val converted = ArrayList<LinearEdit>()
+            while (i > 0L) {
+                val pair = exchange(moved, chosen[i - 1L]) ?: break
+                converted.add(pair.first)
+                moved = pair.second
+                i -= 1L
+            }
+            if (i > 0L)
+                chosen.add(e)
+            else {
+                for (j in 0L..<converted.size)
+                    chosen[chosen.size - j - 1L] = converted[j]
+                rest.add(moved)
+            }
+        }
+    }
+    val out = ArrayList<LinearEdit>()
+    for (i in 0L..<chosen.size)
+        out.add(chosen[chosen.size - i - 1L])
+    if (reorder) {
+        groupLinear(out, true)
+        groupLinear(out, false)
+    }
+    return LinearOrder(
+        out.toArray(),
+        Array<LinearEdit>(rest.size) { i -> rest[rest.size - 1L - i] }
+    )
+}
+
+/** Prefer putting earlier independent work with the newest edit from the
+ * same author. Preserve every proven dependency, in particular A → B → A. */
+private fun groupLinear(out: ArrayList<LinearEdit>, forward: Boolean) {
+    val step = if (forward) 1L else -1L
+    for (i in 0L..<out.size) {
+        val at = if (forward) out.size - 1L - i else i
+        val e = out[at]
+        var peer = at + step
+        while (peer >= 0L && peer < out.size && out[peer].actor != e.actor)
+            peer += step
+        if (peer < 0L || peer >= out.size || peer == at + step) continue
+        var pos = at
+        var moved = e
+        val converted = ArrayList<LinearEdit>()
+        while (pos + step != peer) {
+            val neighbor = out[pos + step]
+            if (forward) {
+                val pair = exchange(moved, neighbor) ?: break
+                moved = pair.second
+                converted.add(pair.first)
+            } else {
+                val pair = exchange(neighbor, moved) ?: break
+                moved = pair.first
+                converted.add(pair.second)
+            }
+            pos += step
+        }
+        if (pos + step == peer) {
+            for (j in 0L..<converted.size)
+                out[at + j * step] = converted[j]
+            out[pos] = moved
+        }
+    }
+}
+
+internal fun replayLinear(input: String, edits: Array<LinearEdit>): String {
+    if (edits.size == 0L) return input
+    var size = input.byteLength
+    var capacity = size
+    var count = 0L
+    for (e in edits)
+        for (p in e.patches) {
+            val span = p.range
+            if (span.start < 0L || span.end < span.start || span.end > size)
+                throw IllegalArgumentException(Some("无效的文字区间"))
+            size -= span.end - span.start
+            if (p.replacement.byteLength > Long.MAX_VALUE - size)
+                throw IllegalArgumentException(Some("文字区间过长"))
+            size += p.replacement.byteLength
+            if (size > capacity) capacity = size
+            count += 1L
+        }
+    if (count == 0L) return input
+
+    // A single gap buffer replays a run of adjacent keystrokes in linear
+    // space and time without constructing a string for each intermediate edit.
+    val buf = MutableArray<Byte>(capacity) { _ -> 0.toByte() }
+    var left = input.byteLength
+    var right = capacity
+    input.toByteArray().copyInto(buf, 0L, 0L, left)
+    for (e in edits)
+        for (p in e.patches) {
+            val start = p.range.start
+            if (start < left) {
+                val n = left - start
+                right -= n
+                buf.copyInto(buf, start, right, n)
+            } else if (start > left) {
+                val n = start - left
+                buf.copyInto(buf, right, left, n)
+                right += n
+            }
+            left = start
+            if (right < capacity && (buf[right].toInt() and 192) == 128)
+                throw IllegalArgumentException(Some("文字位置位于字符内部"))
+            val old = p.expected ?: throw IllegalArgumentException(Some("缺少原文"))
+            if (old.byteLength != p.range.end - start)
+                throw IllegalArgumentException(Some("原文字节长度不符"))
+            for (k in 0L..<old.byteLength)
+                if (buf[right + k] != old.getUtf8ByteAt(k))
+                    throw IllegalArgumentException(Some("原文已变化，无法重放"))
+            right += old.byteLength
+            val added = p.replacement
+            for (k in 0L..<added.byteLength)
+                buf[left + k] = added.getUtf8ByteAt(k)
+            left += added.byteLength
+        }
+    if (right < capacity) buf.copyInto(buf, right, left, capacity - right)
+    return String.fromUtf8(buf.copyOfPrefix(size))
+}

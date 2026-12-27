@@ -1,6 +1,6 @@
 # scoop.document.editing
 
-这是一个独立的编辑扩展包。它只依赖 `scoop.core`、`scoop.std` 与 `scoop.text`。宿主可以把状态、选择和操作上下文定义成自己的类型。此包无窗口、绘图库、文件格式和特定产品依赖。
+这是一个独立的编辑扩展包。它只依赖 `scoop.core`、`scoop.std`、`scoop.text` 与 `scoop.json`。宿主可以把状态、选择和操作上下文定义成自己的类型。此包无窗口、绘图库、文件格式和特定产品依赖。
 
 | 入口 | 合同 |
 | --- | --- |
@@ -43,6 +43,34 @@ val marks = kit.marks(next, TextIndex(next))
 ## 多来源编辑
 
 [EditSession 与 EditPort](src/sources.scoop) 提供多个独立来源、按实例撤销、审批与去重。[回执](src/receipts.scoop) 提供结果码、下一步建议、实际操作和两侧摘录。详见[调用示例与冲突处理](../../docs/09-collaboration.md)。
+
+## 工作稿与线性历史
+
+[LinearHistory](src/linear.scoop) 维护一份共享工作稿和一条提交主线。宿主在同一调度器上串行调用，每个参与者用 `open` 创建独立的 [LinearView](src/linear-view.scoop)。工作稿序号 `revision` 随实际编辑递增，提交号 `head` 随历史推进。两者从 0 开始，不能混用。
+
+```scoop
+import scoop.document.editing.*
+import scoop.text.*
+
+val h = LinearHistory("x\ny", "novel")
+val a = h.open("A", "甲")
+val b = h.open("B", "乙")
+val ra = a.publish(1L, 0L, [TextPatch(ByteRange(1L, 1L), "甲", Some(""))])
+val rb = b.publish(1L, 0L, [TextPatch(ByteRange(3L, 3L), "乙", Some(""))])
+val first = h.commit("B")  // C1 为 x\ny乙，工作稿仍为 x甲\ny乙
+val second = h.commit("A") // C2 为 x甲\ny乙，父提交为 C1
+val cited = h.preview("word://novel/C1/p2") // Some("y乙")
+val restored = restoreLinearHistory(h.save())
+```
+
+- 发布时传入会话请求号、读取工作稿时的序号和一组 UTF-8 字节半开区间替换。检查回执的 `code`。不相交的旧位置会随新编辑移动，遇到重叠或历史窗口过期须重读、整理后重新发布。其他视图收到 `onChanged`，提交后所有视图收到 `onHistoryAdvanced`。
+- 请求号从 1 连续递增。相同请求重试返回原回执，最近 256 条回执只在当前会话内有效。断线后先核对工作稿，避免重复插入。可以用 `since(base)` 取最近 256 次变更，返回 `None` 时重读工作稿。
+- `commit(actor)` 将可独立提取的同一来源变更合成一笔。若存在不可分离的依赖，先按原作者提交所需前序。返回值包含这次产生的全部提交。`commit()` 提交全部待处理变更。用 `fork()` 在独立副本上试算。
+- 已有编辑器可用 `record` 登记完成后的文本与按执行顺序排列的 `TextSplice`。格式、结构和其他无法仅靠文本重放的编辑应传入 `opaque = true`，并由宿主保存对应富文档数据。`netPending()` 和提交的 `patches` 只表示相对基准的净文本修改。
+- `save()` 保存根文本、提交的净修改、待提交编辑与近期变更。恢复时重新打开会话。`materialize(id)` 可读取历史文本。`preview` 只接受固定提交引用，段落按 LF 分隔并从 1 编号，后缀 `#bytes=12,27` 表示段内字节半开区间。
+- 宿主可显式调用 `compactTail(retain)` 将同一来源、无说明、无引用且可重放的最后两笔纯文本提交合并为新提交。外部仍引用的修订号应列入 `retain` 以便只读回查。若须保留原提交身份，请跳过压缩。
+
+[协作测试](tests/linear.scoop)包含两人交错编辑、冲突后重新提交、会话重试和历史恢复的完整示例。
 
 ## 授权范围与批量修改
 

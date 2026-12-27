@@ -1,0 +1,314 @@
+package scoop.document.editing
+
+import scoop.test.*
+import scoop.text.*
+
+private fun replaceAt(start: Long, old: String, value: String): TextPatch = TextPatch(
+    ByteRange(start, start + old.byteLength),
+    value,
+    Some(old)
+)
+
+private fun verifyInterleaving(order: String, a: Long, b: Long): Long {
+    if (a != 0L || b != 0L) {
+        var count = 0L
+        if (a != 0L) count += verifyInterleaving(order + "A", a - 1L, b)
+        if (b != 0L) count += verifyInterleaving(order + "B", a, b - 1L)
+        return count
+    }
+    val h = LinearHistory("x\ny")
+    var x = ""
+    var y = ""
+    for (c in order) {
+        if (c == 'A') {
+            val _ = h.publish("A", "甲", h.revision, [replaceAt(1L + x.byteLength, "", "甲")])
+            x += "甲"
+        } else {
+            val _ = h.publish("B", "乙", h.revision, [replaceAt(h.text.byteLength, "", "乙")])
+            y += "乙"
+        }
+        assertEquals("x" + x + "\ny" + y, h.text)
+        assertEquals(h.text, restoreLinearHistory(h.save()).text)
+    }
+    val expected = "x甲甲甲\ny乙乙乙"
+    for (who in ["A", "B", ""]) {
+        val f = h.fork()
+        val add = f.commit(who)
+        if (who == "")
+            assertEquals(2L, add.size)
+        else {
+            assertEquals(1L, add.size)
+            assertEquals(who, add[0L].actor)
+            assertEquals(if (who == "A") "x甲甲甲\ny" else "x\ny乙乙乙", add[0L].text)
+            assertEquals(3L, f.pending.size)
+            assertEquals(1L, f.commit().size)
+        }
+        assertEquals(2L, f.head)
+        assertEquals(1L, f.commits[2L].parent)
+        assertEquals(1L, f.commits[2L].patches.size)
+        assertEquals(expected, f.materialize(2L)!!)
+        assertEquals(expected, restoreLinearHistory(f.save()).text)
+    }
+    assertEquals(0L, h.head)
+    return 1L
+}
+
+@Test
+private class LinearTests {
+    @Test fun novel() {
+        val h = LinearHistory("魏延下令撤军。\n桥上还有人。")
+        assertTrue(h.identify("novel"))
+        val seenA = ArrayList<Long>()
+        val seenB = ArrayList<Long>()
+        val heads = ArrayList<Long>()
+        val a = h.open("A", "甲", { e -> seenA.add(e.id) }, { batch -> heads.add(batch[0L].id) })
+        val b = h.open("B", "乙", { e -> seenB.add(e.id) })
+        assertEquals(EditCode.Applied, a.publish(1L, 0L, [replaceAt(6L, "", "立刻")]).code)
+        assertEquals(EditCode.Applied, b.publish(1L, 0L, [replaceAt(34L, "人", "三百名车夫")]).code)
+        assertEquals(EditCode.Applied, a.publish(2L, 2L, [replaceAt(6L, "立刻", "随即")]).code)
+        val old = [replaceAt(12L, "撤军", "过桥")]
+        assertEquals(18L, b.publish(2L, 0L, old).effective[0L].range.start)
+        assertTrue(b.publish(2L, 0L, old).replayed)
+        assertEquals(EditCode.ReusedSequence, b.publish(2L, 0L, [replaceAt(0L, "", "x")]).code)
+        assertEquals(EditCode.Overlap, a.publish(3L, 3L, [replaceAt(18L, "撤军", "等候车夫")]).code)
+        assertEquals(4L, h.revision)
+        assertEquals(EditCode.Applied, a.publish(4L, 4L, [replaceAt(18L, "过桥", "护送车夫过桥")]).code)
+        val expected = "魏延随即下令护送车夫过桥。\n桥上还有三百名车夫。"
+        assertEquals(expected, h.text)
+        val delegated = h.fork().commit("A", "一次提交")
+        assertEquals(2L, delegated.size)
+        assertEquals("B", delegated[0L].actor)
+        assertEquals("A", delegated[1L].actor)
+        val first = h.commit("B", through = 4L)
+        assertEquals(1L, first.size)
+        assertEquals(2L, first[0L].edits.size)
+        assertEquals(2L, first[0L].edits[0L].id)
+        assertEquals(4L, first[0L].edits[1L].id)
+        assertEquals(12L, first[0L].edits[1L].patches[0L].range.start)
+        assertEquals("魏延下令过桥。\n桥上还有三百名车夫。", h.materialize(1L)!!)
+        assertEquals(expected, h.text)
+        assertEquals(3L, h.pending.size)
+        val point = h.save()
+        assertFalse(h.identify("different"))
+        val ref = "word://novel/C1/p2#bytes=12,27"
+        assertEquals("三百名车夫", h.preview(ref)!!)
+        assertEquals(None, h.preview("word://novel/C1/p2#bytes=13,27"))
+        assertEquals(None, h.preview("word://novel/HEAD/p2"))
+        assertEquals(None, h.preview("word://other/C1/p2"))
+        assertFailsWith<IllegalArgumentException> {
+            h.commit("A", "", [LinearCue("word://novel/C1/p3", "verify")])
+        }
+        assertEquals(point, h.save())
+        val signed = h.commit("A", "护送", [LinearCue(ref, "based-on")])
+        assertEquals(1L, signed.size)
+        assertEquals(2L, signed[0L].patches.size)
+        assertEquals("随即", signed[0L].patches[1L].replacement)
+        assertEquals(5L, h.revision)
+        assertEquals(expected, h.materialize(2L)!!)
+        assertEquals(0L, h.pending.size)
+        assertEquals(2L, heads.size)
+        assertEquals(2L, seenA.size)
+        assertEquals(3L, seenB.size)
+        assertEquals(4L, seenA[1L])
+        assertEquals(5L, seenB[2L])
+        assertEquals(expected, restoreLinearHistory(point).commit("A")[0L].text)
+        val done = restoreLinearHistory(h.save())
+        assertEquals(expected, done.text)
+        assertEquals("三百名车夫", done.preview(done.commits[2L].cues[0L].ref)!!)
+        assertEquals(5L, done.since(0L)!!.size)
+        assertEquals(0L, h.commit("A", through = 5L).size)
+    }
+
+    @Test fun allOrders() {
+        assertEquals(20L, verifyInterleaving("", 3L, 3L))
+    }
+
+    @Test fun offlineAndConflict() {
+        val h = LinearHistory("桥上还有三百名车夫。")
+        val back = LinearHistory(h.text)
+        val _ = back.publish("b", "乙", 0L, [replaceAt(12L, "三百名", "四百名")])
+        val _ = back.publish("b", "乙", 1L, [replaceAt(12L, "四百名", "二百名")])
+        val batch = back.commit("b")[0L].patches
+        assertEquals(1L, batch.size)
+        val _ = h.publish("a", "甲", 0L, [replaceAt(0L, "", "天亮时，")])
+        val _ = h.commit()
+        val clone = restoreLinearHistory(h.save())
+        val _ = clone.publish("a", "甲", 1L, [replaceAt(24L, "三百名", "五百名")])
+        assertEquals(-1L, clone.publish("b", "乙", 0L, batch))
+        assertEquals("天亮时，桥上还有五百名车夫。", clone.text)
+        assertEquals(2L, h.publish("b", "乙", 0L, batch))
+        assertEquals(1L, h.commit("b").size)
+        assertEquals("天亮时，桥上还有二百名车夫。", h.materialize(2L)!!)
+    }
+
+    @Test fun sequentialBatchAndFormat() {
+        val h = LinearHistory("a--b")
+        val _ = h.record("A", "甲", "a中--b", [TextSplice(ByteRange(1L, 1L), 3L)])
+        val _ = h.publish("B", "乙", 0L, [replaceAt(0L, "a", "AA"), replaceAt(4L, "b", "BBB")])
+        assertEquals("AA中--BBB", h.text)
+        assertEquals("AA--BBB", h.commit("B")[0L].text)
+        val _ = h.record("B", "乙", h.text, [], true)
+        val result = h.commit("B")
+        assertEquals(2L, result.size)
+        assertEquals("A", result[0L].actor)
+        assertTrue(result[1L].edits[0L].opaque)
+        assertEquals(h.text, restoreLinearHistory(h.save()).text)
+        assertFalse(h.compactTail())
+    }
+
+    @Test fun mustSplitAndCancel() {
+        val h = LinearHistory("")
+        val _ = h.publish("A", "甲", 0L, [replaceAt(0L, "", "桥头还有人。")])
+        val _ = h.publish("B", "乙", 1L, [replaceAt(12L, "人", "三百名车夫")])
+        val _ = h.publish("A", "甲", 2L, [replaceAt(12L, "三百名车夫", "三百名赶车的民夫")])
+        assertEquals(3L, h.commit("A").size)
+        assertEquals("桥头还有三百名车夫。", h.commits[2L].text)
+        val _ = h.publish("A", "甲", 3L, [replaceAt(0L, "", "abc")])
+        val _ = h.publish("A", "甲", 4L, [replaceAt(0L, "abc", "")])
+        assertEquals(0L, h.commit("A").size)
+        assertEquals(0L, h.pending.size)
+        assertEquals(3L, h.head)
+    }
+
+    @Test fun compactAndRetain() {
+        val h = LinearHistory("a")
+        val _ = h.publish("x", "X", 0L, [replaceAt(1L, "", "b")])
+        val _ = h.commit()
+        val _ = h.publish("x", "X", 1L, [replaceAt(2L, "", "c")])
+        val _ = h.commit()
+        assertTrue(h.compactTail([1L]))
+        assertEquals(3L, h.head)
+        assertEquals(2L, h.commits.size)
+        val later = restoreLinearHistory(h.save())
+        assertEquals("abc", later.text)
+        assertEquals("ab", later.preview("word://document/C1")!!)
+        assertEquals(None, later.preview("commit://document/C1"))
+        assertEquals(None, later.materialize(2L))
+    }
+
+    @Test fun callbackIsolation() {
+        val h = LinearHistory("a")
+        val origin = h.open("same", "甲")
+        val seen = ArrayList<Long>()
+        val written = ArrayList<Long>()
+        val other = h
+            .open(
+                "same",
+                "甲",
+                { e ->
+                    if (e.id == 1L) {
+                        written.add(origin.result(1L)!!.revision)
+                        val _ = h.publish("b", "乙", 1L, [replaceAt(2L, "", "z")])
+                    }
+                }
+            )
+        val _ = h.open("b", "乙", { _ -> throw IllegalArgumentException() })
+        val pass = h.open("c", "丙", { e -> seen.add(e.id) }, { c -> written.add(c[0L].id) })
+        val r = origin.publish(1L, 0L, [replaceAt(1L, "", "x")])
+        assertEquals(1L, r.revision)
+        assertEquals(1L, written[0L])
+        assertEquals(2L, seen.size)
+        assertEquals(1L, seen[0L])
+        assertEquals(2L, seen[1L])
+        assertEquals("axz", h.text)
+        assertEquals(2L, h.commit().size)
+        assertEquals(2L, seen.size)
+        assertEquals(2L, written.size)
+        pass.close()
+        other.close()
+        val _ = h.publish("b", "乙", 2L, [replaceAt(0L, "", "x")])
+        assertEquals(2L, seen.size)
+    }
+
+    @Test fun invalidAndOutOfRange() {
+        val h = LinearHistory("界e\u{301}🌕")
+        val invalid = [
+            ByteRange(1L, 2L),
+            ByteRange(2L, 7L),
+            ByteRange(-1L, 0L),
+            ByteRange(3L, 4L),
+            ByteRange(4L, 3L),
+            ByteRange(3L, Long.MAX_VALUE)
+        ]
+        for (r in invalid)
+            assertEquals(-1L, h.publish("a", "甲", 0L, [TextPatch(r, "字")]))
+        assertEquals(0L, h.revision)
+        assertEquals(-1L, h.publish("a", "甲", 1L, [replaceAt(0L, "", "X")]))
+        assertEquals(
+            -1L,
+            h.publish("a", "甲", 0L, [replaceAt(0L, "界", "乙"), replaceAt(3L, "a", "z")])
+        )
+        assertEquals("界e\u{301}🌕", h.text)
+        assertEquals(None, h.preview("word://document/C0/p1#bytes=0,11"))
+        assertEquals(None, h.preview("word://document/C0/p1#bytes=0,4"))
+        assertEquals(None, h.preview("word://document/C0/p1#bytes=-1,2"))
+        assertEquals(None, h.preview("word://document/C0/p1#bytes=0,3,6"))
+        assertEquals(None, h.preview("word://document/C0/p1#bytes=0,999999999999999999999"))
+        assertEquals("🌕", h.preview("word://document/C0/p1#bytes=6,10")!!)
+        assertEquals(
+            -1L,
+            h.publish("a", "甲", 0L, [TextPatch(ByteRange(Long.MAX_VALUE, Long.MAX_VALUE), "z")])
+        )
+        assertEquals(0L, h.head)
+    }
+
+    @Test fun interleavedTyping() {
+        val h = LinearHistory("甲\n乙")
+        var x = "甲"
+        var y = "乙"
+        for (i in 0L..<1024L) {
+            val b = y.byteLength + x.byteLength + 1L
+            y += "字"
+            val _ = h.record("b", "乙", x + "\n" + y, [TextSplice(ByteRange(b, b), 3L)])
+            val a = x.byteLength
+            x += if (i % 2L == 0L) "A" else "文"
+            val _ = h
+                .record("a", "甲", x + "\n" + y, [TextSplice(ByteRange(a, a), x.byteLength - a)])
+        }
+        val all = h.fork()
+        assertEquals(2L, all.commit().size)
+        assertEquals(x + "\n" + y, all.materialize(2L)!!)
+        val a = h.fork()
+        assertEquals(x + "\n乙", a.commit("a")[0L].text)
+        assertEquals(x + "\n" + y, a.commit("b")[0L].text)
+        assertEquals("甲\n" + y, h.commit("b")[0L].text)
+        assertEquals(x + "\n" + y, h.commit("a")[0L].text)
+    }
+    @Test fun typingLoad() {
+        val h = LinearHistory("甲乙")
+        var doc = h.text
+        for (_ in 0L..<4096L) {
+            val at = doc.byteLength
+            doc += "文"
+            val _ = h.record("author", "甲", doc, [TextSplice(ByteRange(at, at), 3L)])
+        }
+        val pending = h.save()
+        assertTrue(pending.byteLength < 512000L)
+        val restored = restoreLinearHistory(pending)
+        assertEquals(doc, restored.text)
+        assertEquals(4096L, restored.lastEdit!!.id)
+        assertEquals(1L, restored.netPending().size)
+        val commit = restored.commit("author")[0L]
+        assertEquals(doc, commit.text)
+        assertEquals(1L, commit.patches.size)
+        assertEquals(12288L, commit.patches[0L].replacement.byteLength)
+        val saved = restored.save()
+        assertTrue(saved.byteLength < 40000L)
+        assertEquals(doc, restoreLinearHistory(saved).text)
+    }
+    @Test fun receiptLimits() {
+        val h = LinearHistory("")
+        val v = h.open("id", "名")
+        for (i in 1L..257L) {
+            val outcome = v.publish(i, i - 1L, [replaceAt(0L, "", "a")])
+            assertEquals(EditCode.Applied, outcome.code)
+        }
+        assertEquals(EditCode.ReceiptExpired, v.publish(1L, 0L, [replaceAt(0L, "", "a")]).code)
+        assertEquals(EditCode.HistoryExpired, v.publish(258L, 0L, [replaceAt(0L, "", "a")]).code)
+        assertEquals(-1L, h.publish("a", "甲", 0L, [replaceAt(0L, "", "a")]))
+        assertEquals(257L, h.revision)
+        assertEquals(1L, h.commit()[0L].patches.size)
+        v.close()
+        assertEquals(EditCode.Disconnected, v.publish(259L, h.revision, []).code)
+    }
+}

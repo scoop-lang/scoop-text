@@ -1,0 +1,259 @@
+package scoop.document.editing
+
+import scoop.text.*
+
+/** A single-owner working copy and one append-only head. Serialize calls on the
+ * editor's dispatcher. A save/fork owns its own pending edits and stream. */
+public class LinearHistory public constructor(initial: String, repo: String = "document") {
+    private var identity = repo
+    public val repo: String get() = identity
+    internal val log = ArrayList<LinearCommit>()
+    internal val draft = ArrayList<LinearEdit>()
+    internal val recent = ArrayList<LinearEdit>()
+    internal val kept = ArrayList<LinearCommit>()
+    internal var clock = 0L
+    internal var current = initial
+    internal val listeners = LinearListeners()
+
+    init {
+        if (!validLinearRepo(repo)) throw IllegalArgumentException(Some("无效的文档标识"))
+        log.add(LinearCommit(0L, -1L, "", "", initial, [], [], "", [], ""))
+    }
+
+    public val text: String get() = current
+    public val revision: Long get() = clock
+    public val oldest: Long get() = clock - recent.size
+    public val head: Long get() = log[log.size - 1L].id
+    public val pending: Array<LinearEdit> get() = draft.toArray()
+    public val lastEdit: LinearEdit?
+        get() = if (recent.size == 0L) None else Some(recent[recent.size - 1L])
+    /** Net text projection relative to the current head. Rich hosts must
+     * also replay any opaque changes in the draft to restore non-text data. */
+    public fun netPending(): Array<TextPatch> = netPatches(
+        log[log.size - 1L].text,
+        current,
+        pending
+    )
+    public val commits: Array<LinearCommit> get() = log.toArray()
+    public fun identify(repo: String): Boolean {
+        if (identity == repo) return true
+        if (identity != "document" || head != 0L || !validLinearRepo(repo)) return false
+        identity = repo
+        return true
+    }
+
+    /** No observer, live port or pending callback is shared with the owner. */
+    public fun fork(): LinearHistory {
+        val copy = LinearHistory(log[0L].text, repo)
+        for (i in 1L..<log.size)
+            copy.log.add(log[i])
+        for (c in kept)
+            copy.kept.add(c)
+        for (e in draft)
+            copy.draft.add(e)
+        for (e in recent)
+            copy.recent.add(e)
+        copy.current = current
+        copy.clock = clock
+        return copy
+    }
+    public fun open(
+        actor: String,
+        name: String,
+        onChanged: (LinearEdit) -> Unit = { _ -> Unit },
+        onHistoryAdvanced: (Array<LinearCommit>) -> Unit = { _ -> Unit }
+    ): LinearView = listeners.attach(this, actor, name, onChanged, onHistoryAdvanced)
+
+    public fun materialize(id: Long): String? {
+        for (c in log)
+            if (c.id == id) return Some(c.text)
+        for (c in kept)
+            if (c.id == id) return Some(c.text)
+        return None
+    }
+    public fun preview(ref: String): String? = linearPreview(this, ref)
+    public fun save(): String = saveLinear(this)
+
+    /** An explicit maintenance operation. The host supplies any externally
+     * promised *revision* ids. Do not call for promised commit identities.
+     * Rich changes and independent messages prevent logical contraction. */
+    public fun compactTail(retain: Array<Long> = []): Boolean {
+        if (log.size < 3L || head == Long.MAX_VALUE) return false
+        val a = log[log.size - 2L]
+        val b = log[log.size - 1L]
+        if (a.actor !=
+            b.actor ||
+            a.name !=
+            b.name ||
+            a.message !=
+            "" ||
+            b.message !=
+            "" ||
+            a.cues.size !=
+            0L ||
+            b.cues.size !=
+            0L
+        )
+            return false
+        val before = log[log.size - 3L]
+        val all = Array<LinearEdit>(a.edits.size + b.edits.size) { i ->
+            if (i < a.edits.size) a.edits[i] else b.edits[i - a.edits.size]
+        }
+        for (e in all)
+            if (e.opaque) return false
+        val net = netPatches(before.text, b.text, all)
+        val replacement = LinearCommit(
+            head + 1L,
+            before.id,
+            b.actor,
+            b.name,
+            b.text,
+            all,
+            net,
+            "",
+            [],
+            b.time
+        )
+        for (c in [a, b]) {
+            for (id in retain)
+                if (c.id == id) {
+                    kept.add(c)
+                    break
+                }
+        }
+        log.removeAt(log.size - 1L)
+        log.removeAt(log.size - 1L)
+        log.add(replacement)
+        listeners.advanced([replacement])
+        return true
+    }
+
+    /** None requires a reload. Events are the original working-copy deltas,
+     * including entries which have since been committed in another order. */
+    public fun since(base: Long): Array<LinearEdit>? {
+        if (base < oldest || base > clock) return None
+        return Some(Array<LinearEdit>(clock - base) { i -> recent[base - oldest + i] })
+    }
+
+    public fun plan(base: Long, patches: Array<TextPatch>): Array<TextPatch>? {
+        val through = since(base) ?: return None
+        return rebaseBatch(current, patches, through)
+    }
+
+    /** Publish a checked batch. -1 means stale or conflicting, 0 unchanged,
+     * and a positive id names exactly one new event in the live stream. */
+    public fun publish(actor: String, name: String, base: Long, patches: Array<TextPatch>): Long {
+        val actions = plan(base, patches) ?: return -1L
+        return applyPlanned(actor, name, actions, None)
+    }
+
+    internal fun applyPlanned(
+        actor: String,
+        name: String,
+        actions: Array<TextPatch>,
+        sender: LinearView?
+    ): Long {
+        var value = current
+        for (p in actions)
+            value = linearReplace(value, p)
+        if (value == current) return 0L
+        return appendEdit(actor, name, actions, value, false, sender)
+    }
+
+    /** Host adapter for an already applied, authoritative transaction. Supply
+     * the full projection after it, and splices in their application order. */
+    public fun record(
+        actor: String,
+        name: String,
+        after: String,
+        splices: Array<TextSplice>,
+        opaque: Boolean = false
+    ): Long {
+        if (!opaque && current == after) return 0L
+        return when (linearCapture(current, after, splices)) {
+            case Some(val edits) -> appendEdit(actor, name, edits, after, opaque, None)
+            case None -> appendEdit(actor, name, linearDelta(current, after), after, true, None)
+        }
+    }
+
+    private fun appendEdit(
+        actor: String,
+        name: String,
+        actions: Array<TextPatch>,
+        value: String,
+        opaque: Boolean,
+        sender: LinearView?
+    ): Long {
+        if (actor == "") throw IllegalArgumentException(Some("编辑来源为空"))
+        if (clock == Long.MAX_VALUE) throw IllegalStateException(Some("工作稿序号已用尽"))
+        val e = LinearEdit(clock + 1L, actor, name, actions, opaque)
+        current = value
+        clock = e.id
+        draft.add(e)
+        recent.add(e)
+        if (recent.size > 256L) recent.removeAt(0L)
+        listeners.changed(e, sender)
+        return e.id
+    }
+
+    /** Record one source (empty = the entire selected draft). Dependencies
+     * are recorded first under their own bylines. Nothing mutates until both
+     * the candidate history and the remaining working copy have replayed. */
+    public fun commit(
+        actor: String = "",
+        message: String = "",
+        cues: Array<LinearCue> = [],
+        time: String = "",
+        through: Long = -1L,
+        reorder: Boolean = true
+    ): Array<LinearCommit> {
+        if (through < -1L || through > clock) throw IllegalArgumentException(Some("无效的提交范围"))
+        val cut = if (through == -1L) clock else through
+        val order = orderLinear(draft.toArray(), actor, cut, reorder)
+        val chosen = order.chosen
+        if (chosen.size == 0L) return []
+        for (i in 0L..<cues.size) {
+            if (cues[i].reason == "" || preview(cues[i].ref) == None)
+                throw IllegalArgumentException(
+                    Some(f"第 ${i + 1L} 条引用无效，请检查原因、版本和位置 ${cues[i].ref}")
+                )
+        }
+        val fresh = ArrayList<LinearCommit>()
+        var last = log[log.size - 1L]
+        var start = 0L
+        while (start < chosen.size) {
+            val first = chosen[start]
+            var end = start + 1L
+            var opaque = first.opaque
+            while (end < chosen.size && chosen[end].actor == first.actor) {
+                opaque = opaque || chosen[end].opaque
+                end += 1L
+            }
+            val at = start
+            val group = Array<LinearEdit>(end - start) { j -> chosen[at + j] }
+            val value = replayLinear(last.text, group)
+            if (opaque || value != last.text) {
+                if (last.id == Long.MAX_VALUE) throw IllegalStateException(Some("历史序号已用尽"))
+                val net = netPatches(last.text, value, group)
+                val signed = end == chosen.size && (actor == "" || actor == first.actor)
+                val next = LinearCommit(
+                    last.id + 1L, last.id, first.actor, chosen[end - 1L].name, value,
+                    group, net, if (signed) message else "", if (signed) cues else [], time
+                )
+                fresh.add(next)
+                last = next
+            }
+            start = end
+        }
+        if (replayLinear(last.text, order.rest) != current)
+            throw IllegalStateException(Some("提交后剩余修改不能还原工作稿"))
+        for (c in fresh)
+            log.add(c)
+        draft.clear()
+        for (e in order.rest)
+            draft.add(e)
+        val result = fresh.toArray()
+        if (result.size != 0L) listeners.advanced(result)
+        return result
+    }
+}

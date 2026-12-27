@@ -1,0 +1,143 @@
+package scoop.document.editing
+
+/** Receipts survive retries on a live session. An expired request must be
+ * reconciled by reading the working copy, never submitted as a fresh insert. */
+public struct LinearReceipt(
+    val request: Long,
+    val base: Long,
+    val revision: Long,
+    val code: EditCode,
+    val proposed: Array<TextPatch>,
+    val effective: Array<TextPatch> = [],
+    val replayed: Boolean = false
+)
+
+public class LinearView internal constructor(
+    private val owner: LinearHistory,
+    public val actor: String,
+    public val name: String,
+    internal val changed: (LinearEdit) -> Unit,
+    internal val advanced: (Array<LinearCommit>) -> Unit
+) {
+    private var active = true
+    private val cache = ArrayList<LinearReceipt>()
+    private var serial = 0L
+    public val connected: Boolean get() = active
+    public val nextRequest: Long get() = serial + 1L
+    public val revision: Long get() = owner.revision
+    public val text: String get() = owner.text
+    public fun result(request: Long): LinearReceipt? {
+        for (r in cache)
+            if (r.request == request) return Some(r)
+        return None
+    }
+    public fun close() {
+        if (active) owner.listeners.remove(this)
+        active = false
+    }
+
+    public fun publish(request: Long, base: Long, patches: Array<TextPatch>): LinearReceipt {
+        val receipt = LinearReceipt(request, base, owner.revision, EditCode.Applied, patches)
+        if (!active) return receipt.{code: EditCode.Disconnected}
+        if (request <= serial) {
+            val old = result(request) ?: return receipt.{code: EditCode.ReceiptExpired}
+            if (old.base != base || old.proposed.size != patches.size)
+                return receipt.{code: EditCode.ReusedSequence}
+            for (i in 0L..<patches.size)
+                if (!TextEdits().same(old.proposed[i], patches[i]))
+                    return receipt.{code: EditCode.ReusedSequence}
+            return old.{replayed: true}
+        }
+        if (request != nextRequest || request <= 0L) return receipt.{code: EditCode.SequenceGap}
+        val result = if (base < owner.oldest)
+            receipt.{code: EditCode.HistoryExpired}
+        else if (base > owner.revision)
+            receipt.{code: EditCode.FutureRevision}
+        else {
+            when (owner.plan(base, patches)) {
+                case None ->
+                    receipt.{
+                        code: if (base < owner.revision)
+                            EditCode.Overlap
+                        else
+                            EditCode.PreconditionFailed
+                    }
+
+                case Some(val edits) -> {
+                    val id = owner.applyPlanned(actor, name, edits, Some(this))
+                    if (id == 0L)
+                        receipt.{code: EditCode.NoChange}
+                    else
+                        receipt.{revision: id, effective: edits}
+                }
+            }
+        }
+        serial = request
+        cache.add(result)
+        if (cache.size > 256L) cache.removeAt(0L)
+        owner.listeners.drain()
+        return result
+    }
+}
+
+/** Queue first, deliver only after the owner's receipt is visible. A second
+ * publish from a callback must not overtake the event still being delivered. */
+internal class LinearListeners {
+    private val views = ArrayList<LinearView>()
+    private val queue = ArrayList<() -> Unit>()
+    private var busy = false
+    fun attach(
+        owner: LinearHistory,
+        actor: String,
+        name: String,
+        change: (LinearEdit) -> Unit,
+        history: (Array<LinearCommit>) -> Unit
+    ): LinearView {
+        if (actor == "") throw IllegalArgumentException(Some("编辑来源为空"))
+        val view = LinearView(owner, actor, name, change, history)
+        views.add(view)
+        return view
+    }
+    fun remove(view: LinearView) {
+        for (i in 0L..<views.size)
+            if (views[i] === view) {
+                views.removeAt(i)
+                return
+            }
+    }
+    fun changed(e: LinearEdit, sender: LinearView?) {
+        val external = when (sender) {
+            case None -> true;
+            case Some(_) -> false
+        }
+        for (v in views)
+            if (external || v !== sender!!) {
+                val destination = v
+                queue.add { if (destination.connected) destination.changed(e) }
+            }
+        if (external) drain()
+    }
+    fun advanced(commits: Array<LinearCommit>) {
+        for (v in views) {
+            val destination = v
+            queue.add { if (destination.connected) destination.advanced(commits) }
+        }
+        drain()
+    }
+    fun drain() {
+        if (busy) return
+        busy = true
+        try {
+            while (queue.size != 0L) {
+                val callback = queue.removeAt(0L)
+                try {
+                    callback()
+                } catch (_: Exception) {
+                    // Publication is already authoritative; recover with since().
+                }
+            }
+        } finally {
+            busy = false
+        }
+    }
+}

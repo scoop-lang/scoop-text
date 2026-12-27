@@ -1,0 +1,234 @@
+package scoop.document.editing
+
+import scoop.text.*
+
+/** Sequential UTF-8 patches. A host can mark a rich edit opaque to retain its
+ * exact place even if two text projections appear to commute. */
+public struct LinearEdit(
+    val id: Long,
+    val actor: String,
+    val name: String,
+    val patches: Array<TextPatch>,
+    val opaque: Boolean = false
+)
+
+public struct LinearCue(val ref: String, val reason: String, val description: String = "")
+
+/** Immutable revision. edits contain publication ids in replay order; patches
+ * are the composed replacements relative to the parent, right to left. */
+public class LinearCommit internal constructor(
+    public val id: Long,
+    public val parent: Long,
+    public val actor: String,
+    public val name: String,
+    public val text: String,
+    public val edits: Array<LinearEdit>,
+    public val patches: Array<TextPatch>,
+    public val message: String,
+    public val cues: Array<LinearCue>,
+    public val time: String
+)
+
+private fun boundary(bytes: Array<Byte>, at: Long): Boolean = at >=
+    0L &&
+    at <=
+    bytes.size &&
+    (at == bytes.size || (bytes[at].toInt() and 192) != 128)
+
+private fun part(bytes: Array<Byte>, start: Long, end: Long): String {
+    if (start > end || !boundary(bytes, start) || !boundary(bytes, end))
+        throw IllegalArgumentException(Some("无效的文字区间"))
+    return String.fromUtf8(Array<Byte>(end - start) { i -> bytes[start + i] })
+}
+
+internal fun linearReplace(text: String, p: TextPatch): String {
+    val b = text.toByteArray()
+    val lo = p.range.start
+    val hi = p.range.end
+    val old = part(b, lo, hi)
+    if (p.expected != None && p.expected!! != old)
+        throw IllegalArgumentException(Some("原文已变化，无法重放"))
+    return part(b, 0L, lo) + p.replacement + part(b, hi, b.size)
+}
+
+/** Minimal single replacement, used when a host cannot provide exact splices.
+ * Preserve UTF-8 boundaries even for shared prefixes of multibyte scalars. */
+public fun linearDelta(before: String, after: String): Array<TextPatch> {
+    if (before == after) return []
+    val a = before.toByteArray()
+    val b = after.toByteArray()
+    var l = 0L
+    while (l < a.size && l < b.size && a[l] == b[l])
+        l += 1L
+    while (!boundary(a, l))
+        l -= 1L
+    var i = a.size
+    var j = b.size
+    while (i > l && j > l && a[i - 1L] == b[j - 1L]) {
+        i -= 1L
+        j -= 1L
+    }
+    while (!boundary(a, i)) {
+        i += 1L
+        j += 1L
+    }
+    return [TextPatch(ByteRange(l, i), part(b, l, j), Some(part(a, l, i)))]
+}
+
+private fun edge(text: String, at: Long): Boolean = at >=
+    0L &&
+    at <=
+    text.byteLength &&
+    (at == text.byteLength || (text.getUtf8ByteAt(at).toInt() and 192) != 128)
+
+private fun spanText(text: String, span: ByteRange): String = String
+    .fromUtf8(Array<Byte>(span.end - span.start) { i -> text.getUtf8ByteAt(span.start + i) })
+
+/** Fast path for one host splice. Verify unchanged spans without copying
+ * either full projection or creating fresh text indexes for every keystroke. */
+private fun captureSingle(before: String, after: String, step: TextSplice): Array<TextPatch>? {
+    val old = step.removed
+    val now = step.result
+    if (!edge(before, old.start) ||
+        !edge(before, old.end) ||
+        !edge(after, now.start) ||
+        !edge(after, now.end) ||
+        before.byteLength -
+        old.end !=
+        after.byteLength -
+        now.end
+    )
+        return None
+    for (i in 0L..<old.start)
+        if (before.getUtf8ByteAt(i) != after.getUtf8ByteAt(i)) return None
+    for (i in 0L..<before.byteLength - old.end)
+        if (before.getUtf8ByteAt(old.end + i) != after.getUtf8ByteAt(now.end + i)) return None
+    return Some([TextPatch(old, spanText(after, now), Some(spanText(before, old)))])
+}
+
+/** Recover the exact inserted bytes from the host's final projection. If two
+ * steps of a transaction touch each other, use an indivisible delta instead. */
+internal fun linearCapture(before: String, after: String, steps: Array<TextSplice>): Array<
+    TextPatch
+>? {
+    if (steps.size == 0L) return if (before == after) Some([]) else None
+    if (steps.size == 1L) return captureSingle(before, after, steps[0L])
+    val result = ArrayList<TextPatch>()
+    val finalBytes = after.toByteArray()
+    var s = before
+    for (i in 0L..<steps.size) {
+        val op = steps[i]
+        var dest = op.result
+        for (j in i + 1L..<steps.size)
+            dest = steps[j].untouched(dest) ?: return None
+        val bytes = s.toByteArray()
+        val r = op.removed
+        if (!boundary(bytes, r.start) ||
+            !boundary(bytes, r.end) ||
+            !boundary(finalBytes, dest.start) ||
+            !boundary(finalBytes, dest.end)
+        )
+            return None
+        val insert = part(finalBytes, dest.start, dest.end)
+        val old = part(bytes, r.start, r.end)
+        val patch = TextPatch(r, insert, Some(old))
+        s = part(bytes, 0L, r.start) + insert + part(bytes, r.end, bytes.size)
+        result.add(patch)
+    }
+    return if (s == after) Some(result.toArray()) else None
+}
+
+internal fun movedPatch(p: TextPatch, shift: Long): TextPatch = p.{
+    range: ByteRange(p.range.start + shift, p.range.end + shift)
+}
+
+/** Rebase sequential patches together. After mapping one requested edit,
+ * move the intervening stream into that edit's coordinate space as well. */
+internal fun rebaseBatch(
+    text: String,
+    proposed: Array<TextPatch>,
+    events: Array<LinearEdit>
+): Array<TextPatch>? {
+    val through = ArrayList<TextPatch>()
+    for (event in events) {
+        if (event.opaque) return None
+        for (p in event.patches)
+            through.add(p)
+    }
+    val changes = ArrayList<TextPatch>()
+    var s = text
+    for (patch in proposed) {
+        var p = patch
+        if (p.range.start < 0L || p.range.end < p.range.start) return None
+        for (i in 0L..<through.size) {
+            val d = through[i]
+            if (p.range.start >= d.range.end) {
+                p = movedPatch(p, d.splice.delta)
+            } else if (p.range.end <= d.range.start) {
+                through[i] = movedPatch(d, p.splice.delta)
+            } else
+                return None
+        }
+        val index = TextIndex(s)
+        if (p.range.end >
+            index.utf8Length ||
+            !index.isGrapheme(p.range.start) ||
+            !index.isGrapheme(p.range.end)
+        )
+            return None
+        val old = index.slice(p.range)
+        if (p.expected != None && p.expected!! != old) return None
+        if (p.replacement != old) {
+            val effective = p.{expected: Some(old)}
+            changes.add(effective)
+            s = linearReplace(s, effective)
+        }
+    }
+    return Some(changes.toArray())
+}
+
+/** Sparse map from retained input spans to their final offsets. An insertion
+ * inside newly created text splits no retained span. The gaps identify just
+ * the touched slices, including replacements composed from many keystrokes. */
+private struct Kept(val first: Long, val last: Long, val at: Long)
+
+internal fun netPatches(input: String, output: String, edits: Array<LinearEdit>): Array<TextPatch> {
+    if (input == output) return []
+    val a = input.toByteArray()
+    val b = output.toByteArray()
+    var spans = ArrayList<Kept>()
+    if (a.size > 0L) spans.add(Kept(0L, a.size, 0L))
+    for (e in edits)
+        for (p in e.patches) {
+            val next = ArrayList<Kept>()
+            val r = p.range
+            for (k in spans) {
+                val end = k.at + (k.last - k.first)
+                if (end <= r.start)
+                    next.add(k)
+                else if (k.at >= r.end)
+                    next.add(k.{at: k.at + p.splice.delta})
+                else {
+                    if (k.at < r.start) next.add(Kept(k.first, k.first + r.start - k.at, k.at))
+                    if (end > r.end)
+                        next.add(Kept(k.last - end + r.end, k.last, p.splice.result.end))
+                }
+            }
+            spans = next
+        }
+    val changes = ArrayList<TextPatch>()
+    var i = a.size
+    var j = b.size
+    for (n in 0L..spans.size) {
+        val k = if (n == spans.size) Kept(0L, 0L, 0L) else spans[spans.size - 1L - n]
+        val end = k.at + k.last - k.first
+        if (k.last != i || end != j) {
+            val old = part(a, k.last, i)
+            val value = part(b, end, j)
+            if (old != value) changes.add(TextPatch(ByteRange(k.last, i), value, Some(old)))
+        }
+        i = k.first
+        j = k.at
+    }
+    return changes.toArray()
+}

@@ -1,0 +1,64 @@
+package scoop.document.editing
+
+import scoop.text.*
+
+internal fun validLinearRepo(repo: String): Boolean {
+    if (repo == "" || repo == "." || repo == "..") return false
+    for (c in repo) {
+        if (c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z' || c == '-' || c == '_' || c == '.')
+            continue
+        return false
+    }
+    return true
+}
+
+private fun unsignedNumber(value: String): Long? {
+    if (value == "") return None
+    for (c in value)
+        if (c !in '0'..'9') return None
+    return value.toLongOrNone()
+}
+
+/** Stable targets only. A flat text host has LF separated paragraphs (p1,
+ * p2, ...). Never infer a section or a renamed object by matching text. */
+internal fun linearPreview(owner: LinearHistory, ref: String): String? {
+    val fragment = ref.split('#')
+    if (fragment.size > 2L) return None
+    val path = fragment[0L].split('/')
+    if (path.size <
+        4L ||
+        path.size >
+        5L ||
+        path[1L] !=
+        "" ||
+        path[2L] !=
+        owner.repo ||
+        !path[3L].startsWith("C")
+    )
+        return None
+    val id = unsignedNumber(path[3L].substring(1L)) ?: return None
+    if (path[0L] == "commit:") {
+        if (path.size != 4L || fragment.size != 1L) return None
+        for (c in owner.log)
+            if (c.id == id) return Some(c.text)
+        return None
+    }
+    if (path[0L] != "word:") return None
+    var text = owner.materialize(id) ?: return None
+    if (path.size == 5L) {
+        if (!path[4L].startsWith("p")) return None
+        val index = unsignedNumber(path[4L].substring(1L)) ?: return None
+        val lines = text.split('\n')
+        if (index < 1L || index > lines.size) return None
+        text = lines[index - 1L]
+    }
+    if (fragment.size == 1L) return Some(text)
+    if (!fragment[1L].startsWith("bytes=")) return None
+    val bounds = fragment[1L].substring(6L).split(',')
+    if (bounds.size != 2L) return None
+    val a = unsignedNumber(bounds[0L]) ?: return None
+    val b = unsignedNumber(bounds[1L]) ?: return None
+    val index = TextIndex(text)
+    if (a > b || !index.isGrapheme(a) || !index.isGrapheme(b)) return None
+    return Some(index.slice(ByteRange(a, b)))
+}

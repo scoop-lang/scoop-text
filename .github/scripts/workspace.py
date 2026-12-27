@@ -24,6 +24,7 @@ def prepare_graphics(ui, target, sdk, work, version):
     from graphics_headers import download, stage
 
     facts = {
+        "aarch64-unknown-linux-ohos": {"os": "hmos", "arch": "aarch64", "env": "ohos"},
         "aarch64-linux-android": {"os": "android", "arch": "aarch64", "env": "bionic"},
         "x86_64-unknown-linux-gnu": {"os": "linux", "arch": "x86_64", "env": "gnu"},
         "x86_64-pc-windows-msvc-ucrt": {
@@ -71,7 +72,7 @@ def test(projects, args, work):
             for path, data in projects.items():
                 c = data["cone"]
                 print(f'"{c["group"]}:{c["name"]}" = {{ path = "{path}" }}', file=out)
-        if args.target == "aarch64-linux-android":
+        if args.target in ("aarch64-linux-android", "aarch64-unknown-linux-ohos"):
             # This adapter has no dependency on the desktop editors or UI packages.
             flags = [
                 "-p",
@@ -81,6 +82,9 @@ def test(projects, args, work):
                 args.target,
                 *sdk_args,
             ]
+            if args.target == "aarch64-unknown-linux-ohos":
+                native = Path(os.environ["OHOS_NDK_HOME"]) / "sysroot"
+                flags.extend(["--native-sysroot", str(native)])
             subprocess.run([driver, "check", *flags], check=True)
             subprocess.run([driver, "test", "--no-run", *flags], check=True)
             return

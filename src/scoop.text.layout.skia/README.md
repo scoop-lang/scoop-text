@@ -22,9 +22,13 @@ skiaRenderer(pack).use { renderer ->
 
 ## 多线程复用已解码字面
 
-`openPlatformFonts(requests, missing)` 用与 `platformFontPack` 相同的请求创建可关闭的 `SkiaFonts`。字体文件和已验证的不可变字面只需解码一次。排版线程调用 `faces.engine()`，绘图线程调用 `faces.renderer()`。两者使用相同的字体域，各自持有独立的字体缩放、可变轴设置、绘制和塑形状态。可以把排好版的片段交给另一线程的绘制器。
+`openFonts(entries)` 直接从显式 `FontEntry` 创建可共享的 `SkiaFonts`，无需系统字体服务。`openPlatformFonts(requests, missing)` 用与 `platformFontPack` 相同的请求创建可关闭的 `SkiaFonts`。字体文件和已验证的不可变字面只需解码一次。排版线程调用 `faces.engine()`，绘图线程调用 `faces.renderer()`。两者使用相同的字体域，各自持有独立的字体缩放、可变轴设置、绘制和塑形状态。可以把排好版的片段交给另一线程的绘制器。
 
 在所有消费者创建完毕后关闭 `faces`，关闭过程中不能新建消费者。已创建的引擎和绘制器仍然有效，必须在各自的创建线程关闭。见 [Word Lite 启动流程](../../examples/word-lite/src/desktop.scoop)与[跨线程测试](tests/platform_fonts.scoop)。
+
+鸿蒙优先从 Native Drawing 查询字体目录。独立原生进程无法加载图形服务时，读取系统字体目录。请求 `system-ui` 或 `sans-serif` 时优先匹配 HarmonyOS Sans。可变字体的命名实例使用集合成员下标与变体坐标分别保存，字重匹配保留实例的实际值。
+
+在仓库根目录设置 `OHOS_NDK_HOME` 指向 SDK 的 `openharmony/native` 后，可执行 `python3 .github/scripts/workspace.py test --target aarch64-unknown-linux-ohos --ui ../scoop-ui`。脚本按鸿蒙的目标条件选择相应图形包的头文件，并在隔离目录中构建测试二进制。在目标设备上运行该二进制可验证系统字体、回退和重新绘制。
 
 ## 字体与绘制
 

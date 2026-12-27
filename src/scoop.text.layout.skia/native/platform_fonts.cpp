@@ -20,6 +20,7 @@
 #include "include/ports/SkFontScanner_FreeType.h"
 #elif defined(__OHOS__)
 #include "include/ports/SkFontMgr_directory.h"
+#include <dlfcn.h>
 #include <native_drawing/drawing_text_typography.h>
 #elif defined(__linux__) && !defined(__wasm__)
 #include "include/ports/SkFontMgr_fontconfig.h"
@@ -49,15 +50,27 @@ std::vector<Manager> systemManagers() {
     fonts = SkFontMgr_New_Android(nullptr, SkFontScanner_Make_FreeType());
   out.push_back(std::move(fonts));
 #elif defined(__OHOS__)
-  OH_Drawing_FontConfigInfoErrorCode error;
-  std::unique_ptr<OH_Drawing_FontConfigInfo,
-                  decltype(&OH_Drawing_DestroySystemFontConfigInfo)>
-      config(OH_Drawing_GetSystemFontConfigInfo(&error),
-             OH_Drawing_DestroySystemFontConfigInfo);
-  if (config) {
-    for (size_t i = 0; i < config->fontDirSize; ++i)
-      out.push_back(SkFontMgr_New_Custom_Directory(config->fontDirSet[i]));
+  // Native Drawing is available to UIAbility hosts, but its Ark runtime
+  // dependencies can be absent in standalone native processes. Don't make
+  // even explicit-font consumers load that runtime at process startup.
+  std::unique_ptr<void, decltype(&dlclose)> drawing(
+      dlopen("libnative_drawing.so", RTLD_NOW | RTLD_LOCAL), dlclose);
+  if (drawing) {
+    auto get = reinterpret_cast<decltype(&OH_Drawing_GetSystemFontConfigInfo)>(
+        dlsym(drawing.get(), "OH_Drawing_GetSystemFontConfigInfo"));
+    auto drop = reinterpret_cast<decltype(&OH_Drawing_DestroySystemFontConfigInfo)>(
+        dlsym(drawing.get(), "OH_Drawing_DestroySystemFontConfigInfo"));
+    if (get && drop) {
+      OH_Drawing_FontConfigInfoErrorCode error;
+      std::unique_ptr<OH_Drawing_FontConfigInfo, decltype(drop)> config(
+          get(&error), drop);
+      if (config)
+        for (size_t i = 0; i < config->fontDirSize; ++i)
+          out.push_back(SkFontMgr_New_Custom_Directory(config->fontDirSet[i]));
+    }
   }
+  if (out.empty())
+    out.push_back(SkFontMgr_New_Custom_Directory("/system/fonts"));
 #elif defined(__linux__) && !defined(__wasm__)
   out.push_back(
       SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType()));
@@ -85,6 +98,14 @@ Face primary(const Manager &manager, const std::string &family,
     name = "Times New Roman";
   if (family == "monospace")
     name = "Consolas";
+#elif defined(__OHOS__)
+  // A directory manager has no generic-family map. Its first face may
+  // even be an emoji font. Prefer the OS text family when installed.
+  if (family == "sans-serif" || family == "system-ui") {
+    auto face = manager->matchFamilyStyle("HarmonyOS Sans", style);
+    if (face)
+      return face;
+  }
 #endif
   if (family != "system-ui") {
     auto face = manager->matchFamilyStyle(name, style);
@@ -114,6 +135,25 @@ bool covers(const Face &face, const std::vector<SkUnichar> &units) {
   return true;
 }
 
+bool design(const Face &face, int &index, std::vector<Coordinate> &coords) {
+  const int count = face->getVariationDesignPosition({});
+  const int expected = face->getVariationDesignParameters({});
+  if (expected > 0 && count != expected)
+    return false;
+#if defined(__OHOS__)
+  // FreeType encodes a named instance in bits 16..30 of face_index.
+  // Recreate it from its coordinates and the low 16-bit collection index.
+  if (index > 0xffff) {
+    if (count <= 0)
+      return false;
+    index &= 0xffff;
+  }
+#endif
+  coords.resize(std::max(0, count));
+  return count <= 0 ||
+         face->getVariationDesignPosition({coords.data(), coords.size()}) == count;
+}
+
 struct Selection {
   Face face;
   std::string alias;
@@ -128,11 +168,12 @@ struct Catalog {
   std::vector<size_t> active;
   SkFontStyle style;
   std::string language;
+  std::string issue;
   std::unique_ptr<SkStreamAsset> stream;
   std::vector<Coordinate> axes;
   char tag[4];
 
-  // An installed face can be usable inside CoreText but not reproducible
+  // An installed face can be usable by the OS but not reproducible
   // from its exported stream. Reject it before deciding fallback coverage.
   bool add(Face face, const std::string &alias, bool fallback) {
     for (size_t i = 0; i < faces.size(); ++i) {
@@ -155,7 +196,27 @@ struct Catalog {
         face->isSyntheticOblique())
       return false;
     sk_sp<SkData> verified;
-#if defined(__APPLE__)
+#if defined(__OHOS__)
+    // Reject a broken directory face before it can block another family or
+    // claim coverage for a grapheme. Reopen the same member and instance.
+    int index = 0;
+    auto data = face->openStream(&index);
+    auto reject = [&](const char *reason) {
+      issue = std::string(family.c_str()) + ", collection index " +
+              std::to_string(index) + ": " + reason;
+      return false;
+    };
+    if (!data || index < 0 || !data->getLength() || data->getLength() > INT_MAX)
+      return reject("invalid font stream");
+    if (!design(face, index, axes))
+      return reject("invalid variation coordinates");
+    SkFontArguments args;
+    args.setCollectionIndex(index);
+    args.setVariationDesignPosition({axes.data(), static_cast<int>(axes.size())});
+    auto copy = managers.front()->makeFromStream(std::move(data), args);
+    if (!copy || copy->countGlyphs() != face->countGlyphs())
+      return reject("font member cannot be decoded");
+#elif defined(__APPLE__)
     int index = 0;
     auto data = face->openStream(&index);
     if (!data || index < 0 || data->getLength() > INT_MAX)
@@ -235,6 +296,10 @@ Catalog *scoop_tl_platform_open() {
 }
 void scoop_tl_platform_close(Catalog *c) { delete c; }
 
+Text scoop_tl_platform_issue(Catalog *c) {
+  return {c->issue.data(), static_cast<int64_t>(c->issue.size())};
+}
+
 int32_t scoop_tl_platform_begin(Catalog *c, int32_t weight, int32_t width,
                                 int32_t slant, const char *language,
                                 int64_t length) {
@@ -242,6 +307,7 @@ int32_t scoop_tl_platform_begin(Catalog *c, int32_t weight, int32_t width,
     if (length <= 0 || length > INT_MAX)
       return 0;
     c->active.clear();
+    c->issue.clear();
     c->language.assign(language, static_cast<size_t>(length));
     c->style =
         SkFontStyle(weight, width, static_cast<SkFontStyle::Slant>(slant));
@@ -256,13 +322,16 @@ int32_t scoop_tl_platform_family(Catalog *c, const char *bytes,
     if (length <= 0 || length > INT_MAX)
       return -1;
     std::string name(bytes, static_cast<size_t>(length));
+    bool unavailable = false;
     for (const auto &manager : c->managers) {
       auto face = primary(manager, name, c->style);
-      if (face) {
-        return c->add(std::move(face), name, false) ? 1 : -2;
-      }
+      if (!face)
+        continue;
+      if (c->add(std::move(face), name, false))
+        return 1;
+      unavailable = true;
     }
-    return 0;
+    return unavailable ? -2 : 0;
   } catch (...) {
     return -1;
   }
@@ -327,13 +396,7 @@ Metadata scoop_tl_platform_read(Catalog *c, int64_t id) {
     const size_t size = c->stream->getLength();
     if (!size || size > INT_MAX)
       return {};
-    const int axes = face->getVariationDesignPosition({});
-    const int expected = face->getVariationDesignParameters({});
-    if (expected > 0 && axes != expected)
-      return {};
-    c->axes.resize(std::max(0, axes));
-    if (axes > 0 && face->getVariationDesignPosition(
-                        {c->axes.data(), c->axes.size()}) != axes)
+    if (!design(face, index, c->axes))
       return {};
     return {
         {entry.alias.data(), static_cast<int64_t>(entry.alias.size())},

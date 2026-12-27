@@ -36,11 +36,8 @@ public fun platformFontPack(
     val entries = discover(requests, missing)
     try {
         return platformSnapshot(entries)
-    } catch (_: IllegalArgumentException) {
-        throw LayoutException(
-            LayoutError.Unsupported,
-            "system font cannot be reopened with its original collection index and coordinates"
-        )
+    } catch (error: IllegalArgumentException) {
+        throw LayoutException(LayoutError.Unsupported, error.message ?: "invalid system face")
     }
 }
 
@@ -54,17 +51,15 @@ public fun openPlatformFonts(
     if (requests.size == 0L) throw IllegalArgumentException(Some("no system font requests"))
     val entries = discover(requests, missing)
     try {
-        if (additional.size == 0L) return openSystemEntries(entries)
-        return openSystemEntries(
+        if (additional.size == 0L) return openEntries(entries, FontMode.Platform)
+        return openEntries(
             Array<FontEntry>(additional.size + entries.size) { i ->
                 if (i < additional.size) additional[i] else entries[i - additional.size]
-            }
+            },
+            FontMode.Platform
         )
-    } catch (_: IllegalArgumentException) {
-        throw LayoutException(
-            LayoutError.Unsupported,
-            "system font cannot be reopened with its original collection index and coordinates"
-        )
+    } catch (error: IllegalArgumentException) {
+        throw LayoutException(LayoutError.Unsupported, error.message ?: "invalid system face")
     }
 }
 
@@ -135,7 +130,7 @@ private fun collect(catalog: Ptr<Unit>, request: PlatformFontRequest, missing: M
     if (!matched && unavailable)
         throw LayoutException(
             LayoutError.Unsupported,
-            "requested system face cannot be reopened from its font stream"
+            withFaceError(catalog, "requested system face cannot be reopened")
         )
     if (!matched) throw LayoutException(LayoutError.FontMismatch, "no requested family installed")
     if (request.text.byteLength == 0L) return
@@ -145,7 +140,7 @@ private fun collect(catalog: Ptr<Unit>, request: PlatformFontRequest, missing: M
     if (result >= 0L && strict)
         throw LayoutException(
             LayoutError.MissingGlyph,
-            "no system face covers the grapheme at byte " + result.toString()
+            withFaceError(catalog, "no system face covers the grapheme at byte " + result.toString())
         )
 }
 
@@ -230,6 +225,13 @@ private fun readEntry(catalog: Ptr<Unit>, i: Long): FontEntry {
     }
 }
 
+private fun withFaceError(catalog: Ptr<Unit>, message: String): String {
+    @Unsafe {
+        val detail = faceError(catalog)
+        return if (detail.length == 0L) message else message + " (" + name(detail) + ")"
+    }
+}
+
 private fun name(text: PlatformName): String {
     @Unsafe {
         val data = text.bytes ?:
@@ -256,6 +258,9 @@ private struct PlatformAxis(val tag: Ptr<UInt8>?, val value: Double)
 
 @Extern(name = "scoop_tl_platform_open")
 private fun newCatalog(): Ptr<Unit>?
+
+@Extern(name = "scoop_tl_platform_issue")
+private fun faceError(catalog: Ptr<Unit>): PlatformName
 
 @Extern(name = "scoop_tl_platform_close")
 private fun closeCatalog(catalog: Ptr<Unit>)

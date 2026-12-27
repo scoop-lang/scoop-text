@@ -125,6 +125,30 @@ private class PlatformFontTest {
     }
 
     @Test
+    fun harmonyNamedInstancesKeepWeightAndCollectionMember() {
+        if (operatingSystem != OperatingSystem.Hmos) return
+        val font = FontRequest(["sans-serif"], 18.0)
+        val bold = font.{weight: 700}
+        val italic = font.{slant: Slant.Italic}
+        val text = "Office 中文 שלום ∑"
+        val pack = platformFontPack([
+            PlatformFontRequest(font, text, "zh-Hans"),
+            PlatformFontRequest(bold, text, "zh-Hans"),
+            PlatformFontRequest(italic, text, "zh-Hans")
+        ])
+        for (entry in pack.entries)
+            assertTrue(entry.collectionIndex >= 0 && entry.collectionIndex <= 65535)
+        val normalId = pack.candidates(font)[0L]
+        val boldId = pack.candidates(bold)[0L]
+        assertTrue(pack.info[normalId].weight < pack.info[boldId].weight)
+        assertTrue(pack.entries[normalId].resolvedFamily != Some("HMOS Color Emoji"))
+        for (request in [font, bold, italic])
+            verifyReadback(pack, request, text)
+        val system = FontRequest(["system-ui"], 18.0)
+        verifyReadback(platformFontPack(system, "文A"), system, "文A")
+    }
+
+    @Test
     fun explicitFamilyAndLanguageFallback() {
         val family = when (operatingSystem) {
             case OperatingSystem.Darwin -> "Helvetica"

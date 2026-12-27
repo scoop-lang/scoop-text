@@ -20,6 +20,7 @@
 #include "include/ports/SkFontScanner_FreeType.h"
 #elif defined(__OHOS__)
 #include "include/ports/SkFontMgr_directory.h"
+#include <dlfcn.h>
 #include <native_drawing/drawing_text_typography.h>
 #elif defined(__linux__) && !defined(__wasm__)
 #include "include/ports/SkFontMgr_fontconfig.h"
@@ -49,15 +50,27 @@ std::vector<Manager> systemManagers() {
     fonts = SkFontMgr_New_Android(nullptr, SkFontScanner_Make_FreeType());
   out.push_back(std::move(fonts));
 #elif defined(__OHOS__)
-  OH_Drawing_FontConfigInfoErrorCode error;
-  std::unique_ptr<OH_Drawing_FontConfigInfo,
-                  decltype(&OH_Drawing_DestroySystemFontConfigInfo)>
-      config(OH_Drawing_GetSystemFontConfigInfo(&error),
-             OH_Drawing_DestroySystemFontConfigInfo);
-  if (config) {
-    for (size_t i = 0; i < config->fontDirSize; ++i)
-      out.push_back(SkFontMgr_New_Custom_Directory(config->fontDirSet[i]));
+  // Native Drawing is available to UIAbility hosts, but its Ark runtime
+  // dependencies can be absent in standalone native processes. Don't make
+  // even explicit-font consumers load that runtime at process startup.
+  std::unique_ptr<void, decltype(&dlclose)> drawing(
+      dlopen("libnative_drawing.so", RTLD_NOW | RTLD_LOCAL), dlclose);
+  if (drawing) {
+    auto get = reinterpret_cast<decltype(&OH_Drawing_GetSystemFontConfigInfo)>(
+        dlsym(drawing.get(), "OH_Drawing_GetSystemFontConfigInfo"));
+    auto drop = reinterpret_cast<decltype(&OH_Drawing_DestroySystemFontConfigInfo)>(
+        dlsym(drawing.get(), "OH_Drawing_DestroySystemFontConfigInfo"));
+    if (get && drop) {
+      OH_Drawing_FontConfigInfoErrorCode error;
+      std::unique_ptr<OH_Drawing_FontConfigInfo, decltype(drop)> config(
+          get(&error), drop);
+      if (config)
+        for (size_t i = 0; i < config->fontDirSize; ++i)
+          out.push_back(SkFontMgr_New_Custom_Directory(config->fontDirSet[i]));
+    }
   }
+  if (out.empty())
+    out.push_back(SkFontMgr_New_Custom_Directory("/system/fonts"));
 #elif defined(__linux__) && !defined(__wasm__)
   out.push_back(
       SkFontMgr_New_FontConfig(nullptr, SkFontScanner_Make_FreeType()));
@@ -85,6 +98,14 @@ Face primary(const Manager &manager, const std::string &family,
     name = "Times New Roman";
   if (family == "monospace")
     name = "Consolas";
+#elif defined(__OHOS__)
+  // A directory manager has no generic-family map. Its first face may
+  // even be an emoji font. Prefer the OS text family when installed.
+  if (family == "sans-serif" || family == "system-ui") {
+    auto face = manager->matchFamilyStyle("HarmonyOS Sans", style);
+    if (face)
+      return face;
+  }
 #endif
   if (family != "system-ui") {
     auto face = manager->matchFamilyStyle(name, style);
@@ -331,6 +352,16 @@ Metadata scoop_tl_platform_read(Catalog *c, int64_t id) {
     const int expected = face->getVariationDesignParameters({});
     if (expected > 0 && axes != expected)
       return {};
+#if defined(__OHOS__)
+    // FreeType directory faces encode a 1-based named instance in bits
+    // 16..30 of face_index. HarfBuzz needs just the collection member.
+    // Recreate the instance with its actual coordinates below.
+    if (index > 0xffff) {
+      if (axes <= 0)
+        return {};
+      index &= 0xffff;
+    }
+#endif
     c->axes.resize(std::max(0, axes));
     if (axes > 0 && face->getVariationDesignPosition(
                         {c->axes.data(), c->axes.size()}) != axes)

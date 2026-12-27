@@ -26,6 +26,10 @@ skiaRenderer(pack).use { renderer ->
 
 在所有消费者创建完毕后关闭 `faces`，关闭过程中不能新建消费者。已创建的引擎和绘制器仍然有效，必须在各自的创建线程关闭。见 [Word Lite 启动流程](../../examples/word-lite/src/desktop.scoop)与[跨线程测试](tests/platform_fonts.scoop)。
 
+鸿蒙优先从 Native Drawing 查询字体目录。独立原生进程无法加载图形服务时，读取系统字体目录。请求 `system-ui` 或 `sans-serif` 时优先匹配 HarmonyOS Sans。可变字体的命名实例使用集合成员下标与变体坐标分别保存，字重匹配保留实例的实际值。
+
+在仓库根目录设置 `OHOS_NDK_HOME` 指向 SDK 的 `openharmony/native` 后，可执行 `python3 .github/scripts/workspace.py test --target aarch64-unknown-linux-ohos --ui ../scoop-ui`。脚本按鸿蒙的目标条件选择相应图形包的头文件，并在隔离目录中构建测试二进制。在目标设备上运行该二进制可验证系统字体、回退和重新绘制。
+
 ## 字体与绘制
 
 - `FontEntry(family, data, collectionIndex, axes)` 支持单字体或集合字面。选择顺序先看请求的家族顺序，同名按倾斜、宽度、字重及登记顺序匹配，再按整个字素覆盖情况回退。显式字体包不启用系统补字。缺字默认产生诊断，`EngineOptions(missingGlyph = MissingGlyphPolicy.Fail)` 可改为失败。

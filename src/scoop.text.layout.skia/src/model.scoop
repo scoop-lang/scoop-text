@@ -114,7 +114,12 @@ private fun validateEntries(entries: Array<FontEntry>, mode: FontMode, context: 
         }
         val face = context.add(entry, i)
         context.choose(i, 12.0, entry.axes, [])
-        face
+        // Named instances share a collection member. Rank the registered
+        // weight, not the default weight of the underlying variable font.
+        var weight = face.weight
+        for (axis in entry.axes)
+            if (axis.tag == "wght") weight = axis.value.toInt()
+        FaceInfo(weight, face.width, face.slant)
     }
     return FontPack(entries, info, mode)
 }

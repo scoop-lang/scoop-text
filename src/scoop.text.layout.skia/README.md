@@ -22,7 +22,7 @@ skiaRenderer(pack).use { renderer ->
 
 ## 多线程复用已解码字面
 
-`openPlatformFonts(requests, missing)` 用与 `platformFontPack` 相同的请求创建可关闭的 `SkiaFonts`。字体文件和已验证的不可变字面只需解码一次。排版线程调用 `faces.engine()`，绘图线程调用 `faces.renderer()`。两者使用相同的字体域，各自持有独立的字体缩放、可变轴设置、绘制和塑形状态。可以把排好版的片段交给另一线程的绘制器。
+`openFonts(entries)` 直接从显式 `FontEntry` 创建可共享的 `SkiaFonts`，无需系统字体服务。`openPlatformFonts(requests, missing)` 用与 `platformFontPack` 相同的请求创建可关闭的 `SkiaFonts`。字体文件和已验证的不可变字面只需解码一次。排版线程调用 `faces.engine()`，绘图线程调用 `faces.renderer()`。两者使用相同的字体域，各自持有独立的字体缩放、可变轴设置、绘制和塑形状态。可以把排好版的片段交给另一线程的绘制器。
 
 在所有消费者创建完毕后关闭 `faces`，关闭过程中不能新建消费者。已创建的引擎和绘制器仍然有效，必须在各自的创建线程关闭。见 [Word Lite 启动流程](../../examples/word-lite/src/desktop.scoop)与[跨线程测试](tests/platform_fonts.scoop)。
 

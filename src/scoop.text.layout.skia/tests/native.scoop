@@ -25,6 +25,26 @@ private class SplitPalette : Palette {
 @Test
 private class NativeTest {
     @Test
+    fun explicitSharedFontsNeedNoPlatformCatalog() {
+        openFonts([FontEntry("Body", sans), FontEntry("Body", cjk)]).use { fonts ->
+            assertEquals(FontMode.Pinned, fonts.pack.mode)
+            val text = plainParagraph(stamp, "Office", base())
+            val page = fonts.engine().use { engine -> engine.prepare(text).natural() }
+            assertEquals("Office", page.copyText(page.consumed))
+            RasterSurface(136, 64).use { surface ->
+                fonts.renderer().use { renderer ->
+                    surface.draw { canvas -> renderer.draw(canvas, page) }
+                }
+            }
+        }
+        val error = assertFailsWith<IllegalArgumentException> {
+            openFonts([FontEntry("Broken", cjk, 999)]).close()
+        }
+        assertTrue(error.message!!.contains("Broken"))
+        assertTrue(error.message!!.contains("999"))
+    }
+
+    @Test
     fun faceToGlyphToPixels() {
         val fonts = pack()
         val page = skiaEngine(fonts)

@@ -16,7 +16,9 @@ public struct Piece(
     val cell: Boolean = false,
     val shaded: Boolean = false,
     val marker: String = "",
-    val repeated: Boolean = false
+    val repeated: Boolean = false,
+    val paragraphIndex: Long = 0L,
+    val emptyAnchor: Boolean = false
 ) {
     public val range: ByteRange get() = fragment.consumed.plusBytes(start)
 
@@ -87,6 +89,16 @@ public class Book public constructor(
         get() = if (waiting)
             "正在排版…"
         else if (preview) "快速预览 · 正在核对页码" else if (complete) "" else f"正在分页 · 已排 ${count} 页"
+    public fun pageNumber(page: Long): Long {
+        var number = page + ((story.paper.decor?.firstNumber ?: None) ?: 1L)
+        for (section in decorations) {
+            if (section.block >= layout.knownBlocks) break
+            val at = layout.pageOf(section.block)
+            if (at > page) break
+            if (section.style.firstNumber != None) number = page - at + section.style.firstNumber!!
+        }
+        return number
+    }
     public fun bodyPage(page: Long): Long? {
         if (preview || !contains(page) || page < layout.contentsPages) return None
         for (i in layout.page(page).generated)
@@ -131,6 +143,7 @@ public class Book public constructor(
         if (!contains(page)) return None
         for (i in layout.page(page).pieces) {
             val item = pieces[i]
+            if (item.emptyAnchor) continue
             val box = item.box
             val x = gap(point.x, box.x, box.width)
             val y = gap(point.y, box.y, box.height)
@@ -678,6 +691,11 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         val columns = MutableArray<Long>(blocks.size) { _ -> 0L }
         val sources = ArrayList<SourceBlock>()
         val firstRows = ArrayList<Long>()
+        // Split only the pagination input. A form feed or vertical tab occupies
+        // one editable byte, never a paragraph or a second list counter.
+        val pieces = ArrayList<ByteRange>()
+        val breaks = ArrayList<Start>()
+        val forced = doc.input.text.contains('\u{c}') || doc.input.text.contains('\u{b}')
         var i = 0L
         var cols = p.columns
         while (i < blocks.size) {
@@ -702,10 +720,27 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 owner[r] = firstRows.size
                 columns[r] = cols
             }
-            firstRows.add(i)
+            if (forced && !f.table) {
+                var at = blocks[i].start
+                var start = f.start
+                for (page in doc.input.index.fields('\u{c}', blocks[i])) {
+                    for (column in doc.input.index.fields('\u{b}', page)) {
+                        firstRows.add(i)
+                        pieces.add(ByteRange(at, column.end))
+                        breaks.add(start)
+                        at = column.end + 1L
+                        start = Start.Column
+                    }
+                    start = Start.Page
+                }
+            } else {
+                firstRows.add(i)
+                pieces.add(blocks[i])
+                breaks.add(f.start)
+            }
             i = end
         }
-        val starts = Array<ByteRange>(firstRows.size) { j -> blocks[firstRows[j]] }
+        val starts = pieces.toArray()
         val load: (Long) -> DocumentBlock = { j ->
             when (control) {
                 case Some(val work) ->
@@ -732,22 +767,57 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                         )
                     )
             else {
-                val current = when (untouched(doc, edit, row, blocks[row])) {
+                val part = starts[j]
+                val whole = part == blocks[row]
+                val initial = part.start == blocks[row].start
+                val finalPiece = part.end == blocks[row].end
+                // A break immediately before a paragraph mark starts the
+                // following paragraph at the top of the new page or column.
+                val anchor = finalPiece &&
+                    !initial &&
+                    part.start ==
+                    part.end &&
+                    row +
+                    1L <
+                    blocks.size
+                val format = if (initial)
+                    f.numberedParagraph(engine, labels[row], doc.input.styleAt(part.start))
+                else
+                    f.paragraph.{firstLineDelta: 0.0}
+                val current = when (if (whole && f.number?.id == None)
+                    untouched(doc, edit, row, blocks[row])
+                else
+                    None
+                ) {
                     case Some(val prior) -> prior
 
                     case None -> {
-                        val fresh = subInput(doc.input, blocks[row], f.paragraph)
+                        val fresh = subInput(doc.input, part, format)
                         retained(j, fresh) ?:
                             retained(previous.size - (firstRows.size - j), fresh) ?:
                             fresh
                     }
                 }
                 val para = if (p.decor?.title == None) f else spaced(doc.formats, row)
+                val flow = para.{
+                    start: breaks[j],
+                    before: if (initial) para.before else 0.0,
+                    after: if (finalPiece && !anchor) para.after else 0.0,
+                    keepNext: finalPiece && !anchor && para.keepNext,
+                    keepTogether: !anchor && para.keepTogether,
+                    sectionColumns: if (initial) para.sectionColumns else None,
+                    heading: if (initial) para.heading else 0L
+                }
                 val spec = DocumentBlock(
                     BlockContent.Text(current),
-                    blockFormat(para, labels[row]).{keepInitialSpacing: p.decor?.title != None}
+                    blockFormat(flow, labels[row]).{
+                        marker: if (initial) labels[row] else "",
+                        collapseEmpty: anchor,
+                        leftOutset: flow.leftOutset + format.startIndent - f.paragraph.startIndent,
+                        keepInitialSpacing: p.decor?.title != None
+                    }
                 )
-                sources.add(SourceBlock(row, [[blocks[row]]], spec))
+                sources.add(SourceBlock(row, [[part]], spec))
             }
             sources[j].block
         }
@@ -774,7 +844,8 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                         else if (rawX + label.width > width) width - label.width else rawX
                         val y = if (box.relativeY == "margin") label.y + sheet.top else label.y
                         FloatingObject(
-                            FloatAnchor.Block(owner[r]), label.{x: x, y: y}, side = side,
+                            FloatAnchor.Block(blockAt(starts, offset)), label.{x: x, y: y}, side =
+                                side,
                             pageY = box.relativeY == "page" || box.relativeY == "margin"
                         )
                     } else {
@@ -787,7 +858,11 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                         else
                             box.bounds.height * inline / box.bounds.width
                         val rect = box.bounds.{x: width - inline, width: inline, height: h}
-                        FloatingObject(FloatAnchor.Block(owner[r]), rect, padding = 5.0)
+                        FloatingObject(
+                            FloatAnchor.Block(blockAt(starts, offset)),
+                            rect,
+                            padding = 5.0
+                        )
                     }
                 }
             }
@@ -811,7 +886,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 for (note in attached.sortedBy<Note, Long> { n -> n.range.start }) {
                     val at = note.range.start
                     val r = blockAt(blocks, at)
-                    val n = owner[r]
+                    val n = blockAt(starts, at)
                     val pos = sources[n].point(n, r, at)
                     val content = plainParagraph(
                         SourceStamp(-10L - notes.size, doc.input.stamp.revision),
@@ -866,7 +941,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         val data = Array<DocumentBlock>(sources.size) { n -> sources[n].retained() }
         byRow = Array<ParagraphInput?>(blocks.size) { row ->
             when (data[owner[row]].content) {
-                case Text(val input) -> Some(input)
+                case Text(val input) -> if (starts[owner[row]] == blocks[row]) Some(input) else None
                 case Table(_) -> None
             }
         }
@@ -924,7 +999,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 item.cell >= 0L,
                 shaded,
                 item.marker,
-                item.repeated
+                item.repeated, source.first, source.block.format.collapseEmpty
             )
         }
         val borders = Array<Border>(result.borders.size) { n ->
@@ -955,6 +1030,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         val styles = ArrayList<Decoration>()
         if (doc.paper.decor?.title != None) {
             for (j in 0L..<sources.size) {
+                if (j > 0L && sources[j].first == sources[j - 1L].first) continue
                 val style = doc.formats[sources[j].first].section ?: continue
                 styles.add(Decoration(j, style))
             }

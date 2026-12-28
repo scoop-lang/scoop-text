@@ -1,0 +1,216 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.regex.*
+import scoop.text.*
+
+/** Excel's escaped wildcards match Unicode characters, not UTF-8 bytes.
+ * '~' only quotes '*', '?' or a second '~'. */
+internal fun sheetWildcard(pattern: String, value: String): Boolean {
+    val text = value.uppercaseAscii().toMutableCharArray()
+    val mask = pattern.uppercaseAscii().toMutableCharArray()
+    var i = 0L
+    var j = 0L
+    var star = -1L
+    var last = 0L
+    var visits = 0L
+    while (i < text.size) {
+        visits += 1L
+        if (visits > 3000000L) unsupportedFormula()
+        val escaped = j + 1L < mask.size && mask[j] == '~' && mask[j + 1L] in ['~', '?', '*']
+        if (j < mask.size && mask[j] == '*') {
+            star = j
+            last = i
+            j += 1L
+        } else if (j <
+            mask.size &&
+            (if (escaped) text[i] == mask[j + 1L] else mask[j] == '?' || text[i] == mask[j])
+        ) {
+            i += 1L
+            j += if (escaped) 2L else 1L
+        } else if (star >= 0L) {
+            last += 1L
+            i = last
+            j = star + 1L
+        } else
+            return false
+    }
+    while (j < mask.size && mask[j] == '*')
+        j += 1L
+    return j == mask.size
+}
+
+private fun sheetPattern(text: String, ignoreCase: Boolean): Regex {
+    if (text.charLength > 8192L) formulaError("#VALUE!")
+    val flags = if (ignoreCase) "(?i)" else ""
+    return try {
+        Regex("(*LIMIT_MATCH=100000)(*LIMIT_DEPTH=1000)" + flags + text)
+    } catch (_: RegexSyntaxException) {
+        formulaError("#VALUE!")
+    }
+}
+
+private fun replaceRegex(re: Regex, input: String, template: String, occurrence: Long): String {
+    val target = if (occurrence < 0L) {
+        var size = 0L
+        for (_item in re.findAll(input))
+            size += 1L
+        if (-occurrence > size) return input
+        size + 1L + occurrence
+    } else
+        occurrence
+    val out = StringBuilder()
+    val code = template.toMutableCharArray()
+    var count = 0L
+    var used = 0L
+    var first = 0L
+    val size = MutableArray<Long>(1L) { _ -> 0L }
+    fun append(s: String) {
+        size[0L] = size[0L] + s.byteLength
+        if (size[0L] > 131068L) formulaError("#VALUE!")
+        out.append(s)
+    }
+    for (match in re.findAll(input)) {
+        count += 1L
+        if (target != 0L && target != count) continue
+        append(input.substring(first, match.range.start))
+        first = match.range.endExclusive
+        var i = 0L
+        while (i < code.size) {
+            used += 1L
+            if (used > 131068L) formulaError("#VALUE!")
+            if (code[i] == '$' && i + 1L < code.size && code[i + 1L] in '0'..'9') {
+                i += 1L
+                var group = 0L
+                while (i < code.size && code[i] in '0'..'9') {
+                    group = group * 10L + (code[i].code - 48).toLong()
+                    if (group >= match.groups.size) formulaError("#VALUE!")
+                    i += 1L
+                }
+                append(match.groups[group]?.value ?: "")
+            } else {
+                if (code[i] == '$' && i + 1L < code.size && code[i + 1L] == '$') i += 1L
+                out.append(code[i])
+                i += 1L
+            }
+        }
+        if (target > 0L) break
+    }
+    append(input.substring(first))
+    val result = out.toString()
+    if (result.charLength > 32767L) formulaError("#VALUE!")
+    return result
+}
+
+internal fun sheetRegex(name: String, args: Array<SheetValue>): Array<SheetValue> {
+    val test = name == "REGEXTEST"
+    val extract = name == "REGEXEXTRACT"
+    val flags = if (test) 2L else if (extract) 3L else 4L
+    if (args.size < (if (flags == 4L) 3L else 2L) || args.size > flags + 1L) formulaError("#VALUE!")
+    val input = args[0L].stringValue()
+    val pattern = args[1L].stringValue()
+    val sensitive = if (args.size > flags) args[flags].number() else 0.0
+    if (sensitive != 0.0 && sensitive != 1.0) formulaError("#VALUE!")
+    if (input.charLength > 32767L) formulaError("#VALUE!")
+    val mode = if (!test && args.size >= flags) args[flags - 1L].number().toLong() else 0L
+    val re = sheetPattern(pattern, sensitive == 1.0)
+    try {
+        if (test) return [SheetValue("boolean", if (re.containsMatchIn(input)) "1" else "0")]
+        if (!extract)
+            return [SheetValue("text", replaceRegex(re, input, args[2L].stringValue(), mode))]
+        if (mode < 0L || mode > 2L) formulaError("#VALUE!")
+        val result = ArrayList<SheetValue>()
+        for (match in re.findAll(input)) {
+            if (mode == 2L) {
+                for (i in 1L..<match.groups.size)
+                    result.add(SheetValue("text", match.groups[i]?.value ?: ""))
+            } else
+                result.add(SheetValue("text", match.value))
+            if (mode != 1L) break
+        }
+        if (result.size == 0L) formulaError("#N/A")
+        return result.toArray()
+    } catch (_: RegexMatchException) {
+        formulaError("#VALUE!")
+    } finally {
+        re.close()
+    }
+}
+
+private fun lookupCompare(a: SheetValue, b: SheetValue): Int {
+    if (a.kind == "boolean" && b.kind != "boolean") return 1
+    if (b.kind == "boolean" && a.kind != "boolean") return -1
+    return compareValues(a, b)
+}
+
+/** Search modes ±2 use the insertion point on an ascending or descending
+ * vector. Linear searches retain the first tie in the requested direction. */
+internal fun lookupIndex(
+    needle: SheetValue,
+    count: Long,
+    mode: Long,
+    search: Long,
+    legacy: Boolean,
+    read: (Long) -> SheetValue
+): Long {
+    if (needle.kind == "error") formulaError(needle.text)
+    if (search !in [-2L, -1L, 1L, 2L] || mode !in [-1L, 0L, 1L, 2L, 3L]) formulaError("#VALUE!")
+    if (abs(search) == 2L) {
+        if (mode > 1L) formulaError("#VALUE!")
+        var lo = 0L
+        var hi = count
+        var best = -1L
+        while (lo < hi) {
+            val mid = (lo + hi) / 2L
+            val item = read(mid)
+            if (item.kind == "error") formulaError(item.text)
+            val cmp = lookupCompare(item, needle)
+            if (cmp == 0) return mid
+            if (cmp.toLong() == mode) best = mid
+            if ((cmp < 0) == (search > 0L)) lo = mid + 1L else hi = mid
+        }
+        return best
+    }
+    val pattern = if (mode == 3L) Some(sheetPattern(needle.stringValue(), true)) else None
+    try {
+        var best = -1L
+        var prior = needle
+        for (i in 0L..<count) {
+            val j = if (search > 0L) i else count - i - 1L
+            val item = read(j)
+            if (item.kind == "error") {
+                if (legacy && mode == -1L) continue
+                formulaError(item.text)
+            }
+            if (mode == 3L) {
+                if (item.kind == "text" && pattern!!.containsMatchIn(item.text)) return j
+                continue
+            }
+            if (mode == 2L && needle.kind == "text") {
+                if (item.kind == "text" && sheetWildcard(needle.text, item.text)) return j
+                continue
+            }
+            if (legacy && item.kind != needle.kind && item.kind != "blank" && needle.kind != "blank"
+            )
+                continue
+            val cmp = lookupCompare(item, needle)
+            if (cmp == 0) {
+                if (!legacy || mode == 0L || mode == 2L) return j
+                best = j
+                prior = item
+            } else if (cmp.toLong() == mode) {
+                val better = lookupCompare(item, prior)
+                if (best < 0L || better.toLong() == -mode || (legacy && better == 0)) {
+                    prior = item
+                    best = j
+                }
+            }
+        }
+        return best
+    } catch (_: RegexMatchException) {
+        formulaError("#VALUE!")
+    } finally {
+        pattern?.close()
+    }
+}

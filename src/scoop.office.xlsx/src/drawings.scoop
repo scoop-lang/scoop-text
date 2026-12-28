@@ -40,7 +40,7 @@ internal fun readDrawings(
         val drawing = Xml.parse(pkg.requireBytes(r.target)).root
         val links = pkg.relationships(r.target)
         for (anchor in drawing.elements()) {
-            if (!anchor.localName.endsWith("Anchor")) continue
+            if (!anchor.localName.endsWith("Anchor") || anchor.first("slicer") !== missing) continue
             requireSheet(all.size < limit, "Too many drawings")
             val from = anchor.child("from")
             val ext = if (anchor.child("ext") !== missing)
@@ -93,7 +93,7 @@ internal fun readDrawings(
     return all.toArray()
 }
 
-private fun XmlWriter.coord(name: String, n: Long) {
+internal fun XmlWriter.coord(name: String, n: Long) {
     startElement("xdr:" + name)
     text(n.toString())
     endElement()
@@ -210,6 +210,7 @@ internal fun writeDrawings(
             xml.emptyElement("xdr:clientData")
             xml.endElement()
         }
+        slicerFrames(xml, sheet, index)
     }
     builder.add(path, "application/vnd.openxmlformats-officedocument.drawing+xml", data)
     builder.relate(sheetPath, OpcRelationship("drawing1", relNS + "/drawing", path))

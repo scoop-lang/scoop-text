@@ -1,0 +1,343 @@
+package scoop.document.editor
+
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Structural edits are in source coordinates. Apply them in a single pass,
+ * retaining inline objects, cell-internal tabs and unaffected style ranges. */
+private struct GridChange(val cut: ByteRange, val insert: String)
+
+internal struct GridRevision(val revision: Revision, val steps: Array<TextSplice>)
+
+internal fun isTableCommand(name: String): Boolean {
+    for (command in ["插入表格", "上方插行", "下方插行", "删除行", "左侧插列", "右侧插列", "删除列", "删除表格"])
+        if (name == command) return true
+    return false
+}
+
+private fun blankCells(count: Long): String {
+    val text = StringBuilder()
+    for (_ in 1L..<count)
+        text.append("\t")
+    return text.toString()
+}
+
+internal fun SheetRow.rebuild(
+    firstRow: Boolean,
+    data: Array<SheetCell>,
+    widths: Array<Double>
+): SheetRow = SheetRow(
+    firstRow,
+    data,
+    widths,
+    indent,
+    alignment,
+    borders,
+    height,
+    percent,
+    width,
+    borderColor,
+    stroke,
+    exact
+)
+
+private fun SheetRow.columnChange(column: Long, removing: Boolean): SheetRow {
+    val change = if (removing) -1L else 1L
+    val columns = Array<SheetCell>(cells.size + change) { i ->
+        if (i == column && !removing) {
+            val sample = cells[minSize(column, cells.size - 1L)]
+            sample.{
+                column: i,
+                paragraphs: if (sample.paragraphs.size == 0L) [] else [sample.paragraphs[0L]]
+            }
+        } else
+            cells[if (i < column) i else i - change].{column: i}
+    }
+    if (grid.size != cells.size) return rebuild(first, columns, [])
+    var total = 0.0
+    for (n in grid)
+        total += n
+    val extra = if (removing) -grid[column] else grid[minSize(column, grid.size - 1L)]
+    val scale = if (total + extra > 0.0) total / (total + extra) else 1.0
+    val widths = Array<Double>(columns.size) { i ->
+        grid[
+            if (i < column)
+                i
+            else if (i == column && !removing) minSize(column, grid.size - 1L) else i - change
+        ] *
+            scale
+    }
+    return rebuild(first, columns, widths)
+}
+
+private fun Format.tableRow(first: Boolean, empty: Boolean = false): Format {
+    val meta = row ?: return this
+    val cells = if (!empty)
+        meta.cells
+    else
+        Array<SheetCell>(meta.cells.size) { j ->
+            val c = meta.cells[j]
+            c.{paragraphs: if (c.paragraphs.size > 0L) [c.paragraphs[0L]] else []}
+        }
+    return this.{row: Some(meta.rebuild(first, cells, meta.grid))}
+}
+
+private fun sameTable(rules: Array<Format>, index: Long): Boolean {
+    if (index <= 0L || index >= rules.size || !rules[index - 1L].table) return false
+    val current = rules[index]
+    return current.table &&
+        current.row?.first !=
+        Some(true) &&
+        current.sectionColumns ==
+        None &&
+        current.section?.title ==
+        None &&
+        current.start ==
+        Start.Flow
+}
+
+internal class TableEdit(private val doc: Story, at: Long) {
+    private val rows = paragraphs(doc.input)
+    private val row = blockAt(rows, at)
+    private val column = blockAt(doc.cellsIn(rows[row]), at)
+    private var first = row
+    private var end = row + 1L
+    private val changes = ArrayList<GridChange>()
+    private val formats = ArrayList<Format>()
+    private var focusRow = row
+    private var focusColumn = column
+
+    private fun insert(at: Long, text: String) {
+        changes.add(GridChange(ByteRange(at, at), text))
+    }
+    private fun remove(from: Long, to: Long) {
+        changes.add(GridChange(ByteRange(from, to), ""))
+    }
+    private fun deleteRows(start: Long, stop: Long) {
+        if (stop < rows.size)
+            remove(rows[start].start, rows[stop].start)
+        else if (start > 0L)
+            remove(rows[start].start - 1L, doc.length)
+        else {
+            remove(0L, doc.length)
+            formats.add(Format())
+        }
+        focusRow = start
+        focusColumn = 0L
+    }
+    private fun create(spec: String): String {
+        val parts = spec.replace("×", "x").replace("X", "x").replace(" ", "").split('x')
+        val help = "请填写行数 × 列数，例如 3 × 4"
+        if (parts.size != 2L) return help
+        val height = parts[0L].toLongOrNone() ?: return help
+        val width = parts[1L].toLongOrNone() ?: return help
+        if (height !in 1L..10000L || width !in 1L..63L) return "行数应为 1 至 10000，列数应为 1 至 63"
+        if (doc.formats[row].table) return "请在表格外插入新表格"
+        val line = rows[row]
+        val blank = line.start == line.end
+        val text = StringBuilder()
+        if (!blank) {
+            formats.add(doc.formats[row])
+            text.append("\n")
+            focusRow += 1L
+        }
+        focusColumn = 0L
+        val cells = blankCells(width)
+        for (i in 0L..<height) {
+            text.append(cells)
+            text.append("\n")
+            val original = doc.formats[row]
+            formats
+                .add(
+                    Format(
+                        table = true, after = 0.0,
+                        sectionColumns = if (i == 0L && blank) original.sectionColumns else None,
+                        section = if (i == 0L && blank) original.section else None
+                    )
+                )
+        }
+        formats.add(Format())
+        insert(line.end, text.toString())
+        return ""
+    }
+    private fun updateRows(command: String, count: Long) {
+        val deleting = command == "删除行"
+        val target = if (command == "下方插行") row + 1L else row
+        if (deleting)
+            deleteRows(row, row + 1L)
+        else {
+            val cells = blankCells(count)
+            if (target == row)
+                insert(rows[row].start, cells + "\n")
+            else
+                insert(rows[row].end, "\n" + cells)
+        }
+        val change = if (deleting) -1L else 1L
+        for (i in first..<(end + change)) {
+            val added = !deleting && i == target
+            val from = if (added) row else if (i < target) i else i - change
+            val old = doc.formats[from]
+            val top = doc.formats[first]
+            val next = old.tableRow(i == first, added)
+            formats
+                .add(
+                    next.{
+                        section: if (i == first) top.section else None,
+                        sectionColumns: if (i == first) top.sectionColumns else None,
+                        start: if (i == first) top.start else Start.Flow,
+                        shaded: !added && old.shaded
+                    }
+                )
+        }
+        focusRow = minSize(target, end + change - 1L)
+        focusColumn = column
+    }
+    private fun updateColumns(command: String, count: Long) {
+        val deleting = command == "删除列"
+        val target = if (command == "右侧插列") column + 1L else column
+        for (i in first..<end) {
+            val cells = doc.cellsIn(rows[i])
+            val f = doc.formats[i]
+            if (deleting) {
+                val cell = cells[column]
+                if (column == count - 1L)
+                    remove(cell.start - 1L, cell.end)
+                else
+                    remove(cell.start, cell.end + 1L)
+            } else
+                insert(if (target == count) rows[i].end else cells[target].start, "\t")
+            formats.add(f.{row: f.row?.columnChange(target, deleting)})
+        }
+        focusColumn = if (deleting) minSize(column, count - 2L) else target
+    }
+    fun prepare(command: String, argument: String): String {
+        if (!isTableCommand(command)) return "未知表格操作"
+        if (command == "插入表格") return create(argument)
+        if (!doc.formats[row].table) return "请将光标置于表格单元格内"
+        while (sameTable(doc.formats, first))
+            first -= 1L
+        while (sameTable(doc.formats, end))
+            end += 1L
+        val count = doc.cellsIn(rows[row]).size
+        if (command == "删除表格" || (command == "删除行" && end == first + 1L)) {
+            deleteRows(first, end)
+            return ""
+        }
+        for (i in first..<end) {
+            val meta = doc.formats[i].row
+            if (doc.cellsIn(rows[i]).size !=
+                count ||
+                (meta?.first != None && meta!!.cells.size != count)
+            )
+                return "请先将各行整理为相同列数"
+            for (c in meta?.cells ?: [])
+                if (c.span != 1L || c.merge != "") return "合并单元格所在的表格暂不支持此操作"
+        }
+        if (command == "删除列" && count == 1L)
+            deleteRows(first, end)
+        else if (command.endsWith("行"))
+            updateRows(command, count)
+        else if (count >= 63L && command != "删除列")
+            return "表格最多支持 63 列"
+        else
+            updateColumns(command, count)
+        return ""
+    }
+
+    fun apply(revision: Long): GridRevision? {
+        val steps = Array<TextSplice>(changes.size) { i ->
+            val event = changes[changes.size - i - 1L]
+            TextSplice(event.cut, event.insert.byteLength)
+        }
+        val buffer = RichBuffer()
+        val tabs = ArrayList<Long>()
+        var at = 0L
+        var delta = 0L
+        for (change in changes) {
+            val part = ByteRange(at, change.cut.start)
+            buffer.addStory(doc, part)
+            for (t in doc.tabsIn(part))
+                tabs.add(at + t + delta)
+            if (change.insert != "") {
+                val text = plainParagraph(
+                    doc.input.stamp,
+                    change.insert,
+                    typingAt(doc, change.cut.start)
+                )
+                buffer.add(text, ByteRange(0L, change.insert.byteLength))
+            }
+            delta += change.insert.byteLength - (change.cut.end - change.cut.start)
+            at = change.cut.end
+        }
+        val tail = ByteRange(at, doc.length)
+        buffer.addStory(doc, tail)
+        for (t in doc.tabsIn(tail))
+            tabs.add(at + t + delta)
+        val input = buffer
+            .build(doc.input.stamp.{revision: revision}, doc.input.base, doc.input.style)
+        val rules = Array<Format>(rows.size + formats.size - (end - first)) { i ->
+            if (i < first)
+                doc.formats[i]
+            else if (i - first < formats.size)
+                formats[i - first]
+            else
+                doc.formats[i - first - formats.size + end]
+        }
+        val notes = ArrayList<Note>()
+        for (n in doc.notes) {
+            var span = n.range
+            var keep = true
+            for (step in steps) {
+                if (span.start >=
+                    step.removed.start &&
+                    span.start <
+                    step.removed.end &&
+                    span.end <=
+                    step.removed.end
+                ) {
+                    keep = false
+                    break
+                }
+                span = step.untouched(span) ?: ByteRange(step.map(span.start), step.map(span.end))
+            }
+            if (keep) notes.add(n.{range: span})
+        }
+        val floats = ArrayList<FloatBox>()
+        for (box in doc.paper.objects) {
+            var anchor = box.anchor
+            var keep = true
+            if (anchor != None)
+                for (step in steps) {
+                    if (anchor!! in step.removed.start..<step.removed.end) {
+                        keep = false
+                        break
+                    }
+                    anchor = Some(step.map(anchor!!))
+                }
+            if (keep) floats.add(box.{anchor: anchor})
+        }
+        val records = ArrayList<TrackedEdit>()
+        for (item in doc.changes) {
+            var span = item.range
+            for (step in steps)
+                span = step.untouched(span) ?: return None
+            records.add(item.{range: span})
+        }
+        val result = doc.{
+            input: input,
+            formats: rules,
+            notes: notes.toArray(),
+            paper: doc.paper.{objects: floats.toArray()},
+            characters: buffer.characters(),
+            embeds: retainEmbeds(input, doc.embeds, []),
+            changes: records.toArray(),
+            cellTabs: tabs.toArray(),
+            edit: None
+        }
+        val target = minSize(focusRow, rules.size - 1L)
+        val cells = result.cellsIn(paragraphs(input)[target])
+        val caret = cells[minSize(focusColumn, cells.size - 1L)].start
+        return Some(GridRevision(Revision(result, collapsed(caret)), steps))
+    }
+}

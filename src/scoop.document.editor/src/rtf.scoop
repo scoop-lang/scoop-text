@@ -1,5 +1,6 @@
 package scoop.document.editor
 
+import scoop.collections.HashMap
 import scoop.text.*
 import scoop.text.layout.*
 
@@ -31,17 +32,49 @@ private fun quoted(value: String): String {
 
 private fun twips(distance: Double): String = (distance * 15.0).toLong().toString()
 
-private fun runFormat(s: RunStyle): String {
+// Seven built-in entries precede custom colors. Collect them before emitting the RTF header.
+private class RtfColors {
+    private val indices = HashMap<Long, Long>()
+    val definitions = StringBuilder()
+
+    fun add(style: RunStyle) {
+        if ((style.paintId and wordRgbFlag) == 0L) return
+        val rgb = (style.paintId / 64L) and 0xffffffL
+        if (indices[rgb] != None) return
+        indices[rgb] = indices.size + 8L
+        definitions.append("\\red" + (rgb / 65536L).toString())
+        definitions.append("\\green" + ((rgb / 256L) and 255L).toString())
+        definitions.append("\\blue" + (rgb and 255L).toString() + ";")
+    }
+
+    fun index(style: RunStyle): Long {
+        if ((style.paintId and wordRgbFlag) != 0L)
+            return indices[(style.paintId / 64L) and 0xffffffL]!!
+        val palette = style.paintId and 7L
+        return if (palette == 0L) 0L else palette + 1L
+    }
+}
+
+private fun runFormat(s: RunStyle, colors: RtfColors): String {
     val out = StringBuilder()
-    out.append("\\fs" + (s.font.size * 1.5).toLong().toString())
+    out.append("\\fs" + (wordPointSize(s) * 2.0 + 0.5).toLong().toString())
     if (s.font.weight >= 600) out.append("\\b")
     if (s.font.slant != Slant.Upright) out.append("\\i")
     if ((s.paintId and 8L) != 0L) out.append("\\ul")
     if ((s.paintId and 16L) != 0L) out.append("\\strike")
     if ((s.paintId and 32L) != 0L) out.append("\\highlight7")
-    out.append("\\cf" + ((s.paintId and 7L) + 1L).toString())
-    if (s.baselineShift > 0.0) out.append("\\super")
-    if (s.baselineShift < 0.0) out.append("\\sub")
+    out.append("\\cf" + colors.index(s).toString())
+    when (wordScript(s)) {
+        case "上标" -> out.append("\\super")
+        case "下标" -> out.append("\\sub")
+
+        else -> {
+            if (s.baselineShift > 0.0)
+                out.append("\\up" + (s.baselineShift * 1.5 + 0.5).toLong().toString())
+            if (s.baselineShift < 0.0)
+                out.append("\\dn" + (-s.baselineShift * 1.5 + 0.5).toLong().toString())
+        }
+    }
     return out.toString()
 }
 
@@ -85,11 +118,17 @@ private fun paragraphFormat(f: Format): String {
 /** Layout positions and generated markers never become body text. */
 public fun rtf(doc: Story): String {
     val p = doc.paper
+    val colors = RtfColors()
+    colors.add(doc.input.base)
+    for (run in doc.input.runs)
+        colors.add(run.style)
     val out = StringBuilder()
     out.append("{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1{\\fonttbl{\\f0\\fswiss Arial;}}")
     out
         .append(
-            "{\\colortbl;\\red46\\green54\\blue66;\\red0\\green102\\blue92;\\red27\\green41\\blue61;\\red94\\green110\\blue130;\\red25\\green77\\blue171;\\red200\\green43\\blue43;\\red255\\green235\\blue163;}"
+            "{\\colortbl;\\red46\\green54\\blue66;\\red0\\green102\\blue92;\\red27\\green41\\blue61;\\red94\\green110\\blue130;\\red25\\green77\\blue171;\\red200\\green43\\blue43;\\red255\\green235\\blue163;" +
+                colors.definitions.toString() +
+                "}"
         )
     out.append("\\paperw" + twips(p.width) + "\\paperh" + twips(p.height))
     for (side in ["l", "r", "t", "b"])
@@ -157,7 +196,7 @@ public fun rtf(doc: Story): String {
                     out
                         .append(
                             "{" +
-                                runFormat(doc.input.styleAt(r.start)) +
+                                runFormat(doc.input.styleAt(r.start), colors) +
                                 " " +
                                 quoted(doc.text(r)) +
                                 "}"

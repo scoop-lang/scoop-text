@@ -20,16 +20,33 @@ internal val inlineTypes = [formulaType]
 
 internal fun embeddedArt(kind: String, source: String, engine: LayoutEngine? = None): InlineArt {
     if (kind.startsWith("office:")) return passiveArt(kind)
+    if (kind.startsWith("page:")) {
+        val tokens = kind.split(':')
+        if (tokens.size != 3L || (tokens[1L] != "PAGE" && tokens[1L] != "NUMPAGES"))
+            throw IllegalArgumentException(Some("invalid page field"))
+        val size = tokens[2L].toDouble()
+        if (!size.isFinite() || size <= 0.0)
+            throw IllegalArgumentException(Some("invalid field size"))
+        // Drawn by Studio.sheet with the actual page number, also for live inline views.
+        return InlineArt(size * 0.6 * maxSize(1L, source.charLength).toDouble(), size, size * 0.8) {
+            _,
+            _,
+            _,
+            _
+            ->
+            Unit
+        }
+    }
     if (kind.startsWith("image:")) {
         val fields = kind.split(':')
-        if (fields.size != 4L) throw IllegalArgumentException(Some("invalid image"))
+        val crop = imageCrop(fields)
         val w = fields[1L].toDouble()
         val h = fields[2L].toDouble()
         if (w <= 0.0 || h <= 0.0 || !w.isFinite() || !h.isFinite())
             throw IllegalArgumentException(Some("invalid image size"))
         val data = fields[3L]
         return InlineArt(w, h, h) { studio, c, x, y ->
-            c.drawImage(studio.picture(data), Rect(x, y, w, h))
+            drawPicture(c, studio.picture(data), Rect(x, y, w, h), crop)
         }
     }
     for (entry in inlineTypes)

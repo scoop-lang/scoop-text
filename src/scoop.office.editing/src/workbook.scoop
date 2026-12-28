@@ -334,6 +334,17 @@ public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, Workb
                 val c = after.mapped[w.sheet]!!.value(w.row, w.column)
                 if ((c.kind == "number" && c.value == "") || c.kind == "error") return None
             }
+        val validators = HashMap<Long, XlsxValidator>()
+        for (w in operation.writes) {
+            if (w.kind == "keep") continue
+            val page = after.mapped[w.sheet]!!
+            if (page.sheet.validations.size == 0L) continue
+            if (!validators.containsKey(w.sheet))
+                validators[w.sheet] = XlsxValidator(page.sheet.validations, book.date1904) { r, c ->
+                    page.cells[cellKey(r, c)]
+                }
+            if (validators[w.sheet]!!.violation(w.row, w.column) != None) return None
+        }
         val frame = document.{book: book, revision: document.revision + 1L}
         return Some(
             EditResult(

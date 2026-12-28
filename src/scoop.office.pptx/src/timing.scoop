@@ -141,7 +141,9 @@ private class Timing(val w: XmlWriter) {
         behavior(
             t,
             "style.visibility",
-            if (t.exit) t.duration else 0L,
+            // The 1 ms visibility change ends at the end of the exit effect.
+            // Appear/disappear is itself the visibility change.
+            if (t.exit && t.effect != "appear" && t.duration > 0L) t.duration - 1L else 0L,
             if (t.effect == "appear") t.duration else 1L
         )
         w.startElement("p:to")

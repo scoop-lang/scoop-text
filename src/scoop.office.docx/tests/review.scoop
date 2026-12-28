@@ -1,8 +1,48 @@
 package scoop.office.docx
 
+import scoop.office.opc.readOpc
 import scoop.test.*
+import scoop.text.*
 
 @Test private class ReviewRoundTrip {
+    @Test fun eachReplyKeepsItsOwnAuthorTimestampAndParagraphs() {
+        val first = DocxReply("一行\n二行", "乙", "2026-12-03T12:00:00Z", "B")
+        val second = DocxReply("同意", "丙", "2026-12-04T12:00:00Z", "C")
+        val root = DocxMarker(
+            "commentStart", "1", "建议", "甲", "2026-12-02T12:00:00Z",
+            "一行\n二行\n同意", true, "A", [first, second]
+        )
+        val runs = [
+            DocxRun("", marker = Some(root)),
+            DocxRun("正文"),
+            DocxRun("", marker = Some(DocxMarker("commentEnd", "1")))
+        ]
+        val doc = DocxDocument([DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), runs))])
+        val bytes = writeDocx(doc)
+        val main = String.fromUtf8(readOpc(bytes).requireBytes("word/document.xml"))
+        assertEquals(4L, main.split("w:commentReference").size)
+        val back = readDocx(bytes)
+        when (back.blocks[0L]) {
+            case Paragraph(val p) -> {
+                assertEquals(3L, p.runs.size)
+                val c = p.runs[0L].marker!!
+                assertEquals("甲", c.author)
+                assertEquals("A", c.initials)
+                assertEquals(root.date, c.date)
+                assertEquals(root.replies, c.replies)
+                assertEquals(2L, c.replyDetails.size)
+                assertEquals(first.text, c.replyDetails[0L].text)
+                assertEquals(first.author, c.replyDetails[0L].author)
+                assertEquals(first.date, c.replyDetails[0L].date)
+                assertEquals(second.initials, c.replyDetails[1L].initials)
+                assertEquals(second.author, c.replyDetails[1L].author)
+                assertTrue(c.resolved)
+            }
+
+            else -> assertEquals(true, false)
+        }
+    }
+
     @Test fun markers() {
         fun boundary(kind: String, id: String, body: String = ""): DocxRun = DocxRun(
             "",
@@ -19,7 +59,16 @@ import scoop.test.*
             boundary("commentEnd", "1")
         ]
         val doc = DocxDocument([DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), runs))])
-        val back = readDocx(writeDocx(doc))
+        val bytes = writeDocx(doc)
+        assertEquals(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml",
+            readOpc(bytes).contentType("word/commentsExtended.xml")
+        )
+        val main = String.fromUtf8(readOpc(bytes).requireBytes("word/document.xml"))
+        assertEquals(3L, main.split("w:commentReference").size)
+        assertEquals(3L, main.split("w:commentRangeStart").size)
+        assertEquals(3L, main.split("w:commentRangeEnd").size)
+        val back = readDocx(bytes)
         when (back.blocks[0L]) {
             case Paragraph(val p) -> {
                 assertEquals(8L, p.runs.size)

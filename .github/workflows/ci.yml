@@ -28,7 +28,7 @@ jobs:
           python3 .github/scripts/workspace.py tags >> "$GITHUB_OUTPUT"
 
   test:
-    name: Test ${{ matrix.target }}
+    name: Test ${{ matrix.target }} ${{ matrix.suite }}
     needs: plan
     strategy:
       fail-fast: false
@@ -36,6 +36,13 @@ jobs:
         include:
           - runner: ubuntu-26.04
             target: x86_64-unknown-linux-gnu
+            suite: formats
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+            suite: editors
+          - runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+            suite: word-lite
           - runner: ubuntu-26.04
             target: aarch64-linux-android
           - runner: windows-2025
@@ -76,7 +83,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core zstd libharfbuzz-dev pkg-config libgtk-4-dev libadwaita-1-dev libdbusmenu-glib-dev libegl-dev libgles-dev libfontconfig-dev libfreetype-dev libx11-dev libxkbcommon-dev
       - name: Build and test against this checkout
         working-directory: project
-        run: python .github/scripts/workspace.py test --target ${{ matrix.target }} --ui ../ui
+        run: python .github/scripts/workspace.py test --target ${{ matrix.target }} --ui ../ui --suite ${{ matrix.suite || 'all' }}
 
   candidate:
     needs: plan

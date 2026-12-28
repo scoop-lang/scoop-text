@@ -64,6 +64,7 @@ internal fun XmlElement.on(key: String, fallback: Boolean = false): Boolean {
 
 internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement) {
     private val styles = HashMap<String, XmlElement>()
+    private val ordered = ArrayList<String>()
     private val defaults = root.child("docDefaults")
     private val fonts = theme.first("fontScheme")
     private val colors = theme.first("clrScheme")
@@ -78,6 +79,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         for (s in root.elements()) {
             if (!s.isWord() || s.localName != "style") continue
             val id = s.attr("styleId")
+            if (id != "" && styles[id]?.name == None) ordered.add(id)
             styles[id] = s
             if (s.attr("default") == "1" || s.attr("default") == "true") {
                 when (s.attr("type")) {
@@ -107,6 +109,109 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
             key = s.value("basedOn")
         }
         return Array<XmlElement>(result.size) { i -> result[result.size - 1L - i] }
+    }
+
+    private fun fontMask(r: XmlElement): Long {
+        if (r.name == "_") return 0L
+        var mask = 0L
+        val font = r.child("rFonts")
+        if (font.attr("ascii") !=
+            "" ||
+            font.attr("hAnsi") !=
+            "" ||
+            font.attr("asciiTheme") !=
+            "" ||
+            font.attr("hAnsiTheme") !=
+            ""
+        )
+            mask = mask or styleLatin
+        if (font.attr("eastAsia") != "" || font.attr("eastAsiaTheme") != "")
+            mask = mask or styleEastAsia
+        if (r.child("sz").name != "_") mask = mask or styleSize
+        if (r.child("b").name != "_") mask = mask or styleBold
+        if (r.child("i").name != "_") mask = mask or styleItalic
+        if (r.child("color").name != "_") mask = mask or styleColor
+        if (r.child("lang").name != "_") mask = mask or styleLanguage
+        if (r.child("spacing").name != "_") mask = mask or styleTracking
+        if (r.child("position").name != "_") mask = mask or styleShift
+        if (r.child("u").name != "_") mask = mask or styleUnderline
+        if (r.child("strike").name != "_") mask = mask or styleStrike
+        if (r.child("highlight").name != "_") mask = mask or styleHighlight
+        if (r.child("kern").name != "_") mask = mask or styleKerningFrom
+        if (r.child("vertAlign").name != "_") mask = mask or styleScript
+        return mask
+    }
+    private fun paragraphMask(p: XmlElement): Long {
+        if (p.name == "_") return 0L
+        var mask = 0L
+        val ind = p.child("ind")
+        val space = p.child("spacing")
+        if (ind.attr("left") != "" || ind.attr("start") != "") mask = mask or styleLeft
+        if (ind.attr("right") != "" || ind.attr("end") != "") mask = mask or styleRight
+        if (ind.attr("hanging") != "" || ind.attr("firstLine") != "") mask = mask or styleFirstLine
+        if (space.attr("before") != "") mask = mask or styleBefore
+        if (space.attr("after") != "") mask = mask or styleAfter
+        if (space.attr("line") != "") mask = mask or styleLine
+        if (space.attr("lineRule") != "") mask = mask or styleLineRule
+        if (p.child("jc").name != "_") mask = mask or styleAlignment
+        if (p.child("keepNext").name != "_") mask = mask or styleKeepNext
+        if (p.child("keepLines").name != "_") mask = mask or styleKeepLines
+        if (p.child("widowControl").name != "_") mask = mask or styleWidows
+        if (p.child("pageBreakBefore").name != "_") mask = mask or stylePageBefore
+        if (p.child("contextualSpacing").name != "_") mask = mask or styleContextual
+        if (p.child("outlineLvl").name != "_") mask = mask or styleHeading
+        if (p.child("tabs").name != "_") mask = mask or styleTabs
+        if (p.child("numPr").name != "_") mask = mask or styleNumbering
+        if (p.child("overflowPunct").name != "_") mask = mask or styleOverflowPunctuation
+        return mask
+    }
+
+    fun sheet(): DocxStyleSheet? {
+        if (ordered.size == 0L && defaults.name == "_") return None
+        val base = applyParagraph(DocxParagraphStyle(), defaults.child("pPrDefault").child("pPr")).{
+            font: applyFont(DocxFont(), defaults.child("rPrDefault").child("rPr"))
+        }
+        val result = ArrayList<DocxNamedStyle>()
+        for (id in ordered) {
+            val def = styles[id] ?: continue
+            val kind = def.attr("type")
+            if (kind != "paragraph" && kind != "character") continue
+            val props = def.child("pPr")
+            val run = def.child("rPr")
+            val n = props.child("numPr")
+            val parent = def.value("basedOn")
+            var values = applyParagraph(DocxParagraphStyle(), props).{
+                font: applyFont(DocxFont(), run),
+                tabs: localTabs(props)
+            }
+            if (n.name != "_") {
+                val number = paragraphForStyle(id)
+                values = values.{numbering: number.numbering}
+            }
+            result
+                .add(
+                    DocxNamedStyle(
+                        id, def.value("name", id), kind, parent, def.value("next"),
+                        def.value("link"), id == normal || id == character, values, fontMask(run) or
+                            paragraphMask(props)
+                    )
+                )
+        }
+        return Some(DocxStyleSheet(result.toArray(), base))
+    }
+
+    private fun paragraphForStyle(id: String): DocxParagraphStyle {
+        var num = ""
+        var level = -1L
+        var value = DocxParagraphStyle(id = id)
+        for (def in chain(id)) {
+            val p = def.child("pPr")
+            value = applyParagraph(value, p)
+            val settings = p.child("numPr")
+            num = settings.value("numId", num)
+            level = settings.child("ilvl").number("val", level)
+        }
+        return withNumbering(value, num, level)
     }
 
     private fun family(key: String, fallback: String, east: Boolean): String {
@@ -139,9 +244,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         val kerning = r.child("kern").number("val", -1L)
         val half = r.child("position").number("val", -100000L)
         val language = r.child("lang")
-        val baseline = r.value("vertAlign")
-        val pts = if (size > 0L) size.toDouble() / 2.0 else old.size
-        val script = baseline == "superscript" || baseline == "subscript"
+        val baseline = r.value("vertAlign", old.script)
         return old.{
             latin: family(
                 f.attr("asciiTheme", f.attr("hAnsiTheme")),
@@ -153,13 +256,10 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
             italic: if (toggle) old.italic != r.on("i") else r.on("i", old.italic),
             highlight: r.value("highlight", old.highlight),
             underline: r.on("u", old.underline),
-            strike: r.on("strike", old.strike),
-            size: if (script) pts * 0.65 else pts,
-            shift: if (baseline == "superscript")
-                pts * 0.35
-            else if (baseline == "subscript")
-                -pts * 0.2
-            else if (half != -100000L) half.toDouble() / 2.0 else old.shift,
+            strike: if (toggle) old.strike != r.on("strike") else r.on("strike", old.strike),
+            size: if (size > 0L) size.toDouble() / 2.0 else old.size,
+            script: if (baseline == "superscript" || baseline == "subscript") baseline else "",
+            shift: if (half != -100000L) half.toDouble() / 2.0 else old.shift,
             tracking: r.child("spacing").points("val", old.tracking),
             kerningFrom: if (kerning < 0L) old.kerningFrom else kerning.toDouble() / 2.0,
             language: language.attr("val", language.attr("eastAsia", old.language)),
@@ -171,7 +271,18 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         var result = base
         for (s in chain(r.value("rStyle", character)))
             result = applyFont(result, s.child("rPr"), true)
-        return applyFont(result, r)
+        return applyFont(result, r).{
+            characterStyle: r.value("rStyle", character),
+            direct: fontMask(r)
+        }
+    }
+
+    private fun localTabs(p: XmlElement): Array<DocxTab> {
+        val items = ArrayList<DocxTab>()
+        for (tab in p.child("tabs").elements())
+            if (tab.localName == "tab")
+                items.add(DocxTab(tab.points("pos"), tab.attr("val", "left")))
+        return items.toArray()
     }
 
     private fun applyParagraph(old: DocxParagraphStyle, p: XmlElement): DocxParagraphStyle {
@@ -181,13 +292,9 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         val rule = space.attr("lineRule", old.lineRule)
         val line = space.number("line", -1L)
         val outline = p.child("outlineLvl").number("val", old.heading - 1L)
-        val items = ArrayList<DocxTab>()
-        for (tab in p.child("tabs").elements())
-            if (tab.localName == "tab" && tab.attr("val") != "clear")
-                items.add(DocxTab(tab.points("pos"), tab.attr("val")))
         return old.{
             alignment: p.value("jc", old.alignment),
-            tabs: if (items.size > 0L) items.toArray() else old.tabs,
+            tabs: resolvedTabs(old.tabs, localTabs(p)),
             keepNext: p.on("keepNext", old.keepNext),
             keepLines: p.on("keepLines", old.keepLines),
             pageBefore: p.on("pageBreakBefore", old.pageBefore),
@@ -217,16 +324,42 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
     private fun withNumbering(
         base: DocxParagraphStyle,
         id: String,
-        index: Long
+        specified: Long
     ): DocxParagraphStyle {
-        if (id == "0" || index < 0L || index > 8L) return base
+        if (id == "0" || specified < -1L || specified > 8L) return base
         val instance = instances[id] ?: return base
-        val abstractList = levels[instance.value("abstractNumId")] ?: return base
+        var listSource = levels[instance.value("abstractNumId")] ?: return base
+        // A numbering style can forward to another abstract definition.
+        // Follow only explicit references and bound malformed cycles.
+        val seen = ArrayList<String>()
+        while (listSource.value("numStyleLink") != "") {
+            val key = listSource.value("numStyleLink")
+            if (seen.size >= 128L) return base
+            for (prior in seen)
+                if (prior == key) return base
+            seen.add(key)
+            var number = ""
+            for (style in chain(key))
+                number = style.child("pPr").child("numPr").value("numId", number)
+            val linked = instances[number] ?: break
+            listSource = levels[linked.value("abstractNumId")] ?: break
+        }
+        val abstractList = listSource
         val formats = lists[id] ?:
             Array<DocxLevel>(9L) { i ->
                 val lvl = level(abstractList, "lvl", i)
                 val change = level(instance, "lvlOverride", i)
                 val replacement = change.child("lvl")
+                val props = applyParagraph(
+                    applyParagraph(DocxParagraphStyle(), lvl.child("pPr")),
+                    replacement.child("pPr")
+                )
+                val mask = paragraphMask(lvl.child("pPr")) or
+                    paragraphMask(replacement.child("pPr"))
+                val font = applyFont(
+                    applyFont(DocxFont(), lvl.child("rPr")),
+                    replacement.child("rPr")
+                )
                 DocxLevel(
                     change
                         .child("startOverride")
@@ -242,10 +375,22 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
                     replacement
                         .child("lvlRestart")
                         .number("val", lvl.child("lvlRestart").number("val", -1L)),
-                    replacement.value("suff", lvl.value("suff", "tab"))
+                    replacement.value("suff", lvl.value("suff", "tab")),
+                    if ((mask and styleLeft) != 0L) Some(props.left) else None,
+                    if ((mask and styleFirstLine) != 0L) Some(-props.firstLine) else None,
+                    replacement.value("lvlJc", lvl.value("lvlJc", "left")),
+                    replacement.on("isLgl", lvl.on("isLgl")),
+                    replacement.value("pStyle", lvl.value("pStyle")),
+                    font, fontMask(lvl.child("rPr")) or fontMask(replacement.child("rPr"))
                 )
             }
         lists[id] = formats
+        var index = if (specified < 0L) 0L else specified
+        if (specified < 0L && base.id != "") {
+            for (entry in chain(base.id))
+                for (i in 0L..<formats.size)
+                    if (formats[i].styleId == entry.attr("styleId")) index = i
+        }
         val p = applyParagraph(base, level(abstractList, "lvl", index).child("pPr"))
         val changed = applyParagraph(
             p,
@@ -262,7 +407,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         )
         var r = applyFont(p.font, defaults.child("rPrDefault").child("rPr"))
         var num = ""
-        var index = 0L
+        var index = -1L
         for (s in table) {
             p = applyParagraph(p, s.child("pPr"))
             r = applyFont(r, s.child("rPr"), true)
@@ -277,6 +422,8 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         }
         num = direct.child("numPr").value("numId", num)
         index = direct.child("numPr").child("ilvl").number("val", index)
-        return applyParagraph(withNumbering(p.{font: r}, num, index), direct)
+        return applyParagraph(withNumbering(p.{font: r}, num, index), direct).{
+            direct: paragraphMask(direct)
+        }
     }
 }

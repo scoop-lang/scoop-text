@@ -67,7 +67,7 @@ private fun XmlWriter.rows(sheet: XlsxSheet, cells: Array<XlsxCell>) {
             if (row.hidden) attrs.add(a("hidden", "1"))
             if (row.height > 0.0) {
                 attrs.add(a("ht", row.height.toString()))
-                attrs.add(a("customHeight", "1"))
+                if (!row.automatic) attrs.add(a("customHeight", "1"))
             }
             j += 1L
         }
@@ -151,9 +151,10 @@ private fun worksheet(
 ): Array<Byte> {
     val cells = xlsxCells(sheet)
     return xmlPart("worksheet", namespaces) { xml ->
+        if (sheet.filters.size > 0L) xml.emptyElement("sheetPr", [a("filterMode", "1")])
         xml.view(sheet)
         xml.rows(sheet, cells)
-        if (sheet.autoFilter != "") xml.emptyElement("autoFilter", [a("ref", sheet.autoFilter)])
+        writeFilters(xml, sheet, offset + sheet.rules.size)
         if (sheet.merges.size > 0L) {
             xml.startElement("mergeCells", [a("count", sheet.merges.size.toString())])
             for (m in sheet.merges)
@@ -172,11 +173,17 @@ private fun worksheet(
             xml.endElement()
         }
         writeConditions(xml, sheet.rules, offset)
+        writeValidations(xml, sheet.validations)
         xml.urls(cells, builder, path)
-        if (sheet.drawings.size > 0L) {
+        if (sheet.drawings.size > 0L || hasSlicers(sheet)) {
             writeDrawings(builder, path, id, sheet, data)
             xml.emptyElement("drawing", [a("r:id", "drawing1")])
         }
+        if (sheet.notes.size > 0L) {
+            writeNotes(builder, path, id, sheet.notes)
+            xml.emptyElement("legacyDrawing", [a("r:id", "noteShapes")])
+        }
+        writeSheetSlicers(builder, path, id, sheet, xml)
     }
 }
 
@@ -198,9 +205,12 @@ public fun writeXlsx(book: XlsxWorkbook): Array<Byte> {
     val chartCells = ChartCells(book)
     val ids = xlsxSheetIds(book.sheets)
     val rules = ArrayList<XlsxRule>()
-    for (s in book.sheets)
+    for (s in book.sheets) {
         for (rule in s.rules)
             rules.add(rule)
+        for (rule in filterStyles(s))
+            rules.add(rule)
+    }
     builder
         .add("xl/styles.xml", typePrefix + "styles+xml", writeStyles(book.styles, rules.toArray()))
     builder.relate(bookPath, OpcRelationship("styles", relNS + "/styles", "xl/styles.xml"))
@@ -221,7 +231,7 @@ public fun writeXlsx(book: XlsxWorkbook): Array<Byte> {
                     typePrefix + "worksheet+xml",
                     worksheet(builder, path, id, sheet, chartCells, offset)
                 )
-            offset += sheet.rules.size
+            offset += sheet.rules.size + filterStyles(sheet).size
             builder.relate(bookPath, OpcRelationship("sheet" + id, relNS + "/worksheet", path))
             xml
                 .emptyElement(
@@ -235,6 +245,7 @@ public fun writeXlsx(book: XlsxWorkbook): Array<Byte> {
                 )
         }
         xml.endElement()
+        writeFilterNames(xml, book)
         xml.emptyElement("calcPr", [a("calcId", "0"), a("fullCalcOnLoad", "1")])
         writeReports(builder, book, xml)
     }

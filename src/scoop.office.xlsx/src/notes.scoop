@@ -1,0 +1,175 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+private fun noteText(xml: XmlWriter, value: String, run: XmlElement) {
+    if (run !== missing) {
+        xml.startElement("r")
+        val properties = run.child("rPr")
+        if (properties !== missing) {
+            xml.startElement("rPr")
+            for (p in properties.elements()) {
+                if (p.localName !in
+                    [
+                        "rFont",
+                        "charset",
+                        "family",
+                        "b",
+                        "i",
+                        "strike",
+                        "outline",
+                        "shadow",
+                        "condense",
+                        "extend",
+                        "color",
+                        "sz",
+                        "u",
+                        "vertAlign",
+                        "scheme"
+                    ]
+                )
+                    continue
+                val attrs = ArrayList<XmlAttribute>()
+                for (attr in p.attributes)
+                    if (attr.name in ["val", "auto", "rgb", "indexed", "theme", "tint"])
+                        attrs.add(a(attr.name, attr.value))
+                xml.emptyElement(p.localName, attrs.toArray())
+            }
+            xml.endElement()
+        }
+    }
+    xml.startElement("t", [a("xml:space", "preserve")])
+    xml.text(encodeString(value))
+    xml.endElement()
+    if (run !== missing) xml.endElement()
+}
+
+internal fun noteRuns(node: XmlElement): String {
+    if (node.child("r") === missing) return ""
+    val buffer = StringBuilder()
+    val xml = XmlWriter { s -> buffer.append(s) }
+    xml.startElement("text", [a("xmlns", spreadsheetNS)])
+    for (run in node.elements()) {
+        if (run.ss("r")) noteText(xml, decodeString(run.child("t").textContent), run)
+        if (run.ss("t")) noteText(xml, decodeString(run.textContent), XmlElement("r"))
+    }
+    xml.endElement()
+    xml.finish()
+    return buffer.toString()
+}
+
+// A plain edit keeps untouched runs at both ends. New text inherits the run
+// where the replacement starts, including a prefix containing an author name.
+internal fun writeNoteText(xml: XmlWriter, note: XlsxNote) {
+    if (note.rich == "") {
+        noteText(xml, note.text, missing)
+        return
+    }
+    val t = Xml.parse(note.rich).root
+    val old = stringItem(t).toMutableCharArray()
+    val next = note.text.toMutableCharArray()
+    val common = min(old.size, next.size)
+    var start = 0L
+    while (start < common && old[start] == next[start])
+        start += 1L
+    var tail = 0L
+    while (tail < common - start && old[old.size - 1L - tail] == next[next.size - 1L - tail])
+        tail += 1L
+    var inserted = false
+    var i = 0L
+    for (run in t.elements()) {
+        if (!run.ss("r")) continue
+        val text = decodeString(run.child("t").textContent)
+        val last = i + text.charLength
+        var value = if (i < start) text.substring(0L, min(start, last) - i) else ""
+        if (!inserted && (last > start || last == old.size)) {
+            value += note.text.substring(start, next.size - tail)
+            inserted = true
+        }
+        if (last > old.size - tail) value += text.substring(max(i, old.size - tail) - i)
+        if (value != "") noteText(xml, value, run)
+        i = last
+    }
+    if (!inserted) noteText(xml, note.text, missing)
+}
+
+internal fun noteAnchor(raw: String, rows: Long = 0L, columns: Long = 0L): String {
+    val parts = raw.split(',')
+    if (parts.size != 8L) return ""
+    var out = ""
+    for (i in 0L..<8L) {
+        var n = parts[i].trim().toLongOrNone() ?: return ""
+        if (n < 0L || n >= 1048576L) return ""
+        if (i % 4L == 0L) n = max(0L, min(n + columns, 16383L))
+        if (i % 4L == 2L) n = max(0L, min(n + rows, 1048575L))
+        out += (if (i == 0L) "" else ", ") + n.toString()
+    }
+    return out
+}
+
+internal fun moveNote(note: XlsxNote, row: Long, col: Long): XlsxNote {
+    if (note.row == row && note.column == col) return note
+    return note.{
+        row: row,
+        column: col,
+        anchor: noteAnchor(note.anchor, row - note.row, col - note.column)
+    }
+}
+
+private fun dimensions(raw: String): String {
+    var style = ""
+    for (pair in raw.split(';')) {
+        val name = pair.substringBefore(':').trim()
+        if (name !in ["margin-left", "margin-top", "left", "top", "width", "height", "z-index"])
+            continue
+        val s = pair.substringAfter(':').trim()
+        val number = if (s.endsWith("pt") || s.endsWith("px"))
+            s.substring(0L, s.charLength - 2L)
+        else
+            s
+        if (number.toDoubleOrNone()?.isFinite() != Some(true)) continue
+        style += name + ":" + s + ";"
+    }
+    return if (style == "width:124pt;height:76pt;") "" else style
+}
+
+internal fun noteBoxStyle(note: XlsxNote): String {
+    val d = dimensions(note.position)
+    return "position:absolute;" +
+        (if (d == "") "width:124pt;height:76pt;" else d) +
+        (if (note.visible) "visibility:visible" else "visibility:hidden")
+}
+
+internal fun noteBoxes(pkg: OpcPackage, rels: Array<OpcRelationship>, limit: Long): HashMap<
+    Long,
+    XlsxNote
+> {
+    val boxes = HashMap<Long, XlsxNote>()
+    val path = target(rels, "vmlDrawing")
+    if (path == "") return boxes
+    val root = try {
+        Xml.parse(pkg.requireBytes(path)).root
+    } catch (_: XmlException) {
+        return boxes
+    }
+    for (shape in root.elements()) {
+        val data = shape.child("ClientData")
+        if (shape.localName != "shape" || data.attr("ObjectType") != "Note") continue
+        val row = data.child("Row").textContent.trim().toLongOrNone() ?: continue
+        val col = data.child("Column").textContent.trim().toLongOrNone() ?: continue
+        if (row < 0L || col < 0L || row >= 1048576L || col >= 16384L) continue
+        requireSheet(boxes.size < limit, "Too many note shapes")
+        val style = shape.attr("style")
+        boxes[row * 16384L + col] = XlsxNote(
+            row, col, "", "", anchor = noteAnchor(data.child("Anchor").textContent),
+            position = dimensions(style), visible = data.child("Visible") !==
+                missing ||
+                style.contains("visibility:visible")
+        )
+    }
+    return boxes
+}

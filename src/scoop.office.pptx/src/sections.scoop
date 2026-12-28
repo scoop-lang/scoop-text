@@ -101,8 +101,13 @@ public fun pptxRemoveShapes(slide: PptxSlide, ids: Array<Long>): PptxSlide {
         remove[id] = true
     val shapes = ArrayList<PptxShape>()
     val effects = ArrayList<PptxAnimation>()
-    for (shape in slide.shapes)
-        if (remove[shape.id] != Some(true)) shapes.add(shape)
+    for (shape in slide.shapes) {
+        if (remove[shape.id] != Some(true))
+            shapes.add(shape)
+        else if (shape.children.size > 0L)
+            for (id in pptxShapeTreeIds(shape.children))
+                remove[id] = true
+    }
     if (shapes.size == slide.shapes.size) return slide
     for (effect in slide.animations)
         if (remove[effect.target] != Some(true)) effects.add(effect)

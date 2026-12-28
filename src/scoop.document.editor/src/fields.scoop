@@ -1,0 +1,33 @@
+package scoop.document.editor
+
+import scoop.collections.filter
+
+/** Bound to the imported, immutable layout. A changed page, text, or style
+ * cannot reuse the old results. Undo can restore them with the old snapshot. */
+public class PageFieldCache internal constructor(internal val source: Story)
+
+internal fun Story.withFieldCache(): Story = this.{
+    fieldCache: Some(PageFieldCache(this.{fieldCache: None}))
+}
+
+internal fun Story.validFields(): Boolean {
+    val prior = fieldCache?.source ?: return false
+    // Nonprinting annotations and review decisions do not change page numbers.
+    if (prior.notes !== notes) {
+        val before = prior
+            .notes
+            .filter { n -> n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote }
+        val after = notes.filter { n -> n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote }
+        if (before.size != after.size) return false
+        for (i in 0L..<before.size)
+            if (before[i].range !=
+                after[i].range ||
+                before[i].text !=
+                after[i].text ||
+                before[i].kind !=
+                after[i].kind
+            )
+                return false
+    }
+    return sameStory(this, prior.{notes: notes, changes: changes})
+}

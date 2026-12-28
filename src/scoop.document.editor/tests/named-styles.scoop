@@ -1,0 +1,238 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun styleEditor(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(3L, 5L), text, body))
+)
+
+private fun documentCopy(doc: Story): Editor = Editor(
+    importDocument(readDocx(exportDocument(readStory(saveStory(doc)))))
+)
+
+@Test
+private class EditableStyles {
+    @Test
+    fun editsCascadeIntoDescendantParagraphsAndKeepDirectOverrides() {
+        val editor = styleEditor("正文\n标题\n后文")
+        val parent = DocxNamedStyle(
+            "Report", "报告", basedOn = "Normal",
+            properties = DocxParagraphStyle(
+                font = DocxFont(size = 14.0),
+                after = 7.0,
+                keepNext = true
+            ),
+            defined = styleSize or styleAfter or styleKeepNext
+        )
+        val child = DocxNamedStyle(
+            "Section", "节", basedOn = "Report",
+            properties = DocxParagraphStyle(before = 12.0, keepNext = false, heading = 2L),
+            defined = styleBefore or styleKeepNext or styleHeading
+        )
+        editor.defineStyle(parent)
+        editor.defineStyle(child)
+        val rows = paragraphs(editor.doc.input)
+        editor.move(Position(rows[1L].start))
+        editor.applyNamedStyle("Section")
+        assertEquals(2L, editor.doc.formats[1L].heading)
+        assertFalse(editor.doc.formats[1L].keepNext)
+        assertEquals(14.0, wordPointSize(editor.current))
+        editor.select(ByteRange(rows[1L].start, rows[1L].start + 3L))
+        applyWordSize(editor, 17.0)
+        editor
+            .defineStyle(
+                parent.{properties: parent.properties.{font: DocxFont(size = 20.0), after: 9.0}}
+            )
+        assertEquals(17.0, wordPointSize(editor.doc.input.styleAt(rows[1L].start)))
+        assertEquals(20.0, wordPointSize(editor.doc.input.styleAt(rows[1L].start + 3L)))
+        assertEquals(12.0, editor.doc.formats[1L].after)
+        assertEquals(16.0, editor.doc.formats[1L].before)
+        val saved = documentCopy(editor.doc)
+        assertEquals("Report", saved.doc.styles().lookup("Section")!!.basedOn)
+        assertEquals("Section", saved.doc.formats[1L].sourceStyle)
+        assertEquals(20.0, wordPointSize(saved.doc.input.styleAt(rows[1L].start + 3L)))
+        assertFailsWith<IllegalArgumentException> { saved.defineStyle(parent.{basedOn: "Section"}) }
+        assertFalse(saved.canUndo)
+        saved.deleteStyle("Section")
+        assertEquals("Report", saved.doc.formats[1L].sourceStyle)
+        saved.undo()
+        assertEquals("Section", saved.doc.formats[1L].sourceStyle)
+    }
+
+    @Test
+    fun characterStyleCoversOnlyItsSelectionAndFollowsTypingAndUndo() {
+        val e = styleEditor("abcdef")
+        val entry = DocxNamedStyle(
+            "Alert", "警示", "character", "Strong",
+            properties = DocxParagraphStyle(font = DocxFont(italic = true)), defined = styleItalic
+        )
+        e.defineStyle(entry)
+        e.select(ByteRange(2L, 4L))
+        e.applyNamedStyle("Alert")
+        assertEquals(400, e.doc.input.styleAt(1L).font.weight)
+        assertEquals(700, e.doc.input.styleAt(2L).font.weight)
+        assertEquals(Slant.Italic, e.doc.input.styleAt(3L).font.slant)
+        assertEquals(Slant.Upright, e.doc.input.styleAt(4L).font.slant)
+        e.move(Position(3L))
+        e.type("中")
+        val saved = documentCopy(e.doc)
+        assertEquals("Alert", saved.doc.characterAt(3L)!!.id)
+        saved
+            .defineStyle(
+                entry.{
+                    name: "提醒",
+                    properties: DocxParagraphStyle(font = DocxFont(size = 22.0)),
+                    defined: styleSize
+                }
+            )
+        assertEquals(22.0, wordPointSize(saved.doc.input.styleAt(3L)))
+        assertEquals(12.0, wordPointSize(saved.doc.input.styleAt(1L)))
+        saved.undo()
+        assertEquals("警示", saved.doc.styles().lookup("Alert")!!.name)
+        saved.deleteStyle("Alert")
+        assertEquals("Strong", saved.doc.characterAt(3L)!!.id)
+    }
+
+    @Test
+    fun linkedStyleFollowsEnterAndCharacterResetSurvivesReload() {
+        val editor = styleEditor("标题")
+        val entry = DocxNamedStyle("Open", "开篇", basedOn = "Heading1", next = "Quote")
+        editor.defineStyle(entry, true)
+        editor.move(Position(editor.doc.length))
+        editor.type("\n第二段")
+        assertEquals("Quote", editor.doc.formats[1L].sourceStyle)
+        assertEquals(Slant.Italic, editor.current.font.slant)
+        val start = paragraphs(editor.doc.input)[1L].start
+        editor.select(ByteRange(start, editor.doc.length))
+        editor.applyNamedStyle("Strong")
+        editor.select(ByteRange(start, start + 3L))
+        Actions(editor).run("清除格式", 0L)
+        val copy = documentCopy(editor.doc)
+        assertEquals("Quote", copy.doc.formats[1L].sourceStyle)
+        assertEquals("", copy.doc.characterAt(start)?.id ?: "")
+        assertEquals("Strong", copy.doc.characterAt(start + 3L)!!.id)
+        assertEquals(Slant.Italic, copy.doc.input.styleAt(start).font.slant)
+        editor.undo()
+        assertEquals("Strong", editor.doc.characterAt(start)!!.id)
+        val newDoc = styleEditor("")
+        newDoc.applyNamedStyle("Emphasis")
+        newDoc.type("A")
+        assertEquals("Emphasis", documentCopy(newDoc.doc).doc.characterAt(0L)!!.id)
+    }
+
+    @Test
+    fun richPasteIncludesMissingParagraphAndCharacterDefinitions() {
+        val source = styleEditor("标题\n正文")
+        source.defineStyle(DocxNamedStyle("Sub", "短标题", basedOn = "Heading2"), true)
+        source.select(ByteRange(0L, 3L))
+        source.defineStyle(DocxNamedStyle("Term", "术语", "character", "Emphasis"), true)
+        source.select(ByteRange(0L, source.doc.length))
+        val dest = styleEditor("")
+        dest.paste(source.copy())
+        val reopened = documentCopy(dest.doc)
+        assertEquals("Sub", reopened.activeStyle())
+        assertEquals("Term", reopened.activeStyle(true))
+        assertEquals("Heading2", reopened.doc.styles().lookup("Sub")!!.basedOn)
+        assertEquals("Emphasis", reopened.doc.styles().lookup("Term")!!.basedOn)
+        dest.undo()
+        assertEquals("", dest.doc.text())
+        assertEquals(None, dest.doc.styles().lookup("Term")?.id)
+    }
+
+    @Test
+    fun applyingAParagraphStyleInATableChangesOnlyTheTargetCell() {
+        val e = styleEditor("A\tB")
+        Actions(e).run("表格", 0L)
+        e.move(Position(2L))
+        e.applyNamedStyle("Quote")
+        assertEquals("Quote", e.activeStyle())
+        assertEquals(Slant.Upright, e.doc.input.styleAt(0L).font.slant)
+        assertEquals(Slant.Italic, e.doc.input.styleAt(2L).font.slant)
+        val loaded = documentCopy(e.doc)
+        val quote = loaded.doc.styles().lookup("Quote")!!
+        loaded
+            .defineStyle(
+                quote.{
+                    properties: quote.properties.{font: DocxFont(italic = true, size = 19.0)},
+                    defined: quote.defined or styleSize
+                }
+            )
+        assertEquals(12.0, wordPointSize(loaded.doc.input.styleAt(0L)))
+        assertEquals(19.0, wordPointSize(loaded.doc.input.styleAt(2L)))
+    }
+
+    @Test
+    fun linkedTemplateAppliesToFutureHeadingsAndRestartsAcrossBullets() {
+        val e = styleEditor("A\nB\nC\nD\nE\nF")
+        val rows = paragraphs(e.doc.input)
+        val template = DocxNumbering(
+            "law",
+            0L,
+            [
+                DocxLevel(1L, "bullet", "●", styleId = "Heading1"),
+                DocxLevel(1L, "upperLetter", "%2)", styleId = "Heading2")
+            ]
+        )
+        e.applyNumbering(template)
+        for (i in 0L..<rows.size) {
+            e.move(Position(rows[i].start))
+            e.applyNamedStyle(if (i % 3L == 0L) "Heading1" else "Heading2")
+        }
+        for (doc in [e.doc, documentCopy(e.doc).doc]) {
+            val markers = listMarkers(doc)
+            assertEquals("A)", markers[1L])
+            assertEquals("B)", markers[2L])
+            assertEquals("●", markers[3L])
+            assertEquals("A)", markers[4L])
+            assertEquals(1L, doc.styles().resolve("Heading2").numbering!!.level)
+        }
+    }
+
+    @Test
+    fun independentLevelsKeepCounterRulesSuffixAndGeometry() {
+        val e = styleEditor("A\nB\nC\nD\nE\nF\nG")
+        val rows = paragraphs(e.doc.input)
+        val template = DocxNumbering(
+            "chapter",
+            0L,
+            [
+                DocxLevel(2L, "upperRoman", "第%1章", left = Some(48.0), hanging = Some(42.0)),
+                DocxLevel(1L, "lowerLetter", "%1.%2", suffix = "space", left = Some(54.0)),
+                DocxLevel(
+                    3L,
+                    "decimalZero",
+                    "%1.%2.%3",
+                    1L,
+                    "nothing",
+                    Some(64.0),
+                    Some(54.0),
+                    legal = true
+                )
+            ]
+        )
+        val levels = [0L, 1L, 2L, 1L, 2L, 0L, 2L]
+        for (i in 0L..<levels.size) {
+            e.move(Position(rows[i].start))
+            e.applyNumbering(template.{level: levels[i]})
+        }
+        for (doc in [e.doc, documentCopy(e.doc).doc]) {
+            val markers = listMarkers(doc)
+            assertEquals("第II章", markers[0L])
+            assertEquals("II.a", markers[1L])
+            assertEquals("2.1.3", markers[2L])
+            assertEquals("2.2.4", markers[4L])
+            assertEquals("3.1.3", markers[6L])
+            assertEquals("nothing", doc.formats[6L].number!!.levels[2L].suffix)
+            assertEquals(Some(64.0), doc.formats[0L].markerWidth)
+            assertEquals(Some(72.0), doc.formats[6L].hanging)
+        }
+        Actions(e).run("升级", 0L)
+        assertEquals(1L, e.doc.formats[6L].listLevel)
+        assertEquals(Some("chapter"), e.doc.formats[6L].number?.id)
+        e.undo()
+        assertEquals(2L, e.doc.formats[6L].listLevel)
+    }
+}

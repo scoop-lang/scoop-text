@@ -1,0 +1,327 @@
+package scoop.office.pptx
+
+import scoop.text.*
+
+/** Explicit cell overrides. "auto" follows the table style, "" is transparent. */
+public struct PptxCell(
+    val columns: Long = 1L,
+    val rows: Long = 1L,
+    val horizontal: Boolean = false,
+    val vertical: Boolean = false,
+    val fill: String = "auto",
+    val stroke: String = "auto",
+    val weight: Double = 0.75,
+    val anchor: String = "t",
+    val align: String = "",
+    val paragraphs: Array<PptxParagraph> = [],
+    val margins: Array<Double> = [7.2, 3.6, 7.2, 3.6],
+    val borders: Array<String> = [],
+    val weights: Array<Double> = []
+)
+
+public struct PptxTableStyle(
+    val region: String,
+    val fill: String = "",
+    val color: String = "",
+    val stroke: String = "",
+    val bold: Boolean = false,
+    val italic: Boolean = false
+)
+
+/** Widths and heights are measured in points, cells are in row-major order,
+ * including the covered cells of a merged range. */
+public struct PptxTable(
+    val widths: Array<Double>,
+    val heights: Array<Double>,
+    val cells: Array<PptxCell>,
+    val styleId: String = "",
+    val firstRow: Boolean = false,
+    val bandRow: Boolean = false,
+    val firstCol: Boolean = false,
+    val lastRow: Boolean = false,
+    val lastCol: Boolean = false,
+    val bandCol: Boolean = false,
+    val styles: Array<PptxTableStyle> = [],
+    val accent: String = "0A7365"
+)
+
+public struct PptxCellBox(
+    val row: Long,
+    val column: Long,
+    val x: Double,
+    val y: Double,
+    val width: Double,
+    val height: Double,
+    val cell: PptxCell,
+    val text: String,
+    val font: PptxFont
+)
+
+private fun gridSize(text: String): (Long, Long) {
+    val lines = text.split('\n')
+    var columns = 1L
+    for (line in lines) {
+        val count = line.split('\t').size
+        if (count > columns) columns = count
+    }
+    if (columns > 1000000L / lines.size) throw IllegalArgumentException(Some("Too many PPTX cells"))
+    return (lines.size, columns)
+}
+
+private fun sizeGrid(shape: PptxShape, rows: Long, cols: Long): PptxTable {
+    val prior = shape.table ?: PptxTable([], [], [])
+    val w = prior.widths.size
+    val h = prior.heights.size
+    if (w == cols && h == rows && prior.cells.size == w * h) return prior
+    return prior.{
+        widths: Array<Double>(cols) { c ->
+            if (c < w) prior.widths[c] else shape.width / cols.toDouble()
+        },
+        heights: Array<Double>(rows) { r ->
+            if (r < h) prior.heights[r] else shape.height / rows.toDouble()
+        },
+        cells: Array<PptxCell>(rows * cols) { i ->
+            val r = i / cols
+            val c = i % cols
+            if (r >= h || c >= w || r * w + c >= prior.cells.size)
+                PptxCell()
+            else {
+                val cell = prior.cells[r * w + c]
+                cell.{
+                    columns: if (c + cell.columns > cols) cols - c else cell.columns,
+                    rows: if (r + cell.rows > rows) rows - r else cell.rows
+                }
+            }
+        }
+    }
+}
+
+public fun pptxTable(shape: PptxShape): PptxTable {
+    val(rows, cols) = gridSize(shape.text)
+    return sizeGrid(shape, rows, cols)
+}
+
+public fun pptxEditTableText(shape: PptxShape, value: String): PptxShape {
+    if (shape.kind != "table") return shape
+    val(rows, cols) = gridSize(value)
+    val prior = sizeGrid(shape, rows, cols)
+    val cells = ArrayList<PptxCell>()
+    var i = 0L
+    for (line in value.split('\n')) {
+        val entries = line.split('\t')
+        for (c in 0L..<cols) {
+            val current = prior.cells[i]
+            val text = if (c < entries.size) entries[c] else ""
+            val paragraphs = current.paragraphs
+            if (paragraphs.size ==
+                0L ||
+                pptxText(paragraphs).replace("\n", " ").replace("\t", " ") ==
+                text
+            )
+                cells.add(current)
+            else
+                cells.add(current.{paragraphs: pptxRewriteRuns(paragraphs, text, shape.font)})
+            i += 1L
+        }
+    }
+    return shape.{text: value, table: Some(prior.{cells: cells.toArray()}), paragraphs: []}
+}
+
+/** Merge an inclusive zero-based rectangle or split the merge at a given cell.
+ * Covered text remains available when splitting, including after a file round trip. */
+public fun pptxMergeCells(
+    shape: PptxShape,
+    row: Long,
+    column: Long,
+    rows: Long = 1L,
+    columns: Long = 1L
+): PptxShape {
+    val grid = pptxTable(shape)
+    val w = grid.widths.size
+    val h = grid.heights.size
+    if (shape.kind !=
+        "table" ||
+        row <
+        0L ||
+        column <
+        0L ||
+        rows <
+        1L ||
+        columns <
+        1L ||
+        rows >
+        h -
+        row ||
+        columns >
+        w -
+        column
+    )
+        throw IllegalArgumentException(Some("Invalid merge range"))
+    var r = row
+    var c = column
+    while (c > 0L && grid.cells[r * w + c].horizontal)
+        c -= 1L
+    while (r > 0L && grid.cells[r * w + c].vertical)
+        r -= 1L
+    val split = rows == 1L && columns == 1L
+    val anchor = grid.cells[r * w + c]
+    val top = if (split) r else row
+    val left = if (split) c else column
+    val bottom = top + (if (split) anchor.rows else rows)
+    val right = left + (if (split) anchor.columns else columns)
+    for (i in 0L..<grid.cells.size) {
+        val cell = grid.cells[i]
+        if (cell.horizontal || cell.vertical) continue
+        val y = i / w
+        val x = i % w
+        if (y <
+            bottom &&
+            x <
+            right &&
+            y +
+            cell.rows >
+            top &&
+            x +
+            cell.columns >
+            left &&
+            (y < top || x < left || y + cell.rows > bottom || x + cell.columns > right)
+        )
+            throw IllegalArgumentException(Some("Split overlapping cells first"))
+    }
+    val cells = Array<PptxCell>(grid.cells.size) { i ->
+        val cell = grid.cells[i]
+        val y = i / w
+        val x = i % w
+        if (y < top || x < left || y >= bottom || x >= right)
+            cell
+        else
+            cell.{
+                horizontal: !split && x != left,
+                vertical: !split && y != top,
+                rows: if (!split && y == top) rows else 1L,
+                columns: if (!split && x == left) columns else 1L
+            }
+    }
+    return shape.{table: Some(grid.{cells: cells})}
+}
+
+public fun pptxStyleCell(
+    shape: PptxShape,
+    row: Long,
+    column: Long,
+    modify: (PptxCell) -> PptxCell
+): PptxShape {
+    val grid = pptxTable(shape)
+    if (shape.kind !=
+        "table" ||
+        row <
+        0L ||
+        column <
+        0L ||
+        row >=
+        grid.heights.size ||
+        column >=
+        grid.widths.size
+    )
+        throw IllegalArgumentException(Some("Invalid table cell"))
+    val index = row * grid.widths.size + column
+    val cells = Array<PptxCell>(grid.cells.size) { i ->
+        if (i == index) modify(grid.cells[i]) else grid.cells[i]
+    }
+    return shape.{table: Some(grid.{cells: cells})}
+}
+
+internal fun edges(sizes: Array<Double>, length: Double): Array<Double> {
+    val positions = ArrayList<Double>()
+    var sum = 0.0
+    positions.add(sum)
+    for (size in sizes) {
+        sum += if (size > 0.0 && size.isFinite()) size else 1.0
+        positions.add(sum)
+    }
+    val factor = length / sum
+    return Array<Double>(positions.size) { i -> positions[i] * factor }
+}
+
+private fun tint(color: String): String {
+    val hex = "0123456789ABCDEF"
+    if (color.byteLength != 6L) return "E7EEF4"
+    var result = ""
+    for (i in 0L..<3L) {
+        val n = color.substring(i * 2L, i * 2L + 2L).toLongOrNone(16) ?: return "E7EEF4"
+        val x = (n + 1020L) / 5L
+        result += hex.substring(x / 16L, x / 16L + 1L) + hex.substring(x % 16L, x % 16L + 1L)
+    }
+    return result
+}
+
+/** Resolve conditional regions in DrawingML order, then apply direct overrides.
+ * The same boxes drive the native canvas, print and browser. */
+public fun pptxTableBoxes(shape: PptxShape): Array<PptxCellBox> {
+    val grid = pptxTable(shape)
+    val w = grid.widths.size
+    val h = grid.heights.size
+    val ys = edges(grid.heights, shape.height)
+    val xs = edges(grid.widths, shape.width)
+    val result = ArrayList<PptxCellBox>()
+    val lines = shape.text.split('\n')
+    val band = tint(grid.accent)
+    for (r in 0L..<h) {
+        val values = lines[r].split('\t')
+        for (c in 0L..<w) {
+            val cell = grid.cells[r * w + c]
+            if (cell.horizontal || cell.vertical) continue
+            val firstRow = grid.firstRow && r == 0L
+            val lastRow = grid.lastRow && r == h - 1L
+            val firstCol = grid.firstCol && c == 0L
+            val lastCol = grid.lastCol && c == w - 1L
+            val rowBand = grid.bandRow && (r % 2L == (if (grid.firstRow) 1L else 0L))
+            val colBand = grid.bandCol && (c % 2L == (if (grid.firstCol) 1L else 0L))
+            val highlighted = firstRow || firstCol || lastRow || lastCol
+            var fill = if (highlighted) grid.accent else if (rowBand || colBand) band else "FFFFFF"
+            var stroke = if (shape.stroke != "") shape.stroke else "CBD6DD"
+            var font = if (highlighted) shape.font.{bold: true, color: "FFFFFF"} else shape.font
+            for (style in grid.styles) {
+                val active = when (style.region) {
+                    case "wholeTbl" -> true
+                    case "firstRow" -> firstRow
+                    case "lastRow" -> lastRow
+                    case "firstCol" -> firstCol
+                    case "lastCol" -> lastCol
+                    case "band1H" -> rowBand
+                    case "band2H" -> grid.bandRow && !rowBand
+                    case "band1V" -> colBand
+                    case "band2V" -> grid.bandCol && !colBand
+                    case "nwCell" -> firstCol && firstRow
+                    case "neCell" -> lastCol && firstRow
+                    case "swCell" -> firstCol && lastRow
+                    case "seCell" -> lastCol && lastRow
+                    else -> false
+                }
+                if (!active) continue
+                if (style.fill != "") fill = style.fill
+                if (style.stroke != "") stroke = style.stroke
+                if (style.color != "") font = font.{color: style.color}
+                if (style.bold) font = font.{bold: true}
+                if (style.italic) font = font.{italic: true}
+            }
+            val right = if (cell.columns > 0L && cell.columns <= w - c) c + cell.columns else c + 1L
+            val bottom = if (cell.rows > 0L && cell.rows <= h - r) r + cell.rows else r + 1L
+            val text = if (c < values.size) values[c] else ""
+            val rich = pptxText(cell.paragraphs)
+            val display = if (rich.replace("\n", " ").replace("\t", " ") == text) rich else text
+            result
+                .add(
+                    PptxCellBox(
+                        r, c, xs[c], ys[r], xs[right] - xs[c], ys[bottom] - ys[r],
+                        cell.{
+                            fill: if (cell.fill == "auto") fill else cell.fill,
+                            stroke: if (cell.stroke == "auto") stroke else cell.stroke,
+                            align: if (cell.align == "") shape.align else cell.align
+                        }, display, font
+                    )
+                )
+        }
+    }
+    return result.toArray()
+}

@@ -101,6 +101,22 @@ private class PresentationShow {
         assertEquals(520L, again.slides[1L].id)
         assertEquals(again.slides[1L].shapes[1L].id, again.slides[1L].animations[0L].target)
     }
+    @Test fun exitVisibilityDoesNotExtendTheEffect() {
+        val fx = [
+            PptxAnimation(2L, "fade", duration = 700L, exit = true),
+            PptxAnimation(2L, "appear", duration = 1L, exit = true)
+        ]
+        val page = PptxSlide([PptxShape("A", id = 2L)], animations = fx)
+        val bytes = writePptx(PptxPresentation([page]))
+        val xml = String.fromUtf8(readOpc(bytes).requireBytes("ppt/slides/slide1.xml"))
+        assertTrue(xml.contains("delay=\"699\""))
+        assertTrue(!xml.contains("delay=\"700\""))
+        assertTrue(!xml.contains("delay=\"1\""))
+        val restored = readPptx(bytes).slides[0L].animations
+        assertEquals(fx[0L], restored[0L])
+        assertEquals(fx[1L], restored[1L])
+    }
+
     @Test fun identifiersReserveLaterReferences() {
         val deck = identifyPresentation(
             PptxPresentation(

@@ -12,7 +12,8 @@ public struct TrackedEdit(
     val before: Story,
     val author: String,
     val formatting: Boolean,
-    val cut: Boolean
+    val cut: Boolean,
+    val date: String = ""
 ) {
     public val title: String
         get() = if (formatting)
@@ -124,7 +125,8 @@ public class ReviewSession internal constructor() {
                             before,
                             if (tracking) author else folded[0L].author,
                             onlyStyle,
-                            moveAnchors
+                            moveAnchors,
+                            if (tracking) "" else folded[0L].date
                         )
                     )
         }

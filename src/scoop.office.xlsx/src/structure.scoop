@@ -279,7 +279,15 @@ internal class SheetEdit(
             range: range,
             rowField: field(p.rowField),
             valueField: field(p.valueField),
-            columnField: field(p.columnField)
+            columnField: field(p.columnField),
+            rowFields: Array<Long>(p.rowFields.size) { i -> field(p.rowFields[i]) },
+            columnFields: Array<Long>(p.columnFields.size) { i -> field(p.columnFields[i]) },
+            values: Array<XlsxMeasure>(p.values.size) { i ->
+                p.values[i].{field: field(p.values[i].field)}
+            },
+            slicers: Array<XlsxSlicer>(p.slicers.size) { i ->
+                p.slicers[i].{field: field(p.slicers[i].field)}
+            }
         }
     }
     fun apply(page: XlsxSheet, local: Boolean): XlsxSheet {
@@ -324,6 +332,29 @@ internal class SheetEdit(
             else
                 rules.add(r.{range: next})
         }
+        val notes = ArrayList<XlsxNote>()
+        for (note in page.notes) {
+            val row = if (resize && rows) point(note.row) else note.row
+            val col = if (resize && !rows) point(note.column) else note.column
+            if (row < 0L || col < 0L) continue
+            requireSheet(row < 1048576L && col < 16384L, "操作会将批注移出工作表")
+            notes.add(moveNote(note, row, col))
+        }
+        val validations = ArrayList<XlsxValidation>()
+        for (v in page.validations) {
+            val areas = ArrayList<XlsxMerge>()
+            for (m in v.ranges)
+                areas.add(if (resize) box(m) ?: continue else m)
+            if (areas.size > 0L)
+                validations
+                    .add(
+                        v.{
+                            ranges: areas.toArray(),
+                            formula1: rewrite(v.formula1, local),
+                            formula2: rewrite(v.formula2, local)
+                        }
+                    )
+        }
         val heights = ArrayList<XlsxRow>()
         for (r in page.rows) {
             val index = if (resize && rows) point(r.index) else r.index
@@ -337,24 +368,40 @@ internal class SheetEdit(
             } else
                 widths.add(c)
         }
-        val filter = if (resize) rewrite(page.autoFilter, true) else page.autoFilter
+        var filter = if (resize) rewrite(page.autoFilter, true) else page.autoFilter
+        if (filter ==
+            "#REF!" ||
+            (resize && rows && point(cellRange(page.autoFilter)?.row ?: -1L) < 0L)
+        )
+            filter = ""
+        val filters = ArrayList<XlsxFilter>()
+        if (filter != "") {
+            for (f in page.filters) {
+                val col = if (resize && !rows) point(f.column) else f.column
+                if (col >= 0L) filters.add(f.{column: col})
+            }
+        }
         val drawings = Array<XlsxDrawing>(page.drawings.size) { i ->
             translateDrawing(page.drawings[i], local)
         }
         val pivots = Array<XlsxPivot>(page.pivots.size) { i ->
             translatePivot(page.pivots[i], local)
         }
-        return page.{
+        val edited = page.{
             name: if (local && !structural) name else page.name,
             cells: cells.toArray(),
             merges: merged.toArray(),
             rules: rules.toArray(),
+            notes: notes.toArray(),
+            validations: validations.toArray(),
             rows: heights.toArray(),
             columns: widths.toArray(),
             drawings: drawings,
             pivots: pivots,
-            autoFilter: if (filter == "#REF!") "" else filter
+            autoFilter: filter,
+            filters: filters.toArray()
         }
+        return edited
     }
 }
 
@@ -429,7 +476,14 @@ public fun editXlsxSheet(
     )
     for (i in 0L..<book.sheets.size) {
         if (operation == "remove" && i == index) continue
-        result.add(edit.apply(book.sheets[i], i == index))
+        val next = edit.apply(book.sheets[i], i == index)
+        result
+            .add(
+                if (edit.structural && i == index && book.sheets[i].filters.size > 0L)
+                    refreshXlsxFilters(next, book.styles, book.date1904)
+                else
+                    next
+            )
     }
     var active = min(index, result.size - 1L)
     if (active >= 0L && result[active].hidden) {

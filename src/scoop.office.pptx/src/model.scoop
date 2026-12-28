@@ -2,6 +2,8 @@ package scoop.office.pptx
 
 import scoop.office.objects.OfficeObject
 import scoop.text.*
+import scoop.office.xlsx.XlsxChart
+import scoop.xml.XmlElement
 
 /** Sizes and shape coordinates are in points. Colors use six RGB hex digits. */
 public struct PptxFont(
@@ -13,7 +15,13 @@ public struct PptxFont(
     val underline: Boolean = false
 )
 
-public struct PptxRun(val text: String, val font: PptxFont = PptxFont(), val hyperlink: String = "")
+public struct PptxRun(
+    val text: String,
+    val font: PptxFont = PptxFont(),
+    val hyperlink: String = "",
+    val field: String = "",
+    val fieldId: String = ""
+)
 
 public struct PptxParagraph(
     val runs: Array<PptxRun>,
@@ -23,7 +31,7 @@ public struct PptxParagraph(
 )
 
 /** Slide order and drawing order follow the arrays. The plain text is authoritative
- * for direct edits. Paragraph formatting is reused while its text still matches.
+ * for direct edits. Runs are remapped across grapheme boundaries when text changes.
  * A table uses tabs between cells and line feeds between rows. */
 public struct PptxShape(
     val text: String = "",
@@ -47,7 +55,65 @@ public struct PptxShape(
     val placeholderIndex: Long = 0L,
     val flipX: Boolean = false,
     val flipY: Boolean = false,
-    val id: Long = 0L
+    val id: Long = 0L,
+    val hidden: Boolean = false,
+    val inherited: Boolean = false,
+    val table: PptxTable? = None,
+    val chart: XlsxChart? = None,
+    val children: Array<PptxShape> = [],
+    val viewport: PptxViewport = PptxViewport(),
+    val source: PptxShapeSource? = None
+)
+
+/** A group's children stay in local drawing coordinates, including nested groups. */
+public struct PptxViewport(
+    val x: Double = 0.0,
+    val y: Double = 0.0,
+    val width: Double = 0.0,
+    val height: Double = 0.0
+)
+
+/** Original DrawingML is retained for properties outside the editable projection.
+ * Resources belong to this part only. Never dereference an external target. */
+public class PptxShapeSource internal constructor(
+    internal val element: XmlElement,
+    internal val original: PptxShape,
+    internal val links: Array<PptxResource>,
+    internal val namespaces: Array<scoop.xml.XmlAttribute>
+)
+
+internal struct PptxResource(
+    val id: String,
+    val kind: String,
+    val mime: String,
+    val data: Array<Byte>,
+    val link: String = ""
+)
+
+public class PptxPartSource internal constructor(
+    internal val root: XmlElement,
+    internal val links: Array<PptxResource>,
+    internal val themeBytes: Array<Byte> = [],
+    internal val design: PptxTheme = PptxTheme(),
+    internal val background: String = ""
+)
+
+public struct PptxBackground(val bytes: Array<Byte> = [], val mime: String = "")
+
+/** One master, layout, notes master or notes page. Layouts refer to master IDs.
+ * IDs belong to the presentation, whereas each shape tree has its own ID space. */
+public struct PptxTemplate(
+    val id: Long,
+    val kind: String,
+    val name: String = "",
+    val parent: Long = 0L,
+    val layout: String = "cust",
+    val shapes: Array<PptxShape> = [],
+    val background: String = "",
+    val picture: PptxBackground = PptxBackground(),
+    val showMaster: Boolean = true,
+    val showNumber: Boolean = true,
+    val source: PptxPartSource? = None
 )
 
 public struct PptxSlide(
@@ -61,14 +127,25 @@ public struct PptxSlide(
     val layout: String = "cust",
     val layoutName: String = "",
     val transition: PptxTransition = PptxTransition(),
-    val animations: Array<PptxAnimation> = []
+    val animations: Array<PptxAnimation> = [],
+    val layoutId: Long = 0L,
+    val showMaster: Boolean = true,
+    val picture: PptxBackground = PptxBackground(),
+    val inheritBackground: Boolean = false,
+    val notesPage: PptxTemplate? = None,
+    val source: PptxPartSource? = None
 )
 
 public struct PptxPresentation(
     val slides: Array<PptxSlide>,
     val width: Double = 960.0,
     val height: Double = 540.0,
-    val theme: PptxTheme = PptxTheme()
+    val theme: PptxTheme = PptxTheme(),
+    val templates: Array<PptxTemplate> = [],
+    val notesWidth: Double = 540.0,
+    val notesHeight: Double = 720.0,
+    val tableStyles: Array<Byte> = [],
+    val firstNumber: Long = 1L
 )
 
 public fun pptxText(paragraphs: Array<PptxParagraph>): String {
@@ -82,8 +159,7 @@ public fun pptxText(paragraphs: Array<PptxParagraph>): String {
 }
 
 public fun pptxParagraphs(shape: PptxShape): Array<PptxParagraph> {
-    if (shape.paragraphs.size > 0L && pptxText(shape.paragraphs) == shape.text)
-        return shape.paragraphs
+    if (shape.paragraphs.size > 0L) return pptxRewriteRuns(shape.paragraphs, shape.text, shape.font)
     val result = ArrayList<PptxParagraph>()
     for (line in shape.text.split('\n'))
         result.add(PptxParagraph([PptxRun(line, shape.font)], shape.align))

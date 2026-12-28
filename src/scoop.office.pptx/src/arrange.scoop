@@ -130,9 +130,29 @@ private fun arrangedShapes(
         val s = source[i]
         if (selected[s.id] != Some(true))
             s
-        else if (!distribute)
-            alignedShape(s, action, reference, x0, y0, x1, y1)
-        else if (horizontal) s.{x: positions[s.id] ?: s.x} else s.{y: positions[s.id] ?: s.y}
+        else {
+            val next = if (!distribute)
+                alignedShape(s, action, reference, x0, y0, x1, y1)
+            else if (horizontal) s.{x: positions[s.id] ?: s.x} else s.{y: positions[s.id] ?: s.y}
+            if (s.x ==
+                next.x &&
+                s.y ==
+                next.y &&
+                s.width ==
+                next.width &&
+                s.height ==
+                next.height &&
+                s.rotation ==
+                next.rotation &&
+                s.flipX ==
+                next.flipX &&
+                s.flipY ==
+                next.flipY
+            )
+                s
+            else
+                next.{inherited: false}
+        }
     }
     return shapes
 }
@@ -164,5 +184,5 @@ public fun pptxResizeTable(shape: PptxShape, rows: Long, columns: Long): PptxSha
             if (c < values.size) out.append(values[c])
         }
     }
-    return shape.{text: out.toString(), paragraphs: []}
+    return pptxEditTableText(shape, out.toString())
 }

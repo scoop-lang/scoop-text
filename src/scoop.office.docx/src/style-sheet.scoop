@@ -1,0 +1,301 @@
+package scoop.office.docx
+
+import scoop.collections.HashMap
+import scoop.collections.sortedBy
+
+// A set bit distinguishes a specified property (including zero or false)
+// from one inherited from a parent. The low bits describe run properties.
+public const val styleLatin: Long = 1L
+
+public const val styleEastAsia: Long = 2L
+
+public const val styleSize: Long = 4L
+
+public const val styleBold: Long = 8L
+
+public const val styleItalic: Long = 16L
+
+public const val styleColor: Long = 32L
+
+public const val styleLanguage: Long = 64L
+
+public const val styleTracking: Long = 128L
+
+public const val styleShift: Long = 256L
+
+public const val styleUnderline: Long = 512L
+
+public const val styleStrike: Long = 1024L
+
+public const val styleHighlight: Long = 2048L
+
+public const val styleKerningFrom: Long = 4096L
+
+public const val styleScript: Long = 8192L
+
+public const val styleAlignment: Long = 16384L
+
+public const val styleBefore: Long = 32768L
+
+public const val styleAfter: Long = 65536L
+
+public const val styleLine: Long = 131072L
+
+public const val styleLineRule: Long = 262144L
+
+public const val styleLeft: Long = 524288L
+
+public const val styleRight: Long = 1048576L
+
+public const val styleFirstLine: Long = 2097152L
+
+public const val styleKeepNext: Long = 4194304L
+
+public const val styleKeepLines: Long = 8388608L
+
+public const val styleWidows: Long = 16777216L
+
+public const val stylePageBefore: Long = 33554432L
+
+public const val styleContextual: Long = 67108864L
+
+public const val styleHeading: Long = 134217728L
+
+public const val styleTabs: Long = 268435456L
+
+public const val styleNumbering: Long = 536870912L
+
+public const val styleOverflowPunctuation: Long = 1073741824L
+
+public const val styleFontMask: Long = 16383L
+
+public struct DocxNamedStyle(
+    val id: String,
+    val name: String,
+    val kind: String = "paragraph",
+    val basedOn: String = "",
+    val next: String = "",
+    val linked: String = "",
+    val standard: Boolean = false,
+    /** Local values, before inheriting from the parent or document defaults. */
+    val properties: DocxParagraphStyle = DocxParagraphStyle(),
+    val defined: Long = 0L
+)
+
+private fun sameTabs(a: Array<DocxTab>, b: Array<DocxTab>): Boolean {
+    if (a.size != b.size) return false
+    for (i in 0L..<a.size)
+        if (a[i] != b[i]) return false
+    return true
+}
+
+/** Word tab stops inherit by position. A child can replace one stop and
+ * clear another without discarding unrelated stops from its parent. */
+internal fun resolvedTabs(base: Array<DocxTab>, local: Array<DocxTab>): Array<DocxTab> {
+    if (local.size == 0L) return base
+    val values = ArrayList<DocxTab>()
+    for (tab in base)
+        values.add(tab)
+    for (item in local) {
+        var i = 0L
+        while (i < values.size && values[i].distance != item.distance)
+            i += 1L
+        if (i < values.size) values.removeAt(i)
+        if (item.alignment != "clear") values.add(item)
+    }
+    return values.sortedBy<DocxTab, Double> { tab -> tab.distance }.toArray()
+}
+
+internal fun tabOverrides(base: Array<DocxTab>, value: Array<DocxTab>): Array<DocxTab> {
+    val changes = ArrayList<DocxTab>()
+    for (tab in base) {
+        var present = false
+        for (next in value)
+            if (next.distance == tab.distance) present = true
+        if (!present) changes.add(DocxTab(tab.distance, "clear"))
+    }
+    for (tab in value) {
+        var present = false
+        for (prior in base)
+            if (prior == tab) present = true
+        if (!present) changes.add(tab)
+    }
+    return changes.sortedBy<DocxTab, Double> { tab -> tab.distance }.toArray()
+}
+
+public fun docxFontDifference(a: DocxFont, b: DocxFont): Long {
+    var mask = 0L
+    if (a.latin != b.latin) mask = mask or styleLatin
+    if (a.eastAsia != b.eastAsia) mask = mask or styleEastAsia
+    if (a.size != b.size) mask = mask or styleSize
+    if (a.bold != b.bold) mask = mask or styleBold
+    if (a.italic != b.italic) mask = mask or styleItalic
+    if (a.color != b.color) mask = mask or styleColor
+    if (a.language != b.language) mask = mask or styleLanguage
+    if (a.tracking != b.tracking) mask = mask or styleTracking
+    if (a.shift != b.shift) mask = mask or styleShift
+    if (a.underline != b.underline) mask = mask or styleUnderline
+    if (a.strike != b.strike) mask = mask or styleStrike
+    if (a.highlight != b.highlight) mask = mask or styleHighlight
+    if (a.kerningFrom != b.kerningFrom) mask = mask or styleKerningFrom
+    if (a.script != b.script) mask = mask or styleScript
+    return mask
+}
+
+public fun mergeDocxFont(
+    base: DocxFont,
+    value: DocxFont,
+    mask: Long,
+    toggle: Boolean = false
+): DocxFont = base.{
+    latin: if ((mask and styleLatin) == 0L) base.latin else value.latin,
+    eastAsia: if ((mask and styleEastAsia) == 0L) base.eastAsia else value.eastAsia,
+    size: if ((mask and styleSize) == 0L) base.size else value.size,
+    bold: if ((mask and styleBold) == 0L)
+        base.bold
+    else if (toggle) base.bold != value.bold else value.bold,
+    italic: if ((mask and styleItalic) == 0L)
+        base.italic
+    else if (toggle) base.italic != value.italic else value.italic,
+    color: if ((mask and styleColor) == 0L) base.color else value.color,
+    language: if ((mask and styleLanguage) == 0L) base.language else value.language,
+    tracking: if ((mask and styleTracking) == 0L) base.tracking else value.tracking,
+    shift: if ((mask and styleShift) == 0L) base.shift else value.shift,
+    underline: if ((mask and styleUnderline) == 0L) base.underline else value.underline,
+    strike: if ((mask and styleStrike) == 0L)
+        base.strike
+    else if (toggle) base.strike != value.strike else value.strike,
+    highlight: if ((mask and styleHighlight) == 0L) base.highlight else value.highlight,
+    kerningFrom: if ((mask and styleKerningFrom) == 0L) base.kerningFrom else value.kerningFrom,
+    script: if ((mask and styleScript) == 0L) base.script else value.script
+}
+
+public fun docxParagraphDifference(a: DocxParagraphStyle, b: DocxParagraphStyle): Long {
+    var mask = 0L
+    if (a.alignment != b.alignment) mask = mask or styleAlignment
+    if (a.before != b.before) mask = mask or styleBefore
+    if (a.after != b.after) mask = mask or styleAfter
+    if (a.line != b.line) mask = mask or styleLine
+    if (a.lineRule != b.lineRule) mask = mask or styleLineRule
+    if (a.left != b.left) mask = mask or styleLeft
+    if (a.right != b.right) mask = mask or styleRight
+    if (a.firstLine != b.firstLine) mask = mask or styleFirstLine
+    if (a.keepNext != b.keepNext) mask = mask or styleKeepNext
+    if (a.keepLines != b.keepLines) mask = mask or styleKeepLines
+    if (a.widows != b.widows) mask = mask or styleWidows
+    if (a.pageBefore != b.pageBefore) mask = mask or stylePageBefore
+    if (a.contextual != b.contextual) mask = mask or styleContextual
+    if (a.heading != b.heading) mask = mask or styleHeading
+    if (!sameTabs(a.tabs, b.tabs)) mask = mask or styleTabs
+    if (a.numbering?.id != b.numbering?.id || a.numbering?.level != b.numbering?.level)
+        mask = mask or styleNumbering
+    if (a.overflowPunctuation != b.overflowPunctuation) mask = mask or styleOverflowPunctuation
+    return mask
+}
+
+public fun mergeDocxParagraph(
+    base: DocxParagraphStyle,
+    value: DocxParagraphStyle,
+    mask: Long
+): DocxParagraphStyle = base.{
+    alignment: if ((mask and styleAlignment) == 0L) base.alignment else value.alignment,
+    before: if ((mask and styleBefore) == 0L) base.before else value.before,
+    after: if ((mask and styleAfter) == 0L) base.after else value.after,
+    line: if ((mask and styleLine) == 0L) base.line else value.line,
+    lineRule: if ((mask and styleLineRule) == 0L) base.lineRule else value.lineRule,
+    left: if ((mask and styleLeft) == 0L) base.left else value.left,
+    right: if ((mask and styleRight) == 0L) base.right else value.right,
+    firstLine: if ((mask and styleFirstLine) == 0L) base.firstLine else value.firstLine,
+    keepNext: if ((mask and styleKeepNext) == 0L) base.keepNext else value.keepNext,
+    keepLines: if ((mask and styleKeepLines) == 0L) base.keepLines else value.keepLines,
+    widows: if ((mask and styleWidows) == 0L) base.widows else value.widows,
+    pageBefore: if ((mask and stylePageBefore) == 0L) base.pageBefore else value.pageBefore,
+    contextual: if ((mask and styleContextual) == 0L) base.contextual else value.contextual,
+    heading: if ((mask and styleHeading) == 0L) base.heading else value.heading,
+    tabs: if ((mask and styleTabs) == 0L) base.tabs else value.tabs,
+    numbering: if ((mask and styleNumbering) == 0L) base.numbering else value.numbering,
+    overflowPunctuation: if ((mask and styleOverflowPunctuation) == 0L)
+        base.overflowPunctuation
+    else
+        value.overflowPunctuation
+}
+
+/** Definitions are immutable. Validate all branches up front so an unused
+ * cycle cannot hang later when a style is selected. Missing Word parents
+ * inherit the document defaults, as in files that omit built-in styles. */
+public class DocxStyleSheet public constructor(
+    public val definitions: Array<DocxNamedStyle>,
+    public val defaults: DocxParagraphStyle = DocxParagraphStyle()
+) {
+    private val byId = HashMap<String, DocxNamedStyle>()
+    private val paragraphs = HashMap<String, DocxParagraphStyle>()
+    private var paragraphDefault = ""
+    private var characterDefault = ""
+    init {
+        for (style in definitions) {
+            if (style.id == "" || byId[style.id]?.id != None)
+                throw IllegalArgumentException(Some("样式 ID 为空或重复"))
+            byId[style.id] = style
+            if (style.standard && style.kind == "paragraph") paragraphDefault = style.id
+            if (style.standard && style.kind == "character") characterDefault = style.id
+        }
+        for (style in definitions) {
+            var value = defaults
+            for (entry in chain(style.id, style.kind)) {
+                val local = entry.properties
+                val list = local.numbering
+                if ((entry.defined and styleNumbering) != 0L && list?.id != None) {
+                    val n = list!!
+                    if (n.level !in 0L..<n.levels.size)
+                        throw IllegalArgumentException(Some("编号级别无效"))
+                    val rule = n.levels[n.level]
+                    value = value.{
+                        left: rule.left ?: value.left,
+                        firstLine: if (rule.hanging == None) value.firstLine else -rule.hanging!!
+                    }
+                }
+                val props = if ((entry.defined and styleTabs) == 0L)
+                    local
+                else
+                    local.{tabs: resolvedTabs(value.tabs, local.tabs)}
+                value = mergeDocxParagraph(value, props, entry.defined).{
+                    id: entry.id,
+                    name: entry.name,
+                    font: mergeDocxFont(value.font, local.font, entry.defined, true)
+                }
+            }
+            paragraphs[style.id] = value
+        }
+    }
+
+    private fun chain(id: String, kind: String): Array<DocxNamedStyle> {
+        var key = id
+        val path = ArrayList<DocxNamedStyle>()
+        while (key != "") {
+            val current = byId[key] ?: break
+            if (current.kind != kind) break
+            for (prior in path)
+                if (prior.id == key) throw IllegalArgumentException(Some("样式不能循环继承"))
+            if (path.size >= 128L) throw IllegalArgumentException(Some("样式继承层次过深"))
+            path.add(current)
+            key = current.basedOn
+        }
+        return Array<DocxNamedStyle>(path.size) { i -> path[path.size - 1L - i] }
+    }
+    public fun lookup(id: String): DocxNamedStyle? = byId[id]
+    public fun defaultId(kind: String): String = if (kind == "character")
+        characterDefault
+    else
+        paragraphDefault
+    public fun resolve(id: String): DocxParagraphStyle = paragraphs[
+        if (id == "") paragraphDefault else id
+    ] ?:
+        defaults
+    public fun character(font: DocxFont, id: String): DocxFont {
+        val key = if (id == "") characterDefault else id
+        var result = font
+        for (entry in chain(key, "character"))
+            result = mergeDocxFont(result, entry.properties.font, entry.defined, true)
+        return result
+    }
+}

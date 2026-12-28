@@ -21,6 +21,23 @@ private fun XmlElement.offset(): Double = (first("posOffset").textContent.toLong
     .toDouble() /
     12700.0
 
+// Legacy Word pictures use VML dimensions instead of DrawingML EMUs.
+private fun vmlPoints(value: String): Double {
+    val end = value.charLength - 2L
+    if (end <= 0L) return 0.0
+    val scale = when (value.substring(end)) {
+        case "pt" -> 1.0
+        case "in" -> 72.0
+        case "cm" -> 72.0 / 2.54
+        case "mm" -> 72.0 / 25.4
+        case "pc" -> 12.0
+        case "px" -> 0.75
+        else -> return 0.0
+    }
+    val n = value.substring(0L, end).toDoubleOrNone() ?: return 0.0
+    return if (n.isFinite()) n * scale else 0.0
+}
+
 private struct NoteBody(val text: String, val font: DocxFont?)
 
 private class Reader(val pkg: OpcPackage) {
@@ -85,20 +102,35 @@ private class Reader(val pkg: OpcPackage) {
                 c.attr("author"),
                 c.attr("date"),
                 "",
-                done[para] == Some(true)
+                done[para] == Some(true),
+                c.attr("initials")
             )
             if (para != "") {
                 byPara[para] = key;
                 ids.add(para)
             }
         }
+        val replies = HashMap<String, ArrayList<DocxReply>>()
         for (para in ids) {
             val root = byPara[parent[para] ?: ""] ?: continue
-            val item = comments[root] ?: continue
             val response = comments[byPara[para]!!] ?: continue
-            comments[root] = item.{
-                replies: item.replies + (if (item.replies == "") "" else "\n") + response.text
+            if (response.id == root || comments[root]?.id == None) continue
+            val thread = replies[root] ?: ArrayList<DocxReply>()
+            thread.add(DocxReply(response.text, response.author, response.date, response.initials))
+            replies[root] = thread
+            // Word emits ranges for replies too. They belong to the parent thread.
+            val _ = comments.remove(response.id)
+        }
+        for (para in ids) {
+            val key = byPara[para] ?: continue
+            val item = comments[key] ?: continue
+            val details = replies[key] ?: continue
+            val text = StringBuilder()
+            for (i in 0L..<details.size) {
+                if (i > 0L) text.append("\n")
+                text.append(details[i].text)
             }
+            comments[key] = item.{replies: text.toString(), replyDetails: details.toArray()}
         }
     }
     private val footnotes = HashMap<String, NoteBody>()
@@ -152,6 +184,33 @@ private class Reader(val pkg: OpcPackage) {
         }
     }
 
+    private fun vmlPicture(node: XmlElement, rels: Array<OpcRelationship>): DocxPicture? {
+        val shape = node.first("shape")
+        val id = shape.first("imagedata").link()
+        if (id == "") return None
+        val path = target(rels, "image", id)
+        if (path == "") return None
+        val style = HashMap<String, String>()
+        for (pair in (shape.attribute("style") ?: "").lowercaseAscii().split(';'))
+            style[pair.substringBefore(':').trim()] = pair.substringAfter(':', "").trim()
+        val width = vmlPoints(style["width"] ?: "")
+        val height = vmlPoints(style["height"] ?: "")
+        if (width <= 0.0 || height <= 0.0) return None
+        val wrap = when (shape.first("wrap").attribute("type") ?: "") {
+            case "square" -> "wrapSquare"
+            case "topAndBottom" -> "wrapTopAndBottom"
+            else -> "wrapNone"
+        }
+        return Some(
+            DocxPicture(
+                path, pkg.requireBytes(path), width, height, shape.attribute("alt") ?: "",
+                style["position"] == Some("absolute"), wrap,
+                (style["z-index"] ?: "").startsWith("-"), "column", "paragraph",
+                vmlPoints(style["margin-left"] ?: ""), vmlPoints(style["margin-top"] ?: ""), "", ""
+            )
+        )
+    }
+
     private fun picture(node: XmlElement, rels: Array<OpcRelationship>): DocxPicture? {
         val floating = node.first("anchor")
         val anchor = if (floating.name == "_") node.first("inline") else floating
@@ -167,6 +226,15 @@ private class Reader(val pkg: OpcPackage) {
         for (e in anchor.elements())
             if (e.localName.startsWith("wrap")) wrap = e.localName
         val behind = anchor.attribute("behindDoc") ?: ""
+        val rect = anchor.first("srcRect")
+        fun edge(key: String): Long {
+            val raw = rect.attribute(key) ?: return 0L
+            return if (raw.endsWith("%"))
+                ((raw.substringBefore('%').toDoubleOrNone() ?: 0.0) * 1000.0).toLong()
+            else
+                raw.toLongOrNone() ?: 0L
+        }
+        val crop = DocxCrop(edge("l"), edge("t"), edge("r"), edge("b"))
         return Some(
             DocxPicture(
                 path, pkg.requireBytes(path), extent.emu("cx"), extent.emu("cy"),
@@ -174,7 +242,10 @@ private class Reader(val pkg: OpcPackage) {
                 wrap,
                 behind == "1" || behind == "true", h.attribute("relativeFrom") ?: "column",
                 v.attribute("relativeFrom") ?: "paragraph", h.offset(), v.offset(),
-                h.first("align").textContent, v.first("align").textContent
+                h.first("align").textContent, v.first("align").textContent, if (crop.valid)
+                    crop
+                else
+                    DocxCrop()
             )
         )
     }
@@ -232,6 +303,10 @@ private class Reader(val pkg: OpcPackage) {
                 case "pict" -> {
                     if (e.first("control").name != "_" || e.first("OLEObject").name != "_")
                         out.add(embeddedRun(e, pkg, rels, font, url))
+                    else {
+                        val image = vmlPicture(e, rels) ?: continue
+                        out.add(DocxRun("", font, url, Some(image)))
+                    }
                 }
 
                 case "drawing" -> {
@@ -271,16 +346,22 @@ private class Reader(val pkg: OpcPackage) {
                 }
 
                 case "fldSimple" -> {
-                    val field = e.attr("instr").trim().substringBefore(' ')
+                    val field = e.attr("instr").trim().substringBefore(' ').uppercaseAscii()
                     if (field == "PAGE" || field == "NUMPAGES")
-                        out.add(DocxRun("", font, field = field))
+                        out
+                            .add(
+                                DocxRun(
+                                    e.textContent,
+                                    styles.font(font, e.child("r").child("rPr")),
+                                    field = field
+                                )
+                            )
                     else
                         inlineContent(e, font, rels, out, url, tag)
                 }
 
                 case "fldChar" -> out.add(DocxRun("", font, field = e.attr("fldCharType")))
-                case "instrText" ->
-                    out.add(DocxRun("", font, field = e.textContent.trim().substringBefore(' ')))
+                case "instrText" -> out.add(DocxRun(e.textContent, font, field = "code"))
 
                 case "commentRangeStart" -> {
                     val id = e.attr("id");
@@ -407,27 +488,34 @@ private class Reader(val pkg: OpcPackage) {
         if (props.child("rPr").name != "_")
             style = style.{font: styles.font(style.font, props.child("rPr"))}
         val result = ArrayList<DocxRun>()
-        var field = ""
-        var skip = false
-        for (r in runs) {
-            when (r.field) {
-                case "begin" -> field = "?"
-
-                case "end" -> {
-                    field = "";
-                    skip = false
-                }
-
-                case "separate" -> {
-                    skip = field == "PAGE" || field == "NUMPAGES"
-                    if (skip) result.add(r.{field: field})
-                    field = ""
-                }
-
-                else -> {
-                    if (field != "" && r.field != "") field = r.field else if (!skip) result.add(r)
+        // Field codes and their cached display may span several runs. Ignore
+        // unknown instructions, keeping their visible result and nested fields.
+        var i = 0L
+        while (i < runs.size) {
+            val r = runs[i]
+            i += 1L
+            if (r.field != "begin") {
+                if (r.field != "end" && r.field != "code" && r.field != "separate") result.add(r)
+                continue
+            }
+            val code = StringBuilder()
+            while (i < runs.size && runs[i].field == "code") {
+                code.append(runs[i].text)
+                i += 1L
+            }
+            val field = code.toString().trim().substringBefore(' ').uppercaseAscii()
+            if (field != "PAGE" && field != "NUMPAGES") continue
+            val display = StringBuilder()
+            var font = r.font
+            if (i < runs.size && runs[i].field == "separate") {
+                i += 1L
+                if (i < runs.size) font = runs[i].font
+                while (i < runs.size && runs[i].field == "") {
+                    display.append(runs[i].text)
+                    i += 1L
                 }
             }
+            result.add(DocxRun(display.toString(), font, field = field))
         }
         return DocxParagraph(style, result.toArray())
     }
@@ -575,7 +663,7 @@ private class Reader(val pkg: OpcPackage) {
             blocks.toArray(),
             sections.toArray(),
             settings.on("evenAndOddHeaders"), mode(), if (tab > 0.0) Some(tab) else None, separators
-                .toArray()
+                .toArray(), styles.sheet()
         )
     }
 }

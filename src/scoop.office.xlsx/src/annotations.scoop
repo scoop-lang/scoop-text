@@ -1,0 +1,226 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+/** The plain value remains directly editable. Rich text is the normalized
+ * SpreadsheetML text element, anchor is the eight VML cell/offset coordinates. */
+public struct XlsxNote(
+    val row: Long,
+    val column: Long,
+    val author: String,
+    val text: String,
+    val rich: String = "",
+    val anchor: String = "",
+    val position: String = "",
+    val visible: Boolean = false
+)
+
+/** SpreadsheetML data validation. Ranges share a formula relative to the first cell. */
+public struct XlsxValidation(
+    val ranges: Array<XlsxMerge>,
+    val kind: String,
+    val formula1: String = "",
+    val formula2: String = "",
+    val operator: String = "between",
+    val allowBlank: Boolean = false,
+    val showInput: Boolean = false,
+    val showError: Boolean = false,
+    val hideDropdown: Boolean = false,
+    val errorStyle: String = "stop",
+    val errorTitle: String = "",
+    val error: String = "",
+    val promptTitle: String = "",
+    val prompt: String = "",
+    val imeMode: String = "noControl"
+)
+
+internal fun readValidations(sheet: XmlElement, limit: Long): Array<XlsxValidation> {
+    val rules = ArrayList<XlsxValidation>()
+    var remaining = limit
+    for (entry in sheet.child("dataValidations").elements()) {
+        if (!entry.ss("dataValidation")) continue
+        val areas = ArrayList<XlsxMerge>()
+        for (ref in entry.attr("sqref").split(' ')) {
+            if (ref == "") continue
+            val box = cellRange(ref) ?:
+                throw IllegalArgumentException(Some("Invalid validation area"))
+            requireSheet(remaining > 0L, "Too many validation ranges")
+            remaining -= 1L
+            areas.add(box)
+        }
+        if (areas.size == 0L) continue
+        rules
+            .add(
+                XlsxValidation(
+                    areas.toArray(),
+                    entry.attr("type", "none"),
+                    arrayFormula(entry.child("formula1").textContent, false),
+                    arrayFormula(entry.child("formula2").textContent, false),
+                    entry.attr("operator", "between"),
+                    entry.has("allowBlank"),
+                    entry.has("showInputMessage"),
+                    entry.has("showErrorMessage"),
+                    entry.has("showDropDown"),
+                    entry.attr("errorStyle", "stop"),
+                    decodeString(entry.attr("errorTitle")),
+                    decodeString(entry.attr("error")),
+                    decodeString(entry.attr("promptTitle")),
+                    decodeString(entry.attr("prompt")),
+                    entry.attr("imeMode", "noControl")
+                )
+            )
+    }
+    return rules.toArray()
+}
+
+private fun XmlWriter.valueElement(tag: String, value: String) {
+    startElement(tag)
+    text(value)
+    endElement()
+}
+
+internal fun writeValidations(xml: XmlWriter, rules: Array<XlsxValidation>) {
+    if (rules.size == 0L) return
+    xml.startElement("dataValidations", [a("count", rules.size.toString())])
+    for (v in rules) {
+        val attrs = ArrayList<XmlAttribute>()
+        val refs = StringBuilder()
+        requireSheet(v.ranges.size > 0L, "Missing validation area")
+        for (i in 0L..<v.ranges.size) {
+            if (i > 0L) refs.append(" ")
+            refs.append(boxName(v.ranges[i]))
+        }
+        attrs.add(a("sqref", refs.toString()))
+        attrs.add(a("type", v.kind))
+        if (v.operator != "between") attrs.add(a("operator", v.operator))
+        if (v.allowBlank) attrs.add(a("allowBlank", "1"))
+        if (v.showInput) attrs.add(a("showInputMessage", "1"))
+        if (v.showError) attrs.add(a("showErrorMessage", "1"))
+        if (v.hideDropdown) attrs.add(a("showDropDown", "1"))
+        if (v.imeMode != "noControl") attrs.add(a("imeMode", v.imeMode))
+        if (v.errorStyle != "stop") attrs.add(a("errorStyle", v.errorStyle))
+        if (v.errorTitle != "") attrs.add(a("errorTitle", encodeString(v.errorTitle)))
+        if (v.error != "") attrs.add(a("error", encodeString(v.error)))
+        if (v.promptTitle != "") attrs.add(a("promptTitle", encodeString(v.promptTitle)))
+        if (v.prompt != "") attrs.add(a("prompt", encodeString(v.prompt)))
+        xml.startElement("dataValidation", attrs.toArray())
+        if (v.formula1 != "") xml.valueElement("formula1", arrayFormula(v.formula1, true))
+        if (v.formula2 != "") xml.valueElement("formula2", arrayFormula(v.formula2, true))
+        xml.endElement()
+    }
+    xml.endElement()
+}
+
+internal fun readNotes(pkg: OpcPackage, rels: Array<OpcRelationship>, limit: Long): Array<
+    XlsxNote
+> {
+    val path = target(rels, "comments")
+    if (path == "") return []
+    val root = Xml.parse(pkg.requireBytes(path)).root
+    val authors = root.child("authors").elements()
+    val boxes = noteBoxes(pkg, rels, limit)
+    val notes = ArrayList<XlsxNote>()
+    for (item in root.child("commentList").elements()) {
+        if (!item.ss("comment")) continue
+        val ref = parseXlsxAddress(item.attr("ref")) ?: continue
+        val id = item.number("authorId", -1L)
+        val author = if (id >= 0L && id < authors.size)
+            decodeString(authors[id].textContent)
+        else
+            ""
+        requireSheet(notes.size < limit, "Too many cell notes")
+        val t = item.child("text")
+        val note = boxes[ref.row * 16384L + ref.column] ?: XlsxNote(ref.row, ref.column, "", "")
+        notes.add(note.{author: author, text: stringItem(t), rich: noteRuns(t)})
+    }
+    return notes.toArray()
+}
+
+// Excel locates each legacy note through the ClientData row and column in
+// its VML drawing. Emit note shapes only, never carry arbitrary VML controls.
+private fun noteShapes(notes: Array<XlsxNote>): Array<Byte> = xmlPart(
+    "xml",
+    [
+        a("xmlns:v", "urn:schemas-microsoft-com:vml"),
+        a("xmlns:o", "urn:schemas-microsoft-com:office:office"),
+        a("xmlns:x", "urn:schemas-microsoft-com:office:excel")
+    ]
+) { xml ->
+    xml
+        .startElement(
+            "v:shapetype",
+            [
+                a("id", "_x0000_t202"),
+                a("coordsize", "21600,21600"),
+                a("o:spt", "202"),
+                a("path", "m,l,21600r21600,l21600,xe")
+            ]
+        )
+    xml.emptyElement("v:stroke", [a("joinstyle", "miter")])
+    xml.emptyElement("v:path", [a("o:connecttype", "rect")])
+    xml.endElement()
+    for (i in 0L..<notes.size) {
+        val note = notes[i]
+        xml
+            .startElement(
+                "v:shape",
+                [
+                    a("id", "_x0000_s" + (1025L + i).toString()),
+                    a("type", "#_x0000_t202"),
+                    a("style", noteBoxStyle(note)),
+                    a("fillcolor", "#ffffe1")
+                ]
+            )
+        xml.emptyElement("v:textbox")
+        xml.startElement("x:ClientData", [a("ObjectType", "Note")])
+        xml.emptyElement("x:MoveWithCells")
+        xml.emptyElement("x:SizeWithCells")
+        xml.valueElement("x:AutoFill", "False")
+        if (noteAnchor(note.anchor) != "") xml.valueElement("x:Anchor", note.anchor)
+        xml.valueElement("x:Row", note.row.toString())
+        xml.valueElement("x:Column", note.column.toString())
+        if (note.visible) xml.emptyElement("x:Visible")
+        xml.endElement()
+        xml.endElement()
+    }
+}
+
+internal fun writeNotes(builder: OpcBuilder, sheet: String, id: String, notes: Array<XlsxNote>) {
+    val path = "xl/comments" + id + ".xml"
+    val shapes = "xl/drawings/vmlDrawing" + id + ".vml"
+    val authors = HashMap<String, Long>()
+    val data = xmlPart("comments", [a("xmlns", spreadsheetNS)]) { xml ->
+        xml.startElement("authors")
+        for (note in notes) {
+            if (authors[note.author] != None) continue
+            authors[note.author] = authors.size
+            xml.valueElement("author", encodeString(note.author))
+        }
+        xml.endElement()
+        xml.startElement("commentList")
+        for (note in notes) {
+            xml
+                .startElement(
+                    "comment",
+                    [
+                        a("ref", xlsxAddress(note.row, note.column)),
+                        a("authorId", authors[note.author]!!.toString())
+                    ]
+                )
+            xml.startElement("text")
+            writeNoteText(xml, note)
+            xml.endElement()
+            xml.endElement()
+        }
+        xml.endElement()
+    }
+    builder
+        .add(path, "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml", data)
+    builder
+        .add(shapes, "application/vnd.openxmlformats-officedocument.vmlDrawing", noteShapes(notes))
+    builder.relate(sheet, OpcRelationship("notes", relNS + "/comments", path))
+    builder.relate(sheet, OpcRelationship("noteShapes", relNS + "/vmlDrawing", shapes))
+}

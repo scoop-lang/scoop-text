@@ -1,0 +1,34 @@
+package scoop.document.editor
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+@Test
+private class HeadingNavigationTests {
+    @Test
+    fun headingsUseTheCurrentParagraphRangesEvenWithRepeatedTitles() {
+        val e = Editor(story(plainParagraph(SourceStamp(8L, 1L), "", body)))
+        e.type("序章")
+        e.applyStyle("标题 1")
+        e.type("\n")
+        e.type("正文")
+        e.type("\n")
+        e.type("序章")
+        e.applyStyle("标题 2")
+        val list = wordHeadings(e.doc)
+        assertEquals(2L, list.size)
+        assertEquals(1L, list[0L].level)
+        assertEquals(2L, list[1L].level)
+        assertEquals(0L, list[0L].range.start)
+        assertEquals("序章\n正文\n".byteLength, list[1L].range.start)
+        assertEquals("序章", e.doc.text(list[1L].range))
+        e.applyStyle("正文")
+        assertEquals(1L, wordHeadings(e.doc).size)
+        e.undo()
+        assertEquals(2L, wordHeadings(e.doc).size)
+        e.type("\n")
+        e.applyStyle("标题 1")
+        assertEquals(2L, wordHeadings(e.doc).size)
+    }
+}

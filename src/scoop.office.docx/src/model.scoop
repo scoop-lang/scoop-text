@@ -1,6 +1,7 @@
 package scoop.office.docx
 
 import scoop.office.objects.OfficeObject
+import scoop.text.*
 
 /** Physical measurements are in points. Offsets in the page and table models are zero based. */
 public struct DocxFont(
@@ -17,8 +18,37 @@ public struct DocxFont(
     val strike: Boolean = false,
     val highlight: String = "",
     /** Minimum point size for pair kerning. Zero disables it. */
-    val kerningFrom: Double = 0.0
+    val kerningFrom: Double = 0.0,
+    /** Word uses the original point size with superscript or subscript. Manual position is separate. */
+    val script: String = "",
+    val characterStyle: String = "",
+    val direct: Long = 0L
 )
+
+/** DrawingML source rectangle in thousandths of a percent. Negative
+ * values represent padding outside the original image. */
+public struct DocxCrop(
+    val left: Long = 0L,
+    val top: Long = 0L,
+    val right: Long = 0L,
+    val bottom: Long = 0L
+) {
+    public val valid: Boolean
+        get() = left in
+            -1000000L..<100000L &&
+            right in
+            -1000000L..<100000L &&
+            top in
+            -1000000L..<100000L &&
+            bottom in
+            -1000000L..<100000L &&
+            left +
+            right <
+            100000L &&
+            top +
+            bottom <
+            100000L
+}
 
 public struct DocxPicture(
     val part: String,
@@ -34,8 +64,33 @@ public struct DocxPicture(
     val x: Double,
     val y: Double,
     val alignX: String,
-    val alignY: String
+    val alignY: String,
+    val crop: DocxCrop = DocxCrop()
 )
+
+/** Each Word reply has its own author and may contain multiple paragraphs. */
+public struct DocxReply(
+    val text: String,
+    val author: String,
+    val date: String = "",
+    val initials: String = ""
+)
+
+/** Older clients represent one response per line. Keep their plain text
+ * authoritative if a client replaces the thread without updating its details. */
+public fun docxReplies(text: String, author: String, details: Array<DocxReply>): Array<DocxReply> {
+    if (details.size > 0L) {
+        val all = StringBuilder()
+        for (i in 0L..<details.size) {
+            if (i > 0L) all.append("\n")
+            all.append(details[i].text)
+        }
+        if (text == all.toString()) return details
+    }
+    if (text == "") return []
+    val lines = text.split('\n')
+    return Array<DocxReply>(lines.size) { i -> DocxReply(lines[i], author) }
+}
 
 /** Zero-width boundary in document order. Range markers keep their original
  * identifiers across paragraphs and may overlap. Deleted text is stored on
@@ -47,7 +102,9 @@ public struct DocxMarker(
     val author: String = "",
     val date: String = "",
     val replies: String = "",
-    val resolved: Boolean = false
+    val resolved: Boolean = false,
+    val initials: String = "",
+    val replyDetails: Array<DocxReply> = []
 )
 
 public struct DocxRun(
@@ -71,7 +128,14 @@ public struct DocxLevel(
     val format: String = "decimal",
     val pattern: String = "",
     val restart: Long = -1L,
-    val suffix: String = "tab"
+    val suffix: String = "tab",
+    val left: Double? = None,
+    val hanging: Double? = None,
+    val alignment: String = "left",
+    val legal: Boolean = false,
+    val styleId: String = "",
+    val font: DocxFont = DocxFont(),
+    val fontMask: Long = 0L
 )
 
 public struct DocxNumbering(val id: String, val level: Long, val levels: Array<DocxLevel>)
@@ -100,7 +164,8 @@ public struct DocxParagraphStyle(
     val numbering: DocxNumbering? = None,
     /** No spacing specified in a package without a style sheet. Preserve the host default. */
     val implicitSpacing: Boolean = false,
-    val overflowPunctuation: Boolean = true
+    val overflowPunctuation: Boolean = true,
+    val direct: Long = 0L
 )
 
 public struct DocxParagraph(val style: DocxParagraphStyle, val runs: Array<DocxRun>)
@@ -181,5 +246,6 @@ public struct DocxDocument(
     /** New documents use modern table geometry. A missing setting in an older file stays absent. */
     val compatibilityMode: Long? = Some(15L),
     val defaultTabStop: Double? = None,
-    val separators: Array<DocxNoteSeparator> = []
+    val separators: Array<DocxNoteSeparator> = [],
+    val styles: DocxStyleSheet? = None
 )

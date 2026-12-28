@@ -81,13 +81,59 @@ private class IdPool(private var cursor: Long, private val maximum: Long) {
     }
 }
 
-// A flattened group or missing drawing can leave an animation target
-// behind. Never retarget it to a newly assigned id.
+private fun reserveShapeIds(pool: IdPool, nodes: Array<PptxShape>) {
+    for (node in nodes) {
+        pool.reserve(node.id)
+        if (node.children.size != 0L) reserveShapeIds(pool, node.children)
+    }
+}
+
+private fun assignShapeIds(pool: IdPool, nodes: Array<PptxShape>): Array<PptxShape> = Array<
+    PptxShape
+>(nodes.size) { i ->
+    val s = nodes[i]
+    s.{
+        id: pool.take(s.id),
+        children: if (s.children.size == 0L) s.children else assignShapeIds(pool, s.children)
+    }
+}
+
+internal fun pptxIdentifyTree(items: Array<PptxShape>): Array<PptxShape> {
+    val pool = IdPool(2L, 4294967295L)
+    reserveShapeIds(pool, items)
+    return assignShapeIds(pool, items)
+}
+
+private fun appendTreeIds(ids: ArrayList<Long>, items: Array<PptxShape>) {
+    for (s in items) {
+        ids.add(s.id)
+        if (s.children.size > 0L) appendTreeIds(ids, s.children)
+    }
+}
+
+/** Group descendants share the slide's shape-ID namespace and may be animated. */
+public fun pptxShapeTreeIds(items: Array<PptxShape>): Array<Long> {
+    val ids = ArrayList<Long>()
+    appendTreeIds(ids, items)
+    return ids.toArray()
+}
+
+/** A pasted group must not reuse the IDs referenced by the source animations. */
+public fun pptxDuplicateShape(item: PptxShape, allocate: () -> Long): PptxShape = item.{
+    id: allocate(),
+    placeholder: "",
+    placeholderIndex: 0L,
+    inherited: false,
+    children: Array<PptxShape>(item.children.size) { i ->
+        pptxDuplicateShape(item.children[i], allocate)
+    }
+}
+
 private fun attachedEffects(page: PptxSlide): Array<PptxAnimation> {
     if (page.animations.size == 0L) return page.animations
     val live = HashMap<Long, Boolean>()
-    for (item in page.shapes)
-        if (item.id >= 2L) live[item.id] = true
+    for (id in pptxShapeTreeIds(page.shapes))
+        if (id >= 2L) live[id] = true
     val effects = ArrayList<PptxAnimation>()
     for (fx in page.animations)
         if (live[fx.target] == Some(true)) effects.add(fx)
@@ -102,13 +148,7 @@ public fun identifyPresentation(deck: PptxPresentation): PptxPresentation {
     return deck.{
         slides: Array<PptxSlide>(deck.slides.size) { i ->
             val page = deck.slides[i]
-            val shapes = IdPool(2L, 4294967295L)
-            for (item in page.shapes)
-                shapes.reserve(item.id)
-            val items = Array<PptxShape>(page.shapes.size) { j ->
-                val item = page.shapes[j]
-                item.{id: shapes.take(item.id)}
-            }
+            val items = pptxIdentifyTree(page.shapes)
             page.{id: ids.take(page.id), shapes: items, animations: attachedEffects(page)}
         }
     }
@@ -158,10 +198,14 @@ public class PptxIdentifiers public constructor(initial: PptxPresentation) {
         for (slide in deck.slides) {
             pages[slide.id] = true
             if (slide.id >= page && slide.id <= 2147483647L) page = slide.id + 1L
-            for (item in slide.shapes) {
-                shapes[item.id] = true
-                if (item.id >= shape && item.id <= 4294967295L) shape = item.id + 1L
-            }
+            reserveShapes(slide.shapes)
+        }
+    }
+    private fun reserveShapes(items: Array<PptxShape>) {
+        for (item in items) {
+            if (item.children.size > 0L) reserveShapes(item.children)
+            shapes[item.id] = true
+            if (item.id >= shape && item.id <= 4294967295L) shape = item.id + 1L
         }
     }
     private fun allocate(

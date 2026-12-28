@@ -140,8 +140,28 @@ public fun transferXlsxRange(
             if (copy) replaced[cell.row * 16384L + cell.column] = cell
         } else if (copy || !from) kept.add(cell)
     }
-    if (incoming.size == 0L) return book
-    var changed = !copy || incoming.size != replaced.size
+    val notes = ArrayList<XlsxNote>()
+    val copiedNotes = ArrayList<XlsxNote>()
+    val overwrittenNotes = HashMap<Long, XlsxNote>()
+    for (note in page.notes) {
+        val position = XlsxMerge(note.row, note.column, note.row, note.column)
+        val from = move.contains(position)
+        val to = position.intersects(destination)
+        if (from) copiedNotes.add(moveNote(note, note.row + move.rows, note.column + move.columns))
+        if (to)
+            overwrittenNotes[note.row * 16384L + note.column] = note
+        else if (copy || !from) notes.add(note)
+    }
+    if (incoming.size == 0L && copiedNotes.size == 0L) return book
+    var changed = !copy ||
+        incoming.size !=
+        replaced.size ||
+        copiedNotes.size !=
+        overwrittenNotes.size
+    for (note in copiedNotes) {
+        if (overwrittenNotes[note.row * 16384L + note.column] != Some(note)) changed = true
+        notes.add(note)
+    }
     for (cell in incoming) {
         if (!changed) {
             val old = replaced[cell.row * 16384L + cell.column]
@@ -151,7 +171,7 @@ public fun transferXlsxRange(
     }
     if (!changed) return book
 
-    val edited = page.{cells: kept.toArray()}
+    val edited = page.{cells: kept.toArray(), notes: notes.toArray()}
     val references = SheetEdit(page.name, page.name, "moveRange", source, Some(move))
     val pages = Array<XlsxSheet>(book.sheets.size) { i ->
         val sheet = if (i == book.active) edited else book.sheets[i]

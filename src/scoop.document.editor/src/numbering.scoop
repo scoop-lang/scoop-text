@@ -1,0 +1,194 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.text.*
+import scoop.text.layout.*
+
+internal fun Format.markerFace(style: RunStyle): RunStyle {
+    val n = number ?: return style
+    val level = n.levels[n.level]
+    if (level.fontMask == 0L) return style
+    return fontStyle(mergeDocxFont(docxFont(style), level.font, level.fontMask))
+}
+
+internal fun Format.markerOffset(width: Double): Double {
+    val n = number ?: return 0.0
+    return when (n.levels[n.level].alignment) {
+        case "center" -> width * 0.5
+        case "right" -> width
+        else -> 0.0
+    }
+}
+
+/** For a non-tab suffix Word places the first text directly after the
+ * shaped marker. Following lines keep their configured left indent. */
+internal fun Format.numberedParagraph(
+    engine: LayoutEngine,
+    marker: String,
+    face: RunStyle
+): ParagraphFormat {
+    val n = number ?: return paragraph
+    val level = n.levels[n.level]
+    if (marker == "" || level.suffix == "tab") return paragraph
+    val style = markerFace(face)
+    fun width(text: String): Double = engine
+        .prepare(plainParagraph(SourceStamp(0L, 0L), text, style))
+        .natural()
+        .size
+        .width
+    val advance = width(marker)
+    val space = if (level.suffix == "space") width("\u{a0}") else 0.0
+    val gap = advance - markerOffset(advance) + space - (hanging ?: 24.0)
+    val indent = if (gap < 0.0) -gap else 0.0
+    return paragraph.{startIndent: paragraph.startIndent + indent, firstLineDelta: gap}
+}
+
+private fun defaultLevel(index: Long): DocxLevel {
+    val pattern = StringBuilder()
+    for (n in 1L..(index + 1L))
+        pattern.append("%" + n.toString() + ".")
+    return DocxLevel(
+        pattern = pattern.toString(),
+        left = Some(24.0 + index.toDouble() * 18.0),
+        hanging = Some(18.0)
+    )
+}
+
+internal fun Story.freshListId(): String {
+    var n = 1L
+    while (true) {
+        val key = "list" + n.toString()
+        var used = false
+        for (f in formats)
+            if (f.number?.id == Some(key)) used = true
+        for (style in styles().definitions)
+            if (style.properties.numbering?.id == Some(key)) used = true
+        if (!used) return key
+        n += 1L
+    }
+}
+
+/** The returned template has a separate rule for each of the nine levels.
+ * An imported list keeps its identity until the user starts a new list. */
+public fun Editor.numberingAtCursor(): DocxNumbering {
+    val f = doc.formats[blockAt(paragraphs(doc.input), range.start)]
+    val levels = f.number?.levels ?: []
+    val items = Array<DocxLevel>(9L) { i ->
+        if (i < levels.size)
+            levels[i]
+        else if (i == f.listLevel && f.listPattern != "")
+            defaultLevel(i).{pattern: f.listPattern}
+        else
+            defaultLevel(i)
+    }
+    return DocxNumbering(f.number?.id ?: doc.freshListId(), f.listLevel, items)
+}
+
+internal fun Format.usingLevel(list: DocxNumbering): Format {
+    val rule = list.levels[list.level]
+    return withList(if (rule.format == "bullet") ListKind.Bullet else ListKind.Decimal).{
+        number: Some(list),
+        listLevel: list.level,
+        markerWidth: if (rule.left != None) Some(fromPoints(rule.left!!)) else None,
+        hanging: if (rule.hanging != None) Some(fromPoints(rule.hanging!!)) else None
+    }
+}
+
+/** Keep named-style references usable when their last paragraph is removed.
+ * Subsequent applications of a linked heading then pick up this same list. */
+private fun Story.linkedListStyles(list: DocxNumbering): DocxStyleSheet? {
+    var linked = false
+    val sheet = styles()
+    for (i in 0L..<list.levels.size) {
+        val key = list.levels[i].styleId
+        if (key == "") continue
+        linked = true
+        for (j in 0L..<i)
+            if (list.levels[j].styleId == key)
+                throw IllegalArgumentException(Some("同一段落样式只能关联一个编号级别"))
+    }
+    if (!linked && styleSheet?.definitions?.size == None) return None
+    val entries = Array<DocxNamedStyle>(sheet.definitions.size) { i ->
+        val entry = sheet.definitions[i]
+        val props = entry.properties
+        val old = props.numbering
+        var level = -1L
+        for (j in 0L..<list.levels.size)
+            if (list.levels[j].styleId == entry.id) level = j
+        if (entry.kind != "paragraph")
+            entry
+        else if (level >= 0L)
+            entry.{
+                properties: props.{numbering: Some(list.{level: level})},
+                defined: entry.defined or styleNumbering
+            }
+        else if (old?.id == Some(list.id)) {
+            val prior = old!!.level
+            if (old!!.levels[prior].styleId == entry.id || prior >= list.levels.size)
+                entry.{
+                    properties: props.{numbering: None},
+                    defined: entry.defined - (entry.defined and styleNumbering)
+                }
+            else
+                entry.{properties: props.{numbering: Some(list.{level: prior})}}
+        } else
+            entry
+    }
+    return Some(DocxStyleSheet(entries, sheet.defaults))
+}
+
+internal fun applyListTemplate(
+    doc: Story,
+    range: ByteRange,
+    list: DocxNumbering,
+    linked: Boolean
+): Story {
+    if (list.id == "" || list.levels.size !in 1L..9L || list.level !in 0L..<list.levels.size)
+        throw IllegalArgumentException(Some("编号级别应在 1 到 9 之间"))
+    for (i in 0L..<list.levels.size) {
+        val l = list.levels[i]
+        if (l.start <
+            0L ||
+            l.start >
+            2147483647L ||
+            l.restart !in
+            -1L..i ||
+            (l.suffix != "tab" && l.suffix != "space" && l.suffix != "nothing") ||
+            (l.left ?: 0.0) <
+            0.0 ||
+            (l.hanging ?: 0.0) <
+            0.0 ||
+            !(l.left ?: 0.0).isFinite() ||
+            !(l.hanging ?: 0.0).isFinite()
+        )
+            throw IllegalArgumentException(Some("请检查起始编号、重启级别和缩进"))
+        validateNumbering(Format(list = ListKind.Decimal, listLevel = i, listPattern = l.pattern))
+    }
+    val applied = if (!linked)
+        list.{
+            id: doc.freshListId(),
+            levels: Array<DocxLevel>(list.levels.size) { i -> list.levels[i].{styleId: ""} }
+        }
+    else
+        list
+    val definitions = if (linked) doc.linkedListStyles(applied) else doc.styleSheet
+    val rows = paragraphs(doc.input)
+    val a = blockAt(rows, range.start)
+    val b = blockAt(rows, maxSize(range.start, range.end - 1L))
+    val rules = Array<Format>(doc.formats.size) { i ->
+        val f = doc.formats[i]
+        var level = -1L
+        if (linked && f.number?.id == Some(list.id)) level = f.listLevel
+        if (linked) {
+            for (j in 0L..<list.levels.size) {
+                val style = list.levels[j].styleId
+                if (style != "" && style == doc.styleId(f)) level = j
+            }
+        }
+        if (i in a..b) level = list.level
+        if (f.table || level !in 0L..<list.levels.size) f else f.usingLevel(applied.{level: level})
+    }
+    val next = doc.{formats: rules, styleSheet: definitions}
+    if (!markersFit(next)) throw IllegalArgumentException(Some("编号和缩进过宽，请缩短模板或减少缩进"))
+    return next
+}

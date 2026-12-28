@@ -1,0 +1,127 @@
+package scoop.office.pptx
+
+import scoop.office.xlsx.*
+
+private fun <T> sameItems(a: Array<T>, b: Array<T>, compare: (T, T) -> Boolean): Boolean {
+    if (a === b) return true
+    if (a.size != b.size) return false
+    for (i in 0L..<a.size)
+        if (!compare(a[i], b[i])) return false
+    return true
+}
+
+private fun sameNumbers(a: Array<Double>, b: Array<Double>): Boolean = sameItems(a, b) { x, y ->
+    x == y
+}
+
+private fun sameStrings(a: Array<String>, b: Array<String>): Boolean = sameItems(a, b) { x, y ->
+    x == y
+}
+
+internal fun sameRuns(a: Array<PptxParagraph>, b: Array<PptxParagraph>): Boolean = sameItems(a, b) {
+    x,
+    y
+    ->
+    x.align ==
+        y.align &&
+        x.level ==
+        y.level &&
+        x.bullet ==
+        y.bullet &&
+        sameItems(x.runs, y.runs) { r, s -> r == s }
+}
+
+internal fun sameCell(a: PptxCell, b: PptxCell): Boolean = a.columns ==
+    b.columns &&
+    a.rows ==
+    b.rows &&
+    a.horizontal ==
+    b.horizontal &&
+    a.vertical ==
+    b.vertical &&
+    a.fill ==
+    b.fill &&
+    a.stroke ==
+    b.stroke &&
+    a.weight ==
+    b.weight &&
+    a.anchor ==
+    b.anchor &&
+    a.align ==
+    b.align &&
+    sameRuns(a.paragraphs, b.paragraphs) &&
+    sameNumbers(a.margins, b.margins) &&
+    sameStrings(a.borders, b.borders) &&
+    sameNumbers(a.weights, b.weights)
+
+public fun pptxSameTable(a: PptxTable?, b: PptxTable?): Boolean {
+    val x = a ?: return b?.styleId == None
+    val y = b ?: return false
+    return x.styleId ==
+        y.styleId &&
+        x.firstRow ==
+        y.firstRow &&
+        x.lastRow ==
+        y.lastRow &&
+        x.firstCol ==
+        y.firstCol &&
+        x.lastCol ==
+        y.lastCol &&
+        x.bandRow ==
+        y.bandRow &&
+        x.bandCol ==
+        y.bandCol &&
+        x.accent ==
+        y.accent &&
+        sameNumbers(x.widths, y.widths) &&
+        sameNumbers(x.heights, y.heights) &&
+        sameItems(x.cells, y.cells) { p, q -> sameCell(p, q) } &&
+        sameItems(x.styles, y.styles) { p, q -> p == q }
+}
+
+public fun pptxSameChart(a: XlsxChart?, b: XlsxChart?): Boolean {
+    val x = a ?: return b?.title == None
+    val y = b ?: return false
+    return x.title ==
+        y.title &&
+        x.kind ==
+        y.kind &&
+        x.legend ==
+        y.legend &&
+        x.grouping ==
+        y.grouping &&
+        x.dataLabels ==
+        y.dataLabels &&
+        x.legendPosition ==
+        y.legendPosition &&
+        x.xTitle ==
+        y.xTitle &&
+        x.yTitle ==
+        y.yTitle &&
+        sameItems(x.series, y.series) { p, q ->
+            p.name ==
+                q.name &&
+                p.color ==
+                q.color &&
+                p.nameRef ==
+                q.nameRef &&
+                p.valueRef ==
+                q.valueRef &&
+                p.labelRef ==
+                q.labelRef &&
+                p.secondary ==
+                q.secondary &&
+                p.trendline ==
+                q.trendline &&
+                p.order ==
+                q.order &&
+                p.period ==
+                q.period &&
+                sameStrings(p.values, q.values) &&
+                sameStrings(p.labels, q.labels)
+        }
+}
+
+public fun pptxSameBackground(a: PptxBackground, b: PptxBackground): Boolean = a.mime ==
+    b.mime &&
+    sameItems(a.bytes, b.bytes) { x, y -> x == y }

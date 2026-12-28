@@ -5,6 +5,40 @@ import scoop.test.*
 
 @Test
 private class ChartTest {
+    @Test fun axesAndTrends() {
+        val a = XlsxSeries("a", ["1", "3", "5"], trendline = "linear")
+        val b = XlsxSeries("b", ["900", "1100", "1300"], secondary = true, trendline = "movingAvg")
+        val c = XlsxSeries("c", ["1", "4", "9"], trendline = "poly")
+        for (kind in ["column", "bar", "line", "area", "scatter", "combo"]) {
+            val after = readChart(writeChart(XlsxChart(kind, "", [a, b, c])))!!
+            assertEquals(kind, after.kind)
+            assertEquals("b", after.series[1L].name)
+            assertEquals(true, after.series[1L].secondary)
+            assertEquals(false, after.series[2L].secondary)
+            assertEquals("poly", after.series[2L].trendline)
+            assertEquals(2L, after.series[2L].order)
+            assertEquals(true, xlsxChartScale(after, true).high >= 1300.0)
+            assertEquals(true, xlsxChartScale(after, false).high < 15.0)
+            assertEquals(
+                true,
+                xlsxTrend(after.series[0L])[1L].y >
+                    4.999 &&
+                    xlsxTrend(after.series[0L])[1L].y <
+                    5.001
+            )
+            assertEquals(1000.0, xlsxTrend(after.series[1L])[0L].y)
+            val square = xlsxTrend(after.series[2L])
+            assertEquals(true, square[48L].y > 3.99 && square[48L].y < 4.01)
+        }
+        val stacked = XlsxChart("column", "", [a, b], grouping = "stacked")
+        val grouped = readChart(writeChart(stacked))!!
+        assertEquals("", grouped.series[0L].trendline)
+        assertEquals(true, grouped.series[1L].secondary)
+        val scatter = xlsxTrend(a.{labels: ["4", "7", "10"]}, true)
+        assertEquals(4.0, scatter[0L].x)
+        assertEquals(true, scatter[1L].y > 4.999 && scatter[1L].y < 5.001)
+        assertEquals(0L, xlsxTrend(a.{trendline: "log", labels: ["0", "1", "3"]}, true).size)
+    }
     @Test fun scatter() {
         val chart = XlsxChart(
             "scatter",

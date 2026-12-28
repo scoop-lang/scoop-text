@@ -1,0 +1,177 @@
+package scoop.office.xlsx
+
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.xml.*
+
+@Test
+private class ExcelInterop {
+    @Test fun filterAndClear() {
+        val cells = [
+            XlsxCell(0L, 1L, "Region"),
+            XlsxCell(1L, 1L, "East"),
+            XlsxCell(1L, 2L, "120", "number"),
+            XlsxCell(2L, 1L, "North"),
+            XlsxCell(2L, 2L, "240", "number"),
+            XlsxCell(3L, 1L, "EAST"),
+            XlsxCell(3L, 2L, "360", "number"),
+            XlsxCell(4L, 2L, "130", "number"),
+            XlsxCell(5L, 2L, "", "number", "SUBTOTAL(9,C2:C5)"),
+            XlsxCell(6L, 2L, "", "number", "SUBTOTAL(109,C2:C5)")
+        ]
+        val sheet = XlsxSheet(
+            "Sales O'Brien",
+            cells,
+            rows = [XlsxRow(2L, 34.0), XlsxRow(3L, hidden = true)]
+        )
+        val area = XlsxMerge(0L, 1L, 4L, 2L)
+        val selected = filterXlsxRows(sheet, area, "East")
+        val bytes = writeXlsx(XlsxWorkbook([selected]))
+        val read = calculateXlsx(readXlsx(bytes))
+        val result = read.sheets[0L]
+        assertEquals("B1:C5", result.autoFilter)
+        assertEquals(1L, result.filters[0L].column)
+        assertEquals("East", result.filters[0L].values[0L])
+        assertEquals("480", result.cells[8L].value)
+        assertEquals("120", result.cells[9L].value)
+        assertEquals(3L, result.rows.size)
+        assertTrue(
+            result.rows[0L].filtered && !result.rows[1L].filtered && result.rows[2L].filtered
+        )
+        val cleared = clearXlsxFilter(result)
+        assertEquals("", cleared.autoFilter)
+        assertEquals(0L, cleared.filters.size)
+        assertEquals(2L, cleared.rows.size)
+        assertEquals(XlsxRow(2L, 34.0), cleared.rows[0L])
+        assertTrue(cleared.rows[1L].hidden)
+        val blank = calculateXlsx(XlsxWorkbook([filterXlsxRows(result, area, "")])).sheets[0L]
+        assertEquals("130", blank.cells[9L].value)
+        val number = filterXlsxRows(result, XlsxMerge(0L, 2L, 4L, 2L), "240.00")
+        assertEquals("240", calculateXlsx(XlsxWorkbook([number])).sheets[0L].cells[8L].value)
+        assertTrue(clearXlsxFilter(number).rows[1L].hidden)
+        val insert = editXlsxSheet(read, "insertColumns", XlsxMerge(0L, 0L, 0L, 0L)).sheets[0L]
+        assertEquals("C1:D5", insert.autoFilter)
+        assertEquals(2L, insert.filters[0L].column)
+        val del = editXlsxSheet(read, "deleteColumns", XlsxMerge(0L, 1L, 0L, 1L)).sheets[0L]
+        assertEquals(0L, del.filters.size)
+        assertEquals(2L, del.rows.size)
+        val xml = Xml.parse(readOpc(bytes).requireBytes("xl/worksheets/sheet1.xml")).root
+        assertEquals("0", xml.child("autoFilter").child("filterColumn").attr("colId"))
+        assertTrue(xml.child("sheetPr").has("filterMode"))
+        val book = Xml.parse(readOpc(bytes).requireBytes("xl/workbook.xml")).root
+        assertEquals(
+            "'Sales O''Brien'!$B$1:$C$5",
+            book.child("definedNames").child("definedName").textContent
+        )
+    }
+
+    @Test fun formulaParameterScope() {
+        val raw = "LET(income,C2+C3,income*2)"
+        val stored = "_xlfn.LET(_xlpm.income,C2+C3,_xlpm.income*2)"
+        val fn = "LAMBDA(amount,amount*2)(C2)"
+        val storedFn = "_xlfn.LAMBDA(_xlpm.amount,_xlpm.amount*2)(C2)"
+        val sheet = XlsxSheet(
+            "Data",
+            [XlsxCell(0L, 0L, "1080", "number", raw), XlsxCell(1L, 0L, "600", "number", fn)]
+        )
+        val bytes = writeXlsx(XlsxWorkbook([sheet]))
+        val rows = Xml
+            .parse(readOpc(bytes).requireBytes("xl/worksheets/sheet1.xml"))
+            .root
+            .child("sheetData")
+            .elements()
+        assertEquals(stored, rows[0L].child("c").child("f").textContent)
+        assertEquals(storedFn, rows[1L].child("c").child("f").textContent)
+        val cells = readXlsx(bytes).sheets[0L].cells
+        assertEquals(raw, cells[0L].formula)
+        assertEquals(fn, cells[1L].formula)
+        assertEquals(
+            "_xlfn.LET(_xlpm.x,1,_xlpm.twice,_xlfn.LAMBDA(_xlpm.z,_xlpm.z+_xlpm.X),_xlpm.twice(_xlpm.x))+x",
+            arrayFormula("LET(x,1,twice,LAMBDA(z,z+X),twice(x))+x", true)
+        )
+        assertEquals(
+            "_xlfn.LET(_xlpm.x, x!A1, \"x\"&_xlpm.x&'x'!B2)",
+            arrayFormula("LET(x, x!A1, \"x\"&x&'x'!B2)", true)
+        )
+        assertEquals(stored, arrayFormula(stored, true))
+        assertEquals("_xlfn.LET(_xlpm.x,2,_xlpm.x)+x", arrayFormula("LET(x,2,x)+x", true))
+        assertEquals(
+            "_xlfn.MAP({1,2},_xlfn.LAMBDA(_xlpm.数量,_xlpm.数量*2))",
+            arrayFormula("MAP({1,2},LAMBDA(数量,数量*2))", true)
+        )
+    }
+
+    @Test fun notesAndValidation() {
+        val a = XlsxMerge(1L, 2L, 4L, 2L)
+        val b = XlsxMerge(6L, 2L, 6L, 2L)
+        val notes = [XlsxNote(1L, 0L, "甲", "  备注 <1> & _x0041_ "), XlsxNote(4L, 1L, "甲", "空格")]
+        val rule = XlsxValidation(
+            [a, b], "whole", "1", "500", allowBlank = true,
+            showInput = true, showError = true, prompt = "1 到 500", errorTitle = "请输入整数"
+        )
+        val source = XlsxSheet("Data", notes = notes, validations = [rule])
+        val bytes = writeXlsx(XlsxWorkbook([source]))
+        val saved = readXlsx(bytes)
+        val page = saved.sheets[0L]
+        assertEquals(0L, page.cells.size)
+        assertEquals(notes[0L], page.notes[0L])
+        assertEquals(notes[1L], page.notes[1L])
+        val v = page.validations[0L]
+        assertEquals("whole", v.kind)
+        assertEquals("1", v.formula1)
+        assertEquals("500", v.formula2)
+        assertEquals(a, v.ranges[0L])
+        assertEquals(b, v.ranges[1L])
+        assertTrue(v.allowBlank && v.showInput && v.showError)
+        assertEquals("1 到 500", v.prompt)
+        assertEquals("请输入整数", v.errorTitle)
+        val insert = editXlsxSheet(saved, "insertRows", XlsxMerge(1L, 0L, 1L, 0L)).sheets[0L]
+        assertEquals(2L, insert.notes[0L].row)
+        assertEquals(5L, insert.validations[0L].ranges[0L].lastRow)
+        val delete = editXlsxSheet(saved, "deleteRows", XlsxMerge(1L, 0L, 1L, 0L)).sheets[0L]
+        assertEquals(1L, delete.notes.size)
+        val moved = transferXlsxRange(saved, XlsxMerge(1L, 0L, 1L, 0L), XlsxAddress(7L, 3L))
+        assertEquals(7L, moved.sheets[0L].notes[1L].row)
+        assertEquals(3L, moved.sheets[0L].notes[1L].column)
+        val pkg = readOpc(bytes)
+        val relationships = pkg.relationships("xl/worksheets/sheet1.xml")
+        val vml = Xml.parse(pkg.requireBytes(target(relationships, "vmlDrawing"))).root
+        assertEquals("1", vml.first("ClientData").child("Row").textContent)
+        assertEquals("0", vml.first("ClientData").child("Column").textContent)
+    }
+
+    @Test fun rulePriorityAndBold() {
+        val xml = "<worksheet xmlns='" +
+            spreadsheetNS +
+            "'>" +
+            "<conditionalFormatting sqref='C2:C5'>" +
+            "<cfRule type='cellIs' priority='2' operator='greaterThan' dxfId='0'><formula>10</formula></cfRule>" +
+            "<cfRule type='cellIs' priority='1' operator='greaterThan' dxfId='1' stopIfTrue='1'><formula>200</formula></cfRule>" +
+            "</conditionalFormatting></worksheet>"
+        val styles = Xml
+            .parse(
+                (
+                    "<dxfs xmlns='" +
+                        spreadsheetNS +
+                        "'>" +
+                        "<dxf><font><color rgb='FF0000FF'/></font></dxf>" +
+                        "<dxf><font><b/></font><fill><patternFill><bgColor rgb='FFFFC35A'/></patternFill></fill></dxf></dxfs>"
+                )
+                    .toByteArray()
+            )
+            .root
+        val rules = readConditions(Xml.parse(xml.toByteArray()).root, styles.elements().toArray())
+        assertEquals("200", rules[0L].value)
+        val cells = [XlsxCell(1L, 2L, "300", "number"), XlsxCell(2L, 2L, "120", "number")]
+        val sheet = readXlsx(writeXlsx(XlsxWorkbook([XlsxSheet("Data", cells, rules = rules)])))
+            .sheets[0L]
+        val marks = xlsxHighlights(sheet)
+        val high = marks[16386L]!!
+        assertTrue(high.bold)
+        assertEquals("FFC35A", high.background)
+        assertEquals("", high.font)
+        val low = marks[32770L]!!
+        assertTrue(!low.bold)
+        assertEquals("0000FF", low.font)
+    }
+}

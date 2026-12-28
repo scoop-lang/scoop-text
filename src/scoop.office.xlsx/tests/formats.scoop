@@ -22,6 +22,33 @@ private class CellFormats {
         assertEquals("2024-01-01 12:00", xlsxFormatNumber("45292.5", "yyyy-mm-dd hh:mm"))
         assertEquals("36:00:00", xlsxFormatNumber("1.5", "[h]:mm:ss"))
     }
+    @Test fun localizedFormats() {
+        val mask = "[Blue][>=1000]0.0,\"千\";[Red][<0]0.0;\"其它\";\"代号：\"@"
+        assertEquals("1.2千", xlsxFormatNumber("1200", mask))
+        assertEquals("-7.0", xlsxFormatNumber("-7", mask))
+        assertEquals("其它", xlsxFormatNumber("4", mask))
+        val style = XlsxStyle(numberFormat = mask)
+        assertEquals("代号：例", xlsxDisplay(XlsxCell(0L, 0L, "例"), style))
+        assertEquals("", xlsxDisplay(XlsxCell(0L, 0L, "例"), XlsxStyle(numberFormat = ";;;")))
+        assertEquals("例", xlsxDisplay(XlsxCell(0L, 0L, "例"), XlsxStyle(numberFormat = "0\";件\"")))
+        assertEquals("giovedì febbraio", xlsxFormatNumber("45351", "[$-410]dddd mmmm"))
+        assertEquals("FF0000", xlsxFormatColor(XlsxCell(0L, 0L, "-7", "number"), style))
+        assertEquals("€1.234,50", xlsxFormatNumber("1234.5", "[$€-407]#,##0.00"))
+        assertEquals("2024年2月29日 星期四", xlsxFormatNumber("45351", "[$-804]yyyy年m月d日 dddd"))
+        assertEquals("星期四 下午 1:30", xlsxFormatNumber("45351.5625", "[$-zh-CN]dddd AM/PM h:mm"))
+        assertEquals("90:00", xlsxFormatNumber("0.0625", "[m]:ss"))
+        assertEquals("00:01.250", xlsxFormatNumber((1.25 / 86400.0).toString(), "mm:ss.000"))
+        assertEquals("3 1/4", xlsxFormatNumber("3.25", "# ?/?"))
+        assertEquals("3/8", xlsxFormatNumber("0.375", "?/8"))
+        assertEquals("000-012", xlsxFormatNumber("12", "000-000"))
+        assertEquals("6;件", xlsxFormatNumber("6", "0\";件\""))
+        assertEquals("12.3E+3", xlsxFormatNumber("12345", "##0.0E+0"))
+        assertEquals(
+            "[Blue]0.00\"元\";[Red](0.00);-;@",
+            xlsxAdjustDecimals("[Blue]0.0\"元\";[Red](0.0);-;@", true)
+        )
+    }
+
     @Test fun styledAndNumberedSheets() {
         val s = XlsxStyle(
             wrap = true,

@@ -133,6 +133,7 @@ def office_members():
             "src/scoop.office",
             "src/scoop.document.editing",
             "src/scoop.document.view",
+            "src/scoop.document.layout",
             "src/scoop.document.editor",
         )
         or (d.startswith("src/scoop.office.") and d != "src/scoop.office.editing")
@@ -151,7 +152,7 @@ def prepare_project(project):
             shutil.copyfile(source / file, folder / file)
     # All editor Cones share the Wasm host's registry text and layout engine.
     # Only the manifests in the temporary build tree are rewritten.
-    for member in ("scoop.document.editing", "scoop.document.view", "scoop.document.editor"):
+    for member in members:
         manifest = project.parent / member / "Cone.toml"
         source = manifest.read_text().partition("[test-dependencies]")[0]
         for dep in tomllib.loads(source)["dependencies"].values():

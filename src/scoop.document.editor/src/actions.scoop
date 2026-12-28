@@ -44,7 +44,33 @@ private val defaultTools = [
         "双倍行距",
         "段前距"
     ],
-    ["组件", "图片", "表格", "表头", "文本框", "锚定框", "目录", "分页符", "分栏符", "制表符", "软回车", "上标", "下标", "特殊符号"],
+    [
+        "组件",
+        "图片",
+        "裁剪图片",
+        "重置裁剪",
+        "题注",
+        "插入表格",
+        "表格",
+        "表头",
+        "上方插行",
+        "下方插行",
+        "删除行",
+        "左侧插列",
+        "右侧插列",
+        "删除列",
+        "删除表格",
+        "文本框",
+        "锚定框",
+        "目录",
+        "分页符",
+        "分栏符",
+        "制表符",
+        "软回车",
+        "上标",
+        "下标",
+        "特殊符号"
+    ],
     ["单栏", "双栏", "横向", "纵向", "竖排", "横排", "窄边距", "常规", "段中不分", "与下段同页"],
     ["批注", "下一批注", "回复批注", "解决批注", "删除批注", "书签", "链接", "脚注", "尾注", "全选", "移除链接", "字数统计"],
     ["新建", "打开", "另存为", "导出 RTF", "导出本页", "页眉", "页脚", "移除图片"]
@@ -92,6 +118,18 @@ public class Actions public constructor(
     private fun paragraph(change: (ParagraphFormat) -> ParagraphFormat) {
         editor.formatParagraph { f -> f.{paragraph: change(f.paragraph)} }
     }
+    private fun columns(count: Long) {
+        // A selection spanning several paragraphs starts just one section.
+        val _ = editor
+            .formatSelected { index, f ->
+                f.{
+                    sectionColumns: if (index == 0L || f.section?.title != None)
+                        Some(count)
+                    else
+                        None
+                }
+            }
+    }
     private fun align(value: Alignment) {
         paragraph { p ->
             p.{
@@ -122,6 +160,10 @@ public class Actions public constructor(
         val e = editor
         val paper = e.doc.paper
         message = ""
+        if (isTableCommand(name)) {
+            message = e.editTable(name, clipboard)
+            return
+        }
         when (name) {
             case "新建" -> {
                 proof.clear()
@@ -129,8 +171,8 @@ public class Actions public constructor(
                 e.load(story(plainParagraph(e.doc.input.stamp, "", body)))
             }
 
-            case "页眉" -> e.setPaper(paper.{header: clipboard})
-            case "页脚" -> e.setPaper(paper.{footer: clipboard})
+            case "页眉" -> e.setPaper(paper.withBandText(true, clipboard))
+            case "页脚" -> e.setPaper(paper.withBandText(false, clipboard))
             case "撤销" -> e.undo()
             case "重做" -> e.redo()
             case "全选" -> e.select(ByteRange(0L, e.doc.length))
@@ -145,7 +187,7 @@ public class Actions public constructor(
                 if (style?.language == None) message = "请先用格式刷复制格式" else e.format { _ -> style!! }
             }
 
-            case "清除格式" -> e.format { _ -> body }
+            case "清除格式" -> e.clearCharacterFormat()
             case "单倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(1.0)} }
             case "1.5 倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(1.5)} }
             case "双倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(2.0)} }
@@ -234,20 +276,16 @@ public class Actions public constructor(
             case "字色" ->
                 e
                     .format { s ->
-                        s.{paintId: (s.paintId and 56L) + ((s.paintId and 7L) + 1L) % 6L}
+                        s.{
+                            paintId: (s.paintId and (wordScriptFlag + 56L)) +
+                                ((s.paintId and 7L) + 1L) %
+                                6L
+                        }
                     }
-            case "字号+" ->
-                e
-                    .format { s ->
-                        if (s.font.size < 96.0) s.{font: s.font.{size: s.font.size + 1.0}} else s
-                    }
-            case "字号−" ->
-                e
-                    .format { s ->
-                        if (s.font.size > 6.0) s.{font: s.font.{size: s.font.size - 1.0}} else s
-                    }
-            case "上标" -> e.format { s -> s.{baselineShift: 5.0, font: s.font.{size: 12.0}} }
-            case "下标" -> e.format { s -> s.{baselineShift: -3.0, font: s.font.{size: 12.0}} }
+            case "字号+" -> stepWordSize(e, 1.0)
+            case "字号−" -> stepWordSize(e, -1.0)
+            case "上标" -> toggleWordScript(e, name)
+            case "下标" -> toggleWordScript(e, name)
             case "居左" -> align(Alignment.Start)
             case "居中" -> align(Alignment.Center)
             case "居右" -> align(Alignment.End)
@@ -275,6 +313,9 @@ public class Actions public constructor(
             case "段距" -> e.formatParagraph { f -> f.{after: if (f.after == 12.0) 0.0 else 12.0} }
             case "图片" -> message = "请从窗口选择图片"
             case "移除图片" -> removePicture(e)
+            case "裁剪图片" -> message = e.cropInput(clipboard)
+            case "重置裁剪" -> message = e.cropInput("0,0,0,0")
+            case "题注" -> message = e.setCaption(clipboard)
             case "表头" ->
                 e
                     .formatParagraph { f ->
@@ -314,23 +355,19 @@ public class Actions public constructor(
                 e.setPaper(paper.{objects: all.toArray()})
             }
 
-            case "分页符" ->
-                e
-                    .formatParagraph { f ->
-                        f.{start: if (f.start == Start.Page) Start.Flow else Start.Page}
-                    }
-            case "分栏符" ->
-                e
-                    .formatParagraph { f ->
-                        f.{start: if (f.start == Start.Column) Start.Flow else Start.Column}
-                    }
+            case "分页符" -> e.type("\u{c}")
+            case "分栏符" -> e.type("\u{b}")
             case "制表符" -> e.type("\t")
             case "软回车" -> e.type("\u{2028}")
             case "特殊符号" -> e.type("§")
-            case "单栏" -> e.formatParagraph { f -> f.{sectionColumns: Some(1L)} }
-            case "双栏" -> e.formatParagraph { f -> f.{sectionColumns: Some(2L)} }
-            case "横向" -> e.setPaper(paper.{width: 820.0, height: 660.0})
-            case "纵向" -> e.setPaper(paper.{width: 660.0, height: 820.0})
+            case "单栏" -> columns(1L)
+            case "双栏" -> columns(2L)
+            case "横向" ->
+                if (paper.width < paper.height)
+                    e.setPaper(paper.{width: paper.height, height: paper.width})
+            case "纵向" ->
+                if (paper.width > paper.height)
+                    e.setPaper(paper.{width: paper.height, height: paper.width})
             case "竖排" ->
                 e
                     .formatParagraph { f ->

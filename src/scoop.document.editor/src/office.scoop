@@ -53,7 +53,8 @@ public struct BandLine(
     val rule: String = "auto",
     val tabs: Array<DocxTab> = [],
     val positional: Boolean = false,
-    val implicitSpacing: Boolean = false
+    val implicitSpacing: Boolean = false,
+    val cachedFields: Array<String> = []
 ) {
     fun measureHeight(engine: LayoutEngine): Double {
         val natural = engine
@@ -128,11 +129,6 @@ internal class ImportedNumbers {
     private val cursors = HashMap<String, ListNumbering>()
     fun label(n: DocxNumbering): String {
         val level = n.levels[n.level]
-        if (level.format == "bullet") {
-            if (level.pattern == "\u{f0b7}" || level.pattern == "") return "•"
-            return level.pattern
-        }
-        if (level.format == "none") return ""
         val cursor = cursors[n.id] ?:
             ListNumbering(
                 Array<ListLevel>(n.levels.size) { i ->
@@ -142,19 +138,38 @@ internal class ImportedNumbers {
                         case "upperLetter" -> NumberFormat.UpperLetter
                         case "lowerRoman" -> NumberFormat.LowerRoman
                         case "upperRoman" -> NumberFormat.UpperRoman
+                        case "decimalZero" -> NumberFormat.DecimalZero
+                        case "decimalFullWidth" -> NumberFormat.FullWidth
+                        case "chineseCounting" -> NumberFormat.Chinese
+                        case "chineseCountingThousand" -> NumberFormat.Chinese
+                        case "chineseLegalSimplified" -> NumberFormat.ChineseLegal
                         else -> NumberFormat.Decimal
                     }
-                    ListLevel(kind, maxSize(1L, l.start), l.pattern, l.restart != 0L)
+                    val token = if (l.format == "bullet" || l.format == "none") "•" else l.pattern
+                    ListLevel(
+                        kind,
+                        maxSize(0L, l.start),
+                        token,
+                        l.restart != 0L,
+                        l.restart,
+                        l.legal,
+                        true
+                    )
                 }
             )
         cursors[n.id] = cursor
-        return cursor.next(n.level)
+        val marker = cursor.next(n.level)
+        if (level.format == "bullet") {
+            if (level.pattern == "\u{f0b7}" || level.pattern == "") return "•"
+            return level.pattern
+        }
+        return if (level.format == "none") "" else marker
     }
 }
 
 internal fun fromPoints(pts: Double): Double = pts * 4.0 / 3.0
 
-private fun fontStyle(f: DocxFont): RunStyle {
+internal fun fontStyle(f: DocxFont): RunStyle {
     val asian = if (f.eastAsia == "" && f.language.startsWith("zh")) "DengXian" else f.eastAsia
     val primary = if (asian == "DengXian" && f.latin == "Times New Roman")
         asian
@@ -170,12 +185,12 @@ private fun fontStyle(f: DocxFont): RunStyle {
         case "Times New Roman" -> Some(1.04)
         else -> None
     }
-    val rgb = f.color.toLongOrNone(16) ?: 0L
-    val inkId = ((0x1000000L + (rgb and 0xffffffL)) * 64L) +
+    val rgb = f.color.toLongOrNone(16)
+    val inkId = (if (rgb == None) 0L else wordRgbFlag + (rgb!! and 0xffffffL) * 64L) +
         (if (f.underline) 8L else 0L) +
         (if (f.strike) 16L else 0L) +
         (if (f.highlight != "" && f.highlight != "none") 32L else 0L)
-    return RunStyle(
+    val style = RunStyle(
         FontRequest(
             families, fromPoints(f.size), weight = if (f.bold) 700 else 400,
             slant = if (f.italic) Slant.Italic else Slant.Upright
@@ -185,6 +200,11 @@ private fun fontStyle(f: DocxFont): RunStyle {
             f.shift
         ), paintId = inkId
     )
+    return when (f.script) {
+        case "superscript" -> scriptStyle(style, "上标", style.font.size)
+        case "subscript" -> scriptStyle(style, "下标", style.font.size)
+        else -> style
+    }
 }
 
 private fun bandLines(paragraphs: Array<DocxParagraph>): Array<BandLine> = Array<BandLine>(
@@ -193,7 +213,9 @@ private fun bandLines(paragraphs: Array<DocxParagraph>): Array<BandLine> = Array
     val p = paragraphs[i]
     val text = StringBuilder()
     var positional = false
+    val fields = ArrayList<String>()
     for (r in p.runs) {
+        if (r.field == "PAGE" || r.field == "NUMPAGES") fields.add(r.text)
         if (r.field == "center" || r.field == "right") positional = true
         if (r.field == "PAGE")
             text.append("{PAGE}")
@@ -211,7 +233,7 @@ private fun bandLines(paragraphs: Array<DocxParagraph>): Array<BandLine> = Array
             .style
             .line, p.style.lineRule, p
             .style
-            .tabs, positional, p.style.implicitSpacing
+            .tabs, positional, p.style.implicitSpacing, fields.toArray()
     )
 }
 
@@ -289,7 +311,7 @@ private fun paraFormat(p: DocxParagraphStyle, step: Double): ParagraphFormat {
     )
 }
 
-private fun format(p: DocxParagraphStyle, step: Double): Format {
+internal fun importedFormat(p: DocxParagraphStyle, step: Double): Format {
     val n = p.numbering
     val list = when (n) {
         case Some(val v) ->
@@ -299,13 +321,15 @@ private fun format(p: DocxParagraphStyle, step: Double): Format {
     return Format(
         paraFormat(p, step), fromPoints(p.before), fromPoints(p.after), p.keepNext, p.keepLines,
         if (p.widows) 2L else 1L, if (p.pageBefore) Start.Page else Start.Flow, list,
-        heading = p.heading, number = n, listLevel = if (list == ListKind.Decimal)
+        heading = p.heading, number = n, listLevel = if (list != ListKind.None)
             n?.level ?: 0L
         else
             0L,
         markerWidth = if (n?.id != None && p.left >= 0.0) Some(fromPoints(p.left)) else None,
         leftOutset = leftOutset(p), rightOutset = if (p.right < 0.0) fromPoints(-p.right) else 0.0,
-        sourceStyle = p.id, contextual = p.contextual, hanging = if (n?.id == None)
+        sourceStyle = p.id, direct = p.direct, contextual = p.contextual, hanging = if (n?.id ==
+            None
+        )
             None
         else
             Some(-fromPoints(p.firstLine))
@@ -335,7 +359,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                             story(plainParagraph(SourceStamp(1L, 1L), m.text, face)),
                             m.author,
                             false,
-                            true
+                            true,
+                            m.date
                         )
                     )
         } else {
@@ -346,6 +371,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 val prior = if (changes.size == 0L) None else Some(changes[changes.size - 1L])
                 if (prior?.author ==
                     Some(previous.author) &&
+                    prior!!.date ==
+                    previous.date &&
                     prior!!.range.start ==
                     at &&
                     prior!!.range.end ==
@@ -360,7 +387,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                                 story(plainParagraph(SourceStamp(1L, 1L), "", face)),
                                 previous.author,
                                 false,
-                                false
+                                false,
+                                previous.date
                             )
                         )
             }
@@ -373,7 +401,10 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                             previous.text,
                             previous.replies,
                             previous.resolved,
-                            author = previous.author
+                            author = previous.author,
+                            date = previous.date,
+                            initials = previous.initials,
+                            replyDetails = previous.replyDetails
                         )
                     )
             if (m.kind == "bookmarkEnd") notes.add(Note(range, NoteKind.Bookmark, previous.text))
@@ -382,11 +413,11 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
         }
     }
     val cellTabs = ArrayList<Long>()
+    private val characters = ArrayList<CharacterRange>()
     var offset = 0L
     var section = 0L
     var newSection = false
     var previous = DocxParagraphStyle()
-    var next = Start.Flow
 
     private fun append(b: ParagraphBuilder, text: String, style: RunStyle) {
         b.span(style) { text(text) }
@@ -413,8 +444,6 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             }
             newSection = false
         }
-        if (next != Start.Flow) rule = rule.{start: next}
-        next = Start.Flow
         formats.add(rule)
         previous = p
     }
@@ -458,12 +487,12 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                     .add(
                         FloatBox(
                             0L, LayoutRect(x, y, w, h), p.description, Some(offset), encoded,
-                            p.wrap, !p.behind, p.horizontal, p.vertical
+                            p.wrap, !p.behind, p.horizontal, p.vertical, p.crop
                         )
                     )
                 return
             }
-            val kind = "image:" + w.toString() + ":" + h.toString() + ":" + encoded
+            val kind = imageKind(w, h, encoded, p.crop)
             embeds.add(Embed(key, kind))
             b.objectItem(key, p.description, LogicalSize(w, h), ObjectAlignment.Baseline(h))
         } else if (r.tag == "scoop.math") {
@@ -491,7 +520,6 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     }
 
     private fun content(b: ParagraphBuilder, p: DocxParagraph, table: Boolean) {
-        var hasText = false
         var blank = true
         for (r in p.runs)
             if (r.text.trim() != "" || r.picture?.part != None || r.field != "") blank = false
@@ -500,22 +528,27 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 mark(r.marker!!, fontStyle(r.font));
                 continue
             }
-            if (!table && (r.breakType == "page" || r.breakType == "column")) {
-                next = if (r.breakType == "page") Start.Page else Start.Column
+            if (r.breakType == "page" || r.breakType == "column") {
+                append(b, if (r.breakType == "page") "\u{c}" else "\u{b}", fontStyle(r.font))
                 continue
             }
-            if (next != Start.Flow) {
-                if (hasText)
-                    begin(
-                        b,
-                        format(p.style, step).{before: 0.0, list: ListKind.None, number: None},
-                        p.style
-                    )
-                else {
-                    val i = formats.size - 1L
-                    formats[i] = formats[i].{start: next}
-                    next = Start.Flow
-                }
+            if (r.field == "PAGE" || r.field == "NUMPAGES") {
+                val key = ObjectKey.Text("field-" + offset.toString())
+                val style = fontStyle(r.font)
+                val kind = "page:" + r.field + ":" + style.font.size.toString()
+                val art = embeddedArt(kind, r.text)
+                embeds.add(Embed(key, kind))
+                b
+                    .span(style) {
+                        objectItem(
+                            key,
+                            r.text,
+                            LogicalSize(art.width, art.height),
+                            ObjectAlignment.Baseline(art.baseline)
+                        )
+                    }
+                offset += 3L
+                continue
             }
             val start = offset
             if (r.embedded?.kind !=
@@ -539,15 +572,13 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 }
                 var style = fontStyle(if (blank) p.style.font else r.font)
                 if (r.note != "" && style.baselineShift == 0.0)
-                    style = style.{
-                        font: style.font.{size: style.font.size * 0.65},
-                        baselineShift: style.font.size * 0.35
-                    }
+                    style = scriptStyle(style, "上标", style.font.size)
                 append(b, raw, style)
             }
             if (offset > start) {
-                hasText = true
                 val range = ByteRange(start, offset)
+                if (r.font.characterStyle != "" || r.font.direct != 0L)
+                    characters.add(CharacterRange(range, r.font.characterStyle, r.font.direct))
                 if (r.note != "")
                     notes
                         .add(
@@ -557,7 +588,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                                 r.note, face = if (r.noteFont?.size == None)
                                     None
                                 else
-                                    Some(fontStyle(r.noteFont!!))
+                                    Some(fontStyle(r.noteFont!!)),
+                                reference = r.text
                             )
                         )
                 if (r.hyperlink != "") notes.add(Note(range, NoteKind.Link, r.hyperlink))
@@ -596,7 +628,10 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                             c.merge,
                             Array<CellParagraph>(c.paragraphs.size) { k ->
                                 val part = c.paragraphs[k]
-                                CellParagraph(format(part.style, step), fontStyle(part.style.font))
+                                CellParagraph(
+                                    importedFormat(part.style, step),
+                                    fontStyle(part.style.font)
+                                )
                             }
                         )
                     )
@@ -637,7 +672,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             }
             when (doc.blocks[i]) {
                 case Paragraph(val p) -> {
-                    begin(builder, format(p.style, step), p.style)
+                    begin(builder, importedFormat(p.style, step), p.style)
                     content(builder, p, false)
                 }
 
@@ -678,8 +713,10 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             paper,
             notes.toArray(),
             embeds.toArray(), changes.toArray(),
-            cellTabs = cellTabs.toArray()
+            cellTabs = cellTabs.toArray(), styleSheet = doc.styles, characters = characters
+                .toArray()
         )
+            .withFieldCache()
     }
 }
 
@@ -741,5 +778,6 @@ public fun Story.staticControls(engine: LayoutEngine): Story {
         input.combined,
         Some(input.index)
     )
-    return this.{input: source}
+    val shown = this.{input: source}
+    return if (validFields()) shown.withFieldCache() else shown
 }

@@ -1,0 +1,423 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+/** Keep escaped and quoted characters out of all decisions about grouping,
+ * scaling, date units, conditions and the text placeholder. */
+internal struct FormatPart(val code: String, val value: String, val raw: String)
+
+internal class FormatSection {
+    val parts = ArrayList<FormatPart>()
+    var color = ""
+    var locale = ""
+    var date = false
+    var sign = true
+    var op = ""
+    var bound = 0.0
+    var fraction = 0L
+    var am = false
+    fun condition(n: Double): Boolean = when (op) {
+        case "<" -> n < bound
+        case ">" -> n > bound
+        case "<=" -> n <= bound
+        case ">=" -> n >= bound
+        case "=" -> n == bound
+        case "<>" -> n != bound
+        else -> true
+    }
+    fun code(i: Long): String = if (i >= 0L && i < parts.size) parts[i].code else ""
+    fun placeholder(i: Long): Boolean = code(i) in ["#", "?", "0"]
+    fun literal(begin: Long, end: Long): String {
+        val text = StringBuilder()
+        for (i in begin..<end)
+            text.append(parts[i].value)
+        return text.toString()
+    }
+    fun directive(s: String): String {
+        val key = s.lowercaseAscii()
+        if (s.startsWith('$')) {
+            val data = s.substring(1L)
+            if (data.contains('-')) {
+                val id = data.substringAfter('-').lowercaseAscii()
+                locale = when (id) {
+                    case "804" -> "zh"
+                    case "0804" -> "zh"
+                    case "404" -> "zh"
+                    case "c04" -> "zh"
+                    case "411" -> "ja"
+                    case "407" -> "de"
+                    case "40c" -> "fr"
+                    case "410" -> "it"
+                    case "c0a" -> "es"
+                    case "40a" -> "es"
+                    else -> id.substringBefore('-')
+                }
+            }
+            return data.substringBefore('-')
+        }
+        for (test in ["<=", ">=", "<>", "<", ">", "="])
+            if (s.startsWith(test)) {
+                val x = s.substring(test.charLength).toDoubleOrNone() ?: break
+                op = test
+                bound = x
+                return ""
+            }
+        color = when (key) {
+            case "red" -> "FF0000"
+            case "红色" -> "FF0000"
+            case "blue" -> "0000FF"
+            case "蓝色" -> "0000FF"
+            case "green" -> "008000"
+            case "绿色" -> "008000"
+            case "black" -> "000000"
+            case "white" -> "FFFFFF"
+            case "magenta" -> "FF00FF"
+            case "cyan" -> "00FFFF"
+            case "yellow" -> "FFFF00"
+            else ->
+                if (key.startsWith("color"))
+                    xlsxIndexedColor((key.substring(5L).trim().toLongOrNone() ?: -8L) + 7L)
+                else
+                    color
+        }
+        return ""
+    }
+}
+
+private fun formatParts(pattern: String): Array<FormatSection> {
+    val sections = ArrayList<FormatSection>()
+    var section = FormatSection()
+    val chars = pattern.toMutableCharArray()
+    var i = 0L
+    while (i < chars.size) {
+        val begin = i
+        val c = chars[i]
+        i += 1L
+        if (c == ';') {
+            sections.add(section)
+            if (sections.size == 4L) return sections.toArray()
+            section = FormatSection()
+            continue
+        }
+        var value = c.toString()
+        var code = value.lowercaseAscii()
+        if (c == '"' || c == '[') {
+            val closing = if (c == '"') '"' else ']'
+            while (i < chars.size && chars[i] != closing)
+                i += 1L
+            value = pattern.substring(begin + 1L, i)
+            if (i < chars.size) i += 1L
+            code = "literal"
+            if (c == '[') {
+                val key = value.lowercaseAscii()
+                if (key in ["h", "hh", "mm", "m", "s", "ss"]) {
+                    code = "[" + key.substring(0L, 1L) + "]"
+                    section.date = true
+                } else
+                    value = section.directive(value)
+            }
+        } else if (c == '\\' || c == '*' || c == '_') {
+            code = "literal"
+            value = if (c == '_')
+                " "
+            else if (c == '*' || i == chars.size) "" else chars[i].toString()
+            if (i < chars.size) i += 1L
+        } else if (code ==
+            "g" &&
+            begin +
+            7L <=
+            chars.size &&
+            pattern.substring(begin, begin + 7L).lowercaseAscii() ==
+            "general"
+        ) {
+            i = begin + 7L
+            code = "general"
+            value = "General"
+        } else if (code ==
+            "a" &&
+            begin +
+            5L <=
+            chars.size &&
+            pattern.substring(begin, begin + 5L).lowercaseAscii() ==
+            "am/pm"
+        ) {
+            i = begin + 5L
+            section.am = true
+            code = "am/pm"
+        } else if (code ==
+            "a" &&
+            begin +
+            3L <=
+            chars.size &&
+            pattern.substring(begin, begin + 3L).lowercaseAscii() ==
+            "a/p"
+        ) {
+            i = begin + 3L
+            section.am = true
+            code = "a/p"
+        } else if (code in ["y", "m", "d", "h", "s", "a"]) {
+            while (i < chars.size && chars[i].toString().lowercaseAscii() == code)
+                i += 1L
+            value = pattern.substring(begin, i)
+            if (code != "a" || i - begin >= 3L) section.date = true
+        }
+        if (section.date && code == "0") section.fraction = min(6L, section.fraction + 1L)
+        section.parts.add(FormatPart(code, value, pattern.substring(begin, i)))
+    }
+    sections.add(section)
+    return sections.toArray()
+}
+
+internal fun selectFormat(pattern: String, n: Double): FormatSection {
+    val options = formatParts(pattern)
+    if (options[0L].op != "" || (options.size > 1L && options[1L].op != "")) {
+        for (i in 0L..<min(options.size, 3L))
+            if (options[i].condition(n)) return options[i]
+        return formatParts("\"########\"")[0L]
+    }
+    if (n < 0.0 && options.size >= 2L) {
+        options[1L].sign = false
+        return options[1L]
+    }
+    return if (n == 0.0 && options.size > 2L) options[2L] else options[0L]
+}
+
+internal fun formatLabel(text: String, pattern: String): String {
+    val sections = formatParts(pattern)
+    if (sections.size != 4L && sections.size != 1L) return text
+    val s = sections[sections.size - 1L]
+    val out = StringBuilder()
+    var placeholder = false
+    for (part in s.parts) {
+        if (part.code == "@") placeholder = true
+        out.append(if (part.code == "@") text else part.value)
+    }
+    return if (sections.size == 4L || placeholder) out.toString() else text
+}
+
+/** The section's optional colour override, below conditional formatting. */
+public fun xlsxFormatColor(cell: XlsxCell, style: XlsxStyle): String {
+    val f = style.numberFormat
+    if (!f.contains('[')) return ""
+    if (cell.kind == "text") {
+        val sections = formatParts(f)
+        return if (sections.size == 4L) sections[3L].color else ""
+    }
+    if (cell.kind != "number") return ""
+    return selectFormat(f, cell.value.toDoubleOrNone() ?: return "").color
+}
+
+/** Add/remove a decimal place in every numeric section, preserving currency,
+ * conditions, exponents, dates, literals and text in the original code. */
+public fun xlsxAdjustDecimals(format: String, add: Boolean): String {
+    if (format == "" || format.lowercaseAscii() == "general") return if (add) "0.0" else "0"
+    val result = StringBuilder()
+    val sections = formatParts(format)
+    for (i in 0L..<sections.size) {
+        val s = sections[i]
+        if (i > 0L) result.append(';')
+        var decimal = -1L
+        var last = -1L
+        for (j in 0L..<s.parts.size) {
+            if (s.code(j) == "e" || s.code(j) == "/") break
+            if (s.code(j) == ".") decimal = j
+            if (s.placeholder(j)) last = j
+        }
+        val update = i < 3L && last >= 0L && !s.date && s.code(last + 1L) != "/"
+        for (j in 0L..<s.parts.size) {
+            if (update &&
+                !add &&
+                decimal >=
+                0L &&
+                (j == last || (last == decimal + 1L && j == decimal))
+            )
+                continue
+            result.append(s.parts[j].raw)
+            if (update && add && j == last && (decimal < 0L || last - decimal < 15L))
+                result.append(if (decimal < 0L) ".0" else "0")
+        }
+    }
+    return result.toString()
+}
+
+private fun monthLabel(locale: String, month: Long, width: Long): String {
+    if (locale == "zh" || locale == "ja") {
+        val zh = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"]
+        val name = if (locale == "zh" && width >= 4L) zh[month - 1L] else month.toString()
+        return if (width == 5L) name else name + "月"
+    }
+    val names = when (locale) {
+        case "it" ->
+            [
+                "gennaio",
+                "febbraio",
+                "marzo",
+                "aprile",
+                "maggio",
+                "giugno",
+                "luglio",
+                "agosto",
+                "settembre",
+                "ottobre",
+                "novembre",
+                "dicembre"
+            ]
+        case "fr" ->
+            [
+                "janvier",
+                "février",
+                "mars",
+                "avril",
+                "mai",
+                "juin",
+                "juillet",
+                "août",
+                "septembre",
+                "octobre",
+                "novembre",
+                "décembre"
+            ]
+        case "de" ->
+            [
+                "Januar",
+                "Februar",
+                "März",
+                "April",
+                "Mai",
+                "Juni",
+                "Juli",
+                "August",
+                "September",
+                "Oktober",
+                "November",
+                "Dezember"
+            ]
+        case "es" ->
+            [
+                "enero",
+                "febrero",
+                "marzo",
+                "abril",
+                "mayo",
+                "junio",
+                "julio",
+                "agosto",
+                "septiembre",
+                "octubre",
+                "noviembre",
+                "diciembre"
+            ]
+        else ->
+            [
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December"
+            ]
+    }
+    val name = names[month - 1L]
+    return if (width == 5L)
+        name.substring(0L, 1L)
+    else if (width == 3L) name.substring(0L, 3L) else name
+}
+
+private fun weekdayLabel(locale: String, day: Long, width: Long): String {
+    if (locale == "zh") return (if (width == 3L) "周" else "星期") + "日一二三四五六".substring(day, day + 1L)
+    if (locale == "ja") return "日月火水木金土".substring(day, day + 1L) + (if (width == 3L) "" else "曜日")
+    val names = when (locale) {
+        case "it" -> ["domenica", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato"]
+        case "fr" -> ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"]
+        case "de" ->
+            ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"]
+        case "es" -> ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"]
+        else -> ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    }
+    return if (width >= 4L) names[day] else names[day].substring(0L, 3L)
+}
+
+internal fun displayCalendar(f: FormatSection, n: Double, system: Boolean): String {
+    if (n < 0.0 || n >= 2958466.0 - (if (system) 1462.0 else 0.0)) return "########"
+    val scale = pow(10.0, f.fraction.toDouble()).toLong()
+    val ticks = (n * 86400.0 * scale.toDouble() + 0.5).toLong()
+    val seconds = ticks / scale
+    val day = seconds / 86400L
+    val date = excelDay(day, system)
+    val weekday = (day + (if (system) 1462L else 0L) + 6L) % 7L
+    val hour = seconds / 3600L % 24L
+    val out = StringBuilder()
+    var fractional = 0L
+    var prior = ""
+    for (i in 0L..<f.parts.size) {
+        val p = f.parts[i]
+        val w = p.value.charLength
+        val width = min(w, 2L)
+        val value = when (p.code) {
+            case "y" ->
+                if (w > 2L)
+                    date.year.toString()
+                else
+                    (date.year % 100L).toString().padStart(2L, '0')
+
+            case "m" -> {
+                val minute = prior ==
+                    "h" ||
+                    prior ==
+                    "[h]" ||
+                    f.code(i + 1L) ==
+                    "s" ||
+                    f.code(i + 2L) ==
+                    "s"
+                if (minute)
+                    (seconds / 60L % 60L).toString().padStart(width, '0')
+                else if (w < 3L)
+                    date.month.toString().padStart(width, '0')
+                else
+                    monthLabel(f.locale, date.month, w)
+            }
+
+            case "a" -> weekdayLabel("zh", weekday, w)
+            case "d" ->
+                if (w < 3L)
+                    date.day.toString().padStart(width, '0')
+                else
+                    weekdayLabel(f.locale, weekday, w)
+            case "h" ->
+                (if (f.am) (hour + 11L) % 12L + 1L else hour).toString().padStart(width, '0')
+            case "s" -> (seconds % 60L).toString().padStart(width, '0')
+            case "[h]" -> (seconds / 3600L).toString().padStart(width, '0')
+            case "[m]" -> (seconds / 60L).toString().padStart(width, '0')
+            case "[s]" -> seconds.toString().padStart(width, '0')
+            case "am/pm" ->
+                if (f.locale == "zh")
+                    (if (hour < 12L) "上午" else "下午")
+                else if (hour < 12L) "AM" else "PM"
+            case "a/p" -> if (hour < 12L) "A" else "P"
+
+            case "0" -> {
+                fractional += 1L
+                if (fractional > f.fraction)
+                    "0"
+                else
+                    (ticks % scale)
+                        .toString()
+                        .padStart(f.fraction, '0')
+                        .substring(fractional - 1L, fractional)
+            }
+
+            else -> p.value
+        }
+        if (p.code in ["h", "[h]", "m", "s", "y", "d"]) prior = p.code
+        out.append(value)
+    }
+    return out.toString()
+}

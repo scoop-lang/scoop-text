@@ -14,16 +14,30 @@ fun example(): Array<Byte> {
 
 - `readPptx(bytes, limits)` 按根关系、幻灯片列表和各部件的独立关系读取，支持 Transitional 与 Strict 主命名空间。可传 `OpcLimits` 限制包大小。超链接只返回字符串，不访问外部文件。
 - 幻灯片画布与形状的坐标、尺寸、字号以磅为单位，旋转使用角度。颜色为不含井号的六位 RGB，空填充表示透明。数组顺序决定页序和叠放顺序。
-- `shape.text` 可直接编辑。文字未变时可复用 `paragraphs` 内各段的字体、超链接与对齐。要统一改字形应同时置空 `paragraphs`。表格使用换行分行、制表符分列。图片保留字节和 MIME 类型。
-- 形状读取可继承版式和母版中的占位坐标，以及部分主题字体与颜色。组合按平移与缩放展开。图表、OLE、ActiveX 等可通过 `shape.embedded` 与 [ObjectPresenter](../scoop.office.objects/README.md) 自定义呈现。写出时仅已读取的对象数据和预览以非激活扩展随包保存，原控件不会执行。
-- `writePptx` 生成新的主题、母版、版式、演示页、备注和资源。备注母版使用独立的主题部件。按[占位符继承规则](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/3ec954b2-37a6-41da-8973-04a592c91fb2)为页面生成对应版式，重复或越界的占位索引退化为独立形状。复杂组合变换、母版背景图、合并单元格、图表子资源、自定义路径和多媒体动画、宏和未映射的扩展会简化或丢失。请保留原件。
+- 改写 `shape.text` 时，`pptxRewriteRuns` 按字素边界重新映射文字范围。未变的开头和结尾保留原样式，中间被替换的内容按原范围的比例分配。段落、链接和字段保存在 `paragraphs`。可用 `pptxShapeProperty` 对整个对象设置字号、字色或字体。
+- `PptxPresentation.templates` 保存母版、版式和备注母版，包括未使用的版式及其形状。页面通过 `layoutId` 引用版式，版式通过 `parent` 引用母版。`pptxManageTemplate` 可新建、复制、重命名、删除或应用版式。`pptxTemplateProperty` 修改模板对象，`pptxResolveTemplates` 重新计算仍在继承的占位符位置。页面直接移动过的对象保留本地坐标。
+- 通过 `pptxDecorations` 和 `pptxBackgroundImage` 获取适用于本页的背景图形和图片。图片保留字节和 MIME 类型。组合的 `children` 保留局部坐标，`viewport` 对应子坐标系原点和范围。逐层应用缩放、翻转和旋转。可通过 `pptxGroupMember` 按 ID 编辑任意层成员。`pptxDuplicateShape` 给所有后代分配新 ID。
+- 表格纯文本按换行分行、制表符分列。`pptxTable` 返回行高、列宽、跨行跨列、样式 ID、带状行等条件区域以及各单元格覆盖值。`pptxTableBoxes` 解析显示尺寸和样式，跳过合并区域中被覆盖的单元格。`pptxTableCommand` 用从零开始的行、列定位单元格，支持合并、拆分、设置行高列宽、填充、边框、对齐和字体等。
+- `pptxNewChart` 创建嵌入图表，`pptxChartData` 和 `pptxEditChart` 使用首行系列名、首列类别的制表符分隔文本。图表模型与 [XLSX](../scoop.office.xlsx/README.md) 共用。未编辑图表保留原部件和嵌入工作簿。改写数据时同时更新图表缓存和内嵌工作簿，按系列建立新工作表，原工作簿内的公式和其他工作表不会迁移到新工作簿。
+- `pptxNotesMaster`、`pptxNotesPage`、`pptxNotesNumber` 读取或更新备注页码。新备注使用标准的 `sldNum` 占位符和 `slidenum` 字段。页面排序后刷新字段显示值。备注正文、逐页覆盖和母版分别保存，备注母版使用独立主题。
+- OLE 和 ActiveX 等对象经过 [ObjectPresenter](../scoop.office.objects/README.md) 提供非激活预览，不执行控件。SmartArt 结构编辑、部分内置表格样式和主题效果、外部数据链接、宏及未映射的扩展仍有限制。编辑复杂文件前请保留原件。
+
+## 编辑示例
+
+```scoop
+fun changeTable(table: PptxShape): PptxShape {
+    val merged = pptxTableCommand(table, 0L, 0L, "merge", rows = 1L, columns = 2L)
+    val shaded = pptxTableCommand(merged, 0L, 0L, "fill", "E1EDFA")
+    return pptxTableCommand(shaded, 0L, 0L, "size", "20")
+}
+```
 
 ## 标识、分节和放映
 
 `identifyPresentation` 给新文档中的幻灯片和对象补齐标识。打开 PPTX 时已完成这一步。页标识对应 `p:sldId`，对象标识对应页内的 `p:cNvPr`。重排时保留原标识，复制页时分配新页标识，复制对象时分配新的页内标识。在同一会话中避免复用已删除的标识。
 
 - `PptxSection` 的 GUID 和名称随页保存。连续页面属于同一节时共享 GUID。写出时按顺序生成 [p14:sectionLst](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/5bd8a237-8753-4d05-b757-c5e84e5d1ba6)。
-- `PptxTheme` 保存主主题名称、标题字体、正文字体和十二个 DrawingML 颜色槽。页面保存 `layout`、`layoutName` 和占位对象的几何。多母版文件以已解析的页面内容和首个主主题导出。
+- `PptxTheme` 保存主主题名称、标题字体、正文字体和十二个 DrawingML 颜色槽。页面保存 `layout`、`layoutName` 和占位对象的几何。导出时保留原来的母版与主题关系，新增版式会挂到相应的母版。
 - `PptxTransition` 的时长和定时换页均以毫秒表示，`advance = -1L` 关闭自动换页。`click` 单独控制单击换页。时长采用 [p14:dur](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/99b95b35-568a-4652-9cba-df3d1175952f) 并提供标准速度档位。
 - `PptxAnimation` 以对象 ID 为目标。按数组顺序编排出现、淡化、擦除、飞入和缩放，支持退出、延迟以及 `click`、`with`、`after` 三种触发。删除对象时一并移除指向它的效果。`pptxTimeline` 算出相对每个单击组起点的毫秒时间，组零进入页面即播放。
 - 标准演示时间线和常见过渡可写回 PPTX。未识别的预设会简化，交互触发器、按段落的子时间线、声音、视频和自定义运动路径无法完整还原。PPT、ODP 和旧版 DPS 适配器尚未映射这些新字段。

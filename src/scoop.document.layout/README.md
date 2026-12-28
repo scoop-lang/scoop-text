@@ -6,6 +6,8 @@
 
 横排正文的 `BlockFormat.leftOutset` 与 `rightOutset` 可以向左右页边距扩展可排区域，默认均为零。框内继续应用段落缩进。增量排版会以扩展后的宽度计算行数和复用位置。`DocumentNote.markerWidth` 是注释正文前的标号占位宽度，默认 24 个逻辑单位。宿主可以传入实际测量值。
 
+当段末硬分页符后只剩段落标记时，宿主可把尾部空片段的 `BlockFormat.collapseEmpty` 设为 `true`。横排分页保留插入点几何信息，下一段从同一位置开始。此设置仅影响空片段。
+
 ## 从正文生成目录和脚注
 
 ```scoop

@@ -3,6 +3,27 @@ package scoop.document.editor
 import scoop.text.*
 import scoop.text.layout.*
 
+private fun PageBand.withText(value: String): PageBand {
+    if (normal.size == 0L) return this.{normal: [BandLine(value, body, "left")]}
+    return this.{
+        normal: Array<BandLine>(normal.size) { i ->
+            if (i == 0L) normal[i].{text: value} else normal[i]
+        }
+    }
+}
+
+/** The prompt edits the first line of the default band. Keep first/even variants and fields. */
+internal fun Paper.withBandText(isHeader: Boolean, value: String): Paper {
+    val changed = if (isHeader) this.{header: value} else this.{footer: value}
+    val d = decor ?: return changed
+    val next = PageDecor(
+        if (isHeader) d.header.withText(value) else d.header,
+        if (isHeader) d.footer else d.footer.withText(value),
+        d.title, d.evenOdd, d.above, d.below, d.firstNumber
+    )
+    return changed.{decor: Some(next)}
+}
+
 internal fun documentCommand(editor: Editor, name: String, page: Long, clipboard: String): String {
     val doc = editor.doc
     val paper = doc.paper

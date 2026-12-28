@@ -1,0 +1,396 @@
+package scoop.office.pptx
+
+import scoop.collections.HashMap
+
+public fun pptxTemplate(deck: PptxPresentation, id: Long): PptxTemplate? {
+    for (t in deck.templates)
+        if (t.id == id) return Some(t)
+    return None
+}
+
+public fun pptxDecorations(deck: PptxPresentation, page: PptxSlide): Array<PptxShape> {
+    val layout = pptxTemplate(deck, page.layoutId) ?: return []
+    if (!page.showMaster) return []
+    val result = ArrayList<PptxShape>()
+    fun add(t: PptxTemplate) {
+        for (s in t.shapes)
+            if (s.placeholder == "" && !s.hidden) result.add(s)
+    }
+    if (layout.showMaster) {
+        when (pptxTemplate(deck, layout.parent)) {
+            case Some(val parent) -> add(parent)
+            case None -> Unit
+        }
+    }
+    add(layout)
+    return result.toArray()
+}
+
+public fun pptxBackgroundImage(deck: PptxPresentation, page: PptxSlide): PptxBackground {
+    if (!page.inheritBackground || page.picture.bytes.size > 0L) return page.picture
+    val layout = pptxTemplate(deck, page.layoutId) ?: return page.picture
+    if (layout.picture.bytes.size > 0L || layout.background != "") return layout.picture
+    return pptxTemplate(deck, layout.parent)?.picture ?: page.picture
+}
+
+private fun assignSlot(item: PptxShape, slot: PptxShape): PptxShape = item.{
+    x: slot.x,
+    y: slot.y,
+    width: slot.width,
+    height: slot.height,
+    rotation: slot.rotation,
+    flipX: slot.flipX,
+    flipY: slot.flipY,
+    inherited: true
+}
+
+private fun inheritSlots(items: Array<PptxShape>, slots: Array<PptxShape>, byRole: Boolean): Array<
+    PptxShape
+> {
+    val result = ArrayList<PptxShape>()
+    for (item in items) {
+        var resolved = item
+        if (item.inherited && item.placeholder != "") {
+            val role = when (item.placeholder) {
+                case "ctrTitle" -> "title"
+                case "obj" -> "body"
+                case "subTitle" -> "body"
+                else -> item.placeholder
+            }
+            for (s in slots) {
+                if (s.placeholder == "") continue
+                if (if (byRole)
+                    role == s.placeholder
+                else
+                    item.placeholderIndex == s.placeholderIndex
+                ) {
+                    resolved = assignSlot(item, s)
+                    break
+                }
+            }
+        }
+        result.add(resolved)
+    }
+    return result.toArray()
+}
+
+/** Re-resolve inherited positions only. A directly moved shape remains local. */
+public fun pptxResolveTemplates(deck: PptxPresentation): PptxPresentation {
+    if (deck.templates.size == 0L) return deck
+    val templates = Array<PptxTemplate>(deck.templates.size) { i ->
+        val t = deck.templates[i]
+        val m = pptxTemplate(deck, t.parent)
+        if (t.kind != "layout" || m?.id == None)
+            t
+        else
+            t.{shapes: inheritSlots(t.shapes, m!!.shapes, true)}
+    }
+    val current = deck.{templates: templates}
+    return current.{
+        slides: Array<PptxSlide>(deck.slides.size) { i ->
+            val p = deck.slides[i]
+            when (pptxTemplate(current, p.layoutId)) {
+                case None -> p
+
+                case Some(val layout) -> {
+                    val parent = pptxTemplate(current, layout.parent)
+                    val color = if (layout.background != "")
+                        layout.background
+                    else
+                        parent?.background ?: ""
+                    p.{
+                        layoutName: layout.name,
+                        layout: layout.layout,
+                        shapes: inheritSlots(p.shapes, layout.shapes, false),
+                        background: if (p.inheritBackground && color != "") color else p.background
+                    }
+                }
+            }
+        }
+    }
+}
+
+public fun pptxUpdateTemplate(deck: PptxPresentation, template: PptxTemplate): PptxPresentation {
+    val previous = pptxTemplate(deck, template.id) ?:
+        throw IllegalArgumentException(Some("Missing template"))
+    if (template.kind != previous.kind)
+        throw IllegalArgumentException(Some("Invalid template kind"))
+    val templates = Array<PptxTemplate>(deck.templates.size) { i ->
+        val t = deck.templates[i]
+        if (t.id == template.id) template else t
+    }
+    return pptxResolveTemplates(deck.{templates: templates})
+}
+
+private fun applySlots(slide: PptxSlide, layout: PptxTemplate, allocate: () -> Long): PptxSlide {
+    val used = HashMap<Long, Boolean>()
+    val shapes = ArrayList<PptxShape>()
+    for (s in slide.shapes) {
+        var item = s
+        if (s.placeholder != "") {
+            item = s.{placeholder: "", placeholderIndex: 0L, inherited: false}
+            for (slot in layout.shapes) {
+                if (slot.placeholder == "" || slot.placeholderIndex != s.placeholderIndex) continue
+                item = assignSlot(s, slot).{placeholder: slot.placeholder}
+                used[slot.placeholderIndex] = true
+                break
+            }
+        }
+        shapes.add(item)
+    }
+    for (slot in layout.shapes) {
+        if (slot.placeholder ==
+            "" ||
+            slot.placeholder ==
+            "dt" ||
+            slot.placeholder ==
+            "sldNum" ||
+            slot.placeholder ==
+            "ftr" ||
+            used[slot.placeholderIndex] ==
+            Some(true)
+        )
+            continue
+        shapes
+            .add(
+                assignSlot(
+                    PptxShape(
+                        id = allocate(), placeholder = slot.placeholder, placeholderIndex = slot
+                            .placeholderIndex,
+                        font = slot.font, align = slot.align
+                    ),
+                    slot
+                )
+            )
+    }
+    return slide.{
+        shapes: shapes.toArray(),
+        layoutId: layout.id,
+        layout: layout.layout,
+        layoutName: layout.name
+    }
+}
+
+/** Create masters and layouts, duplicate, rename, remove unused entries or
+ * apply a layout to a zero-based page. Removing an in-use template is rejected. */
+public fun pptxManageTemplate(
+    deck: PptxPresentation,
+    page: Long,
+    action: String,
+    id: Long,
+    name: String,
+    allocate: () -> Long
+): PptxPresentation {
+    val templates = ArrayList<PptxTemplate>()
+    var next = 2147483648L
+    var master = 0L
+    for (t in deck.templates) {
+        if (t.id >= next) next = t.id + 1L
+        if (t.kind == "master" && (master == 0L || t.id == id)) master = t.id
+        if (action == "remove" && t.id == id) continue
+        templates.add(t)
+    }
+    val current = deck.slides[page]
+    val item = pptxTemplate(deck, id)
+    if (action == "master" || action == "layout") {
+        if (action == "master" || master == 0L) {
+            master = next
+            next += 1L
+            templates.add(PptxTemplate(master, "master", if (action == "master") name else "母版"))
+        } else if (item?.kind == Some("layout")) master = item!!.parent
+        val slots = ArrayList<PptxShape>()
+        for (s in current.shapes)
+            if (s.placeholder != "")
+                slots.add(s.{text: "", paragraphs: [], inherited: false, source: None})
+        templates
+            .add(
+                PptxTemplate(
+                    next,
+                    "layout",
+                    if (action == "master") "自定义" else name,
+                    master,
+                    current.layout,
+                    slots.toArray()
+                )
+            )
+        return deck.{templates: templates.toArray()}
+    }
+    val t = item ?: throw IllegalArgumentException(Some("Missing template"))
+    if (action == "rename") return pptxUpdateTemplate(deck, t.{name: name})
+    if (action == "apply" && t.kind == "layout") {
+        val updated = applySlots(current, t, allocate)
+        return pptxResolveTemplates(
+            deck.{
+                slides: Array<PptxSlide>(deck.slides.size) { i ->
+                    if (i == page) updated else deck.slides[i]
+                }
+            }
+        )
+    }
+    if (action == "duplicate") {
+        templates.add(t.{id: next, name: name})
+        if (t.kind == "master") {
+            val parent = next
+            for (child in deck.templates)
+                if (child.parent == t.id && child.kind == "layout") {
+                    next += 1L
+                    templates.add(child.{id: next, parent: parent})
+                }
+        }
+    } else if (action == "remove") {
+        for (p in deck.slides)
+            if (p.layoutId == id) throw IllegalArgumentException(Some("该版式仍有页面使用"))
+        for (child in templates)
+            if (child.parent == id) throw IllegalArgumentException(Some("请先删除母版下的版式"))
+    } else
+        throw IllegalArgumentException(Some("Invalid template operation"))
+    return deck.{templates: templates.toArray()}
+}
+
+private fun defaultNumber(number: Long): PptxShape {
+    val f = PptxFont(12.0, color = "535B66")
+    return PptxShape(
+        number.toString(), 408.0, 675.0, 108.0, 24.0, name = "幻灯片编号", font = f, align = "right",
+        paragraphs = [
+            PptxParagraph(
+                [
+                    PptxRun(
+                        number.toString(),
+                        f,
+                        field = "slidenum",
+                        fieldId = "{B8323702-C9C1-4471-BCA5-CC1F7E430DB7}"
+                    )
+                ],
+                "right"
+            )
+        ],
+        placeholder = "sldNum", placeholderIndex = 5L, id = 4L
+    )
+}
+
+internal fun defaultNotes(notes: String, number: Long, master: Boolean): PptxTemplate =
+    PptxTemplate(
+        1L,
+        if (master) "notesMaster" else "notes",
+        shapes = [
+            PptxShape("", 24.0, 36.0, 492.0, 312.0, placeholder = "sldImg", id = 2L),
+            PptxShape(
+                notes,
+                24.0,
+                376.0,
+                492.0,
+                280.0,
+                placeholder = "body",
+                placeholderIndex = 1L,
+                id = 3L
+            ),
+            defaultNumber(number).{inherited: !master}
+        ]
+    )
+
+public fun pptxNotesMaster(deck: PptxPresentation): PptxTemplate {
+    for (t in deck.templates)
+        if (t.kind == "notesMaster") return t
+    return defaultNotes("", deck.firstNumber, true)
+}
+
+private fun inheritedNotes(deck: PptxPresentation, text: String, number: Long): PptxTemplate {
+    val master = pptxNotesMaster(deck)
+    val defaults = defaultNotes(text, number, false)
+    for (s in master.shapes) {
+        if (s.placeholder != "sldNum") continue
+        val slots = defaults.shapes
+        val page = slots[2L]
+        val f = page.paragraphs[0L].runs[0L]
+        val numberSlot = page.{
+            font: s.font,
+            placeholderIndex: s.placeholderIndex,
+            align: s.align,
+            hidden: s.hidden || !master.showNumber,
+            paragraphs: [PptxParagraph([f.{font: s.font}], s.align)]
+        }
+        return defaults.{
+            parent: master.id,
+            shapes: [slots[0L], slots[1L], numberSlot],
+            showNumber: master.showNumber
+        }
+    }
+    return defaults
+}
+
+public fun pptxNotesPage(deck: PptxPresentation, index: Long): PptxTemplate {
+    val s = deck.slides[index]
+    val number = deck.firstNumber + index
+    val page = s.notesPage ?: inheritedNotes(deck, s.notes, number)
+    val slots = ArrayList<PptxShape>()
+    var hasBody = false
+    var largest = 1L
+    for (slot in page.shapes) {
+        if (slot.id > largest) largest = slot.id
+        if (slot.placeholder == "body" && !hasBody) {
+            hasBody = true
+            slots.add(slot.{text: s.notes})
+        } else if (slot.placeholder == "sldNum") {
+            val paragraphs = Array<PptxParagraph>(slot.paragraphs.size) { i ->
+                val p = slot.paragraphs[i]
+                p.{
+                    runs: Array<PptxRun>(p.runs.size) { j ->
+                        val r = p.runs[j]
+                        if (r.field == "slidenum") r.{text: number.toString()} else r
+                    }
+                }
+            }
+            slots
+                .add(
+                    slot.{
+                        text: if (paragraphs.size == 0L) slot.text else pptxText(paragraphs),
+                        paragraphs: paragraphs
+                    }
+                )
+        } else
+            slots.add(slot)
+    }
+    if (!hasBody && s.notes != "")
+        slots.add(defaultNotes(s.notes, number, false).shapes[1L].{id: largest + 1L})
+    return page.{shapes: inheritSlots(slots.toArray(), pptxNotesMaster(deck).shapes, true)}
+}
+
+/** Change number visibility or formatting at the master or current page. */
+public fun pptxNotesNumber(
+    deck: PptxPresentation,
+    index: Long,
+    master: Boolean,
+    visible: Boolean,
+    modify: (PptxShape) -> PptxShape
+): PptxPresentation {
+    val template = if (master) pptxNotesMaster(deck) else pptxNotesPage(deck, index)
+    val slots = ArrayList<PptxShape>()
+    var found = false
+    var largest = 1L
+    for (s in template.shapes) {
+        if (s.id > largest) largest = s.id
+        if (s.placeholder == "sldNum") {
+            slots.add(modify(s).{hidden: !visible})
+            found = true
+        } else
+            slots.add(s)
+    }
+    if (!found)
+        slots
+            .add(
+                modify(defaultNumber(deck.firstNumber + index)).{id: largest + 1L, hidden: !visible}
+            )
+    val changed = template.{shapes: slots.toArray(), showNumber: visible}
+    if (!master)
+        return deck.{
+            slides: Array<PptxSlide>(deck.slides.size) { i ->
+                val s = deck.slides[i]
+                if (i == index) s.{notesPage: Some(changed)} else s
+            }
+        }
+    val templates = ArrayList<PptxTemplate>()
+    for (t in deck.templates)
+        if (t.kind != "notesMaster") templates.add(t)
+    templates.add(changed)
+    return deck.{templates: templates.toArray()}
+}

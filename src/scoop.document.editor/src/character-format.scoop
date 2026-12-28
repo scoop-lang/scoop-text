@@ -1,0 +1,71 @@
+package scoop.document.editor
+
+import scoop.text.layout.RunStyle
+import scoop.text.toLongOrNone
+
+// Low 31 bits are shared with the browser palette. Keep Word vertical alignment
+// independent from manual baseline positions and from the selected ink.
+internal val wordRgbFlag = 1073741824L
+
+internal val wordScriptFlag = 4294967296L
+
+internal val wordScriptScale = 0.65
+
+public fun wordScript(style: RunStyle): String {
+    if ((style.paintId and wordScriptFlag) == 0L) return ""
+    return if (style.baselineShift > 0.0) "上标" else "下标"
+}
+
+private fun baseSize(style: RunStyle): Double = if (wordScript(style) == "")
+    style.font.size
+else
+    style.font.size / wordScriptScale
+
+public fun wordPointSize(style: RunStyle): Double = baseSize(style) * 0.75
+
+internal fun scriptStyle(style: RunStyle, name: String, pixels: Double): RunStyle {
+    if (name == "")
+        return style.{
+            font: style.font.{size: pixels},
+            baselineShift: if (wordScript(style) == "") style.baselineShift else 0.0,
+            paintId: style.paintId and (wordScriptFlag - 1L)
+        }
+    return style.{
+        font: style.font.{size: pixels * wordScriptScale},
+        baselineShift: pixels * (if (name == "上标") 0.35 else -0.2),
+        paintId: style.paintId or wordScriptFlag
+    }
+}
+
+internal fun toggleWordScript(editor: Editor, name: String) {
+    val next = if (wordScript(editor.current) == name) "" else name
+    editor.format { style -> scriptStyle(style, next, baseSize(style)) }
+}
+
+/** The toolbar and Word use points. Text layout uses logical pixels. */
+public fun applyWordSize(editor: Editor, points: Double) {
+    if (!(points >= 1.0 && points <= 400.0))
+        throw IllegalArgumentException(Some("字号须在 1 到 400 磅之间"))
+    editor.format { style -> scriptStyle(style, wordScript(style), fromPoints(points)) }
+}
+
+internal fun stepWordSize(editor: Editor, delta: Double) {
+    editor
+        .format { style ->
+            val points = wordPointSize(style) + delta
+            if (points < 1.0 || points > 400.0)
+                style
+            else
+                scriptStyle(style, wordScript(style), fromPoints(points))
+        }
+}
+
+/** An empty value resets automatic color without touching decorations or vertical alignment. */
+public fun applyWordColor(editor: Editor, hex: String) {
+    if (hex != "" && hex.charLength != 6L) throw IllegalArgumentException(Some("字色须为六位 RGB 十六进制"))
+    for (c in hex)
+        if (c !in '0'..'9' && c !in 'a'..'f' && c !in 'A'..'F')
+            throw IllegalArgumentException(Some("字色须为六位 RGB 十六进制"))
+    val ink = if (hex == "") 0L else wordRgbFlag + hex.toLongOrNone(16)!! * 64L
+    editor.format { style -> style.{paintId: ink + (style.paintId and (wordScriptFlag + 56L))} }
+}

@@ -101,7 +101,11 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
 }
 
 private fun readStyle(a: JsonValue): RunStyle {
-    check(a.realAt(0L) >= 1.0 && a.realAt(0L) <= 250.0 && a.longAt(1L) in 1L..1000L)
+    val minimum = if ((a.longAt(3L) and wordScriptFlag) != 0L)
+        fromPoints(1.0) * wordScriptScale
+    else
+        1.0
+    check(a.realAt(0L) >= minimum && a.realAt(0L) <= fromPoints(400.0) && a.longAt(1L) in 1L..1000L)
     val f = face.{
         families: if (a.size > 8L)
             Array<String>(a[8L].size) { i -> a[8L][i].asString() }
@@ -152,6 +156,13 @@ private fun storedLines(lines: Array<BandLine>): JsonValue = jsonArray {
                 )
                 add(flag(line.positional))
                 add(flag(line.implicitSpacing))
+                if (line.cachedFields.size > 0L)
+                    add(
+                        jsonArray {
+                            for (value in line.cachedFields)
+                                add(str(value))
+                        }
+                    )
             }
         )
 }
@@ -171,7 +182,11 @@ private fun loadLines(value: JsonValue): Array<BandLine> = Array<BandLine>(value
                 DocxTab(a[7L][j].realAt(0L), a[7L][j][1L].asString())
             },
             positional: a[8L].asBoolean(),
-            implicitSpacing: a.size > 9L && a[9L].asBoolean()
+            implicitSpacing: a.size > 9L && a[9L].asBoolean(),
+            cachedFields: if (a.size > 10L)
+                Array<String>(a[10L].size) { j -> a[10L][j].asString() }
+            else
+                []
         }
 }
 
@@ -220,6 +235,15 @@ private fun numberingData(n: DocxNumbering): JsonValue = jsonArray {
                         add(str(l.pattern))
                         add(num(l.restart))
                         add(str(l.suffix))
+                        add(flag(l.left != None));
+                        add(real(l.left ?: 0.0))
+                        add(flag(l.hanging != None));
+                        add(real(l.hanging ?: 0.0))
+                        add(str(l.alignment));
+                        add(flag(l.legal));
+                        add(str(l.styleId))
+                        add(num(l.fontMask));
+                        if (l.fontMask != 0L) add(savedFont(l.font))
                     }
                 )
         }
@@ -241,7 +265,14 @@ private fun loadNumbering(value: JsonValue?): DocxNumbering? {
                     l[1L].asString(),
                     l[2L].asString(),
                     l.longAt(3L),
-                    l[4L].asString()
+                    l[4L].asString(),
+                    if (l.size > 6L && l[5L].asBoolean()) Some(l.realAt(6L)) else None,
+                    if (l.size > 8L && l[7L].asBoolean()) Some(l.realAt(8L)) else None,
+                    if (l.size > 9L) l[9L].asString() else "left",
+                    l.size > 10L && l[10L].asBoolean(),
+                    if (l.size > 11L) l[11L].asString() else "",
+                    if (l.size > 13L) loadedFont(l[13L]) else DocxFont(),
+                    if (l.size > 12L) l.longAt(12L) else 0L
                 )
             }
         )
@@ -353,6 +384,7 @@ private fun rule(f: Format): JsonValue = jsonObject {
     if (p.useRunMetrics) add("useRunMetrics", flag(true))
     if (p.advanceQuantum != None) add("advanceQuantum", real(p.advanceQuantum!!))
     if (p.leadingBefore != 0.5) add("leadingBefore", real(p.leadingBefore))
+    if (f.direct != 0L) add("direct", num(f.direct))
     if (f.sourceStyle != "") add("sourceStyle", str(f.sourceStyle))
     if (f.contextual) add("contextual", flag(true))
     if (f.hanging != None) add("hanging", real(f.hanging!!))
@@ -477,7 +509,7 @@ private fun readRule(v: JsonValue): Format {
             }
     )
     val styleName = v["styleName"]?.asString() ?: ""
-    if (styleName != "") wordStyles.resolve(styleName)
+    if (styleName != "" && v["sourceStyle"]?.asString() == None) wordStyles.resolve(styleName)
     val rule = Format(
         p, s.realAt(0L), s.realAt(1L), f[0L].asBoolean(), f[1L].asBoolean(), f.longAt(2L),
         starts[f.index(3L, starts.size)], lists[a.index(2L, lists.size)], a[3L].asBoolean(), a[4L]
@@ -486,7 +518,8 @@ private fun readRule(v: JsonValue): Format {
         styleName, number = loadNumbering(v["listSource"]), markerWidth = v["markerWidth"]
             ?.asDouble(),
         row = loadRow(v["row"]), section = loadDecoration(v["section"]),
-        sourceStyle = v["sourceStyle"]?.asString() ?: "", contextual = v["contextual"]
+        sourceStyle = v["sourceStyle"]?.asString() ?: "", direct = v["direct"]?.asLong() ?: 0L,
+        contextual = v["contextual"]
             ?.asBoolean() ?:
             false, hanging = v["hanging"]?.asDouble(),
         leftOutset = v["leftOutset"]?.asDouble() ?: 0.0, rightOutset = v["rightOutset"]
@@ -494,7 +527,7 @@ private fun readRule(v: JsonValue): Format {
             0.0
     )
     val n = v["numbering"] ?: return rule
-    check(rule.list == ListKind.Decimal && n.size == 4L)
+    check(rule.list != ListKind.None && n.size == 4L)
     val result = rule.{
         listLevel: n.longAt(0L),
         listRestart: n[1L].asBoolean(),
@@ -514,6 +547,24 @@ private fun storyData(doc: Story): JsonValue {
     check(source.ruby.size == 0L && source.combined.size == 0L)
     return jsonObject {
         add("wordLite", num(1L))
+        if (doc.styleSheet?.definitions?.size != None)
+            add("styles", styleSheetData(doc.styleSheet!!))
+        if (doc.characters.size > 0L)
+            add(
+                "characters",
+                jsonArray {
+                    for (span in doc.characters)
+                        add(
+                            jsonArray {
+                                add(num(span.range.start))
+                                add(num(span.range.end))
+                                add(str(span.id))
+                                add(num(span.direct))
+                            }
+                        )
+                }
+            )
+        if (doc.validFields()) add("pageFields", flag(true))
         add("text", str(source.text))
         if (doc.cellTabs.size > 0L)
             add(
@@ -633,17 +684,55 @@ private fun storyData(doc: Story): JsonValue {
                                 case None -> check(item.image == "")
                             }
                             if (item.image != "") add(str(item.image))
-                            if (item.wrap != "") {
+                            if (item.wrap != "" || item.crop != DocxCrop()) {
                                 add(str(item.wrap))
                                 add(flag(item.foreground))
                                 add(str(item.relativeX))
                                 add(str(item.relativeY))
+                                if (item.crop != DocxCrop()) {
+                                    add(num(item.crop.left))
+                                    add(num(item.crop.top))
+                                    add(num(item.crop.right))
+                                    add(num(item.crop.bottom))
+                                }
                             }
                         }
                     )
             }
         )
-        if (doc.notes.size > 0L)
+        if (doc.notes.size > 0L) {
+            var hasDetails = false
+            for (n in doc.notes)
+                if (n.date != "" || n.initials != "" || n.replyDetails.size > 0L) hasDetails = true
+            if (hasDetails)
+                add(
+                    "commentDetails",
+                    jsonArray {
+                        for (n in doc.notes)
+                            add(
+                                jsonArray {
+                                    add(str(n.date))
+                                    add(str(n.initials))
+                                    for (reply in n.replyDetails)
+                                        add(
+                                            jsonArray {
+                                                add(str(reply.text))
+                                                add(str(reply.author))
+                                                add(str(reply.date))
+                                                add(str(reply.initials))
+                                            }
+                                        )
+                                }
+                            )
+                    }
+                )
+            add(
+                "noteReferences",
+                jsonArray {
+                    for (n in doc.notes)
+                        add(str(n.reference))
+                }
+            )
             add(
                 "noteAuthors",
                 jsonArray {
@@ -651,6 +740,7 @@ private fun storyData(doc: Story): JsonValue {
                         add(str(n.author))
                 }
             )
+        }
         add(
             "notes",
             jsonArray {
@@ -685,6 +775,7 @@ private fun storyData(doc: Story): JsonValue {
                                 add(flag(entry.formatting))
                                 add(flag(entry.cut))
                                 add(storyData(entry.before))
+                                if (entry.date != "") add(str(entry.date))
                             }
                         )
                     }
@@ -760,7 +851,11 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             if (a.size > 10L) a[10L].asString() else "column", if (a.size > 11L)
                 a[11L].asString()
             else
-                "paragraph"
+                "paragraph",
+            if (a.size > 15L)
+                DocxCrop(a.longAt(12L), a.longAt(13L), a.longAt(14L), a.longAt(15L))
+            else
+                DocxCrop()
         )
     }
     val p = v.field("paper")
@@ -792,13 +887,27 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         }
     )
     val authors = v["noteAuthors"]
+    val references = v["noteReferences"]
+    val details = v["commentDetails"]
     val list = v.field("notes")
     val notes = Array<Note>(list.size) { i ->
         val r = list[i].range()
         source.index.check(r)
-        Note(
+        val kind = kinds[list[i].index(2L, kinds.size)]
+        val reference = if (i < (references?.size ?: 0L))
+            references!![i].asString()
+        else if ((kind == NoteKind.Footnote || kind == NoteKind.Endnote) && list[i].size > 6L) {
+            // Older files carried the imported note's typeface, but no explicit reference.
+            val value = source.index.slice(r)
+            if (value.toLongOrNone() != None && source.styleAt(r.start).baselineShift > 0.0)
+                value
+            else
+                ""
+        } else
+            ""
+        val note = Note(
             r,
-            kinds[list[i].index(2L, kinds.size)],
+            kind,
             list[i][3L].asString(),
             if (list[i].size > 4L) list[i][4L].asString() else "",
             if (list[i].size > 5L) list[i][5L].asBoolean() else false,
@@ -807,8 +916,19 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             )
                 authors!![i].asString()
             else
-                ""
+                "", reference
         )
+        if (i >= (details?.size ?: 0L))
+            note
+        else {
+            val item = details!![i]
+            check(item.size >= 2L)
+            val replies = Array<DocxReply>(item.size - 2L) { j ->
+                val r = item[j + 2L]
+                DocxReply(r[0L].asString(), r[1L].asString(), r[2L].asString(), r[3L].asString())
+            }
+            note.{date: item[0L].asString(), initials: item[1L].asString(), replyDetails: replies}
+        }
     }
     val storedTabs = v["cellTabs"]
     val tabs = Array<Long>(storedTabs?.size ?: 0L) { i ->
@@ -818,7 +938,19 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         check(source.index.slice(ByteRange(at, at + 1L)) == "\t")
         at
     }
-    val story = Story(source, formats, paper, notes, embeds.toArray(), cellTabs = tabs)
+    val ranges = v["characters"] ?: jsonArray {}
+    val characters = Array<CharacterRange>(ranges.size) { i ->
+        val entry = ranges[i]
+        val span = entry.range()
+        source.index.check(span)
+        check(span.end > span.start && (i == 0L || ranges[i - 1L].longAt(1L) <= span.start))
+        CharacterRange(span, entry[2L].asString(), entry.longAt(3L))
+    }
+    val loaded = Story(
+        source, formats, paper, notes, embeds.toArray(), cellTabs = tabs,
+        styleSheet = loadStyleSheet(v["styles"]), characters = characters
+    )
+    val story = if (v["pageFields"]?.asBoolean() == Some(true)) loaded.withFieldCache() else loaded
     val changes = v["changes"] ?: return story
     check(root)
     val pending = ArrayList<TrackedEdit>()
@@ -841,7 +973,110 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
                 for (existing in prior.before.input.objects)
                     check(existing.key != obj.key)
         }
-        pending.add(TrackedEdit(r, part, a[2L].asString(), a[3L].asBoolean(), a[4L].asBoolean()))
+        val date = if (a.size > 6L) a[6L].asString() else ""
+        pending
+            .add(TrackedEdit(r, part, a[2L].asString(), a[3L].asBoolean(), a[4L].asBoolean(), date))
     }
     return story.{changes: pending.toArray()}
+}
+
+// Store definition values in Word units. Converting through the platform
+// typeface would lose theme-derived Asian fonts, kerning thresholds and zeros.
+private fun savedFont(f: DocxFont): JsonValue = jsonArray {
+    add(str(f.latin));
+    add(str(f.eastAsia));
+    add(real(f.size))
+    add(flag(f.bold));
+    add(flag(f.italic));
+    add(str(f.color));
+    add(str(f.language))
+    add(real(f.tracking));
+    add(real(f.shift));
+    add(flag(f.underline));
+    add(flag(f.strike))
+    add(str(f.highlight));
+    add(real(f.kerningFrom));
+    add(str(f.script))
+}
+
+private fun loadedFont(a: JsonValue): DocxFont = DocxFont(
+    a[0L].asString(), a[1L].asString(), a.realAt(2L), a[3L].asBoolean(), a[4L].asBoolean(),
+    a[5L].asString(), a[6L].asString(), a.realAt(7L), a.realAt(8L), a[9L].asBoolean(),
+    a[10L].asBoolean(), a[11L].asString(), a.realAt(12L), a[13L].asString()
+)
+
+private fun styleProperties(p: DocxParagraphStyle): JsonValue = jsonArray {
+    add(savedFont(p.font));
+    add(str(p.alignment))
+    add(real(p.before));
+    add(real(p.after));
+    add(real(p.line));
+    add(str(p.lineRule))
+    add(real(p.left));
+    add(real(p.right));
+    add(real(p.firstLine))
+    add(flag(p.keepNext));
+    add(flag(p.keepLines));
+    add(flag(p.widows));
+    add(flag(p.pageBefore))
+    add(flag(p.contextual));
+    add(num(p.heading));
+    add(flag(p.overflowPunctuation))
+    add(
+        jsonArray {
+            for (tab in p.tabs)
+                add(
+                    jsonArray {
+                        add(real(tab.distance));
+                        add(str(tab.alignment))
+                    }
+                )
+        }
+    )
+    if (p.numbering?.id != None) add(numberingData(p.numbering!!))
+}
+
+private fun loadProperties(a: JsonValue): DocxParagraphStyle = DocxParagraphStyle(
+    font = loadedFont(a[0L]), alignment = a[1L].asString(), before = a.realAt(2L), after = a
+        .realAt(3L),
+    line = a.realAt(4L), lineRule = a[5L].asString(), left = a.realAt(6L), right = a.realAt(7L),
+    firstLine = a.realAt(8L), keepNext = a[9L].asBoolean(), keepLines = a[10L].asBoolean(),
+    widows = a[11L].asBoolean(), pageBefore = a[12L].asBoolean(), contextual = a[13L].asBoolean(),
+    heading = a.longAt(14L), overflowPunctuation = a[15L].asBoolean(),
+    tabs = Array<DocxTab>(a[16L].size) { i ->
+        DocxTab(a[16L][i].realAt(0L), a[16L][i][1L].asString())
+    },
+    numbering = if (a.size > 17L) loadNumbering(Some(a[17L])) else None
+)
+
+private fun styleSheetData(sheet: DocxStyleSheet): JsonValue = jsonArray {
+    add(styleProperties(sheet.defaults))
+    for (entry in sheet.definitions)
+        add(
+            jsonArray {
+                add(str(entry.id));
+                add(str(entry.name));
+                add(str(entry.kind));
+                add(str(entry.basedOn))
+                add(str(entry.next));
+                add(str(entry.linked));
+                add(flag(entry.standard))
+                add(num(entry.defined));
+                add(styleProperties(entry.properties))
+            }
+        )
+}
+
+private fun loadStyleSheet(v: JsonValue?): DocxStyleSheet? {
+    val data = v ?: return None
+    check(data.size > 0L)
+    val styles = Array<DocxNamedStyle>(data.size - 1L) { i ->
+        val a = data[i + 1L]
+        DocxNamedStyle(
+            a[0L].asString(), a[1L].asString(), a[2L].asString(), a[3L].asString(),
+            a[4L].asString(), a[5L].asString(), a[6L].asBoolean(), loadProperties(a[8L]), a
+                .longAt(7L)
+        )
+    }
+    return Some(DocxStyleSheet(styles, loadProperties(data[0L])))
 }

@@ -77,7 +77,7 @@ private class ChartWriter(private val xml: XmlWriter) {
         end()
         if (ref != "") end()
     }
-    private fun series(item: XlsxSeries, index: Long, line: Boolean, k: String) {
+    private fun series(item: XlsxSeries, index: Long, line: Boolean, k: String, stacked: Boolean) {
         begin("ser")
         prop("idx", index.toString())
         prop("order", index.toString())
@@ -102,6 +102,23 @@ private class ChartWriter(private val xml: XmlWriter) {
             prop("size", "5")
             end()
         }
+        if (!stacked &&
+            item.trendline !=
+            "" &&
+            xlsxTrendKind(item.trendline) &&
+            k !=
+            "radar" &&
+            k !=
+            "pie" &&
+            k !=
+            "doughnut"
+        ) {
+            begin("trendline")
+            prop("trendlineType", item.trendline)
+            if (item.trendline == "movingAvg") prop("period", item.period.toString())
+            if (item.trendline == "poly") prop("order", item.order.toString())
+            end()
+        }
         if (item.labelRef != "" || item.labels.size > 0L) {
             begin(if (k == "scatter") "xVal" else "cat")
             points(item.labelRef, item.labels, k == "scatter")
@@ -113,21 +130,32 @@ private class ChartWriter(private val xml: XmlWriter) {
         if (line && k != "radar") prop("smooth", "0")
         end()
     }
-    private fun axis(category: Boolean, horizontal: Boolean, scatter: Boolean, label: String) {
+    private fun axis(
+        category: Boolean,
+        horizontal: Boolean,
+        scatter: Boolean,
+        label: String,
+        second: Boolean = false
+    ) {
         begin(if (category && !scatter) "catAx" else "valAx")
-        prop("axId", if (category) "1" else "2")
+        val x = if (second) "3" else "1"
+        val y = if (second) "4" else "2"
+        prop("axId", if (category) x else y)
         begin("scaling")
         prop("orientation", "minMax")
         end()
-        prop("delete", "0")
-        prop("axPos", if (category != horizontal) "b" else "l")
-        if (!category) xml.emptyElement("c:majorGridlines")
+        prop("delete", if (second && category) "1" else "0")
+        prop(
+            "axPos",
+            if (category != horizontal) (if (second) "t" else "b") else if (second) "r" else "l"
+        )
+        if (!category && !second) xml.emptyElement("c:majorGridlines")
         if (label != "") title(label)
         prop("majorTickMark", "none")
         prop("minorTickMark", "none")
         prop("tickLblPos", "nextTo")
-        prop("crossAx", if (category) "2" else "1")
-        prop("crosses", "autoZero")
+        prop("crossAx", if (category) y else x)
+        prop("crosses", if (second && !category) "max" else "autoZero")
         if (category && !scatter) {
             prop("auto", "1")
             prop("lblAlgn", "ctr")
@@ -149,52 +177,58 @@ private class ChartWriter(private val xml: XmlWriter) {
         if (chart.title != "") title(chart.title) else prop("autoTitleDeleted", "1")
         begin("plotArea")
         xml.emptyElement("c:layout")
-        begin(if (bar) "barChart" else k + "Chart")
-        if (bar) prop("barDir", if (k == "bar") "bar" else "col")
-        if (scatter) prop("scatterStyle", "lineMarker")
-        if (radar) prop("radarStyle", "marker")
-        if (!pie && !scatter && !radar)
-            prop(
-                "grouping",
-                if (chart.grouping == "stacked" || chart.grouping == "percentStacked")
-                    chart.grouping
-                else if (bar) "clustered" else "standard"
-            )
-        prop("varyColors", if (pie) "1" else "0")
         val split = if (k == "combo" && chart.series.size > 1L)
             chart.series.size - 1L
         else
             chart.series.size
-        for (i in 0L..<split)
-            series(chart.series[i], i, k == "line" || radar || scatter, k)
-        if (chart.dataLabels) {
-            begin("dLbls");
-            prop("showVal", "1");
-            end()
-        }
-        if (k == "doughnut") prop("holeSize", "50")
-        if (!pie) {
-            if (bar && chart.grouping != "standard") prop("overlap", "100")
-            prop("axId", "1")
-            prop("axId", "2")
-        }
-        end()
-        if (!pie) {
-            if (split < chart.series.size) {
-                begin("lineChart");
-                prop("grouping", "standard")
-                series(chart.series[split], split, true, "line")
+        var primary = false
+        var secondary = false
+        for (second in [false, true]) {
+            for (extra in [false, true]) {
+                val first = if (extra) split else 0L
+                val last = if (extra) chart.series.size else split
+                val indices = ArrayList<Long>()
+                for (i in first..<last)
+                    if (second == (!pie && !radar && chart.series[i].secondary)) indices.add(i)
+                if (indices.size == 0L) continue
+                if (second) secondary = true else primary = true
+                val type = if (extra) "line" else k
+                val bars = bar && !extra
+                val stacked = !extra &&
+                    (chart.grouping == "stacked" || chart.grouping == "percentStacked")
+                begin(if (bars) "barChart" else type + "Chart")
+                if (bars) prop("barDir", if (k == "bar") "bar" else "col")
+                if (scatter) prop("scatterStyle", "lineMarker")
+                if (radar) prop("radarStyle", "marker")
+                if (!pie && !scatter && !radar)
+                    prop(
+                        "grouping",
+                        if (stacked) chart.grouping else if (bars) "clustered" else "standard"
+                    )
+                prop("varyColors", if (pie) "1" else "0")
+                for (i in indices)
+                    series(chart.series[i], i, type == "line" || radar || scatter, type, stacked)
                 if (chart.dataLabels) {
-                    begin("dLbls");
-                    prop("showVal", "1");
+                    begin("dLbls")
+                    prop("showVal", "1")
                     end()
                 }
-                prop("axId", "1");
-                prop("axId", "2");
+                if (k == "doughnut") prop("holeSize", "50")
+                if (!pie) {
+                    if (bars && chart.grouping != "standard") prop("overlap", "100")
+                    prop("axId", if (second) "3" else "1")
+                    prop("axId", if (second) "4" else "2")
+                }
                 end()
             }
+        }
+        if (!pie && primary) {
             axis(true, k == "bar", scatter, if (k == "bar") chart.yTitle else chart.xTitle)
             axis(false, k == "bar", scatter, if (k == "bar") chart.xTitle else chart.yTitle)
+        }
+        if (secondary) {
+            axis(true, k == "bar", scatter, "", true)
+            axis(false, k == "bar", scatter, "", true)
         }
         end()
         if (chart.legend) {
@@ -209,7 +243,7 @@ private class ChartWriter(private val xml: XmlWriter) {
     }
 }
 
-internal fun writeChart(chart: XlsxChart): Array<Byte> = xmlPart(
+public fun writeChart(chart: XlsxChart): Array<Byte> = xmlPart(
     "c:chartSpace",
     [a("xmlns:c", chartNS), a("xmlns:a", graphicNS), a("xmlns:r", relNS)]
 ) { xml -> ChartWriter(xml).write(chart) }

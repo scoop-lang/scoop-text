@@ -129,7 +129,12 @@ def office_members():
     workspace = tomllib.loads((ROOT / "Cone.toml").read_text())["workspace"]
     return [
         Path(d).name for d in workspace["members"]
-        if d in ("src/scoop.office", "src/scoop.document.editing", "src/scoop.document.view")
+        if d in (
+            "src/scoop.office",
+            "src/scoop.document.editing",
+            "src/scoop.document.view",
+            "src/scoop.document.editor",
+        )
         or (d.startswith("src/scoop.office.") and d != "src/scoop.office.editing")
     ]
 
@@ -137,42 +142,29 @@ def office_members():
 def prepare_project(project):
     # Stage only first-party Office sources at the same revision as the app.
     # No test fixtures, compiler outputs or parent workspace overrides are copied.
-    for member in office_members():
+    members = office_members()
+    for member in members:
         folder = project.parent / member
         source = ROOT / "src" / member
         shutil.copytree(source / "src", folder / "src", dirs_exist_ok=True)
         for file in ("Cone.toml", "README.md"):
             shutil.copyfile(source / file, folder / file)
-    # Use the editor history from this checkout with the same registry text
-    # dependency as the Wasm layout engine. Stage only the manifest in the build tree.
-    editing = project.parent / "scoop.document.editing" / "Cone.toml"
-    version = tomllib.loads(editing.read_text())["dependencies"]["scoop:scoop.text"]["version"]
-    editing.write_text(editing.read_text().replace(
-        '{ path = "../scoop.text", version = "' + version + '" }', '"' + version + '"'))
-    # Match the registry layout used by the Wasm host. The view's tests
-    # and their local-only dependencies aren't staged in the release tree.
-    view = project.parent / "scoop.document.view" / "Cone.toml"
-    source = view.read_text().partition("[test-dependencies]")[0]
-    layout = tomllib.loads(source)["dependencies"]["scoop:scoop.document.layout"]
-    view.write_text(source.replace(
-        '{ path = "' + layout["path"] + '", version = "' + layout["version"] + '" }',
-        '"' + layout["version"] + '"'))
+    # All editor Cones share the Wasm host's registry text and layout engine.
+    # Only the manifests in the temporary build tree are rewritten.
+    for member in ("scoop.document.editing", "scoop.document.view", "scoop.document.editor"):
+        manifest = project.parent / member / "Cone.toml"
+        source = manifest.read_text().partition("[test-dependencies]")[0]
+        for dep in tomllib.loads(source)["dependencies"].values():
+            if isinstance(dep, dict) and "path" in dep and Path(dep["path"]).name not in members:
+                source = source.replace(
+                    '{ path = "' + dep["path"] + '", version = "' + dep["version"] + '" }',
+                    '"' + dep["version"] + '"',
+                )
+        manifest.write_text(source)
     for subdir in ("src", "native"):
         shutil.copytree(HERE / subdir, project / subdir)
-    # Reuse the desktop application's model, commands and renderer verbatim.
-    # Filesystem, window, IME and background-task drivers are host-specific.
-    desktop = HERE.parent / "word-lite/src"
-    shared = project / "src/shared"
-    for name in (
-        "actions", "commands", "document", "drawing", "editor", "coauthor", "objects",
-        "office-export", "office", "office-files", "passive", "pages", "pictures", "sample", "search",
-        "storage", "styles", "visible", "reading-anchor", "formula/controller", "formula/layout",
-        "formula/source", "proofing/inspectors", "proofing/session",
-        "review/changes", "review/commands",
-    ):
-        path = Path(name + ".scoop")
-        (shared / path.parent).mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(desktop / path, shared / path)
+    # The opening example is an application asset shared by the two demos.
+    shutil.copyfile(HERE.parent / "word-lite/src/sample.scoop", project / "src/sample.scoop")
     manifest = (HERE / "Cone.toml").read_text().replace('"../../src/', '"../')
     (project / "Cone.toml").write_text(manifest)
 

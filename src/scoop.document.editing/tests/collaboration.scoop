@@ -34,6 +34,48 @@ private class CollaborationTest {
         assertEquals(EditCode.Rejected, bot.suggestion(2L)!!.code)
         assertEquals(1L, doc.revision)
     }
+    @Test fun overlappingApprovalIsTerminalButPermissionFailureIsNot() {
+        val doc = session("base")
+        val user = doc.connect(human("desk"), EditAccess(write = true, review = true))
+        val bot = doc.connect(agent(), EditAccess(suggest = true))
+        val p = bot.suggest(0L, TextPatch(ByteRange(0L, 4L), "proposal")).proposal!!
+        assertEquals(EditCode.NoPermission, bot.accept(1L, p).code)
+        assertEquals(ReviewState.Pending, p.state)
+        assertTrue(user.submit(1L, 0L, TextPatch(ByteRange(0L, 4L), "written")).applied)
+        val stale = user.accept(2L, p)
+        assertEquals(EditCode.Overlap, stale.code)
+        assertEquals(1L, stale.conflictRevision)
+        assertEquals(ReviewState.Refresh, p.state)
+        assertEquals(EditCode.Overlap, bot.suggestion(1L)!!.code)
+        assertEquals("user", p.decidedBy!!.actor)
+        assertEquals(0L, doc.proposals.size)
+        assertEquals(1L, bot.reviewsSince(0L)!!.size)
+        assertEquals(2L, user.nextSequence)
+    }
+
+    @Test fun positionalPolicyAppliesToProposalsAndSubmissions() {
+        val policy: (EditSource, String, TextPatch) -> Boolean = { _, _, _ -> false }
+        val doc = EditSession<String, TextPatch>("doc", "", TextEdits(), 3L, policy)
+        val bot = doc.connect(agent(), EditAccess(write = true, suggest = true))
+        assertEquals(EditCode.NoPermission, bot.suggest(0L, insert(0L, "a")).code)
+        assertEquals(EditCode.NoPermission, bot.submit(1L, 0L, insert(0L, "a")).code)
+        assertEquals(0L, doc.proposals.size)
+        assertEquals(0L, doc.revision)
+    }
+
+    @Test fun shorterUndoWindowKeepsReceiptsAndPendingCancellation() {
+        val doc = EditSession<String, TextPatch>("doc", "", TextEdits(), undoCapacity = 1L)
+        val bot = doc.connect(agent(), EditAccess(write = true, suggest = true))
+        assertTrue(bot.submit(1L, 0L, insert(0L, "a")).applied)
+        assertTrue(bot.submit(2L, 1L, insert(1L, "b")).applied)
+        val proposal = bot.suggest(2L, insert(2L, "c")).proposal!!
+        bot.cancelSuggestions()
+        assertEquals(ReviewState.Cancelled, proposal.state)
+        assertTrue(bot.undo(3L).applied)
+        assertEquals("a", doc.current)
+        assertEquals(EditCode.NoHistory, bot.undo(4L).code)
+        assertTrue(bot.receipt(1L)!!.applied)
+    }
     @Test fun reviewWindow() {
         val doc = session("base")
         val user = doc.connect(human("desk"), EditAccess(write = true, review = true))

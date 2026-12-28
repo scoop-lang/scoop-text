@@ -1,0 +1,161 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+
+internal class XlsxRangeTransfer(val source: XlsxMerge, target: XlsxAddress) {
+    val rows = target.row - source.row
+    val columns = target.column - source.column
+
+    init {
+        requireSheet(
+            source.row >=
+                0L &&
+                source.row <=
+                source.lastRow &&
+                source.lastRow <
+                1048576L &&
+                source.column >=
+                0L &&
+                source.column <=
+                source.lastColumn &&
+                source.lastColumn <
+                16384L,
+            "无效的源区域"
+        )
+        requireSheet(
+            target.row >=
+                0L &&
+                target.row <
+                1048576L -
+                (source.lastRow - source.row) &&
+                target.column >=
+                0L &&
+                target.column <
+                16384L -
+                (source.lastColumn - source.column),
+            "目标区域超出工作表"
+        )
+    }
+
+    fun contains(m: XlsxMerge): Boolean = m.row >=
+        source.row &&
+        m.column >=
+        source.column &&
+        m.lastRow <=
+        source.lastRow &&
+        m.lastColumn <=
+        source.lastColumn
+
+    fun translate(m: XlsxMerge): XlsxMerge = XlsxMerge(
+        m.row + rows,
+        m.column + columns,
+        m.lastRow + rows,
+        m.lastColumn + columns
+    )
+}
+
+private fun XlsxMerge.covers(c: XlsxCell): Boolean = c.row >=
+    row &&
+    c.row <=
+    lastRow &&
+    c.column >=
+    column &&
+    c.column <=
+    lastColumn
+
+private fun XlsxMerge.intersects(m: XlsxMerge): Boolean = row <=
+    m.lastRow &&
+    column <=
+    m.lastColumn &&
+    lastRow >=
+    m.row &&
+    lastColumn >=
+    m.column
+
+private fun equivalentCell(a: XlsxCell, b: XlsxCell): Boolean {
+    if (a.style !=
+        b.style ||
+        a.value !=
+        b.value ||
+        a.kind !=
+        b.kind ||
+        a.formula !=
+        b.formula ||
+        a.hyperlink !=
+        b.hyperlink ||
+        a.tokens.size !=
+        b.tokens.size
+    )
+        return false
+    for (i in 0L..<a.tokens.size)
+        if (a.tokens[i] != b.tokens[i]) return false
+    return true
+}
+
+/** Move or copy a rectangle within the active sheet. Both coordinates are
+ * zero-based and target is the new upper-left cell. Read the entire source
+ * before replacing the destination, including its empty cells. An empty
+ * source or identical result leaves the workbook unchanged. A move redirects
+ * complete A1 references throughout the workbook. A copy offsets relative
+ * references in the copied formulas only. Reject invalid coordinates, merges
+ * and spill arrays atomically. Recalculate once after committing the result. */
+public fun transferXlsxRange(
+    book: XlsxWorkbook,
+    source: XlsxMerge,
+    target: XlsxAddress,
+    copy: Boolean = false
+): XlsxWorkbook {
+    requireSheet(book.active >= 0L && book.active < book.sheets.size, "Missing active sheet")
+    val move = XlsxRangeTransfer(source, target)
+    if (move.rows == 0L && move.columns == 0L) return book
+    val destination = move.translate(source)
+    val page = book.sheets[book.active]
+    for (m in page.merges)
+        requireSheet(!source.intersects(m) && !destination.intersects(m), "请先取消源区域或目标区域的合并单元格")
+
+    // Only visit stored cells. The two regions can overlap in either direction.
+    val kept = ArrayList<XlsxCell>()
+    val incoming = ArrayList<XlsxCell>()
+    val replaced = HashMap<Long, XlsxCell>()
+    for (cell in page.cells) {
+        val from = source.covers(cell)
+        val to = destination.covers(cell)
+        if (from || to) requireSheet(cell.spill == "" && cell.arrayRef == "", "无法移动或覆盖动态数组")
+        if (from) {
+            val formula = if (copy)
+                shiftXlsxFormula(cell.formula, move.rows, move.columns)
+            else
+                cell.formula
+            incoming
+                .add(
+                    cell.{
+                        row: cell.row + move.rows,
+                        column: cell.column + move.columns,
+                        formula: formula,
+                        tokens: if (formula == cell.formula) cell.tokens else []
+                    }
+                )
+        }
+        if (to) {
+            if (copy) replaced[cell.row * 16384L + cell.column] = cell
+        } else if (copy || !from) kept.add(cell)
+    }
+    if (incoming.size == 0L) return book
+    var changed = !copy || incoming.size != replaced.size
+    for (cell in incoming) {
+        if (!changed) {
+            val old = replaced[cell.row * 16384L + cell.column]
+            if (old?.row == None || !equivalentCell(old!!, cell)) changed = true
+        }
+        kept.add(cell)
+    }
+    if (!changed) return book
+
+    val edited = page.{cells: kept.toArray()}
+    val references = SheetEdit(page.name, page.name, "moveRange", source, Some(move))
+    val pages = Array<XlsxSheet>(book.sheets.size) { i ->
+        val sheet = if (i == book.active) edited else book.sheets[i]
+        if (copy) sheet else references.apply(sheet, i == book.active)
+    }
+    return book.{sheets: pages}
+}

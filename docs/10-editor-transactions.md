@@ -12,7 +12,7 @@
 
 ## 实时文字
 
-[共享示例](../examples/word-lite/src/coauthor.scoop)中的 StoryTask 绑定文档实例、任务、来源与区域。read 的可见文字为 UTF-8，objects 分别给出源区间与替代文字区间。优先用 find 查找唯一目标，或用 visible 将指定版本的可见偏移转换为目标。只读查询不改变选择。
+[共享示例](../src/scoop.document.editor/src/coauthor.scoop)中的 StoryTask 绑定文档实例、任务、来源与区域。read 的可见文字为 UTF-8，objects 分别给出源区间与替代文字区间。优先用 find 查找唯一目标，或用 visible 将指定版本的可见偏移转换为目标。只读查询不改变选择。
 
 将 StoryRequest 和依据目标组成 StoryPlan。preview 在候选快照上执行，submit 形成待审建议，decide 由受信任宿主调用。组合输入未提交时不接受写入。批量修改按原位置倒序执行，全部有效才会一次发布。直接写入不占用用户撤销步骤。用户接受的建议属于用户的撤销历史。选择区和校对装饰不进入正文事件。
 

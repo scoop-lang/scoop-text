@@ -1,5 +1,6 @@
 package scoop.examples.wordlite
 
+import scoop.document.editor.*
 import scoop.platform.concurrent.Thread
 import scoop.platform.concurrent.Mutex
 import scoop.text.layout.skia.SkiaFonts
@@ -80,7 +81,7 @@ private class WindowStart(doc: Story) : Closeable {
         opening: OpenProbe?,
         mount: (Desktop, ActiveApplication) -> Unit
     ) {
-        val view = Studio(platform = Some(fonts!!))
+        val view = Studio(headerLabel = exampleHeader, platform = Some(fonts!!))
         studio = Some(view)
         fonts = None
         opening?.mark("studio")

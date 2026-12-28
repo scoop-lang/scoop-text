@@ -7,7 +7,22 @@ import scoop.text.*
 
 /** IDs are the stable sheetIds, never the visible tab indexes. The owner
  * advances structure after a sort, row/column edit or document replacement. */
-public struct WorkbookFrame(val book: XlsxWorkbook, val structure: Long = 0L)
+public struct WorkbookFrame(
+    val book: XlsxWorkbook,
+    val structure: Long = 0L,
+    val revision: Long = 0L
+)
+
+internal fun expiredWorkbook(before: WorkbookFrame, revision: Long, structure: Long): Boolean =
+    before.structure !=
+        structure ||
+        before.revision <
+        0L ||
+        revision <
+        before.revision ||
+        revision -
+        before.revision >
+        256L
 
 public struct WorkbookRegion(val sheet: Long, val bounds: XlsxMerge)
 
@@ -20,7 +35,7 @@ public struct WorkbookWrite(
     val style: Long = -1L
 )
 
-private fun containsCell(m: XlsxMerge, r: Long, c: Long): Boolean = r >=
+internal fun containsCell(m: XlsxMerge, r: Long, c: Long): Boolean = r >=
     m.row &&
     c >=
     m.column &&
@@ -113,6 +128,8 @@ public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, Workb
             second.before.book.sheets ||
             first.before.structure !=
             second.before.structure ||
+            first.before.revision !=
+            second.before.revision ||
             first.localMillis !=
             second.localMillis ||
             first.writes.size !=
@@ -159,7 +176,8 @@ public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, Workb
         )
     }
     public override fun validate(document: WorkbookFrame, operation: WorkbookPatch): EditCode? {
-        if (operation.before.structure != document.structure) return Some(EditCode.HistoryExpired)
+        if (expiredWorkbook(operation.before, document.revision, document.structure))
+            return Some(EditCode.HistoryExpired)
         if (operation.writes.size == 0L) return Some(EditCode.NoChange)
         if (operation.writes.size > 50000L || operation.dependencies.size > 50000L)
             return Some(EditCode.InvalidRange)
@@ -178,9 +196,21 @@ public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, Workb
                 w.style <
                 -1L ||
                 w.style >=
-                document.book.styles.size
+                operation.before.book.styles.size
             )
                 return Some(EditCode.InvalidRange)
+            // Undo may release an appended style. A later edit can reuse the
+            // same index for a different format while leaving this cell intact.
+            if (w.style >=
+                0L &&
+                (
+                    w.style >=
+                        document.book.styles.size ||
+                        operation.before.book.styles[w.style] !=
+                        document.book.styles[w.style]
+                )
+            )
+                return Some(EditCode.PreconditionFailed)
             val sheet = current.mapped[w.sheet] ?: return Some(EditCode.MissingTarget)
             val before = old.mapped[w.sheet] ?: return Some(EditCode.MissingTarget)
             val path = w.sheet.toString() + "/" + cellKey(w.row, w.column).toString()
@@ -202,7 +232,21 @@ public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, Workb
                 (w.value == "" || w.value.startsWith("=") || w.value.byteLength > 32768L)
             )
                 return Some(EditCode.InvalidRange)
-            if (!"|keep|blank|text|number|boolean|error|formula|".contains("|" + w.kind + "|"))
+            if (w.kind !=
+                "keep" &&
+                w.kind !=
+                "blank" &&
+                w.kind !=
+                "text" &&
+                w.kind !=
+                "number" &&
+                w.kind !=
+                "boolean" &&
+                w.kind !=
+                "error" &&
+                w.kind !=
+                "formula"
+            )
                 return Some(EditCode.Unsupported)
         }
         for (r in operation.dependencies) {
@@ -238,6 +282,10 @@ public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, Workb
         WorkbookPatch
     >? {
         if (validate(document, operation) != None) return None
+        return applyChecked(document, operation)
+    }
+    internal fun applyChecked(document: WorkbookFrame, operation: WorkbookPatch):
+    EditResult<WorkbookFrame, WorkbookPatch>? {
         val data = BySheet(document.book)
         val inverse = ArrayList<WorkbookWrite>()
         for (w in operation.writes) {
@@ -286,7 +334,7 @@ public class WorkbookEdits public constructor() : EditModel<WorkbookFrame, Workb
                 val c = after.mapped[w.sheet]!!.value(w.row, w.column)
                 if ((c.kind == "number" && c.value == "") || c.kind == "error") return None
             }
-        val frame = document.{book: book}
+        val frame = document.{book: book, revision: document.revision + 1L}
         return Some(
             EditResult(
                 frame,

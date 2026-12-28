@@ -1,18 +1,10 @@
 package scoop.examples.wordlite
 
+import scoop.document.editor.*
 import scoop.text.*
 import scoop.text.layout.*
-import scoop.text.layout.skia.*
 
-internal val face = FontRequest(["sans-serif"], 16.0)
-
-internal val body = RunStyle(face, language = "zh-Hans")
-
-internal val accent = body.{font: face.{weight: 700}, paintId: 1L}
-
-internal val title = accent.{font: accent.font.{size: 34.0}, paintId: 2L}
-
-internal val subhead = accent.{font: accent.font.{size: 19.0}, paintId: 2L}
+internal val exampleHeader = "WORD LITE"
 
 internal fun sample(): Story {
     val p = paragraphInput(SourceStamp(1L, 1L), body) {
@@ -73,30 +65,3 @@ internal fun sample(): Story {
     }
     return Story(p, rules, Paper(header = "城市观察    /    FIELD NOTES", footer = "河岸街区    ·    工作稿"))
 }
-
-internal fun fontRequests(): Array<PlatformFontRequest> {
-    val probe =
-        "中文，标题  Aa 123  • □ … مرحبا שלום ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρστυφχψω ∞∑∏∫π≤≥≠≈±×÷−→"
-    return [
-        PlatformFontRequest(face, probe, "zh-Hans"),
-        PlatformFontRequest(face.{weight: 700}, "Word Lite 标题", "zh-Hans"),
-        PlatformFontRequest(face.{slant: Slant.Italic}, "Word Lite")
-    ]
-}
-
-internal fun fonts(): FontPack = platformFontPack(fontRequests(), MissingGlyphPolicy.Placeholder)
-
-internal fun openFonts(): SkiaFonts = openPlatformFonts(
-    fontRequests(),
-    MissingGlyphPolicy.Placeholder
-)
-
-internal fun engine(faces: SkiaFonts): LayoutEngine = faces
-    .engine(
-        EngineOptions(fontMode = FontMode.Platform, missingGlyph = MissingGlyphPolicy.Placeholder)
-    )
-
-internal fun engine(pack: FontPack): LayoutEngine = skiaEngine(
-    pack,
-    EngineOptions(fontMode = FontMode.Platform, missingGlyph = MissingGlyphPolicy.Placeholder)
-)

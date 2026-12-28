@@ -1,5 +1,6 @@
 package scoop.examples.wordlite
 
+import scoop.document.editor.*
 import scoop.graphics.*
 import scoop.platform.fs.Path as FilePath
 import scoop.platform.fs.readAllBytes
@@ -113,7 +114,7 @@ private class Session(
         val format = story.formats[blockAt(controlRanges, obj.range.start)].paragraph
         return story.controlText(studio.layout, key, format)
     }
-    val actions = Actions(editor, Some(studio.layout))
+    val actions = Actions(editor, Some(studio.layout), Vocabulary(::loadDictionary))
     var file: FileDialogSession<FilePath>? = None
     var fileAction = ""
     var operation: FilePages? = None

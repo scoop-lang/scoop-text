@@ -1,5 +1,6 @@
 package scoop.examples.wordlite
 
+import scoop.document.editor.*
 import scoop.test.*
 import scoop.text.*
 import scoop.document.editing.*
@@ -69,7 +70,7 @@ private fun blocked(code: String, action: () -> Unit) {
                 assertTrue(studio.excerptPng(e.doc, span, 0L).size > 10L)
                 val layout = WordLayout(studio.layout)
                 val a = layout.layout(e.doc)
-                val b = layout.layout(proposed.revision.doc)
+                val b = layout.layout(proposed.doc)
                 val impact = compareLayout(
                     a,
                     b,
@@ -184,7 +185,7 @@ private fun blocked(code: String, action: () -> Unit) {
             []
         )
         val preview = p.preview(plan)
-        assertEquals("alpha b gamma", preview.revision.doc.text())
+        assertEquals("alpha b gamma", preview.doc.text())
         assertFalse(e.canUndo)
         val _ = p.submit(plan)
         e.select(ByteRange(2L, 3L))

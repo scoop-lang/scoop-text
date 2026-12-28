@@ -1,0 +1,110 @@
+package scoop.office.pptx
+
+import scoop.collections.HashMap
+import scoop.text.*
+
+private fun firstInSection(pages: Array<PptxSlide>, index: Long): Long {
+    val key = pages[index].section.id.uppercaseAscii()
+    var first = index
+    while (first > 0L && pages[first - 1L].section.id.uppercaseAscii() == key)
+        first -= 1L
+    return first
+}
+
+private fun endOfSection(pages: Array<PptxSlide>, index: Long): Long {
+    val key = pages[index].section.id.uppercaseAscii()
+    var end = index + 1L
+    while (end < pages.size && pages[end].section.id.uppercaseAscii() == key)
+        end += 1L
+    return end
+}
+
+/** Split at the zero-based page, rename, remove or move a contiguous section.
+ * Moving across an outer boundary is a no-op. A new section uses a fresh
+ * GUID for every previously unsectioned run, including runs after a split. */
+public fun pptxEditSection(
+    deck: PptxPresentation,
+    page: Long,
+    action: String,
+    label: String = "",
+    defaultLabel: String = ""
+): PptxPresentation {
+    val pages = deck.slides
+    if (page < 0L || page >= pages.size) throw IllegalArgumentException(Some("Invalid slide index"))
+    val first = firstInSection(pages, page)
+    val end = endOfSection(pages, page)
+    if (action == "up" || action == "down") {
+        val up = action == "up"
+        if ((up && first == 0L) || (!up && end == pages.size)) return deck
+        val left = if (up) firstInSection(pages, first - 1L) else first
+        val right = if (up) end else endOfSection(pages, end)
+        val middle = if (up) first else end
+        return deck.{
+            slides: Array<PptxSlide>(pages.size) { i ->
+                pages[
+                    if (i < left || i >= right)
+                        i
+                    else
+                        left + (i - left + middle - left) % (right - left)
+                ]
+            }
+        }
+    }
+    val section = pages[page].section
+    val used = HashMap<String, Boolean>()
+    if (action == "new")
+        for (p in pages)
+            used[p.section.id.uppercaseAscii()] = true
+    fun fresh(seed: Long, name: String): PptxSection {
+        var n = seed
+        while (used[pptxSectionId(n)] == Some(true))
+            n = if (n == 2147483647L) 1L else n + 1L
+        val key = pptxSectionId(n)
+        used[key] = true
+        return PptxSection(key, name)
+    }
+    val replacement = when (action) {
+        case "new" -> fresh(1L, label)
+        case "rename" ->
+            if (label.trim() == "" || section.id == "")
+                return deck
+            else
+                section.{name: label.trim()}
+        case "remove" ->
+            if (first > 0L)
+                pages[first - 1L].section
+            else if (end < pages.size) pages[end].section else PptxSection()
+        else -> throw IllegalArgumentException(Some("Unknown section action"))
+    }
+    val begin = if (action == "new") page else first
+    val result = ArrayList<PptxSlide>()
+    var ungrouped = PptxSection()
+    for (i in 0L..<pages.size) {
+        val p = pages[i]
+        if (i >= begin && i < end)
+            result.add(p.{section: replacement})
+        else if (action == "new" && p.section.id == "") {
+            if (i == 0L || pages[i - 1L].section.id != "" || i == end)
+                ungrouped = fresh(1L, defaultLabel)
+            result.add(p.{section: ungrouped})
+        } else
+            result.add(p)
+    }
+    return deck.{slides: result.toArray()}
+}
+
+/** Removing objects in the editor also removes animations that target them.
+ * Raw collaboration patches must still specify their complete animation changes. */
+public fun pptxRemoveShapes(slide: PptxSlide, ids: Array<Long>): PptxSlide {
+    val remove = HashMap<Long, Boolean>()
+    for (id in ids)
+        remove[id] = true
+    val shapes = ArrayList<PptxShape>()
+    val effects = ArrayList<PptxAnimation>()
+    for (shape in slide.shapes)
+        if (remove[shape.id] != Some(true)) shapes.add(shape)
+    if (shapes.size == slide.shapes.size) return slide
+    for (effect in slide.animations)
+        if (remove[effect.target] != Some(true)) effects.add(effect)
+    return slide.{shapes: shapes.toArray(), animations: effects.toArray()}
+}

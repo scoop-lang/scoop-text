@@ -1,5 +1,6 @@
 package scoop.examples.wordlite
 
+import scoop.document.editor.*
 import scoop.io.encoding.Base64
 import scoop.text.*
 import scoop.text.layout.*

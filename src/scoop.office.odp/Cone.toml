@@ -19,7 +19,7 @@ readme = "README.md"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
 "scoop:scoop.office.odf" = { path = "../scoop.office.odf", version = "0.1.0" }
-"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.1.1" }
+"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.1.2" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
 "scoop:scoop.xml" = "0.1.0"
 

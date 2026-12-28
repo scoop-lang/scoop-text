@@ -1,0 +1,333 @@
+package scoop.office.editing
+
+import scoop.collections.*
+import scoop.document.editing.*
+import scoop.office.xlsx.*
+
+public struct WorkbookDelta(val index: Long, val sheet: Long, val patch: WorkbookCellChange)
+
+public struct WorkbookReceipt(
+    val request: Long,
+    val code: String,
+    val actor: String,
+    val revision: Long,
+    val reviewer: String = "",
+    val reason: String = "",
+    val replayed: Boolean = false,
+    val changes: Array<WorkbookDelta> = [],
+    val localMillis: Long = 0L
+)
+
+private fun validRegion(r: WorkbookRegion): Boolean {
+    val b = r.bounds
+    return r.sheet >
+        0L &&
+        b.row >=
+        0L &&
+        b.column >=
+        0L &&
+        b.lastRow >=
+        b.row &&
+        b.lastColumn >=
+        b.column &&
+        b.lastRow <
+        1048576L &&
+        b.lastColumn <
+        16384L
+}
+
+private fun containsRegion(p: WorkbookRegion, q: WorkbookRegion): Boolean = p.sheet ==
+    q.sheet &&
+    containsCell(p.bounds, q.bounds.row, q.bounds.column) &&
+    containsCell(p.bounds, q.bounds.lastRow, q.bounds.lastColumn)
+
+private class WorkbookRequest(
+    val base: Long,
+    val writes: Array<WorkbookWrite>,
+    val reads: Array<WorkbookRegion>,
+    val propose: Boolean
+) {
+    fun matches(other: WorkbookRequest): Boolean {
+        if (base !=
+            other.base ||
+            propose !=
+            other.propose ||
+            writes.size !=
+            other.writes.size ||
+            reads.size !=
+            other.reads.size
+        )
+            return false
+        for (i in 0L..<writes.size)
+            if (writes[i] != other.writes[i]) return false
+        for (i in 0L..<reads.size)
+            if (reads[i] != other.reads[i]) return false
+        return true
+    }
+}
+
+private class Offer(
+    val request: WorkbookRequest,
+    var receipt: WorkbookReceipt,
+    var before: WorkbookFrame?
+) {
+    fun finish(result: WorkbookReceipt): WorkbookReceipt {
+        receipt = result
+        before = None
+        return result
+    }
+}
+
+private fun workbookError(code: EditCode): String = when (code) {
+    case EditCode.HistoryExpired -> "HistoryExpired"
+    case EditCode.InvalidRange -> "InvalidRange"
+    case EditCode.MissingTarget -> "MissingTarget"
+    case EditCode.PreconditionFailed -> "PreconditionFailed"
+    case EditCode.Overlap -> "Overlap"
+    case EditCode.NoChange -> "NoChange"
+    else -> "Unsupported"
+}
+
+/** Extract only the addressed cells. Formula caches and spill children are
+ * derived again by the host with the transaction's same local clock sample. */
+private fun workbookDelta(
+    before: XlsxWorkbook,
+    after: XlsxWorkbook,
+    writes: Array<WorkbookWrite>
+): Array<WorkbookDelta> {
+    val indexes = HashMap<Long, Long>()
+    val old = Array<HashMap<Long, XlsxCell>>(after.sheets.size) { i ->
+        indexes[after.sheets[i].id] = i
+        HashMap<Long, XlsxCell>()
+    }
+    val next = Array<HashMap<Long, XlsxCell>>(after.sheets.size) { _ -> HashMap<Long, XlsxCell>() }
+    val selected = Array<HashMap<Long, Boolean>>(after.sheets.size) { _ ->
+        HashMap<Long, Boolean>()
+    }
+    for (w in writes)
+        selected[indexes[w.sheet]!!][w.row * 16384L + w.column] = true
+    for (i in 0L..<after.sheets.size) {
+        if (selected[i].size == 0L) continue
+        for (c in before.sheets[i].cells) {
+            val k = c.row * 16384L + c.column
+            if (selected[i].containsKey(k)) old[i][k] = c
+        }
+        for (c in after.sheets[i].cells) {
+            val k = c.row * 16384L + c.column
+            if (selected[i].containsKey(k)) next[i][k] = c
+        }
+    }
+    return Array<WorkbookDelta>(writes.size) { j ->
+        val w = writes[j]
+        val i = indexes[w.sheet]!!
+        val k = w.row * 16384L + w.column
+        WorkbookDelta(i, w.sheet, WorkbookCellChange(k, old[i][k], next[i][k]))
+    }
+}
+
+/** One authenticated, serial connection. None grants the whole workbook.
+ * The owner supplies immutable frames and installs Applied/Accepted changes
+ * exactly once, synchronously before the next call. A revision counts every
+ * edit, undo and redo. Replays never publish. Closing discards all baselines. */
+public class WorkbookPort public constructor(
+    private val actor: String,
+    private val access: EditAccess,
+    private val scope: Array<WorkbookRegion>?
+) {
+    private val frames = HashMap<Long, WorkbookFrame>()
+    private val offers = HashMap<Long, Offer>()
+    private var serial = 0L
+    private var closed = false
+
+    init {
+        if (actor == "" || actor == "local") throw IllegalArgumentException(Some("NoPermission"))
+        for (grant in scope ?: [])
+            if (!validRegion(grant)) throw IllegalArgumentException(Some("InvalidRange"))
+    }
+
+    public fun close() {
+        closed = true
+        frames.clear()
+        offers.clear()
+    }
+
+    private fun check() {
+        if (closed) throw IllegalArgumentException(Some("Disconnected"))
+    }
+
+    private fun allowed(r: WorkbookRegion): Boolean {
+        if (!validRegion(r)) return false
+        val grants = scope ?: return true
+        for (g in grants)
+            if (containsRegion(g, r)) return true
+        return false
+    }
+
+    /** Keep up to eight distinct read snapshots. Pending reviews pin their
+     * own baseline independently until decided or more than 256 edits old. */
+    public fun remember(frame: WorkbookFrame) {
+        check()
+        if (frames.containsKey(frame.revision)) return
+        frames[frame.revision] = frame
+        if (frames.size > 8L) {
+            var first = frame.revision
+            for (k in frames.keys)
+                if (k < first) first = k
+            val _ = frames.remove(first)
+        }
+    }
+
+    public fun sheets(frame: WorkbookFrame): Array<XlsxSheet> {
+        remember(frame)
+        val ids = xlsxSheetIds(frame.book.sheets)
+        val out = ArrayList<XlsxSheet>()
+        for (i in 0L..<ids.size) {
+            var visible = scope?.size == None
+            for (grant in scope ?: [])
+                if (grant.sheet == ids[i]) visible = true
+            if (visible) out.add(XlsxSheet(frame.book.sheets[i].name, id = ids[i]))
+        }
+        return out.toArray()
+    }
+
+    public fun read(frame: WorkbookFrame, region: WorkbookRegion): Array<XlsxCell> {
+        check()
+        if (!allowed(region)) throw IllegalArgumentException(Some("NoPermission"))
+        val ids = xlsxSheetIds(frame.book.sheets)
+        for (i in 0L..<ids.size)
+            if (ids[i] == region.sheet) {
+                remember(frame)
+                val out = ArrayList<XlsxCell>()
+                for (c in frame.book.sheets[i].cells)
+                    if (containsCell(region.bounds, c.row, c.column)) out.add(c.{tokens: []})
+                return out.toArray()
+            }
+        throw IllegalArgumentException(Some("MissingTarget"))
+    }
+
+    public fun status(n: Long, revision: Long, structure: Long): WorkbookReceipt? {
+        check()
+        val item = offers[n] ?: return None
+        val before = item.before ?: return Some(item.receipt)
+        if (expiredWorkbook(before, revision, structure))
+            return Some(
+                item
+                    .finish(
+                        WorkbookReceipt(n, "Refresh", actor, revision, reason = "HistoryExpired")
+                    )
+            )
+        return Some(item.receipt)
+    }
+
+    private fun evaluate(
+        n: Long,
+        op: WorkbookRequest,
+        before: WorkbookFrame?,
+        current: WorkbookFrame,
+        localMillis: Long,
+        success: String
+    ): WorkbookReceipt {
+        fun error(code: String): WorkbookReceipt = WorkbookReceipt(n, code, actor, current.revision)
+        val base = before ?: return error("HistoryExpired")
+        if (expiredWorkbook(base, current.revision, current.structure))
+            return error("HistoryExpired")
+        for (w in op.writes)
+            if (!allowed(WorkbookRegion(w.sheet, XlsxMerge(w.row, w.column, w.row, w.column))))
+                return error("NoPermission")
+        for (read in op.reads)
+            if (!allowed(read)) return error("NoPermission")
+        val patch = WorkbookPatch(base, op.writes, op.reads, Some(localMillis))
+        for (read in patch.dependencies)
+            if (!allowed(read)) return error("Forbidden")
+        val model = WorkbookEdits()
+        val problem = model.validate(current, patch)
+        if (problem != None) return error(workbookError(problem!!))
+        val result = model.applyChecked(current, patch) ?: return error("CalculationFailed")
+        val changes = workbookDelta(current.book, result.document.book, op.writes)
+        val revision = if (success == "Accepted" || success == "Applied")
+            current.revision + 1L
+        else
+            current.revision
+        return WorkbookReceipt(
+            n, success, actor, revision, if (success == "Accepted") "local" else "",
+            changes = changes, localMillis = localMillis
+        )
+    }
+
+    /** Preview never consumes a request number. Permission failures can be
+     * corrected and retried. Identity ignores the host's current time sample. */
+    public fun submit(
+        n: Long,
+        base: Long,
+        writes: Array<WorkbookWrite>,
+        reads: Array<WorkbookRegion>,
+        current: WorkbookFrame,
+        localMillis: Long,
+        propose: Boolean = true,
+        preview: Boolean = false
+    ): WorkbookReceipt {
+        check()
+        fun error(code: String): WorkbookReceipt = WorkbookReceipt(n, code, actor, current.revision)
+        if (if (preview)
+            !access.suggest && !access.write
+        else if (propose) !access.suggest else !access.write
+        )
+            return error("NoPermission")
+        if (writes.size == 0L || writes.size > 50000L || reads.size > 50000L)
+            return error("InvalidRange")
+        val op = WorkbookRequest(base, writes, reads, propose)
+        val frame = frames[base]
+        if (preview) return evaluate(n, op, frame, current, localMillis, "Preview")
+        val known = offers[n]
+        if (known?.receipt?.request != None) {
+            if (!known!!.request.matches(op)) return error("ReusedSequence")
+            return status(n, current.revision, current.structure)!!.{replayed: true}
+        }
+        if (n != serial + 1L) return error(if (n > serial) "SequenceGap" else "ReceiptExpired")
+        var evict = 0L
+        if (offers.size >= 256L) {
+            for (k in offers.keys)
+                if (status(k, current.revision, current.structure)!!.code !=
+                    "PendingReview" &&
+                    (evict == 0L || k < evict)
+                )
+                    evict = k
+            if (evict == 0L) return error("QueueFull")
+        }
+        val result = evaluate(
+            n,
+            op,
+            frame,
+            current,
+            localMillis,
+            if (propose) "PendingReview" else "Applied"
+        )
+        if (result.code == "NoPermission" || result.code == "Forbidden") return result
+        if (evict != 0L) {
+            val _ = offers.remove(evict)
+        }
+        offers[n] = Offer(op, result, if (result.code == "PendingReview") frame else None)
+        serial = n
+        return result
+    }
+
+    public fun review(
+        n: Long,
+        accept: Boolean,
+        current: WorkbookFrame,
+        localMillis: Long
+    ): WorkbookReceipt {
+        check()
+        if (!access.review) return WorkbookReceipt(n, "NoPermission", actor, current.revision)
+        val old = status(n, current.revision, current.structure) ?:
+            return WorkbookReceipt(n, "UnknownProposal", actor, current.revision)
+        if (old.code != "PendingReview") return old.{replayed: true}
+        val item = offers[n]!!
+        if (!accept)
+            return item.finish(WorkbookReceipt(n, "Rejected", actor, current.revision, "local"))
+        val result = evaluate(n, item.request, item.before, current, localMillis, "Accepted")
+        if (result.code == "Accepted") return item.finish(result)
+        return item
+            .finish(WorkbookReceipt(n, "Refresh", actor, current.revision, "local", result.code))
+    }
+}

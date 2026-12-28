@@ -14,7 +14,7 @@
 
 ## 实现边界
 
-- `build.py` 在独立项目中按清单复用桌面版的 Story、Editor、Actions、WordLayout、Studio、应用扩展和 DOCX 映射。格式库来自同一提交下的 `src/scoop.office*`，其余依赖从 registry 解析并校验来源。浏览器入口不需要桌面的文件系统、词典文件或窗口事件循环。
+- Web 与桌面示例直接依赖 [scoop.document.editor](../../src/scoop.document.editor/README.md) 的 Story、Editor、Actions、WordLayout、Studio、编辑扩展和 DOCX 映射。`build.py` 只从桌面示例复制[演示文档和页眉标签](../word-lite/src/sample.scoop)。格式库来自同一提交下的 `src/scoop.office*`，其余依赖从 registry 解析并校验来源。浏览器入口不需要桌面的文件系统、词典文件或窗口事件循环。
 - [格式 API](../../src/scoop.office/README.md) 负责容器、模型与生成。[表格和演示适配器](src/panels.scoop)把原模型留在编辑 Worker，界面只接收编辑数据和预览。应用提供[表格](web/sheet.mjs)、[公式重算](web/calculate.mjs)与[演示画布](web/slides.mjs)。表格支持 A1 引用、基础算术、SUM、AVERAGE、MIN、MAX、COUNT 等，超出范围的公式可能只显示原缓存。
 - 限制单个文件 128 MiB。WPT、ETT、DPT 模板按 WPS、ET、DPS 副本打开。复杂母版、图表、动画、旧二进制格式的版式和未建模的私有属性可能简化或丢失。[WPS 兼容格式](../../src/scoop.office.wps/README.md)仅覆盖已支持的 OOXML 和二进制变体。嵌入控件使用[静态展示接口](../../src/scoop.office.objects/README.md)，不执行[宏](../office-lite/MACROS.md)。
 - [浏览器会话](web/session.mjs)分配三个独立的 Wasm Worker。编辑线程持有文档和历史，另外两个线程按顺序重放已接受的命令，并核对版本与选区。输入、撤销、保存都无需等待整篇分页。连续输入合并后台排版请求，迟到的旧版本结果会被丢弃。每个线程各自保留引擎和文档副本，会增加内存占用。

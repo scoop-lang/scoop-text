@@ -1,0 +1,48 @@
+package scoop.office.pptx
+
+/** Insert a slide before or after another slide. Both indices refer to the
+ * original, zero-based order. Only the moved slide joins the target section.
+ * Invalid indices throw and a no-op reuses the original slides array. */
+public fun pptxMoveSlide(
+    deck: PptxPresentation,
+    from: Long,
+    target: Long,
+    after: Boolean
+): PptxPresentation {
+    val pages = deck.slides
+    if (from < 0L || from >= pages.size || target < 0L || target >= pages.size)
+        throw IllegalArgumentException(Some("Invalid slide index"))
+    if (from == target) return deck
+    val to = target + (if (after) 1L else 0L) - (if (from < target) 1L else 0L)
+    val section = pages[target].section
+    if (from == to && pages[from].section == section) return deck
+    val next = Array<PptxSlide>(pages.size) { i ->
+        if (i == to)
+            pages[from].{section: section}
+        else if (from <= i && i < to)
+            pages[i + 1L]
+        else if (to < i && i <= from) pages[i - 1L] else pages[i]
+    }
+    return deck.{slides: next}
+}
+
+private fun centeredOrigin(center: Double, size: Double, extent: Double): Double {
+    if (!center.isFinite() || !size.isFinite() || !extent.isFinite() || size < 0.0 || extent <= 0.0)
+        throw IllegalArgumentException(Some("Invalid slide geometry"))
+    if (size >= extent) return (extent - size) * 0.5
+    val start = center - size * 0.5
+    if (start < 0.0) return 0.0
+    return if (start > extent - size) extent - size else start
+}
+
+/** Position the center of an unrotated shape frame at (x, y) in slide points.
+ * Keep the frame on the page, centering oversized axes without resizing. */
+public fun pptxPlaceShape(
+    deck: PptxPresentation,
+    shape: PptxShape,
+    x: Double,
+    y: Double
+): PptxShape = shape.{
+    x: centeredOrigin(x, shape.width, deck.width),
+    y: centeredOrigin(y, shape.height, deck.height)
+}

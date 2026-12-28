@@ -102,6 +102,11 @@ public class EditPort<M, O> internal constructor(
     public val connected: Boolean get() = active
     public val nextSequence: Long get() = sequence + 1L
     public val revision: Long get() = owner.revision
+    /** Used by a host that exposes the same action in two histories. */
+    public val undoRevision: Long
+        get() = if (active && back.size > 0L) back[back.size - 1L].base else 0L
+    public val redoRevision: Long
+        get() = if (active && forward.size > 0L) forward[forward.size - 1L].base else 0L
     public val canUndo: Boolean
         get() = active && back.size > 0L && back[back.size - 1L].base >= owner.oldestBase
     public val canRedo: Boolean
@@ -166,6 +171,10 @@ public class EditPort<M, O> internal constructor(
     internal var cursor: EditPresence? = None
     public fun presence(base: Long, selection: EditSelection?): Boolean = owner
         .publish(this, base, selection)
+    /** Withdraw outstanding proposals while retaining this producer's undo history. */
+    public fun cancelSuggestions() {
+        if (active) owner.cancelSuggestions(this)
+    }
     public fun close() {
         owner.disconnect(this)
     }
@@ -178,8 +187,20 @@ public class EditSession<M, O> public constructor(
     initial: M,
     private val model: EditModel<M, O>,
     private val capacity: Long = 256L,
+    private val undoCapacity: Long = Long.MAX_VALUE,
+    // Only stable field addresses remain valid when an intervening edit
+    // and its inverse are skipped across unrelated commits.
+    private val stableTargets: Boolean = false,
     private val allow: (EditSource, M, O) -> Boolean = { _, _, _ -> true }
 ) {
+    /** Retain the original five positional arguments, including a policy value. */
+    public constructor(
+        documentId: String,
+        initial: M,
+        model: EditModel<M, O>,
+        capacity: Long,
+        policy: (EditSource, M, O) -> Boolean
+    ) : this(documentId, initial, model, capacity, Long.MAX_VALUE, false, policy) {}
     private var value = initial
     private var version = 0L
     private val lifetime = HistoryEpoch()
@@ -207,11 +228,35 @@ public class EditSession<M, O> public constructor(
             if (!model.same(first[i], second[i])) return false
         return true
     }
-    private fun readsValid(dependencies: Array<O>, base: Long): Boolean {
+    private fun effectiveChanges(base: Long): Array<EditEvent<O>> {
+        val through = ArrayList<EditEvent<O>>()
+        if (stableTargets) {
+            val live = HashMap<Long, Boolean>()
+            for (i in (base - oldestBase)..<log.size) {
+                val event = log[i]
+                if (live[event.compensates] == Some(true)) {
+                    val _ = live.remove(event.compensates)
+                } else
+                    live[event.revision] = true
+            }
+            for (i in (base - oldestBase)..<log.size)
+                if (live[log[i].revision] == Some(true)) through.add(log[i])
+        } else {
+            for (i in (base - oldestBase)..<log.size) {
+                val event = log[i]
+                if (through.size > 0L && through[through.size - 1L].revision == event.compensates)
+                    through.removeAt(through.size - 1L)
+                else
+                    through.add(event)
+            }
+        }
+        return through.toArray()
+    }
+    private fun readsValid(dependencies: Array<O>, through: Array<EditEvent<O>>): Boolean {
         for (read in dependencies) {
             var op = read
-            for (i in (base - oldestBase)..<log.size)
-                op = model.rebase(op, log[i].operation) ?: return false
+            for (event in through)
+                op = model.rebase(op, event.operation) ?: return false
             val reason = model.validate(value, op)
             if (reason != None && reason != Some(EditCode.NoChange)) return false
         }
@@ -219,7 +264,7 @@ public class EditSession<M, O> public constructor(
     }
     private val used = HashMap<String, Boolean>()
     init {
-        if (capacity < 1L || documentId == "")
+        if (capacity < 1L || undoCapacity < 1L || documentId == "")
             throw IllegalArgumentException(Some("invalid session"))
     }
     public val current: M get() = value
@@ -263,7 +308,7 @@ public class EditSession<M, O> public constructor(
             }
         return cursors.toArray()
     }
-    internal fun disconnect(port: EditPort<M, O>) {
+    internal fun cancelSuggestions(port: EditPort<M, O>) {
         idle()
         var left = pending.size
         while (left > 0L) {
@@ -277,6 +322,9 @@ public class EditSession<M, O> public constructor(
                     failure(port, 0L, p.base, Some(p.operation), EditCode.Disconnected)
                 )
         }
+    }
+    internal fun disconnect(port: EditPort<M, O>) {
+        cancelSuggestions(port)
         port.active = false
         port.back.clear()
         port.forward.clear()
@@ -348,10 +396,10 @@ public class EditSession<M, O> public constructor(
         if (pending.size >= capacity || serial == Long.MAX_VALUE) return failed(EditCode.QueueFull)
         applying = true
         try {
-            if (!readsValid(dependencies, base)) return failed(EditCode.PreconditionFailed)
+            val through = if (stableTargets) effectiveChanges(base) else changesSince(base)!!
+            if (!readsValid(dependencies, through)) return failed(EditCode.PreconditionFailed)
             var op = operation
-            for (i in (base - oldestBase)..<log.size) {
-                val event = log[i]
+            for (event in through) {
                 op = model.rebase(op, event.operation) ?:
                     return failure(
                         port,
@@ -363,6 +411,7 @@ public class EditSession<M, O> public constructor(
                         event.revision
                     )
             }
+            if (!allow(port.source, value, op)) return failed(EditCode.NoPermission)
             val reason = model.validate(value, op)
             when (reason) {
                 case Some(val code) ->
@@ -517,32 +566,49 @@ public class EditSession<M, O> public constructor(
         }
         applying = true
         try {
-            if (!readsValid(dependencies, base)) {
+            val through = effectiveChanges(base)
+            val reads = if (stableTargets || dependencies.size == 0L)
+                through
+            else
+                changesSince(base)!!
+            if (!readsValid(dependencies, reads)) {
                 val response = failed(EditCode.PreconditionFailed)
                 if (index >= 0L) decide(index, port.source, ReviewState.Refresh, response)
                 return response
             }
             var op = operation
-            val through = ArrayList<EditEvent<O>>()
-            for (i in (base - oldestBase)..<log.size) {
-                val event = log[i]
-                if (through.size > 0L && through[through.size - 1L].revision == event.compensates)
-                    through.removeAt(through.size - 1L)
-                else
-                    through.add(event)
+            for (event in through) {
+                val next = model.rebase(op, event.operation)
+                when (next) {
+                    case Some(val rebased) -> op = rebased
+
+                    case None -> {
+                        val response = failure(
+                            port, sequence, base, Some(operation),
+                            EditCode.Overlap, projectedContext(base, operation), event.revision
+                        )
+                        if (index >= 0L) decide(index, port.source, ReviewState.Refresh, response)
+                        return response
+                    }
+                }
             }
-            for (event in through)
-                op = model.rebase(op, event.operation) ?:
-                    return failure(
-                        port, sequence, base, Some(operation),
-                        EditCode.Overlap, projectedContext(base, operation), event.revision
-                    )
             if (!allow(port.source, value, op) || (index >= 0L && !allow(author, value, op)))
                 return failed(EditCode.NoPermission)
             val before = context(op)
             when (model.validate(value, op)) {
-                case Some(val reason) ->
-                    return failure(port, sequence, base, Some(operation), reason, before)
+                case Some(val reason) -> {
+                    val response = failure(port, sequence, base, Some(operation), reason, before)
+                    if (index >=
+                        0L &&
+                        reason !=
+                        EditCode.NoPermission &&
+                        reason !=
+                        EditCode.ModelFailure
+                    )
+                        decide(index, port.source, ReviewState.Refresh, response)
+                    return response
+                }
+
                 case None -> Unit
             }
             val result = model.apply(value, op) ?:
@@ -600,7 +666,7 @@ public class EditSession<M, O> public constructor(
                 port.forward.clear()
             val stack = if (undo) port.forward else port.back
             stack.add(Inverse(version, result.inverse))
-            if (stack.size > capacity) stack.removeAt(0L)
+            if (stack.size > capacity || stack.size > undoCapacity) stack.removeAt(0L)
             return reply
         } catch (_: Throwable) {
             return failed(EditCode.ModelFailure)

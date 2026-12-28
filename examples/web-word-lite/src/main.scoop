@@ -1,14 +1,12 @@
 package scoop.examples.wordlite
 
+import scoop.document.editor.*
 import scoop.document.layout.emptyDocumentLayout
 import scoop.office.docx.*
 import scoop.text.*
 import scoop.text.layout.*
 import scoop.text.layout.skia.*
 import scoop.window.TextMovement
-
-// Browser proofing uses the shared rules and in-memory vocabulary.
-internal fun loadDictionary(vocabulary: Vocabulary) {}
 
 private fun movement(key: String): TextMovement = when (key) {
     case "Left" -> TextMovement.Left
@@ -35,7 +33,10 @@ private fun sendBox(kind: Int, page: Long, r: LayoutRect) {
 /** Only the worker owns fonts, history and the layout cache. Raster requests
  * carry a generation so scrolling cannot paint a page from a previous edit. */
 internal class WebEditor {
-    private val studio: Studio = Studio(Some(fontPack([FontEntry("sans-serif", incoming(2))])))
+    private val studio: Studio = Studio(
+        Some(fontPack([FontEntry("sans-serif", incoming(2))])),
+        headerLabel = exampleHeader
+    )
     private val pages: WebPages = WebPages(studio)
     private val panels = Panels()
     private var actions: Actions = Actions(Editor(sample()), Some(studio.layout))

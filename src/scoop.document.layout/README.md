@@ -2,7 +2,7 @@
 
 把段落和表格排成一份可以绘制、命中、继续编辑的文档。输入是内容、版式和已测量对象，输出是带源位置的页面快照。对单个文本框或标签，直接用 [scoop.text.layout](../scoop.text.layout/README.md) 即可。
 
-运行时依赖文字内核。字体由调用者通过 `LayoutEngine` 提供。窗口、图片解码、文件交换、编辑历史和实际绘制归宿主所有。可参看 [Word Lite 的文档适配](../../examples/word-lite/src/pages.scoop)和[绘制](../../examples/word-lite/src/drawing.scoop)。
+运行时依赖文字内核。字体由调用者通过 `LayoutEngine` 提供。窗口、图片解码、文件交换、编辑历史和实际绘制归宿主所有。可参看 [富文档编辑器的文档适配](../scoop.document.editor/src/pages.scoop)和[绘制](../scoop.document.editor/src/drawing.scoop)。
 
 横排正文的 `BlockFormat.leftOutset` 与 `rightOutset` 可以向左右页边距扩展可排区域，默认均为零。框内继续应用段落缩进。增量排版会以扩展后的宽度计算行数和复用位置。`DocumentNote.markerWidth` 是注释正文前的标号占位宽度，默认 24 个逻辑单位。宿主可以传入实际测量值。
 

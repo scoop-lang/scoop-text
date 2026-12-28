@@ -1,0 +1,80 @@
+package scoop.document.editor
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun testEditor(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(1L, 1L), text, body))
+)
+
+@Test
+private class SelectionTransfers {
+    @Test
+    fun movingRichTextForwardAndBackPreservesAnchorsAndOneUndo() {
+        val editor = testEditor("甲乙丙丁")
+        editor.select(Position(6L), Position(3L))
+        editor.format { run -> run.{paintId: 8L} }
+        editor.annotate(NoteKind.Comment, "注")
+        Actions(editor).run("锚定框", 0L, "随文")
+        editor.select(Position(6L), Position(3L))
+        val start = editor.selection
+        editor.saveHistory.markSaved()
+        val version = editor.documentVersion
+        assertTrue(editor.dropSelection(Position(12L), false))
+        assertEquals(version + 1L, editor.documentVersion)
+        assertEquals("甲丙丁乙", editor.doc.text())
+        assertEquals(ByteRange(9L, 12L), editor.range)
+        assertEquals(8L, editor.doc.input.styleAt(9L).paintId)
+        assertEquals(1L, editor.doc.notes.size)
+        assertEquals(editor.range, editor.doc.notes[0L].range)
+        assertEquals(1L, editor.doc.paper.objects.size)
+        assertEquals(Some(9L), editor.doc.paper.objects[0L].anchor)
+        editor.undo()
+        assertEquals("甲乙丙丁", editor.doc.text())
+        assertEquals(start, editor.selection)
+        assertFalse(editor.saveHistory.isDirty)
+        editor.redo()
+        assertTrue(editor.dropSelection(Position(0L), false))
+        assertEquals("乙甲丙丁", editor.doc.text())
+        assertEquals(ByteRange(0L, 3L), editor.range)
+        assertEquals(Some(0L), editor.doc.paper.objects[0L].anchor)
+    }
+
+    @Test
+    fun copiedInlineObjectsAreDistinctAndTrackedMovesCanBeRejected() {
+        val editor = testEditor("ab")
+        editor.move(Position(1L))
+        editor.insertObject("math", "A", 22.0, 18.0, 12.0)
+        editor.select(editor.doc.input.objects[0L].range)
+        assertTrue(editor.dropSelection(Position(editor.range.end), true))
+        val objects = editor.doc.input.objects
+        assertEquals(2L, objects.size)
+        assertTrue(objects[0L].key != objects[1L].key)
+        assertEquals("math", editor.doc.objectKind(objects[1L].key))
+        assertEquals("aAAb", editor.doc.text())
+        editor.undo()
+        editor.track()
+        assertTrue(editor.dropSelection(Position(0L), false))
+        assertEquals("Aab", editor.doc.text())
+        val _ = editor.resolveReview(false, true)
+        assertEquals("aAb", editor.doc.text())
+        assertEquals(1L, editor.doc.input.objects.size)
+        assertEquals("math", editor.doc.objectKind(editor.doc.input.objects[0L].key))
+    }
+
+    @Test
+    fun invalidDropLeavesSelectionAndSavePointAlone() {
+        val editor = testEditor("甲ab丁")
+        editor.select(ByteRange(3L, 5L))
+        for (at in [-1L, 1L, 3L, 4L, 5L, 7L, 20L])
+            assertFalse(editor.dropSelection(Position(at), false))
+        assertFalse(editor.dropSelection(Position(4L), true))
+        assertEquals(ByteRange(3L, 5L), editor.range)
+        assertEquals("甲ab丁", editor.doc.text())
+        assertFalse(editor.canUndo)
+        assertFalse(editor.saveHistory.isDirty)
+        editor.move(Position(0L))
+        assertFalse(editor.dropSelection(Position(5L), false))
+    }
+}

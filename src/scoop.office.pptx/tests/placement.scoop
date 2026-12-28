@@ -1,0 +1,61 @@
+package scoop.office.pptx
+
+import scoop.test.*
+
+@Test private class SlidePlacement {
+    @Test fun reorderAcrossSectionsKeepsTheOtherSlidesIntact() {
+        val a = PptxSection(pptxSectionId(1L), "A")
+        val b = PptxSection(pptxSectionId(2L), "B")
+        val first = PptxSlide(
+            [PptxShape("标题", id = 9L)], notes = "说明", hidden = true, id = 256L, section = a,
+            animations = [PptxAnimation(9L)]
+        )
+        val second = PptxSlide([], id = 257L, section = a)
+        val third = PptxSlide([], id = 258L, section = b)
+        val last = PptxSlide([], id = 259L, section = b)
+        val deck = PptxPresentation([first, second, third, last])
+        val moved = pptxMoveSlide(deck, 0L, 3L, true)
+        assertEquals(257L, moved.slides[0L].id)
+        assertEquals(a, moved.slides[0L].section)
+        assertEquals(258L, moved.slides[1L].id)
+        assertEquals(259L, moved.slides[2L].id)
+        assertEquals(256L, moved.slides[3L].id)
+        assertEquals(b, moved.slides[3L].section)
+        assertTrue(first.shapes === moved.slides[3L].shapes)
+        assertEquals(9L, moved.slides[3L].animations[0L].target)
+        assertTrue(moved.slides[3L].hidden)
+        assertEquals("说明", moved.slides[3L].notes)
+        assertEquals(a, deck.slides[0L].section)
+        val back = pptxMoveSlide(moved, 3L, 0L, false)
+        for (i in 0L..<4L) {
+            assertEquals(deck.slides[i].id, back.slides[i].id)
+            assertEquals(deck.slides[i].section, back.slides[i].section)
+        }
+        val joined = pptxMoveSlide(deck, 1L, 2L, false)
+        assertEquals(257L, joined.slides[1L].id)
+        assertEquals(b, joined.slides[1L].section)
+        assertTrue(deck.slides === pptxMoveSlide(deck, 1L, 0L, true).slides)
+        assertTrue(deck.slides === pptxMoveSlide(deck, 2L, 2L, false).slides)
+        assertFailsWith<IllegalArgumentException> { pptxMoveSlide(deck, -1L, 0L, true) }
+        assertFailsWith<IllegalArgumentException> { pptxMoveSlide(deck, 0L, 4L, false) }
+    }
+
+    @Test fun positionInPointsPreservesShapeAndClampsAtPageEdges() {
+        val deck = PptxPresentation([], width = 400.0, height = 300.0)
+        val shape = PptxShape("标题", width = 80.0, height = 40.0, id = 8L)
+        val placed = pptxPlaceShape(deck, shape, 130.0, 180.0)
+        assertEquals(90.0, placed.x)
+        assertEquals(160.0, placed.y)
+        assertEquals(8L, placed.id)
+        assertEquals("标题", placed.text)
+        val edge = pptxPlaceShape(deck, shape, 1.0, 299.0)
+        assertEquals(0.0, edge.x)
+        assertEquals(260.0, edge.y)
+        val wide = pptxPlaceShape(deck, shape.{width: 500.0}, 12.0, 0.0)
+        assertEquals(-50.0, wide.x)
+        assertEquals(500.0, wide.width)
+        assertFailsWith<IllegalArgumentException> {
+            pptxPlaceShape(deck, shape.{width: -10.0}, 0.0, 0.0)
+        }
+    }
+}

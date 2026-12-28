@@ -22,6 +22,7 @@
 | [scoop.document.layout](src/scoop.document.layout/README.md) | 文档流、样式和编号、分节多栏、表格分片、浮动锚点、脚注尾注、目录和增量分页。 |
 | [scoop.document.view](src/scoop.document.view/README.md) | 可见页绘制、矢量页面缓存和只读 UI 组件。 |
 | [scoop.document.editing](src/scoop.document.editing/README.md) | 保存点、撤销组、来源与权限、操作变换、回执、命令和检查器。 |
+| [scoop.document.editor](src/scoop.document.editor/README.md) | 桌面与 Web 共用的富文档模型、编辑会话、修订、校对、绘制和文件交换。 |
 | [scoop.text.layout.skia](src/scoop.text.layout.skia/README.md) | 字体包与系统快照、HarfBuzz 塑形、Skia 绘制、字形和源映射。 |
 | [scoop.text.layout.compat](src/scoop.text.layout.compat/README.md) | 同源字体、新旧富文本同步构建、旧样式、位置和几何转换。 |
 | [scoop.text.layout.ui](src/scoop.text.layout.ui/README.md) | 将 `scoop.ui` 的 `inlineView` 作为真实子控件测量、排版、绘制和交互。 |
@@ -48,7 +49,7 @@ python3.13 examples/word-lite/run.py --convert report.doc report.odt
 
 运行 `python3.13 examples/word-lite/run.py --read-only --long` 浏览 800 段文档。省略 `--read-only` 可编辑同一份样本。[只读接入](src/scoop.document.view/README.md)和[性能验收](examples/word-lite/PERFORMANCE.md)包含窗口测试和离屏测试入口。
 
-用 `python3.13 examples/word-lite/run.py --editing` 打开[编辑校订样本](examples/word-lite/EDITING.md)，试用公式编辑、逐条修订、本地校对、批注讨论和查找替换。这些功能由应用模块实现。
+用 `python3.13 examples/word-lite/run.py --editing` 打开[编辑校订样本](examples/word-lite/EDITING.md)，试用公式编辑、逐条修订、本地校对、批注讨论和查找替换。这些功能由 [scoop.document.editor](src/scoop.document.editor/README.md) 提供。
 
 在仓库根目录用 `python3.13 examples/word-lite/run.py --advanced` 打开带目录的可编辑样本。启动时跟随正文光标，点「上一页」回到目录，点条目可跳到目标页。桌面环境、导出和验收步骤见 [Word Lite](examples/word-lite/README.md)。
 
@@ -92,7 +93,7 @@ skiaRenderer(pack).use { renderer ->
 
 Android ARM64（API 30+）可用 `scoop.text.layout.skia` 处理自带字体和系统字体。安装 `aarch64-linux-android` 目标并设置 `ANDROID_NDK_HOME` 后，文末的工作区验证命令传入该目标可交叉编译并链接排版适配器的测试程序。
 
-CI 与发布使用 [Scoop 0.1.12](.github/scoop-version)。在 GNU/Linux 上同时使用静态 Skia 与 GTK 时，建议使用该版本或更高版本，以便链接器分别解析两者的 HarfBuzz 符号。
+CI 与发布使用 [Scoop 0.1.14](.github/scoop-version)。在 GNU/Linux 上同时使用静态 Skia 与 GTK 时，建议使用该版本或更高版本，以便链接器分别解析两者的 HarfBuzz 符号。
 
 只运行纯值和核心测试可直接执行以下命令。
 

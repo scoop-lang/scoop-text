@@ -44,11 +44,12 @@ public fun xlsxFormulaReads(formula: String, home: String): Array<XlsxReadRange>
     return scanner.references.toArray()
 }
 
-private class SheetEdit(
+internal class SheetEdit(
     private val old: String,
     private val name: String,
     private val command: String,
-    area: XlsxMerge
+    area: XlsxMerge,
+    private val moved: XlsxRangeTransfer? = None
 ) {
     val references = ArrayList<XlsxReadRange>()
     val rows = command.endsWith("Rows")
@@ -190,7 +191,7 @@ private class SheetEdit(
                 out.append(raw.substring(start, i));
                 continue
             }
-            if (!structural) {
+            if (!structural && moved?.source == None) {
                 if (qualified && command == "remove")
                     out.append("#REF!")
                 else if (qualified)
@@ -215,7 +216,18 @@ private class SheetEdit(
                 out.append(raw.substring(start, i));
                 continue
             }
-            val shifted = box(XlsxMerge(a!!.row, a!!.column, b!!.row, b!!.column))
+            val bounds = XlsxMerge(a!!.row, a!!.column, b!!.row, b!!.column)
+            val shifted = if (moved?.source == None)
+                box(bounds)
+            else {
+                // A cut moves a complete A1 operand even when either axis is
+                // absolute. Ranges that only intersect the cut stay in place.
+                if (axis || !moved!!.contains(bounds)) {
+                    out.append(raw.substring(start, i))
+                    continue
+                }
+                Some(moved!!.translate(bounds))
+            }
             if (shifted == None) {
                 out.append("#REF!");
                 continue
@@ -252,6 +264,7 @@ private class SheetEdit(
         if (!same(p.source)) return p
         if (command == "remove") throw IllegalArgumentException(Some("此工作表仍是数据透视表的数据源"))
         if (command == "rename") return p.{source: name}
+        if (moved?.contains(p.range) == Some(true)) return p.{range: moved!!.translate(p.range)}
         if (!structural) return p
         val range = box(p.range) ?: throw IllegalArgumentException(Some("不能删除数据透视表的数据源"))
         if (rows && !insert && point(p.range.row) < 0L)

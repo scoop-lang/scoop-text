@@ -1,0 +1,46 @@
+package scoop.document.editing
+
+import scoop.test.*
+
+@Test
+private class SnapshotTests {
+    @Test
+    fun opaqueFramesAreGroupedSignedAndRecoverable() {
+        val h = SnapshotHistory(100L, "r1")
+        h.record("left", "Ada", "format", 101L)
+        h.record("left", "Ada", "format", 102L)
+        h.record("right", "Bo", "format", 103L)
+        h.record("left", "Ada", "row", 104L)
+        assertEquals(None, h.reference(1L))
+        val copy = h.checkpoint()
+        assertEquals(4L, copy.frames.size)
+        val reopened = restoreSnapshotHistory(copy)
+        assertEquals(4L, reopened.pending.size)
+        val c = reopened.commit("right", "notes", [LinearCue("commit://r1/C0", "based-on")], "now")
+        assertEquals(2L, c.size)
+        assertEquals("Ada", c[0L].name)
+        assertEquals("Bo", c[1L].name)
+        assertEquals(1L, reopened.pending.size)
+        assertEquals(0L, h.head)
+        val again = restoreSnapshotHistory(reopened.checkpoint())
+        assertEquals(102L, again.materialize(1L)!!)
+        assertEquals(103L, again.materialize(2L)!!)
+        assertEquals(104L, again.current)
+        assertEquals("notes", again.commits[2L].message)
+        assertEquals("commit://r1/C0", again.commits[2L].cues[0L].ref)
+        assertEquals(Some(1L), again.resolve("commit://r1/C1"))
+        assertEquals(None, again.resolve("commit://r2/C1"))
+        assertEquals(None, again.resolve("commit://r1/"))
+        assertFailsWith<IllegalArgumentException> {
+            val _ = again.commit(cues = [LinearCue("commit://r1/C3", "missing")])
+        }
+        assertEquals(2L, again.head)
+        assertEquals(1L, again.commit().size)
+        again.record("left", "Renamed", "restore", again.materialize(0L)!!)
+        assertEquals(100L, again.current)
+        assertEquals(104L, again.materialize(3L)!!)
+        assertFailsWith<IllegalArgumentException> {
+            val _ = restoreSnapshotHistory(SnapshotCheckpoint(copy.log, [1L]))
+        }
+    }
+}

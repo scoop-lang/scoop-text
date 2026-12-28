@@ -1,0 +1,47 @@
+package scoop.document.editor
+
+import scoop.document.editing.*
+import scoop.text.*
+import scoop.text.layout.host.EditorSelection
+
+/** Synchronous notifications after history and journal updates. Selection
+ * changes and IME previews are transient. Observers must not reenter edits. */
+public interface EditorObserver {
+    public fun onCommit(
+        doc: Story,
+        splices: Array<TextSplice>,
+        kind: String,
+        author: String,
+        span: ByteRange?
+    )
+    public fun onReplace(doc: Story)
+}
+
+/** Project a local UTF-8 selection through a sequence of committed edits. */
+public fun mappedFocus(
+    old: EditorSelection,
+    edits: Array<TextSplice>,
+    doc: Story
+): EditorSelection {
+    // A remote insertion next to a selection must not become part of it.
+    // Map the range as a unit and preserve backwards selections.
+    val backwards = old.anchor.offset > old.cursor.offset
+    var span = ByteRange(
+        minSize(old.anchor.offset, old.cursor.offset),
+        maxSize(old.anchor.offset, old.cursor.offset)
+    )
+    for (edit in edits) {
+        span = edit.untouched(span) ?:
+            if (span.start == span.end) {
+                val pos = edit.map(span.start)
+                ByteRange(pos, pos)
+            } else
+                ByteRange(edit.map(span.start, Affinity.Upstream), edit.map(span.end))
+    }
+    val a = if (backwards) span.end else span.start
+    val b = if (backwards) span.start else span.end
+    return EditorSelection(
+        doc.input.index.snap(Position(minSize(a, doc.length))),
+        doc.input.index.snap(Position(minSize(b, doc.length)))
+    )
+}

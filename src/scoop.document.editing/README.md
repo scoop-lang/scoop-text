@@ -28,7 +28,7 @@ val marks = kit.marks(next, TextIndex(next))
 
 业务宿主可以把 `String` 换成只含必要编辑能力的上下文。框架不会改变文档或把标记直接写进源文本。状态保存、标记颜色、键盘路由、扩展数据的序列化及冲突处理由应用负责。注册表由实例持有，可以给不同应用提供不同组合。
 
-[独立测试](tests/framework.scoop)使用自定义上下文和检查器。[Word Lite 接入](../../examples/word-lite/src/actions.scoop)展示如何从扩展生成工具栏并在用户操作中调用命令。[应用模块说明](../../examples/word-lite/EDITING.md)列出每层的职责和验收方法。
+[独立测试](tests/framework.scoop)使用自定义上下文和检查器。[编辑器命令接入](../scoop.document.editor/src/actions.scoop)展示如何从扩展生成工具栏并在用户操作中调用命令。[应用模块说明](../../examples/word-lite/EDITING.md)列出每层的职责和验收方法。
 
 在仓库根目录执行 `scoop test src/scoop.document.editing --release`。该包的测试无需图形环境。
 

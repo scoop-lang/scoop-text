@@ -1,0 +1,97 @@
+package scoop.document.editor
+
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.window.TextInputBatch
+import scoop.window.TextInputOperation
+import scoop.window.TextReplacement
+
+@Test
+private class HeadingInputTests {
+    private fun emptyEditor(): Editor = Editor(
+        story(plainParagraph(SourceStamp(8L, 1L), "", body))
+    )
+
+    @Test
+    fun enterAfterHeadingStartsNormalBodyInOneEdit() {
+        for (name in ["标题 1", "标题 2"]) {
+            val e = emptyEditor()
+            e.type("开篇")
+            e.applyStyle(name)
+            e.type("\n")
+            assertEquals(name, e.doc.formats[0L].styleName)
+            val next = e.doc.formats[1L]
+            assertEquals("正文", next.styleName)
+            assertEquals(0L, next.heading)
+            assertFalse(next.keepNext)
+            assertEquals(body.font.size, e.current.font.size)
+            assertEquals(body.font.weight, e.current.font.weight)
+            e.undo()
+            assertEquals("开篇", e.doc.text())
+            assertEquals(name, e.doc.formats[0L].styleName)
+            e.redo()
+            e.type("清晨")
+            assertEquals("开篇\n清晨", e.doc.text())
+            assertEquals(body.font.size, e.doc.input.styleAt("开篇\n".byteLength).font.size)
+            assertEquals("正文", e.doc.formats[1L].styleName)
+        }
+    }
+
+    @Test
+    fun enterAboveAnotherParagraphKeepsItsTextAndStyle() {
+        val e = emptyEditor()
+        e.type("一\n二")
+        e.applyStyle("引用")
+        e.move(Position("一".byteLength))
+        e.applyStyle("标题 1")
+        e.type("\n")
+        e.move(Position(0L))
+        e.move(Position("一\n".byteLength))
+        assertEquals(body.font.weight, e.current.font.weight)
+        e.type("正文")
+        assertEquals("一\n正文\n二", e.doc.text())
+        assertEquals("引用", e.doc.formats[2L].styleName)
+        assertEquals("正文", e.doc.formats[1L].styleName)
+    }
+
+    @Test
+    fun nativeBatchUsesBodyForTextFollowingEnter() {
+        val e = emptyEditor()
+        e.type("一")
+        e.applyStyle("标题 1")
+        e.formatParagraph { f -> f.{heading: 5L, sourceStyle: "Heading5"} }
+        val at = TextReplacement.CurrentSelection
+        e
+            .native(
+                TextInputBatch(
+                    None,
+                    [TextInputOperation.Commit("\n", at), TextInputOperation.Commit("正文", at)]
+                ),
+                1L
+            )
+        assertEquals(5L, e.doc.formats[0L].heading)
+        assertEquals("正文", e.doc.formats[1L].styleName)
+        assertEquals("", e.doc.formats[1L].sourceStyle)
+        assertEquals(body.font.weight, e.doc.input.styleAt("一\n".byteLength).font.weight)
+        e.undo()
+        assertEquals("一", e.doc.text())
+    }
+
+    @Test
+    fun softLineBreakHeadingSplitAndOrdinaryListKeepFormatting() {
+        val e = emptyEditor()
+        e.type("上下")
+        e.applyStyle("标题 2")
+        e.type("\u{2028}")
+        assertEquals(1L, e.doc.formats.size)
+        e.move(Position("上".byteLength))
+        e.type("\n")
+        assertEquals(2L, e.doc.formats[1L].heading)
+        val items = emptyEditor()
+        items.formatParagraph { f -> f.{list: ListKind.Decimal} }
+        items.type("一")
+        items.type("\n")
+        assertEquals(ListKind.Decimal, items.doc.formats[1L].list)
+    }
+}

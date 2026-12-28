@@ -16,6 +16,58 @@ private class PresentationCollaboration {
         start,
         start.{slides: [page, b]}
     )
+    @Test fun independentAxesAndExplicitReads() {
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "deck",
+            start,
+            PresentationEdits(),
+            stableTargets = true
+        )
+        val local = session
+            .connect(EditSource("author", "1", ActorKind.Human, "app"), EditAccess(write = true))
+        val peer = session
+            .connect(EditSource("agent", "2", ActorKind.Agent, "api"), EditAccess(write = true))
+        val shape = a.shapes[0L]
+        val horizontal = edit(a.{shapes: [shape.{x: 333.0}, a.shapes[1L]]})
+        val vertical = edit(a.{shapes: [shape.{y: 222.0}, a.shapes[1L]]})
+        val read = PresentationPatch(start, start, horizontal.targets)
+        assertTrue(local.submit(1L, 0L, horizontal).applied)
+        assertEquals(EditCode.Overlap, peer.submit(1L, 0L, read).code)
+        assertEquals(EditCode.PreconditionFailed, peer.submit(1L, 1L, read).code)
+        assertTrue(peer.submit(1L, 0L, vertical).applied)
+        assertEquals(333.0, session.current.slides[0L].shapes[0L].x)
+        assertEquals(222.0, session.current.slides[0L].shapes[0L].y)
+        assertTrue(local.undo(2L).applied)
+        assertEquals(shape.x, session.current.slides[0L].shapes[0L].x)
+        assertEquals(222.0, session.current.slides[0L].shapes[0L].y)
+        assertEquals(EditCode.NoChange, peer.submit(2L, 0L, read).code)
+    }
+
+    @Test fun removedAnimationTargetEndsReview() {
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "deck",
+            start,
+            PresentationEdits()
+        )
+        val reviewer = session
+            .connect(
+                EditSource("author", "1", ActorKind.Human, "app"),
+                EditAccess(write = true, review = true)
+            )
+        val bot = session
+            .connect(EditSource("agent", "2", ActorKind.Agent, "api"), EditAccess(suggest = true))
+        val target = a.shapes[0L].id
+        val animated = edit(a.{animations: [PptxAnimation(target, "wipe")]})
+        val suggestion = bot.suggest(0L, animated).proposal!!
+        assertTrue(reviewer.submit(1L, 0L, edit(pptxRemoveShapes(a, [target]))).applied)
+        assertEquals(EditCode.MissingTarget, reviewer.accept(2L, suggestion).code)
+        assertEquals(ReviewState.Refresh, suggestion.state)
+        assertEquals("author", suggestion.decidedBy!!.actor)
+        assertEquals(0L, session.proposals.size)
+        assertEquals(1L, session.revision)
+        assertEquals(0L, session.current.slides[0L].animations.size)
+    }
+
     @Test fun notesDependOnBodyButNotGeometry() {
         val notes = edit(a.{notes: "Based on A"})
         val moved = a.{shapes: [a.shapes[0L].{x: 70.0}, a.shapes[1L]]}
@@ -136,6 +188,11 @@ private class PresentationCollaboration {
             a.{notes: "not applied", animations: [PptxAnimation(a.shapes[0L].id, "unknown")]}
         )
         assertEquals(EditCode.Unsupported, agent.submit(1L, 0L, unknown).code)
+        val first = a.shapes[0L]
+        for (invalid in [first.{fill: "oops"}, first.{width: -1.0}, first.{height: -1.0}]) {
+            val patch = edit(a.{notes: "not applied", shapes: [invalid, a.shapes[1L]]})
+            assertEquals(EditCode.InvalidRange, agent.submit(1L, 0L, patch).code)
+        }
         assertEquals(
             EditCode.Unsupported,
             agent.submit(1L, 0L, edit(a.{transition: PptxTransition("push", "invalid")})).code

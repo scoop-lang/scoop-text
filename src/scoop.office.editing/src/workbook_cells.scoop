@@ -1,0 +1,292 @@
+package scoop.office.editing
+
+import scoop.collections.*
+import scoop.comparisons.comparatorOf
+import scoop.office.xlsx.*
+import scoop.text.*
+
+/** A cell key is row * 16384 + column. Missing entries remove the stored cell,
+ * preserving the distinction between an absent cell and a styled blank. */
+public struct WorkbookCellChange(val key: Long, val old: XlsxCell?, val next: XlsxCell?)
+
+public struct WorkbookInput(val row: Long, val column: Long, val text: String)
+
+/** A single atomic input, fill, or sort. Styles retain their original array
+ * identity when no automatic date or percentage format was added. */
+public struct WorkbookBatch(val changes: Array<WorkbookCellChange>, val styles: Array<XlsxStyle>)
+
+private fun literal(cell: XlsxCell, text: String): XlsxCell {
+    if (text == "") return cell.{kind: "blank"}
+    if (text.startsWith('=') && text.charLength > 1L)
+        return cell.{kind: "number", formula: text.substring(1L), value: ""}
+    if (text.startsWith('\'')) return cell.{value: text.substring(1L)}
+    val upper = text.uppercaseAscii()
+    if (upper == "TRUE" || upper == "FALSE")
+        return cell.{kind: "boolean", value: if (upper == "TRUE") "1" else "0"}
+    if (text.endsWith('%')) {
+        val percent = text.substring(0L, text.charLength - 1L).toDoubleOrNone()
+        if (percent?.isFinite() == Some(true))
+            return cell.{kind: "number", value: (percent!! / 100.0).toString()}
+    }
+    val raw = if (text.startsWith('+') || text.startsWith('-')) text.substring(1L) else text
+    if (raw.startsWith('0') && raw.charLength > 1L) {
+        val next = raw.substring(1L, 2L)
+        if (next != "." && next != "e" && next != "E") return cell
+    }
+    if (text.toDoubleOrNone()?.isFinite() == Some(true)) return cell.{kind: "number"}
+    return cell
+}
+
+private fun checkBox(r: XlsxMerge) {
+    if (r.row <
+        0L ||
+        r.column <
+        0L ||
+        r.row >
+        r.lastRow ||
+        r.column >
+        r.lastColumn ||
+        r.lastRow >=
+        1048576L ||
+        r.lastColumn >=
+        16384L
+    )
+        throw IllegalArgumentException(Some("目标区域超出工作表"))
+    if ((r.lastRow - r.row + 1L) * (r.lastColumn - r.column + 1L) > 50000L)
+        throw IllegalArgumentException(Some("请将选区缩小到 50,000 个单元格内"))
+}
+
+private fun stored(c: XlsxCell): XlsxCell? = if (c.kind ==
+    "blank" &&
+    c.style ==
+    0L &&
+    c.hyperlink ==
+    ""
+)
+    None
+else
+    Some(c)
+
+private class InputStyles(val initial: Array<XlsxStyle>) {
+    private val added = ArrayList<XlsxStyle>()
+    private val indexes = HashMap<String, Long>()
+    fun finish(): Array<XlsxStyle> = if (added.size == 0L)
+        initial
+    else
+        Array<XlsxStyle>(initial.size + added.size) { i ->
+            if (i < initial.size) initial[i] else added[i - initial.size]
+        }
+
+    private fun automatic(id: Long, format: String): Long {
+        val key = id.toString() + "/" + format
+        val prior = indexes[key]
+        if (prior != None) return prior!!
+        val next = initial[id].{numberFormat: format}
+        var i = 0L
+        while (i < initial.size && initial[i] != next)
+            i += 1L
+        if (i == initial.size) {
+            var j = 0L
+            while (j < added.size && added[j] != next)
+                j += 1L
+            i += j
+            if (j == added.size) {
+                if (i >= 65536L) throw IllegalArgumentException(Some("单元格格式数量过多"))
+                added.add(next)
+            }
+        }
+        indexes[key] = i
+        return i
+    }
+
+    fun parse(old: XlsxCell, text: String, date1904: Boolean): XlsxCell {
+        if (old.style < 0L || old.style >= initial.size)
+            throw IllegalArgumentException(Some("无效的单元格格式"))
+        val base = old.{kind: "text", value: text, formula: "", tokens: [], arrayRef: "", spill: ""}
+        val format = initial[old.style].numberFormat
+        if (format == "@" && text != "") return base
+        val day = xlsxDateSerial(text, date1904)
+        val next = if (day != None)
+            base.{kind: "number", value: day!!.toString()}
+        else
+            literal(base, text)
+        if (format != "" && format != "General") return next
+        val auto = if (day != None)
+            "yyyy-mm-dd"
+        else if (text.endsWith('%') && next.kind == "number" && next.formula == "")
+            (if (text.contains('.')) "0.00%" else "0%")
+        else
+            return next
+        return next.{style: automatic(old.style, auto)}
+    }
+}
+
+private struct RowKey(val index: Long, val number: Double?, val text: String) {
+    fun compare(other: RowKey): Long {
+        if (number != None)
+            return if (other.number == None) -1L else number!!.compareTo(other.number!!)
+        if (other.number != None) return 1L
+        return text.compareTo(other.text)
+    }
+}
+
+/** Build sparse, reversible batches against one stable read view. No cell is
+ * changed until the owner installs the returned batch and recalculates once. */
+public class WorkbookCells public constructor(
+    private val cell: (Long, Long) -> XlsxCell?,
+    private val styles: Array<XlsxStyle>,
+    private val date1904: Boolean = false,
+    private val merges: Array<XlsxMerge> = []
+) {
+    /** A typed value, formula bar edit or TSV paste. Duplicate targets are invalid. */
+    public fun input(items: Array<WorkbookInput>): WorkbookBatch {
+        if (items.size > 50000L) throw IllegalArgumentException(Some("一次最多编辑 50,000 个单元格"))
+        val formats = InputStyles(styles)
+        val batch = ArrayList<WorkbookCellChange>()
+        val seen = HashMap<Long, Boolean>()
+        for (item in items) {
+            val r = item.row
+            val c = item.column
+            checkBox(XlsxMerge(r, c, r, c))
+            val k = r * 16384L + c
+            if (seen.containsKey(k)) throw IllegalArgumentException(Some("目标单元格重复"))
+            seen[k] = true
+            for (m in merges)
+                if (containsCell(m, r, c) && (r != m.row || c != m.column))
+                    throw IllegalArgumentException(Some("请先取消目标区域的合并单元格"))
+            val old = cell(r, c)
+            if (old?.value == None && item.text == "") continue
+            if ((old?.spill ?: "") != "")
+                throw IllegalArgumentException(Some("请编辑动态数组左上角的 " + old!!.spill))
+            val next = formats.parse(old ?: XlsxCell(r, c), item.text, date1904)
+            // A repeated formula retains its calculated cache and spill children.
+            if (old?.style ==
+                Some(next.style) &&
+                old?.formula ==
+                Some(next.formula) &&
+                old?.tokens?.size ==
+                Some(0L) &&
+                (
+                    next.formula !=
+                        "" ||
+                        (old?.value == Some(next.value) && old?.kind == Some(next.kind))
+                )
+            )
+                continue
+            batch.add(WorkbookCellChange(k, old, stored(next)))
+        }
+        return WorkbookBatch(batch.toArray(), formats.finish())
+    }
+
+    /** Clearing a spill anchor clears its derived children on recalculation. */
+    public fun clear(range: XlsxMerge): WorkbookBatch {
+        checkBox(range)
+        val batch = ArrayList<WorkbookCellChange>()
+        for (r in range.row..range.lastRow)
+            for (c in range.column..range.lastColumn) {
+                val old = cell(r, c) ?: continue
+                if (old.spill != "") {
+                    val owner = parseXlsxAddress(old.spill)
+                    if (owner != None && containsCell(range, owner!!.row, owner!!.column)) continue
+                    throw IllegalArgumentException(Some("请编辑动态数组左上角的 " + old.spill))
+                }
+                if (old.kind == "blank" && old.formula == "" && old.tokens.size == 0L) continue
+                val next = old.{kind: "blank", value: "", formula: "", arrayRef: "", tokens: []}
+                batch.add(WorkbookCellChange(r * 16384L + c, Some(old), stored(next)))
+            }
+        return WorkbookBatch(batch.toArray(), styles)
+    }
+
+    private fun movable(range: XlsxMerge) {
+        checkBox(range)
+        for (m in merges)
+            if (range.row <=
+                m.lastRow &&
+                range.column <=
+                m.lastColumn &&
+                range.lastRow >=
+                m.row &&
+                range.lastColumn >=
+                m.column
+            )
+                throw IllegalArgumentException(Some("请先取消合并单元格"))
+    }
+
+    private fun copy(
+        batch: ArrayList<WorkbookCellChange>,
+        r: Long,
+        c: Long,
+        y: Long,
+        x: Long,
+        sort: Boolean
+    ) {
+        val old = cell(r, c)
+        if ((old?.spill ?: "") != "" || (old?.arrayRef ?: "") != "")
+            throw IllegalArgumentException(Some(if (sort) "无法排序动态数组" else "不能覆盖动态数组的一部分"))
+        if (r == y && c == x) return
+        val src = cell(y, x)
+        if (old?.kind == None && src?.kind == None) return
+        val next = if (src?.kind == None)
+            None
+        else
+            Some(
+                src!!.{
+                    row: r,
+                    column: c,
+                    formula: shiftXlsxFormula(src!!.formula, r - y, c - x),
+                    spill: "",
+                    arrayRef: "",
+                    tokens: []
+                }
+            )
+        batch.add(WorkbookCellChange(r * 16384L + c, old, next))
+    }
+
+    /** Fill from the first row or first column. References shift relative to each source. */
+    public fun fill(range: XlsxMerge, down: Boolean): WorkbookBatch {
+        movable(range)
+        val changes = ArrayList<WorkbookCellChange>()
+        for (r in range.row..range.lastRow)
+            for (c in range.column..range.lastColumn)
+                copy(
+                    changes,
+                    r,
+                    c,
+                    if (down) range.row else r,
+                    if (down) c else range.column,
+                    false
+                )
+        return WorkbookBatch(changes.toArray(), styles)
+    }
+
+    /** Stable first-column ordering with numbers before text in ascending order.
+     * Empty keys come last in both directions. Text uses ASCII case folding. */
+    public fun sort(range: XlsxMerge, descending: Boolean): WorkbookBatch {
+        movable(range)
+        val rows = Array<RowKey>(range.lastRow - range.row + 1L) { i ->
+            val r = i + range.row
+            val first = cell(r, range.column)
+            val text = first?.value ?: ""
+            RowKey(
+                r,
+                if (first?.kind == Some("number")) text.toDoubleOrNone() else None,
+                text.uppercaseAscii()
+            )
+        }
+        val order = rows
+            .sortedWith(
+                comparatorOf<RowKey> { left, right ->
+                    if (left.text == "")
+                        (if (right.text == "") 0L else 1L)
+                    else if (right.text == "")
+                        -1L
+                    else if (descending) right.compare(left) else left.compare(right)
+                }
+            )
+        val changes = ArrayList<WorkbookCellChange>()
+        for (r in range.row..range.lastRow)
+            for (c in range.column..range.lastColumn)
+                copy(changes, r, c, order[r - range.row].index, c, true)
+        return WorkbookBatch(changes.toArray(), styles)
+    }
+}

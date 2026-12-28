@@ -63,4 +63,4 @@ fun printPages(paint: (Canvas, Long) -> Unit): PrintDocument =
 
 宿主在同步绘制结束前保留字体、图像和排版快照，只在回调内使用借来的画布。文字文档、工作表和幻灯片各自决定分页并提供静态绘制。文件保存、系统打印对话框以及浏览器下载由宿主处理。
 
-[尺寸、裁剪及异常测试](tests/print.scoop) · [文字排版接入](../../examples/word-lite/src/drawing.scoop)
+[尺寸、裁剪及异常测试](tests/print.scoop) · [文字排版接入](../scoop.document.editor/src/drawing.scoop)

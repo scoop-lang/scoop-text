@@ -26,6 +26,7 @@ members = [
     "src/scoop.office.editing",
     "src/scoop.document.editing",
     "src/scoop.document.view",
+    "src/scoop.document.editor",
 ]
 
 [registry]

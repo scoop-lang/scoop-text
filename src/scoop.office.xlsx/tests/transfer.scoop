@@ -1,0 +1,88 @@
+package scoop.office.xlsx
+
+import scoop.test.*
+
+@Test
+private class RangeTransferTest {
+    @Test
+    fun cutRedirectsCompleteReferencesAndLeavesMixedExternalOperandsIntact() {
+        val page = XlsxSheet(
+            "Line items",
+            [
+                XlsxCell(0L, 0L, "4", "number", style = 1L),
+                XlsxCell(0L, 1L, "", "number", "\$A\$1+D1"),
+                XlsxCell(0L, 3L, "5", "number"),
+                XlsxCell(1L, 0L, "replace"),
+                XlsxCell(3L, 0L, "open", hyperlink = "#B1")
+            ]
+        )
+        val summary = XlsxSheet(
+            "View",
+            [
+                XlsxCell(0L, 0L, "", "number", "SUM('Line items'!\$A1:B\$1)"),
+                XlsxCell(1L, 0L, "", "number", "SUM('Line items'!A1:C1)"),
+                XlsxCell(2L, 0L, "", "text", "\"Line items!A1\"")
+            ]
+        )
+        val before = XlsxWorkbook([page, summary], [XlsxStyle(), XlsxStyle(bold = true)])
+        val cut = transferXlsxRange(before, XlsxMerge(0L, 0L, 0L, 1L), XlsxAddress(1L, 0L))
+        val after = calculateXlsx(cut)
+        val cells = xlsxCells(after.sheets[0L])
+        assertEquals(4L, cells.size)
+        assertEquals(1L, cells[1L].style)
+        assertEquals("\$A\$2+D1", cells[2L].formula)
+        assertEquals("9", cells[2L].value)
+        assertEquals("#B2", cells[3L].hyperlink)
+        assertEquals("SUM('Line items'!\$A2:B\$2)", after.sheets[1L].cells[0L].formula)
+        assertEquals("13", after.sheets[1L].cells[0L].value)
+        assertEquals("SUM('Line items'!A1:C1)", after.sheets[1L].cells[1L].formula)
+        assertEquals("Line items!A1", after.sheets[1L].cells[2L].value)
+        assertEquals("replace", before.sheets[0L].cells[3L].value)
+    }
+
+    @Test
+    fun overlappingRangesReadOriginalCellsAndIncludeGaps() {
+        val page = XlsxSheet(
+            "Data",
+            [
+                XlsxCell(0L, 0L, "1", "number"),
+                XlsxCell(0L, 1L, "", "number", "A1+\$A1+A\$1+\$A\$1"),
+                XlsxCell(0L, 3L, "replace")
+            ]
+        )
+        val book = XlsxWorkbook([page])
+        val source = XlsxMerge(0L, 0L, 0L, 2L)
+        val target = XlsxAddress(0L, 1L)
+        val moved = xlsxCells(transferXlsxRange(book, source, target).sheets[0L])
+        assertEquals(2L, moved.size)
+        assertEquals(1L, moved[0L].column)
+        assertEquals("B1+\$B1+B\$1+\$B\$1", moved[1L].formula)
+        val copied = xlsxCells(transferXlsxRange(book, source, target, true).sheets[0L])
+        assertEquals(3L, copied.size)
+        assertEquals("1", copied[0L].value)
+        assertEquals("1", copied[1L].value)
+        assertEquals("B1+\$A1+B\$1+\$A\$1", copied[2L].formula)
+    }
+
+    @Test
+    fun rejectInvalidTransfersBeforeMutation() {
+        val page = XlsxSheet(
+            "Data",
+            [XlsxCell(0L, 0L, "one"), XlsxCell(1L, 0L, "one"), XlsxCell(2L, 0L, "2", spill = "A2")],
+            merges = [XlsxMerge(3L, 0L, 3L, 1L)]
+        )
+        val book = XlsxWorkbook([page])
+        val source = XlsxMerge(0L, 0L, 0L, 0L)
+        for (target in [XlsxAddress(-1L, 0L), XlsxAddress(2L, 0L), XlsxAddress(3L, 1L)]) {
+            assertFailsWith<IllegalArgumentException> { transferXlsxRange(book, source, target) }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            transferXlsxRange(book, source.{lastRow: 1L}, XlsxAddress(1048575L, 0L))
+        }
+        assertTrue(transferXlsxRange(book, source, XlsxAddress(0L, 0L)).sheets === book.sheets)
+        assertTrue(
+            transferXlsxRange(book, source, XlsxAddress(1L, 0L), true).sheets === book.sheets
+        )
+        assertEquals("one", book.sheets[0L].cells[0L].value)
+    }
+}

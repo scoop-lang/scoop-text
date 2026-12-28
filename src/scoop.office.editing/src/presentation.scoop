@@ -17,6 +17,13 @@ private fun hex(n: Int): Boolean = (n >= 48 && n <= 57) ||
     (n >= 65 && n <= 70) ||
     (n >= 97 && n <= 102)
 
+private fun validColor(color: String): Boolean {
+    if (color.byteLength != 6L) return false
+    for (n in color.toByteArray())
+        if (!hex(n.toInt())) return false
+    return true
+}
+
 private fun validSection(value: String): Boolean {
     if (value.byteLength != 38L || !value.startsWith("{") || !value.endsWith("}")) return false
     val bytes = value.toByteArray()
@@ -116,17 +123,24 @@ private fun sameShape(a: PptxShape, b: PptxShape): Boolean {
     }
 }
 
-private fun geometry(a: PptxShape, b: PptxShape): PptxShape = a.{
+// Paragraph runs, passive parts and other rich content remain indivisible.
+// Plain shape and font attributes can be merged independently by stable id.
+private fun plain(a: PptxShape, b: PptxShape): PptxShape = a.{
     x: b.x,
     y: b.y,
     width: b.width,
     height: b.height,
     rotation: b.rotation,
     flipX: b.flipX,
-    flipY: b.flipY
+    flipY: b.flipY,
+    fill: b.fill,
+    stroke: b.stroke,
+    text: b.text,
+    align: b.align,
+    placeholder: b.placeholder,
+    placeholderIndex: b.placeholderIndex,
+    font: b.font
 }
-
-private fun color(a: PptxShape, b: PptxShape): PptxShape = a.{fill: b.fill, stroke: b.stroke}
 
 private fun shapePath(slide: String, item: String): String = "slide/" + slide + "/shape/" + item
 
@@ -153,8 +167,10 @@ private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
         if (p.notes != s.notes) paths.add(path + "/notes")
         if (p.hidden != s.hidden) paths.add(path + "/hidden")
         if (p.background != s.background) paths.add(path + "/background")
-        if (p.section != s.section) paths.add(path + "/section")
-        if (p.layout != s.layout || p.layoutName != s.layoutName) paths.add(path + "/layout")
+        if (p.section.id != s.section.id) paths.add(path + "/section")
+        if (p.section.name != s.section.name) paths.add(path + "/sectionName")
+        if (p.layout != s.layout) paths.add(path + "/layout")
+        if (p.layoutName != s.layoutName) paths.add(path + "/layoutName")
         if (p.transition != s.transition) paths.add(path + "/transition")
         if (!equivalent(p.animations, s.animations) { x, y -> x == y })
             paths.add(path + "/animations")
@@ -174,24 +190,27 @@ private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
             }
             val prior = before!!
             if (sameShape(prior, item)) continue
-            if (prior.x !=
-                item.x ||
-                prior.y !=
-                item.y ||
-                prior.width !=
-                item.width ||
-                prior.height !=
-                item.height ||
-                prior.rotation !=
-                item.rotation ||
-                prior.flipX !=
-                item.flipX ||
-                prior.flipY !=
-                item.flipY
-            )
-                paths.add(key + "/geometry")
-            if (prior.fill != item.fill || prior.stroke != item.stroke) paths.add(key + "/color")
-            if (!sameShape(color(geometry(prior, item), item), item)) paths.add(key + "/content")
+            if (prior.x != item.x) paths.add(key + "/x")
+            if (prior.y != item.y) paths.add(key + "/y")
+            if (prior.width != item.width) paths.add(key + "/width")
+            if (prior.height != item.height) paths.add(key + "/height")
+            if (prior.rotation != item.rotation) paths.add(key + "/rotation")
+            if (prior.flipX != item.flipX) paths.add(key + "/flipX")
+            if (prior.flipY != item.flipY) paths.add(key + "/flipY")
+            if (prior.fill != item.fill) paths.add(key + "/fill")
+            if (prior.stroke != item.stroke) paths.add(key + "/stroke")
+            if (prior.text != item.text) paths.add(key + "/text")
+            if (prior.align != item.align) paths.add(key + "/align")
+            if (prior.placeholder != item.placeholder) paths.add(key + "/placeholder")
+            if (prior.placeholderIndex != item.placeholderIndex)
+                paths.add(key + "/placeholderIndex")
+            if (prior.font.family != item.font.family) paths.add(key + "/font")
+            if (prior.font.size != item.font.size) paths.add(key + "/size")
+            if (prior.font.color != item.font.color) paths.add(key + "/color")
+            if (prior.font.bold != item.font.bold) paths.add(key + "/bold")
+            if (prior.font.italic != item.font.italic) paths.add(key + "/italic")
+            if (prior.font.underline != item.font.underline) paths.add(key + "/underline")
+            if (!sameShape(plain(prior, item), item)) paths.add(key + "/content")
         }
         for (item in p.shapes)
             if (live[item.id] != Some(true)) paths.add(path + "/shape/" + item.id.toString())
@@ -205,7 +224,9 @@ private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
  * and expected values. Order is distinct from the contents of each item. */
 public class PresentationPatch public constructor(
     public val before: PptxPresentation,
-    public val after: PptxPresentation
+    public val after: PptxPresentation,
+    // Additional field reads, including no-op writes with explicit conditions.
+    public val checks: Array<String> = []
 ) {
     public val targets: Array<String> = changes(before, after)
     private val exact = HashMap<String, Boolean>()
@@ -223,6 +244,9 @@ public class PresentationPatch public constructor(
     internal fun has(path: String): Boolean = exact[path] == Some(true)
     internal fun overlaps(other: Array<String>): Boolean {
         for (k in other) {
+            for (check in checks)
+                if (check == k || check.startsWith(k + "/") || k.startsWith(check + "/"))
+                    return true
             if (has(k) || parents[k] == Some(true)) return true
             if (k.startsWith("slide/")) {
                 val parts = k.split('/')
@@ -251,11 +275,39 @@ public class PresentationPatch public constructor(
             if (parents[key] != Some(true)) continue
             val prior = items[shape.id]!!
             val body = if (has(key + "/content")) shape else prior
-            val bounds = if (has(key + "/geometry")) shape else prior
-            items[shape.id] = color(
-                geometry(body, bounds),
-                if (has(key + "/color")) shape else prior
-            )
+            items[shape.id] = body.{
+                x: if (has(key + "/x")) shape.x else prior.x,
+                y: if (has(key + "/y")) shape.y else prior.y,
+                width: if (has(key + "/width")) shape.width else prior.width,
+                height: if (has(key + "/height")) shape.height else prior.height,
+                rotation: if (has(key + "/rotation")) shape.rotation else prior.rotation,
+                flipX: if (has(key + "/flipX")) shape.flipX else prior.flipX,
+                flipY: if (has(key + "/flipY")) shape.flipY else prior.flipY,
+                fill: if (has(key + "/fill")) shape.fill else prior.fill,
+                stroke: if (has(key + "/stroke")) shape.stroke else prior.stroke,
+                text: if (has(key + "/text")) shape.text else prior.text,
+                align: if (has(key + "/align")) shape.align else prior.align,
+                placeholder: if (has(key + "/placeholder"))
+                    shape.placeholder
+                else
+                    prior.placeholder,
+                placeholderIndex: if (has(key + "/placeholderIndex"))
+                    shape.placeholderIndex
+                else
+                    prior.placeholderIndex,
+                font: prior
+                    .font.{
+                        family: if (has(key + "/font")) shape.font.family else prior.font.family,
+                        size: if (has(key + "/size")) shape.font.size else prior.font.size,
+                        color: if (has(key + "/color")) shape.font.color else prior.font.color,
+                        bold: if (has(key + "/bold")) shape.font.bold else prior.font.bold,
+                        italic: if (has(key + "/italic")) shape.font.italic else prior.font.italic,
+                        underline: if (has(key + "/underline"))
+                            shape.font.underline
+                        else
+                            prior.font.underline
+                    }
+            }
         }
         val shapes = Array<PptxShape>(order.size) { i -> items[order[i].id]!! }
         return current.{
@@ -263,9 +315,12 @@ public class PresentationPatch public constructor(
             notes: if (has(path + "/notes")) next.notes else current.notes,
             hidden: if (has(path + "/hidden")) next.hidden else current.hidden,
             background: if (has(path + "/background")) next.background else current.background,
-            section: if (has(path + "/section")) next.section else current.section,
+            section: PptxSection(
+                if (has(path + "/section")) next.section.id else current.section.id,
+                if (has(path + "/sectionName")) next.section.name else current.section.name
+            ),
             layout: if (has(path + "/layout")) next.layout else current.layout,
-            layoutName: if (has(path + "/layout")) next.layoutName else current.layoutName,
+            layoutName: if (has(path + "/layoutName")) next.layoutName else current.layoutName,
             transition: if (has(path + "/transition")) next.transition else current.transition,
             animations: if (has(path + "/animations")) next.animations else current.animations,
             shapes: shapes
@@ -308,9 +363,11 @@ private fun description(doc: PptxPresentation, key: String): String {
         if (parts.size == 2L) return p.name + " #" + p.id.toString()
         when (parts[2L]) {
             case "name" -> return p.name
-            case "section" -> return p.section.name
+            case "section" -> return p.section.id
+            case "sectionName" -> return p.section.name
             case "notes" -> return p.notes
-            case "layout" -> return p.layoutName + " " + p.layout
+            case "layout" -> return p.layout
+            case "layoutName" -> return p.layoutName
             case "background" -> return p.background
             case "hidden" -> return p.hidden.toString()
             case "transition" ->
@@ -392,7 +449,8 @@ public class PresentationEdits public constructor() :
         first ===
             second ||
             (
-                changes(first.before, second.before).size ==
+                equivalent(first.checks, second.checks) { a, b -> a == b } &&
+                    changes(first.before, second.before).size ==
                     0L &&
                     changes(first.after, second.after).size ==
                     0L
@@ -419,7 +477,14 @@ public class PresentationEdits public constructor() :
         document: PptxPresentation,
         operation: PresentationPatch
     ): EditCode? {
-        if (operation.targets.size == 0L) return Some(EditCode.NoChange)
+        if (operation.targets.size == 0L) {
+            if (operation.checks.size >
+                0L &&
+                operation.overlaps(changes(operation.before, document))
+            )
+                return Some(EditCode.PreconditionFailed)
+            return Some(EditCode.NoChange)
+        }
         // Notes proposed from slide content depend on each source text, not
         // on the position, rotation or colour of unrelated objects.
         for (s in operation.before.slides)
@@ -444,14 +509,19 @@ public class PresentationEdits public constructor() :
         if (operation.overlaps(changes(operation.before, document)))
             return Some(EditCode.PreconditionFailed)
         val result = operation.merged(document)
-        if (result.width <= 0.0 || result.height <= 0.0 || result.theme.colors.size != 12L)
+        if (!result.width.isFinite() ||
+            !result.height.isFinite() ||
+            result.width <=
+            0.0 ||
+            result.height <=
+            0.0 ||
+            result.theme.colors.size !=
+            12L
+        )
             return Some(EditCode.InvalidRange)
         if (operation.has("theme"))
-            for (color in result.theme.colors) {
-                if (color.byteLength != 6L) return Some(EditCode.InvalidRange)
-                for (b in color.toByteArray())
-                    if (!hex(b.toInt())) return Some(EditCode.InvalidRange)
-            }
+            for (color in result.theme.colors)
+                if (!validColor(color)) return Some(EditCode.InvalidRange)
         val seen = HashMap<Long, Boolean>()
         val sections = HashMap<String, Boolean>()
         var checkpoint = PptxSection()
@@ -471,11 +541,53 @@ public class PresentationEdits public constructor() :
             if (p.id < 256L || p.id > 2147483647L || seen[p.id] == Some(true))
                 return Some(EditCode.InvalidRange)
             seen[p.id] = true
+            if ((changed || operation.has(path + "/background")) && !validColor(p.background))
+                return Some(EditCode.InvalidRange)
             val ids = HashMap<Long, Boolean>()
             for (s in p.shapes) {
                 if (s.id < 2L || s.id > 4294967295L || ids[s.id] == Some(true))
                     return Some(EditCode.InvalidRange)
                 ids[s.id] = true
+                val item = path + "/shape/" + s.id.toString()
+                val added = changed || operation.has(item)
+                if (!s.x.isFinite() ||
+                    !s.y.isFinite() ||
+                    !s.rotation.isFinite() ||
+                    !s.width.isFinite() ||
+                    !s.height.isFinite() ||
+                    !s.font.size.isFinite() ||
+                    (
+                        (added || operation.has(item + "/width")) &&
+                            (s.width < 0.0 || s.width > 1000000.0)
+                    ) ||
+                    (
+                        (added || operation.has(item + "/height")) &&
+                            (s.height < 0.0 || s.height > 1000000.0)
+                    ) ||
+                    (
+                        (added || operation.has(item + "/size")) &&
+                            (s.font.size <= 0.0 || s.font.size > 1000000.0)
+                    ) ||
+                    ((added || operation.has(item + "/color")) && !validColor(s.font.color)) ||
+                    (
+                        (added || operation.has(item + "/fill")) &&
+                            s.fill !=
+                            "" &&
+                            !validColor(s.fill)
+                    ) ||
+                    (
+                        (added || operation.has(item + "/stroke")) &&
+                            s.stroke !=
+                            "" &&
+                            !validColor(s.stroke)
+                    ) ||
+                    (
+                        (added || operation.has(item + "/placeholderIndex")) &&
+                            s.placeholderIndex <
+                            0L
+                    )
+                )
+                    return Some(EditCode.InvalidRange)
             }
             if (changed || operation.has(path + "/transition")) {
                 if (p.transition.advance <

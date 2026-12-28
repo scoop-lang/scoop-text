@@ -142,3 +142,51 @@ public fun pptxSectionId(number: Long): String {
         n = "0" + n
     return "{D4D20A1E-71D0-4A13-A247-" + n + "}"
 }
+
+/** A session retains reservations across deletions and version restores. Shape
+ * identifiers only need to be unique within a slide. Allocating across the
+ * deck also makes pasted objects safe to move to another slide. */
+public class PptxIdentifiers public constructor(initial: PptxPresentation) {
+    private val pages = HashMap<Long, Boolean>()
+    private val shapes = HashMap<Long, Boolean>()
+    private var page = 256L
+    private var shape = 2L
+    init {
+        reserve(initial)
+    }
+    public fun reserve(deck: PptxPresentation) {
+        for (slide in deck.slides) {
+            pages[slide.id] = true
+            if (slide.id >= page && slide.id <= 2147483647L) page = slide.id + 1L
+            for (item in slide.shapes) {
+                shapes[item.id] = true
+                if (item.id >= shape && item.id <= 4294967295L) shape = item.id + 1L
+            }
+        }
+    }
+    private fun allocate(
+        used: HashMap<Long, Boolean>,
+        next: Long,
+        start: Long,
+        limit: Long
+    ): Long {
+        var id = if (next > limit) start else next
+        while (used[id] == Some(true)) {
+            id = if (id == limit) start else id + 1L
+            if (id == next || (next > limit && id == start))
+                throw IllegalArgumentException(Some("exhausted presentation identifiers"))
+        }
+        used[id] = true
+        return id
+    }
+    public fun slide(): Long {
+        val id = allocate(pages, page, 256L, 2147483647L)
+        page = id + 1L
+        return id
+    }
+    public fun shape(): Long {
+        val id = allocate(shapes, shape, 2L, 4294967295L)
+        shape = id + 1L
+        return id
+    }
+}

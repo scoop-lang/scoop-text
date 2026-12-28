@@ -6,6 +6,42 @@ import scoop.text.*
 
 @Test
 private class PresentationShow {
+    @Test fun identifiersWrapAndReservePastInsertions() {
+        val first = PptxSlide([PptxShape("a", id = 2L)], id = 256L)
+        val last = PptxSlide([PptxShape("b", id = 4294967295L)], id = 2147483647L)
+        val ids = PptxIdentifiers(PptxPresentation([first, last]))
+        assertEquals(257L, ids.slide())
+        assertEquals(3L, ids.shape())
+        ids.reserve(PptxPresentation([PptxSlide([PptxShape("c", id = 4L)], id = 258L)]))
+        assertEquals(259L, ids.slide())
+        assertEquals(5L, ids.shape())
+    }
+
+    @Test fun splitAssignsDistinctSectionsToUngroupedRuns() {
+        val page = PptxSlide([], id = 256L)
+        val existing = PptxSection(pptxSectionId(1L), "Existing")
+        val deck = PptxPresentation(
+            [page, page.{id: 257L}, page.{id: 258L, section: existing}, page.{id: 259L}]
+        )
+        val result = pptxEditSection(deck, 1L, "new", "New", "Default")
+        val pages = result.slides
+        assertEquals("Default", pages[0L].section.name)
+        assertEquals("New", pages[1L].section.name)
+        assertEquals(existing, pages[2L].section)
+        assertEquals("Default", pages[3L].section.name)
+        for (i in 0L..<pages.size) {
+            assertTrue(pages[i].section.id != "")
+            for (j in 0L..<i)
+                assertTrue(pages[i].section.id != pages[j].section.id)
+        }
+        val merged = pptxEditSection(result, 1L, "remove")
+        assertEquals(merged.slides[0L].section, merged.slides[1L].section)
+        val moved = pptxEditSection(merged, 1L, "down")
+        assertEquals(258L, moved.slides[0L].id)
+        assertEquals(256L, moved.slides[1L].id)
+        assertEquals(257L, moved.slides[2L].id)
+    }
+
     @Test fun stableIdentifiersAndTiming() {
         val section = PptxSection(pptxSectionId(9L), "起始 & 示例")
         val shapes = [PptxShape("A", id = 41L), PptxShape("B", id = 2L)]

@@ -1,0 +1,155 @@
+package scoop.document.editor
+
+import scoop.document.editing.*
+import scoop.document.layout.PageViewport
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun document(text: String): Story = story(plainParagraph(SourceStamp(2L, 7L), text, body))
+
+private class Recorder : EditorObserver {
+    val events = ArrayList<String>()
+    var source = ""
+    var edits: Array<TextSplice> = []
+    var affected: ByteRange? = None
+    public override fun onCommit(
+        doc: Story,
+        splices: Array<TextSplice>,
+        kind: String,
+        author: String,
+        span: ByteRange?
+    ) {
+        events.add(kind)
+        source = author
+        edits = splices
+        affected = span
+    }
+    public override fun onReplace(doc: Story) {
+        events.add(doc.text())
+    }
+}
+
+@Test private class EditorEvents {
+    @Test fun externalDraftKeepsTheReadersSelection() {
+        val initial = document("河岸")
+        val e = Editor(initial)
+        val recorder = Recorder()
+        e.observer = Some(recorder)
+        e.select(Position(6L), Position(3L))
+        assertEquals(0L, recorder.events.size)
+        val draft = Editor(initial)
+        draft.type("东")
+        e.contribute(draft, [TextSplice(ByteRange(0L, 0L), 3L)], false, "writer")
+        assertEquals("东河岸", e.doc.text())
+        assertEquals(9L, e.selection.anchor.offset)
+        assertEquals(6L, e.selection.cursor.offset)
+        assertEquals("writer", recorder.source)
+        assertEquals("direct", recorder.events[0L])
+        assertEquals(None, recorder.affected)
+        assertEquals(1L, e.journal.revision)
+        e.undo()
+        assertFalse(e.canUndo)
+        assertEquals("河岸", e.doc.text())
+        assertEquals(ByteRange(0L, 3L), recorder.edits[0L].removed)
+        e.redo()
+        e.useRevision(initial)
+        assertEquals("河岸", e.doc.text())
+        e.undo()
+        assertEquals("东河岸", e.doc.text())
+        assertEquals("undo", recorder.events[1L])
+        assertEquals("redo", recorder.events[2L])
+        assertEquals("restore", recorder.events[3L])
+        assertEquals(5L, recorder.events.size)
+        val rich = Editor(e.doc)
+        rich.applyStyle("标题 1")
+        e.contribute(rich, [], true, "typesetter")
+        assertEquals(Some(ByteRange(0L, 9L)), recorder.affected)
+        assertEquals("typesetter", recorder.source)
+    }
+
+    @Test fun replacingRevokesOldGrantsAndSaveTickets() {
+        val e = Editor(document("旧"))
+        val recorder = Recorder()
+        e.observer = Some(recorder)
+        e.type("A")
+        val grant = StoryTask(e, "task", "writer", ByteRange(0L, e.doc.length), EditAccess())
+        val saved = e.saveHistory.beginSave()
+        val next = document("新")
+        e.reset(next)
+        assertFalse(grant.connected)
+        assertEquals(0L, e.journal.revision)
+        assertEquals(next.input.stamp, e.doc.input.stamp)
+        assertFalse(e.saveHistory.isDirty)
+        assertFalse(e.saveHistory.finishSave(saved, true))
+        assertFalse(e.canUndo)
+        assertFalse(e.canRedo)
+        assertEquals("新", recorder.events[1L])
+        e.load(document("另一本"))
+        assertTrue(e.doc.input.stamp.revision > next.input.stamp.revision)
+        assertEquals("另一本", recorder.events[2L])
+        e.observer = None
+        e.type("B")
+        assertEquals(3L, recorder.events.size)
+    }
+
+    @Test fun appendNeedsStrictReviewedWholeParagraph() {
+        val doc = document("原文\n下一段")
+        val range = ByteRange(0L, 6L)
+        fun task(value: Story, access: EditAccess): StoryTask = StoryTask(
+            Editor(value),
+            "task",
+            "writer",
+            range,
+            access
+        )
+        fun append(port: StoryTask, strict: Boolean): StoryPlan {
+            val t = port.target(range)
+            return StoryPlan(
+                1L, [StoryRequest(t, "原文\n第一段\n第二段")],
+                [if (strict) port.boundary(t) else t]
+            )
+        }
+        val review = EditAccess(suggest = true, review = true)
+        val writer = task(doc, EditAccess(write = true))
+        assertFailsWith<IllegalArgumentException> { writer.submit(append(writer, true), false) }
+        val ordinary = task(doc, review)
+        assertFailsWith<IllegalArgumentException> { ordinary.submit(append(ordinary, false)) }
+        for (
+            f in [
+                Format(table = true),
+                Format(list = ListKind.Decimal),
+                Format(sectionColumns = Some(2L))
+            ]
+        ) {
+            val port = task(doc.{formats: [f, Format()]}, review)
+            assertFailsWith<IllegalArgumentException> { port.submit(append(port, true)) }
+        }
+        val e = Editor(doc.{formats: [Format(heading = 1L), Format()]})
+        val grant = StoryTask(e, "task", "writer", range, review)
+        assertEquals("PendingReview", grant.submit(append(grant, true)).status)
+        assertEquals("Accepted", grant.acceptChecked(1L, 0L).status)
+        assertEquals("原文\n第一段\n第二段\n下一段", e.doc.text())
+        assertEquals(1L, e.doc.formats[0L].heading)
+        assertEquals(0L, e.doc.formats[1L].heading)
+        e.undo()
+        assertEquals(doc.text(), e.doc.text())
+    }
+
+    @Test fun stableAnchorAndBlankStationery() {
+        val doc = document("一行文字")
+        assertEquals("", doc.paper.header)
+        assertEquals("", doc.paper.footer)
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(doc)
+                val view = PageViewport(book.count, doc.paper.height, 400.0, 24.0)
+                assertEquals(None, readingAnchor(book, view))
+                val saved = readingAnchor(book, view, true)!!
+                assertEquals(0L, saved.offset)
+                val offset = saved.resolve(book, view.height, view.extent)!!
+                assertTrue(offset > -0.01 && offset < 0.01)
+                assertEquals(None, readingAnchor(book, PageViewport(1L, view.height, 0.0), true))
+            }
+    }
+}

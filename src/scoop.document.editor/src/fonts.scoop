@@ -1,0 +1,42 @@
+package scoop.document.editor
+
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+
+public val face = FontRequest(["sans-serif"], 16.0)
+
+public val body = RunStyle(face, language = "zh-Hans")
+
+public val accent = body.{font: face.{weight: 700}, paintId: 1L}
+
+public val title = accent.{font: accent.font.{size: 34.0}, paintId: 2L}
+
+public val subhead = accent.{font: accent.font.{size: 19.0}, paintId: 2L}
+
+public fun fontRequests(): Array<PlatformFontRequest> {
+    val probe =
+        "中文，标题  Aa 123  • □ … مرحبا שלום ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρστυφχψω ∞∑∏∫π≤≥≠≈±×÷−→"
+    return [
+        PlatformFontRequest(face, probe, "zh-Hans"),
+        PlatformFontRequest(face.{weight: 700}, "Aa 标题", "zh-Hans"),
+        PlatformFontRequest(face.{slant: Slant.Italic}, "Aa")
+    ]
+}
+
+public fun fonts(): FontPack = platformFontPack(fontRequests(), MissingGlyphPolicy.Placeholder)
+
+public fun openFonts(): SkiaFonts = openPlatformFonts(
+    fontRequests(),
+    MissingGlyphPolicy.Placeholder
+)
+
+public fun engine(faces: SkiaFonts): LayoutEngine = faces
+    .engine(
+        EngineOptions(fontMode = FontMode.Platform, missingGlyph = MissingGlyphPolicy.Placeholder)
+    )
+
+public fun engine(pack: FontPack): LayoutEngine = skiaEngine(
+    pack,
+    EngineOptions(fontMode = FontMode.Platform, missingGlyph = MissingGlyphPolicy.Placeholder)
+)

@@ -47,7 +47,7 @@ python3.13 examples/word-lite/run.py --open target/proof.docx
 ```
 
 - 窗口跟随光标，`--advanced` 样本初始在正文第 2 页，点「上一页」回到目录。使用滚轮连续滚动，或用右上角按钮翻页，单击放置光标，双击选词，三击选段，拖动或配合 Shift 扩选。使用系统命令剪切、复制、粘贴和撤销。Ctrl 或 Cmd 配合 B、I、U 切换字体效果，F 查找所选，G 转到下一处，O 打开，S 另存为，W 关闭。关闭或新建前请主动保存。
-- `--test` 跑 [9 项基础验收](tests/acceptance.scoop)、[9 项样式与编辑测试](tests/styles.scoop)、[6 项文档集成测试](tests/document.scoop)、[5 项公式测试](tests/formula.scoop)、[8 项修订测试](tests/review.scoop)、[7 项扩展集成测试](tests/editing.scoop)、[12 项后台排版、只读与滚动测试](tests/reading.scoop)、[8 项远页导航与阅读位置测试](tests/navigation.scoop)及 [14 项原生 DOCX 集成测试](tests/office.scoop)。`--smoke` 需要桌面会话，首帧提交后触发控件切换并插入一行，确认重测并提交下一帧后退出。
+- `--test` 跑 [9 项基础验收](tests/acceptance.scoop)、[9 项样式与编辑测试](tests/styles.scoop)、[6 项文档集成测试](tests/document.scoop)、[8 项修订测试](tests/review.scoop)、[7 项扩展集成测试](tests/editing.scoop)、[12 项后台排版、只读与滚动测试](tests/reading.scoop)、[8 项远页导航与阅读位置测试](tests/navigation.scoop)及 [14 项原生 DOCX 集成测试](tests/office.scoop)。在仓库根目录另跑 `scoop test src/scoop.document.editor` 验证[公式](../../src/scoop.document.editor/tests/formula.scoop)、标题输入、剪贴板和编辑通知。`--smoke` 需要桌面会话，首帧提交后触发控件切换并插入一行，确认重测并提交下一帧后退出。
 - `--preview` 接受输出前缀，生成每页 PNG 和原生 JSON、RTF、DOCX、排版报告 `.layout.json` 各一份。每次使用新前缀。先在窗口另存为 JSON，再用 `--open` 配合 `--preview` 导出编辑后的文件。
 - 启动脚本优先使用 SDK 内置头文件，否则从本地包缓存复制对应版本的 Skia 到临时 SDK。首次缺依赖时需要联网并使用同级 `scoop-ui` 的图形构建脚本。可用 `--ui`、`--sysroot` 和 `--package-cache` 指定位置。已有完整依赖时可加 `--offline`。
 
@@ -76,15 +76,15 @@ python3.13 examples/word-lite/run.py --open target/proof.docx
 
 ## 文档和文件交换
 
-[后台线程](src/background.scoop)独占正文排版引擎。[WordLayout](src/pages.scoop)按需提供段落和表格。长文档通常通过 `DocumentPager` 分批返回可用页，短文档和含目录、脚注或尾注的文档通过 `DocumentSession` 在后台返回完整结果。两条路径都能取消过期任务。离屏导出使用独立的完整排版结果。
+[后台线程](src/background.scoop)独占正文排版引擎。[WordLayout](../../src/scoop.document.editor/src/pages.scoop)按需提供段落和表格。长文档通常通过 `DocumentPager` 分批返回可用页，短文档和含目录、脚注或尾注的文档通过 `DocumentSession` 在后台返回完整结果。两条路径都能取消过期任务。离屏导出使用独立的完整排版结果。
 
 原生 `.wordlite.json` 保存字符和段落属性、样式名称、编号模板、对象键、图片数据、锚点、目录开关、脚注尾注、批注、书签与链接。原生文件还会保存公式源码、批注讨论和可恢复的未决修订。撤销栈、校对缓存和 View 私有状态不进文件。窗口直接读写原生 JSON，可导出当前页 PNG 或 RTF。RTF 只导出，使用替代文字和生成的编号。
 
 使用 [scoop.office](../../src/scoop.office/README.md) 可在没有窗口的情况下转换同类文件。用 `python3.13 examples/word-lite/run.py --convert source.xls output.ods` 把工作簿另存为 ODS。输出必须是新文件。DOC、ODT 和 WPS 在文字窗口里使用同一套编辑模型，未支持的结构、宏及嵌入项可能降级或丢失，务必保留原件。
 
-[scoop.office.docx](../../src/scoop.office.docx/README.md) 直接读写 DOCX 字节。可用 `--open 文件.docx` 或窗口的打开命令载入，另存时指定 `.docx`。命令行的 `--read-only` 和 `--preview` 也使用同一[导入适配器](src/office.scoop)。它把段落和字符样式、编号、表格网格、图片、脚注、页边距与页眉页脚转换为应用模型。审阅组件和公式通过 `scoop.review` 和 `scoop.math` 标签恢复，由应用决定如何显示和编辑。
+[scoop.office.docx](../../src/scoop.office.docx/README.md) 直接读写 DOCX 字节。可用 `--open 文件.docx` 或窗口的打开命令载入，另存时指定 `.docx`。命令行的 `--read-only` 和 `--preview` 也使用同一[导入适配器](../../src/scoop.document.editor/src/office.scoop)。它把段落和字符样式、编号、表格网格、图片、脚注、页边距与页眉页脚转换为应用模型。审阅组件和公式通过 `scoop.review` 和 `scoop.math` 标签恢复，由应用决定如何显示和编辑。
 
-[导出适配器](src/office-export.scoop) 用当前正文生成新文档。**请保留原件和原生文件。** 样式写为直接格式，未决修订、批注讨论、完整目录和未知扩展无法完整往返。单元格内以软换行划分多个源段落，分别保存段落格式与段落标记字体，编辑时仍共享部分排版属性。导入的内容控件未激活时按其文字的实际度量占位，激活后按组件尺寸重新排版。字偶距按当前字号解析成开关，调整字号后可能无法恢复源阈值。嵌套表格、不同纸张的多节、复杂域和图形轮廓环绕仍有限制。
+[导出适配器](../../src/scoop.document.editor/src/office-export.scoop) 用当前正文生成新文档。**请保留原件和原生文件。** 样式写为直接格式，未决修订、批注讨论、完整目录和未知扩展无法完整往返。单元格内以软换行划分多个源段落，分别保存段落格式与段落标记字体，编辑时仍共享部分排版属性。导入的内容控件未激活时按其文字的实际度量占位，激活后按组件尺寸重新排版。字偶距按当前字号解析成开关，调整字号后可能无法恢复源阈值。嵌套表格、不同纸张的多节、复杂域和图形轮廓环绕仍有限制。
 
 ## 验收范围
 

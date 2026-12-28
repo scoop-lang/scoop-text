@@ -1,0 +1,166 @@
+package scoop.office.editing
+
+import scoop.document.editing.*
+import scoop.office.xlsx.*
+import scoop.test.*
+
+@Test private class WorkbookCellTests {
+    @Test fun typedDatesPercentagesAndText() {
+        val inputs = [
+            "001",
+            "TRUE",
+            "'=A1",
+            "1900-02-29",
+            "2024-02-29",
+            "2023-02-29",
+            "25%",
+            "25.50%",
+            "=A1",
+            "2024-02-29"
+        ]
+        val styles = [XlsxStyle(), XlsxStyle(numberFormat = "@")]
+        val view = WorkbookCells(
+            { r, c -> if (c >= 8L) Some(XlsxCell(r, c, style = 1L)) else None },
+            styles
+        )
+        val batch = view
+            .input(Array<WorkbookInput>(inputs.size) { i -> WorkbookInput(0L, i, inputs[i]) })
+        val expected = [
+            "001",
+            "1",
+            "=A1",
+            "60",
+            "45351",
+            "2023-02-29",
+            "0.25",
+            "0.255",
+            "=A1",
+            "2024-02-29"
+        ]
+        for (i in 0L..<expected.size)
+            assertEquals(expected[i], batch.changes[i].next!!.value)
+        assertEquals("text", batch.changes[0L].next!!.kind)
+        assertEquals("boolean", batch.changes[1L].next!!.kind)
+        assertEquals("text", batch.changes[8L].next!!.kind)
+        assertEquals("text", batch.changes[9L].next!!.kind)
+        assertEquals(5L, batch.styles.size)
+        assertEquals("yyyy-mm-dd", batch.styles[batch.changes[3L].next!!.style].numberFormat)
+        assertEquals("0%", batch.styles[batch.changes[6L].next!!.style].numberFormat)
+        assertEquals("0.00%", batch.styles[batch.changes[7L].next!!.style].numberFormat)
+        val old = WorkbookCells({ _, _ -> None }, styles, true)
+        assertEquals("0", old.input([WorkbookInput(0L, 0L, "1904-01-01")]).changes[0L].next!!.value)
+    }
+
+    @Test fun repeatsDoNotResetCachesAndInvalidSpillsAreAtomic() {
+        val view = WorkbookCells(
+            { r, c ->
+                if (r == 0L)
+                    Some(XlsxCell(r, c, "1", "number", "SEQUENCE(2)", arrayRef = "A1:A2"))
+                else
+                    Some(XlsxCell(r, c, "2", "number", spill = "A1"))
+            },
+            [XlsxStyle()]
+        )
+        assertEquals(0L, view.input([WorkbookInput(0L, 0L, "=SEQUENCE(2)")]).changes.size)
+        assertFailsWith<IllegalArgumentException> { view.input([WorkbookInput(1L, 0L, "x")]) }
+        assertFailsWith<IllegalArgumentException> { view.clear(XlsxMerge(1L, 0L, 1L, 0L)) }
+        val both = XlsxMerge(0L, 0L, 1L, 0L)
+        assertEquals(1L, view.clear(both).changes.size)
+        assertFailsWith<IllegalArgumentException> { view.fill(both, true) }
+        assertFailsWith<IllegalArgumentException> { view.sort(both, false) }
+    }
+
+    @Test fun fillAndStableSortShiftMixedReferences() {
+        val view = WorkbookCells(
+            { r, c ->
+                if (c == 0L) {
+                    if (r == 1L) None else Some(XlsxCell(r, c, if (r == 3L) "9" else "2", "number"))
+                } else
+                    Some(XlsxCell(r, c, "2", "number", "A" + (r + 1L).toString() + "+$A$1"))
+            },
+            [XlsxStyle()]
+        )
+        val filled = view.fill(XlsxMerge(0L, 1L, 2L, 1L), true)
+        assertEquals("A3+$A$1", filled.changes[1L].next!!.formula)
+        val sorted = view.sort(XlsxMerge(0L, 0L, 3L, 1L), true)
+        assertEquals("9", sorted.changes[0L].next!!.value)
+        assertEquals("A1+$A$1", sorted.changes[1L].next!!.formula)
+        assertEquals("A2+$A$1", sorted.changes[3L].next!!.formula)
+        assertEquals(6L, sorted.changes.size)
+        assertTrue(sorted.changes[4L].next?.kind == None)
+    }
+}
+
+@Test private class WorkbookPortTests {
+    private val frame = WorkbookFrame(XlsxWorkbook([XlsxSheet("S", id = 9L)]))
+    private val access = EditAccess(write = true, suggest = true, review = true)
+    private val writes = [WorkbookWrite(9L, 0L, 0L, "formula", "TODAY()")]
+    @Test fun fixedCivilClockAndReplayAcrossMidnight() {
+        val port = WorkbookPort("agent", access, None)
+        port.remember(frame)
+        val before = port.submit(1L, 0L, writes, [], frame, -1L)
+        assertEquals("25568", before.changes[0L].patch.next!!.value)
+        val result = port.review(1L, true, frame, 0L)
+        assertEquals("Accepted", result.code)
+        assertEquals("25569", result.changes[0L].patch.next!!.value)
+        val later = frame.{revision: 1L}
+        val retry = port.submit(1L, 0L, writes, [], later, 86400000L)
+        assertTrue(retry.replayed)
+        assertEquals("Accepted", retry.code)
+        assertEquals("25569", retry.changes[0L].patch.next!!.value)
+        assertTrue(port.review(1L, true, later, 86400000L).replayed)
+        assertEquals("ReusedSequence", port.submit(1L, 1L, writes, [], later, 0L).code)
+    }
+
+    @Test fun grantsHistoryAndQueueBoundaries() {
+        val port = WorkbookPort(
+            "agent",
+            access,
+            Some([WorkbookRegion(9L, XlsxMerge(0L, 0L, 1L, 1L))])
+        )
+        port.remember(frame)
+        val forbidden = [WorkbookWrite(9L, 0L, 0L, "formula", "Z1")]
+        assertEquals("Forbidden", port.submit(1L, 0L, forbidden, [], frame, 0L).code)
+        assertEquals("SequenceGap", port.submit(2L, 0L, writes, [], frame, 0L).code)
+        for (n in 1L..256L)
+            assertEquals("PendingReview", port.submit(n, 0L, writes, [], frame, 0L).code)
+        assertEquals("QueueFull", port.submit(257L, 0L, writes, [], frame, 0L).code)
+        assertEquals("PendingReview", port.status(1L, 256L, 0L)!!.code)
+        assertEquals("Accepted", port.review(1L, true, frame.{revision: 256L}, 0L).code)
+        val now = frame.{revision: 257L}
+        assertEquals("HistoryExpired", port.status(2L, 257L, 0L)!!.reason)
+        assertEquals("Refresh", port.review(3L, true, now, 0L).code)
+        port.remember(now)
+        assertEquals("PendingReview", port.submit(257L, 257L, writes, [], now, 0L).code)
+        assertEquals("ReceiptExpired", port.submit(1L, 0L, writes, [], now, 0L).code)
+        assertEquals("HistoryExpired", port.status(257L, 258L, 1L)!!.reason)
+    }
+
+    @Test fun evictedReadDoesNotCancelAPinnedProposal() {
+        val port = WorkbookPort("agent", access, None)
+        port.remember(frame)
+        val _ = port.submit(1L, 0L, writes, [], frame, 0L)
+        for (i in 1L..8L)
+            port.remember(frame.{revision: i})
+        val current = frame.{revision: 8L}
+        assertEquals("HistoryExpired", port.submit(2L, 0L, writes, [], current, 0L).code)
+        assertEquals("Accepted", port.review(1L, true, current, 0L).code)
+    }
+
+    @Test fun reusedStyleIndexCannotChangeAnApprovedFormat() {
+        val port = WorkbookPort("agent", access, None)
+        val styles = [XlsxStyle(), XlsxStyle(numberFormat = "0%")]
+        val base = frame.{book: frame.book.{styles: styles}}
+        val op = [WorkbookWrite(9L, 0L, 0L, "number", "0.25", 1L)]
+        port.remember(base)
+        assertEquals("PendingReview", port.submit(1L, 0L, op, [], base, 0L).code)
+        val other = [XlsxStyle(), XlsxStyle(numberFormat = "yyyy-mm-dd")]
+        val replaced = frame.{book: frame.book.{styles: other}, revision: 2L}
+        val result = port.review(1L, true, replaced, 0L)
+        assertEquals("Refresh", result.code)
+        assertEquals("PreconditionFailed", result.reason)
+        val fresh = WorkbookPort("agent", access, None)
+        fresh.remember(frame)
+        assertEquals("InvalidRange", fresh.submit(1L, 0L, op, [], replaced, 0L).code)
+    }
+}

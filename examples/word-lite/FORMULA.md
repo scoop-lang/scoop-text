@@ -23,6 +23,6 @@
 
 ## 模块边界
 
-[输入模块](src/formula/source.scoop)提供模板和数学表达式解析。[排版模块](src/formula/layout.scoop)按实际字形尺寸构造行内公式，在应用的画布上绘制文字、根号和分数线。编辑扩展使用 `mathLayout(source, studio.layout)` 复用当前字体环境。独立的 `mathLayout(source)` 在完成度量后释放引擎。绘制到另一字体快照时，文字会在目标环境中重新排版，切换环境后建议重新测量整个对象。
+[输入模块](../../src/scoop.document.editor/src/formula/source.scoop)提供模板和数学表达式解析。[排版模块](../../src/scoop.document.editor/src/formula/layout.scoop)按实际字形尺寸构造行内公式，在应用的画布上绘制文字、根号和分数线。编辑扩展使用 `mathLayout(source, studio.layout)` 复用当前字体环境。独立的 `mathLayout(source)` 在完成度量后释放引擎。绘制到另一字体快照时，文字会在目标环境中重新排版，切换环境后建议重新测量整个对象。
 
-公式语法、模板、尺寸与绘制策略都留在 Word Lite 应用内。通用框架只需管理扩展和对象生命周期，段落引擎接收常规行内对象。见[公式解析、度量与像素测试](tests/formula.scoop)。
+[scoop.document.editor](../../src/scoop.document.editor/README.md) 提供公式语法、模板、尺寸与绘制策略，桌面示例实现[公式面板](src/formula/panel.scoop)。通用框架只需管理扩展和对象生命周期，段落引擎接收常规行内对象。见[公式解析、度量与像素测试](../../src/scoop.document.editor/tests/formula.scoop)。

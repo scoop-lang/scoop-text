@@ -12,15 +12,17 @@
 
 ## 代码边界
 
+桌面和 Web 示例都直接依赖 [scoop.document.editor](../../src/scoop.document.editor/README.md)。窗口与公式面板由宿主实现。
+
 | 位置 | 负责内容 |
 | --- | --- |
 | [scoop.document.editing](../../src/scoop.document.editing/README.md) | 宿主状态的撤销和重做、文本位置变换、扩展命令、只读检查接口及源标记验证。只依赖文本索引和基础库。 |
 | [scoop.text.layout](../../src/scoop.text.layout/README.md) 和 [scoop.document.layout](../../src/scoop.document.layout/README.md) | 行内对象尺寸与基线、字形位置、分页和命中几何。 |
-| [应用装配](src/actions.scoop)、[窗口](src/window.scoop)、[绘制](src/drawing.scoop) | 选定本应用启用的扩展。工具栏由扩展标题、命令和稳定 ID 组成。窗口提供剪贴板、焦点和输入法，绘制层把逻辑范围投影到当前页。 |
-| [公式](src/formula)、[嵌入内容适配](src/objects.scoop) | 数学语法、模板、测量绘制、源码草稿与实时预览。每次出现都有独立对象键，复制粘贴时重分配键。框架只看普通行内对象。 |
-| [修订](src/review)、[文档](src/document.scoop)、[编辑器](src/editor.scoop) | 可逆内容、作者、修订合并与决定策略，批注回复和解决状态。 |
-| [校对](src/proofing) 和 [查找](src/search.scoop) | 英文词表、候选生成、中英文规则、会话词典、查找选项和替换命令。 |
-| [原生存储](src/storage.scoop) 和 [DOCX 导入](src/office.scoop)与[导出](src/office-export.scoop) | 编码和校验应用数据，决定外部格式支持的子集。 |
+| [应用装配](../../src/scoop.document.editor/src/actions.scoop)、[窗口](src/window.scoop)、[绘制](../../src/scoop.document.editor/src/drawing.scoop) | 选定本应用启用的扩展。工具栏由扩展标题、命令和稳定 ID 组成。窗口提供剪贴板、焦点和输入法，绘制层把逻辑范围投影到当前页。 |
+| [公式](../../src/scoop.document.editor/src/formula)、[嵌入内容适配](../../src/scoop.document.editor/src/objects.scoop) | 数学语法、模板、测量绘制、源码草稿与实时预览。每次出现都有独立对象键，复制粘贴时重分配键。框架只看普通行内对象。 |
+| [修订](../../src/scoop.document.editor/src/review)、[文档](../../src/scoop.document.editor/src/document.scoop)、[编辑器](../../src/scoop.document.editor/src/editor.scoop) | 可逆内容、作者、修订合并与决定策略，批注回复和解决状态。 |
+| [校对](../../src/scoop.document.editor/src/proofing) 和 [查找](../../src/scoop.document.editor/src/search.scoop) | 英文词表、候选生成、中英文规则、会话词典、查找选项和替换命令。 |
+| [原生存储](../../src/scoop.document.editor/src/storage.scoop) 和 [DOCX 导入](../../src/scoop.document.editor/src/office.scoop)与[导出](../../src/scoop.document.editor/src/office-export.scoop) | 编码和校验应用数据，决定外部格式支持的子集。 |
 
 要接入新的操作组，创建返回 `EditExtension<Actions>` 的应用函数，在 `wordKit` 中注册。提供稳定且唯一的命令 ID。需要源标记时返回 `SourceMark`，新的视觉效果在绘制层定义。若增加校对服务，实现 `TextInspector`，在 `ProofSession` 构建 `Inspection` 时加入提供者。若要嵌入新的可序列化内容，可在 `inlineTypes` 注册源码到 `InlineArt` 的适配。具有独立交互状态的组件可直接使用 [inlineView](../../src/scoop.text.layout.ui/README.md)。
 
@@ -32,11 +34,11 @@
 - DOCX 导出使用当前正文，数学源码通过 `scoop.math` 内容控件回读。其他软件可能显示线性源码。未实现原生 OMML、Word 修订记录或批注线程交换。RTF 将公式写为文字。PNG 保留公式排版，不包含临时校对标记或修订线。
 - 查找的忽略大小写模式只折叠 ASCII 英文字母，全词边界由文本索引确定。当前没有多人实时协作、权限管理或完整语言模型校对。
 
-验证入口包括[框架](../../src/scoop.document.editing/tests/framework.scoop)、[公式](tests/formula.scoop)、[逐条修订](tests/review.scoop)、[应用集成](tests/editing.scoop)和[文件交换](tests/office.scoop)。
+验证入口包括[框架](../../src/scoop.document.editing/tests/framework.scoop)、[公式](../../src/scoop.document.editor/tests/formula.scoop)、[逐条修订](tests/review.scoop)、[应用集成](tests/editing.scoop)和[文件交换](tests/office.scoop)。
 
 ## 有限授权的文字任务
 
-[StoryTask](src/coauthor.scoop) 由宿主在编辑器队列创建。每次附加选区分配独立任务，保留到接受、拒绝或撤销授权。即使选区恰好覆盖全文，默认也排除用户或其他任务在两端的插入。明确的全文授权需要传入整篇的初始字节范围和 `document = true`，可跟随空稿首次输入与文首文末的增删。
+[StoryTask](../../src/scoop.document.editor/src/coauthor.scoop) 由宿主在编辑器队列创建。每次附加选区分配独立任务，保留到接受、拒绝或撤销授权。即使选区恰好覆盖全文，默认也排除用户或其他任务在两端的插入。明确的全文授权需要传入整篇的初始字节范围和 `document = true`，可跟随空稿首次输入与文首文末的增删。
 
 - `events(after)` 按提交返回事件，过滤本任务的回声。共用作者名称的其他任务仍能收到通知。每个事件的 `ranges` 使用该版本提交后的 UTF-8 坐标，逐项按当时的授权裁剪。兼容字段 `affected` 只取第一项。不能用空事件列表判断正文未变。
 - `since(base)` 包含本任务自己的修改。`outside` 表示没有涉及本范围的修改，`inside` 表示范围内有变化，`boundary` 表示触碰边界。历史过期、跨任务时段、组合输入期间或变动无法判断时返回 `unknown`。先核对版本，发生边界变化时重新确认范围。

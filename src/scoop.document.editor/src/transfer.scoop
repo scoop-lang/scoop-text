@@ -1,0 +1,51 @@
+package scoop.document.editor
+
+import scoop.document.editing.TextSplice
+import scoop.text.*
+import scoop.text.layout.plainParagraph
+import scoop.text.layout.host.EditorSelection
+
+public fun Editor.canDropSelection(to: Position, duplicate: Boolean): Boolean {
+    val r = range
+    val at = to.offset
+    if (marked != None || r.start == r.end || at < 0L || at > doc.length) return false
+    if (at > r.start && at < r.end) return false
+    if (!duplicate && (at == r.start || at == r.end)) return false
+    return doc.input.index.isGrapheme(at)
+}
+
+internal struct SelectionDrop(val revision: Revision, val steps: Array<TextSplice>)
+
+/** Prepare both splices privately. The history, journal and review model see one
+ * published edit and retain the intervening text at its original identity. */
+internal fun Editor.prepareSelectionDrop(
+    target: Long,
+    duplicate: Boolean,
+    part: Story,
+    version: () -> Long
+): SelectionDrop? {
+    var working = doc
+    var at = target
+    val steps = ArrayList<TextSplice>()
+    if (!duplicate) {
+        val source = range
+        val empty = plainParagraph(working.input.stamp, "", current)
+        working = working
+            .replace(source, empty, version(), removeAnchors = true, recorder = Some(review))
+        steps.add(TextSplice(source, 0L))
+        if (at > source.end) at -= source.end - source.start
+        if (!working.input.index.isGrapheme(at)) return None
+    }
+    val insertion = ByteRange(at, at)
+    val next = working
+        .replace(
+            insertion, part.input, version(), Some(part), removeAnchors = true, recorder = Some(
+                review
+            )
+        )
+    val end = at + part.length
+    if (!next.input.index.isGrapheme(at) || !next.input.index.isGrapheme(end)) return None
+    steps.add(TextSplice(insertion, part.length))
+    val selected = EditorSelection(Position(at), Position(end))
+    return Some(SelectionDrop(Revision(next, selected), steps.toArray()))
+}

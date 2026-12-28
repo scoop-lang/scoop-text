@@ -1,0 +1,106 @@
+package scoop.document.editing
+
+import scoop.text.*
+
+/** Persist the log together with the immutable revision values in order.
+ * A format adapter supplies the value codec. No editor, session, save ticket or
+ * observer is part of a checkpoint. */
+public class SnapshotCheckpoint<T> public constructor(
+    public val log: String,
+    public val frames: Array<T>
+)
+
+/** A linear history for opaque, already applied model transactions.
+ *
+ * Values must be immutable. The text projection is only a human-readable change
+ * summary, never a serialized model. Adjacent pending edits from one source
+ * share one frame. Committing a source includes earlier dependencies in their
+ * original order, with each source's own byline. */
+public class SnapshotHistory<T> public constructor(initial: T, repo: String = "document") {
+    internal var line = LinearHistory("", repo)
+    internal val frames = ArrayList<T>()
+    init {
+        frames.add(initial)
+    }
+    public val repo: String get() = line.repo
+    public val head: Long get() = line.head
+    public val revision: Long get() = line.revision
+    public val current: T get() = frames[frames.size - 1L]
+    public val commits: Array<LinearCommit> get() = line.commits
+    public val pending: Array<LinearEdit> get() = line.pending
+    public val summary: String get() = line.text
+
+    /** The caller supplies the complete result, including non-text objects. */
+    public fun record(actor: String, name: String, summary: String, after: T) {
+        val runs = line.draft
+        val amend = runs.size > 0L && runs[runs.size - 1L].actor == actor
+        val _ = line.record(actor, name, summary, [], true)
+        if (amend) frames[frames.size - 1L] = after else frames.add(after)
+    }
+
+    /** A revision reference cannot be issued for pending work. */
+    public fun reference(id: Long): String? {
+        if (id < 0L || id > head) return None
+        return Some("commit://" + repo + "/C" + id.toString())
+    }
+    public fun resolve(ref: String): Long? {
+        val parts = ref.split('/')
+        if (parts.size != 4L || !parts[3L].startsWith("C")) return None
+        val id = parts[3L].substring(1L).toLongOrNone() ?: return None
+        return if (reference(id) == Some(ref)) Some(id) else None
+    }
+    public fun materialize(id: Long): T? {
+        if (id < 0L || id > head) return None
+        return Some(frames[id])
+    }
+
+    /** Seal complete runs only, so a checkpoint never needs a transient frame. */
+    public fun commit(
+        actor: String = "",
+        message: String = "",
+        cues: Array<LinearCue> = [],
+        time: String = ""
+    ): Array<LinearCommit> {
+        for (cue in cues)
+            requireSnapshot(resolve(cue.ref) != None)
+        return line.commit(actor, message, cues, time, reorder = false)
+    }
+    public fun checkpoint(): SnapshotCheckpoint<T> = SnapshotCheckpoint(
+        line.save(),
+        frames.toArray()
+    )
+}
+
+private fun requireSnapshot(ok: Boolean) {
+    if (!ok) throw IllegalArgumentException(Some("无效的版本或引用"))
+}
+
+/** Validate the full frame-to-commit mapping before exposing recovered state. */
+public fun <T> restoreSnapshotHistory(data: SnapshotCheckpoint<T>): SnapshotHistory<T> {
+    requireSnapshot(data.frames.size > 0L)
+    val line = restoreLinearHistory(data.log)
+    val result = SnapshotHistory<T>(data.frames[0L], line.repo)
+    result.line = line
+    requireSnapshot(line.kept.size == 0L && line.log[0L].text == "")
+    var previous = 0L
+    for (i in 1L..<line.log.size) {
+        val commit = line.log[i]
+        val edit = commit.edits[0L]
+        requireSnapshot(commit.id == i && edit.opaque && edit.id > previous)
+        previous = edit.id
+        for (cue in commit.cues)
+            requireSnapshot((result.resolve(cue.ref) ?: i) < i)
+    }
+    var needed = line.log.size
+    var actor = ""
+    for (edit in line.draft) {
+        requireSnapshot(edit.opaque && edit.id > previous)
+        previous = edit.id
+        if (actor != edit.actor) needed += 1L
+        actor = edit.actor
+    }
+    requireSnapshot(previous == line.revision && needed == data.frames.size)
+    for (i in 1L..<needed)
+        result.frames.add(data.frames[i])
+    return result
+}

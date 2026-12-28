@@ -1,9 +1,12 @@
 package scoop.office.editing
 
 import scoop.office.pptx.*
-import scoop.text.*
 
 public fun pptxCanEditLabel(shape: PptxShape): Boolean = shape.kind !=
+    "group" &&
+    shape.kind !=
+    "chart" &&
+    shape.kind !=
     "object" &&
     shape.kind !=
     "picture" &&
@@ -12,90 +15,11 @@ public fun pptxCanEditLabel(shape: PptxShape): Boolean = shape.kind !=
     shape.embedded?.kind ==
     None
 
-/** Keep untouched run styles and links on either side of the edit. */
-private fun rewriteLine(
-    original: PptxParagraph,
-    old: String,
-    next: String,
-    fallback: PptxFont
-): PptxParagraph {
-    if (next == old) return original
-    if (original.runs.size == 0L) return original.{runs: [PptxRun(next, fallback)]}
-    val previous = TextIndex(old)
-    val updated = TextIndex(next)
-    val a = old.toByteArray()
-    val b = next.toByteArray()
-    var prefix = 0L
-    while (prefix < a.size && prefix < b.size && a[prefix] == b[prefix])
-        prefix += 1L
-    while (!previous.isGrapheme(prefix) || !updated.isGrapheme(prefix))
-        prefix -= 1L
-    var suffix = 0L
-    while (
-        suffix <
-            a.size -
-            prefix &&
-            suffix <
-            b.size -
-            prefix &&
-            a[a.size - 1L - suffix] ==
-            b[b.size - 1L - suffix]
-    )
-        suffix += 1L
-    while (!previous.isGrapheme(a.size - suffix) || !updated.isGrapheme(b.size - suffix))
-        suffix -= 1L
-    val runs = ArrayList<PptxRun>()
-    var at = 0L
-    var inserted = false
-    for (run in original.runs) {
-        val end = at + run.text.byteLength
-        if (end <= prefix && (end < prefix || prefix != a.size)) {
-            runs.add(run)
-        } else {
-            val left = if (at < prefix) previous.slice(ByteRange(at, prefix)) else ""
-            val middle = if (!inserted) updated.slice(ByteRange(prefix, b.size - suffix)) else ""
-            inserted = true
-            val right = if (end > a.size - suffix)
-                previous.slice(ByteRange(if (at > a.size - suffix) at else a.size - suffix, end))
-            else
-                ""
-            val text = left + middle + right
-            if (text != "") runs.add(run.{text: text})
-        }
-        at = end
-    }
-    if (runs.size == 0L) runs.add(PptxRun(next, fallback))
-    return original.{runs: runs.toArray()}
-}
-
 public fun pptxEditLabel(shape: PptxShape, value: String): PptxShape {
     if (shape.text == value || !pptxCanEditLabel(shape)) return shape
-    if (shape.kind == "table" || shape.paragraphs.size == 0L)
-        return shape.{text: value, paragraphs: []}
-    val old = pptxParagraphs(shape)
-    val lines = value.split('\n')
-    val current = shape.text.split('\n')
-    var matching = 0L
-    while (
-        matching <
-            current.size &&
-            matching <
-            lines.size &&
-            current[current.size - 1L - matching] ==
-            lines[lines.size - 1L - matching]
-    )
-        matching += 1L
-    if (old.size != current.size) return shape.{text: value, paragraphs: []}
-    val unchanged = matching
-    val paragraphs = Array<PptxParagraph>(lines.size) { i ->
-        if (i >= lines.size - unchanged)
-            old[current.size - lines.size + i]
-        else if (i < current.size - unchanged)
-            rewriteLine(old[i], current[i], lines[i], shape.font)
-        else
-            PptxParagraph([PptxRun(lines[i], shape.font)], shape.align)
-    }
-    return shape.{text: value, paragraphs: paragraphs}
+    if (shape.kind == "table") return pptxEditTableText(shape, value)
+    if (shape.paragraphs.size == 0L) return shape.{text: value}
+    return shape.{text: value, paragraphs: pptxRewriteRuns(shape.paragraphs, value, shape.font)}
 }
 
 public fun pptxRestyleLabel(shape: PptxShape, modify: (PptxFont) -> PptxFont): PptxShape = shape.{

@@ -1,0 +1,99 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+/** Geometric extents after Excel text rotation. All lengths use the same
+ * units as the host font shaper. Angles follow a downward-facing Y axis. */
+public struct XlsxTextBounds(
+    val degrees: Long,
+    val width: Double,
+    val height: Double,
+    val wrapWidth: Double
+)
+
+/** Resolve Excel's encoded rotation (91..180 runs clockwise), including
+ * the width available to a line before rotation. A vertical baseline is
+ * constrained by the row, never by the column. */
+public fun xlsxTextBounds(
+    rotation: Long,
+    width: Double,
+    height: Double,
+    available: Double
+): XlsxTextBounds {
+    val degrees = if (rotation >= 1L && rotation <= 90L)
+        -rotation
+    else if (rotation >= 91L && rotation <= 180L) rotation - 90L else 0L
+    val angle = degrees.toDouble() * PI / 180.0
+    val c = if (abs(degrees) == 90L) 0.0 else abs(cos(angle))
+    val s = abs(sin(angle))
+    val bound = if (c == 0.0 || rotation == 255L)
+        width
+    else if (s == 0.0)
+        available
+    else {
+        // A narrower line leaves more space for extra lines, whose
+        // heights also project onto the column. Estimate their total
+        // height from the natural area, solving c*x + s*w*h/x <= A.
+        val discriminant = available * available - 4.0 * c * s * width * height
+        if (discriminant >= 0.0)
+            (available + sqrt(discriminant)) / (2.0 * c)
+        else
+            sqrt(s * width * height / c)
+    }
+    return XlsxTextBounds(degrees, c * width + s * height, s * width + c * height, max(1.0, bound))
+}
+
+/** Stacked text advances by one extended grapheme at a time. Never split
+ * a combining mark, a variation selector or an emoji sequence. */
+public fun xlsxLayoutText(value: String, rotation: Long): String {
+    val raw = value.replace("\r\n", "\n").replace("\r", "\n")
+    if (rotation != 255L || raw == "") return raw
+    val index = TextIndex(raw)
+    val edges = index.graphemes
+    val result = StringBuilder()
+    var newline = true
+    for (i in 1L..<edges.size) {
+        val cluster = index.slice(ByteRange(edges[i - 1L], edges[i]))
+        if (!newline && cluster != "\n") result.append("\n")
+        result.append(cluster)
+        newline = cluster == "\n"
+    }
+    return result.toString()
+}
+
+/** Combine measured row heights in points with explicit overrides. The
+ * output is transient layout state and does not modify the saved sheet. */
+public fun xlsxMeasuredRows(rows: Array<XlsxRow>, heights: HashMap<Long, Double>): Array<XlsxRow> {
+    val next = ArrayList<XlsxRow>()
+    val blocked = HashMap<Long, Boolean>()
+    for (r in rows) {
+        if (r.hidden || (!r.automatic && r.height > 0.0)) {
+            next.add(r)
+            blocked[r.index] = true
+        }
+    }
+    for (r in heights.keys) {
+        val height = heights[r]!!
+        if (height > 0.0 && height.isFinite() && !blocked.containsKey(r))
+            next.add(XlsxRow(r, min(409.5, height), automatic = true))
+    }
+    return next.toArray()
+}
+
+/** Restore automatic sizing on an inclusive row selection without changing
+ * manual visibility or the current filter. */
+public fun xlsxAutomaticRows(rows: Array<XlsxRow>, first: Long, last: Long): Array<XlsxRow> {
+    val next = ArrayList<XlsxRow>()
+    var changed = false
+    for (row in rows) {
+        if (row.index < first || row.index > last || row.height <= 0.0)
+            next.add(row)
+        else {
+            changed = true
+            if (row.hidden || row.filtered) next.add(row.{height: 0.0, automatic: false})
+        }
+    }
+    return if (changed) next.toArray() else rows
+}

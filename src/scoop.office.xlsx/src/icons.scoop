@@ -1,0 +1,120 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+import scoop.xml.*
+
+public struct XlsxThreshold(val kind: String, val value: String, val inclusive: Boolean = true)
+
+public struct XlsxIcons(
+    val name: String = "3Arrows",
+    val thresholds: Array<XlsxThreshold> = [],
+    val reverse: Boolean = false,
+    val hideValue: Boolean = false
+)
+
+internal fun iconCount(name: String): Long = if (name.startsWith("4"))
+    4L
+else if (name.startsWith("5")) 5L else 3L
+
+private fun iconThresholds(icons: XlsxIcons): Array<XlsxThreshold> {
+    val count = iconCount(icons.name)
+    if (icons.thresholds.size == count) return icons.thresholds
+    return Array<XlsxThreshold>(count) { i ->
+        XlsxThreshold("percent", (i * 100L / count).toString())
+    }
+}
+
+internal fun iconLimits(icons: XlsxIcons, values: Array<Double>, lo: Double, hi: Double): Array<
+    Double
+> {
+    val items = iconThresholds(icons)
+    var sort = false
+    for (i in items)
+        if (i.kind == "percentile") sort = true
+    val sorted = if (sort) values.sortedBy { x -> x }.toArray() else values
+    return Array<Double>(items.size) { i ->
+        val item = items[i]
+        val n = item.value.toDoubleOrNone() ?: 0.0
+        val t = max(0.0, min(1.0, n / 100.0))
+        when (item.kind) {
+            case "min" -> lo
+            case "max" -> hi
+            case "percent" -> lo + (hi - lo) * t
+
+            case "percentile" -> {
+                val index = t * (sorted.size - 1L).toDouble()
+                val base = index.toLong()
+                sorted[base] +
+                    (sorted[min(base + 1L, sorted.size - 1L)] - sorted[base]) *
+                    (index - base.toDouble())
+            }
+
+            else -> n
+        }
+    }
+}
+
+internal fun readIcons(item: XmlElement): XlsxIcons {
+    val thresholds = ArrayList<XlsxThreshold>()
+    for (stop in item.elements())
+        if (stop.ss("cfvo") && thresholds.size < 5L)
+            thresholds
+                .add(
+                    XlsxThreshold(
+                        stop.attr("type"),
+                        stop.attr("val"),
+                        stop.attr("gte", "1") !in ["0", "false"]
+                    )
+                )
+    return XlsxIcons(
+        item.attr("iconSet", "3TrafficLights1"),
+        thresholds.toArray(),
+        item.has("reverse"),
+        item.attr("showValue", "1") in ["0", "false"]
+    )
+}
+
+internal fun writeIcons(xml: XmlWriter, icons: XlsxIcons) {
+    xml
+        .startElement(
+            "iconSet",
+            [
+                a("iconSet", icons.name),
+                a("reverse", if (icons.reverse) "1" else "0"),
+                a("showValue", if (icons.hideValue) "0" else "1")
+            ]
+        )
+    for (stop in iconThresholds(icons))
+        xml
+            .emptyElement(
+                "cfvo",
+                [
+                    a("type", stop.kind),
+                    a("val", stop.value),
+                    a("gte", if (stop.inclusive) "1" else "0")
+                ]
+            )
+    xml.endElement()
+}
+
+public fun xlsxIconGlyph(mark: XlsxHighlight): String {
+    if (mark.icon < 0L) return ""
+    val count = iconCount(mark.iconSet)
+    val i = min(count - 1L, mark.icon)
+    if (mark.iconSet.contains("TrafficLights")) return "●"
+    if (mark.iconSet.contains("Flags")) return "⚑"
+    if (mark.iconSet.contains("Symbols")) return ["✕", "!", "✓"][min(i, 2L)]
+    return if (count == 3L)
+        ["↓", "→", "↑"][i]
+    else if (count == 4L) ["↓", "↘", "↗", "↑"][i] else ["↓", "↘", "→", "↗", "↑"][i]
+}
+
+public fun xlsxIconColor(mark: XlsxHighlight): String {
+    val count = iconCount(mark.iconSet)
+    if (mark.iconSet.contains("Gray")) return "636D72"
+    return if (mark.icon * 2L < count - 1L)
+        "C43B32"
+    else if (mark.icon * 2L == count - 1L) "BA7C09" else "17844A"
+}

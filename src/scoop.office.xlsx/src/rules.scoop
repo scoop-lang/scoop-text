@@ -16,7 +16,8 @@ public struct XlsxRule(
     val low: String = "FFF2CC",
     val font: String = "",
     val bold: Boolean = false,
-    val stopIfTrue: Boolean = false
+    val stopIfTrue: Boolean = false,
+    val icons: XlsxIcons? = None
 )
 
 public struct XlsxHighlight(
@@ -24,7 +25,10 @@ public struct XlsxHighlight(
     val font: String = "",
     val fraction: Double = 0.0,
     val bar: String = "",
-    val bold: Boolean = false
+    val bold: Boolean = false,
+    val iconSet: String = "",
+    val icon: Long = -1L,
+    val hideValue: Boolean = false
 )
 
 internal fun boxName(m: XlsxMerge): String = xlsxAddress(m.row, m.column) +
@@ -101,7 +105,7 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
             val v = c.value.toDoubleOrNone() ?: continue
             lo = if (n == 0L) v else min(lo, v)
             hi = if (n == 0L) v else max(hi, v)
-            if (ranked) values.add(v)
+            if (ranked || kind == "iconSet") values.add(v)
             sum += v;
             n += 1L
         }
@@ -122,12 +126,38 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
             val count = min(n, if (rule.second == "percent") (raw * n + 99L) / 100L else raw)
             cutoff = sorted[if (kind == "top10") n - count else count - 1L]
         }
+        val icons = rule.icons ?: XlsxIcons()
+        val limits = if (kind == "iconSet" && n > 0L)
+            iconLimits(icons, values.toArray(), lo, hi)
+        else
+            []
         val formula = if (rule.value.startsWith("=")) rule.value.substring(1L) else rule.value
         for (c in items) {
             val key = c.row * 16384L + c.column
             if (stopped[key] == Some(true)) continue
             val old = result[key] ?: XlsxHighlight()
             val v = if (c.kind == "number") c.value.toDoubleOrNone() else None
+            if (kind == "iconSet") {
+                if (v == None || old.icon >= 0L) continue
+                var index = 0L
+                for (i in 1L..<limits.size)
+                    if (v!! >
+                        limits[i] ||
+                        (
+                            v!! ==
+                                limits[i] &&
+                                (i >= icons.thresholds.size || icons.thresholds[i].inclusive)
+                        )
+                    )
+                        index = i
+                result[key] = old.{
+                    iconSet: icons.name,
+                    icon: if (icons.reverse) limits.size - 1L - index else index,
+                    hideValue: icons.hideValue
+                }
+                if (rule.stopIfTrue) stopped[key] = true
+                continue
+            }
             val scaled = kind == "dataBar" || kind == "colorScale"
             val matched = when (kind) {
                 case "expression" -> {
@@ -215,7 +245,7 @@ internal fun writeConditions(xml: XmlWriter, rules: Array<XlsxRule>, offset: Lon
     for (i in 0L..<rules.size) {
         val r = rules[i]
         val k = r.kind
-        val scale = k == "colorScale" || k == "dataBar"
+        val scale = k == "colorScale" || k == "dataBar" || k == "iconSet"
         val avg = k == "aboveAverage" || k == "belowAverage"
         val textTest = "|containsText|notContainsText|beginsWith|endsWith|".contains("|" + k + "|")
         val errorTest = k == "containsErrors" || k == "notContainsErrors"
@@ -251,7 +281,9 @@ internal fun writeConditions(xml: XmlWriter, rules: Array<XlsxRule>, offset: Lon
         if (!scale) attrs.add(a("dxfId", (offset + i).toString()))
         if (k == "belowAverage") attrs.add(a("aboveAverage", "0"))
         xml.startElement("cfRule", attrs.toArray())
-        if (scale) {
+        if (k == "iconSet")
+            writeIcons(xml, r.icons ?: XlsxIcons())
+        else if (scale) {
             xml.startElement(k)
             xml.emptyElement("cfvo", [a("type", "min")]);
             xml.emptyElement("cfvo", [a("type", "max")])
@@ -285,7 +317,7 @@ internal fun writeConditions(xml: XmlWriter, rules: Array<XlsxRule>, offset: Lon
     }
 }
 
-private fun rgb(e: XmlElement): String {
+internal fun rgb(e: XmlElement): String {
     val s = e.attr("rgb")
     return if (s.charLength == 8L) s.substring(2L) else if (s.charLength == 6L) s else ""
 }
@@ -309,7 +341,7 @@ internal fun readConditions(sheet: XmlElement, styles: Array<XmlElement>): Array
                 "belowAverage"
             else
                 type
-            if (!"|top10|bottom10|containsText|notContainsText|beginsWith|endsWith|containsErrors|notContainsErrors|expression|duplicateValues|uniqueValues|colorScale|dataBar|aboveAverage|belowAverage|greaterThan|greaterThanOrEqual|lessThan|lessThanOrEqual|equal|notEqual|between|notBetween|"
+            if (!"|top10|bottom10|containsText|notContainsText|beginsWith|endsWith|containsErrors|notContainsErrors|expression|duplicateValues|uniqueValues|colorScale|dataBar|iconSet|aboveAverage|belowAverage|greaterThan|greaterThanOrEqual|lessThan|lessThanOrEqual|equal|notEqual|between|notBetween|"
                 .contains("|" + kind + "|")
             )
                 continue
@@ -354,7 +386,10 @@ internal fun readConditions(sheet: XmlElement, styles: Array<XmlElement>): Array
                     low,
                     rgb(dxf.child("font").child("color")),
                     bold,
-                    entry.has("stopIfTrue")
+                    entry.has("stopIfTrue"), if (kind == "iconSet")
+                        Some(readIcons(entry.child("iconSet")))
+                    else
+                        None
                 )
                 rules.add(OrderedRule(entry.number("priority", 2147483647L), rule))
             }

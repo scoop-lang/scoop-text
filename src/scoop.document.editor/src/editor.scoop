@@ -2,6 +2,9 @@ package scoop.document.editor
 
 import scoop.document.editing.*
 import scoop.text.*
+import scoop.office.docx.DocxCrop
+import scoop.office.docx.DocxNamedStyle
+import scoop.office.docx.DocxNumbering
 import scoop.text.layout.*
 import scoop.text.layout.host.*
 import scoop.window.TextInputState
@@ -26,7 +29,8 @@ internal struct Revision(
     val doc: Story,
     val selection: EditorSelection,
     val typing: RunStyle? = None,
-    val step: StoryStep = StoryStep()
+    val step: StoryStep = StoryStep(),
+    val character: String? = None
 )
 
 /** Snapshots own text and styles. A selection change never creates a document undo step. */
@@ -76,7 +80,11 @@ public class Editor public constructor(initial: Story) {
         splices: Array<TextSplice>? = None
     ) {
         val step = StoryStep(state.step.depth + 1L, splices ?: storyDelta(doc, next.doc), span)
-        history.commit(next.{step: step}, kind)
+        val snapshot = if (next.doc.fieldCache?.source?.length != None && !next.doc.validFields())
+            next.doc.{fieldCache: None}
+        else
+            next.doc
+        history.commit(next.{step: step, doc: snapshot}, kind)
         notifyCommit(step, kind)
     }
     public fun preview(patches: Array<StoryReplacement>, author: String): StoryCandidate =
@@ -129,7 +137,13 @@ public class Editor public constructor(initial: Story) {
     public fun select(anchor: Position, cursor: Position) {
         val i = doc.input.index
         history
-            .amend(state.{selection: EditorSelection(i.snap(anchor), i.snap(cursor)), typing: None})
+            .amend(
+                state.{
+                    selection: EditorSelection(i.snap(anchor), i.snap(cursor)),
+                    typing: None,
+                    character: None
+                }
+            )
     }
     public fun select(r: ByteRange) {
         doc.input.index.check(r)
@@ -194,7 +208,8 @@ public class Editor public constructor(initial: Story) {
             p.stamp.{revision: version()}, p.text, p.base, p.runs, p.objects, p.style, p.ruby,
             p.combined, Some(p.index)
         )
-        return next.{input: input, edit: None}
+        val snapshot = next.{input: input, edit: None, fieldCache: None}
+        return if (next.validFields()) snapshot.withFieldCache() else snapshot
     }
 
     /** Open a new document with a fresh source revision. */
@@ -236,10 +251,130 @@ public class Editor public constructor(initial: Story) {
         notifyCommit(step, if (rich) "paste" else "direct", author, author)
     }
 
+    /** Edit a rectangular table at the current cell. Returns a user-facing
+     * explanation on failure and leaves the document untouched. */
+    public fun editTable(command: String, argument: String = ""): String {
+        if (marked != None) return "请先完成当前输入"
+        val edit = TableEdit(doc, range.start)
+        val error = edit.prepare(command, argument)
+        if (error != "") return error
+        val result = edit.apply(version()) ?: return "请先处理涉及这些单元格的修订"
+        publish(result.revision, "table", splices = Some(result.steps))
+        return ""
+    }
+
+    /** Crop the nearest inline or anchored picture in this paragraph,
+     * preserving the original bytes and its physical frame. */
+    public fun cropPicture(crop: DocxCrop): String {
+        if (!crop.valid) return "请保留部分图片，左右和上下裁剪之和均需小于 100%"
+        val selected = pictureAtCaret() ?: return "请将光标放在图片所在段落"
+        if (selected.crop == crop) return ""
+        if (selected.floating >= 0L) {
+            val boxes = Array<FloatBox>(doc.paper.objects.size) { i ->
+                val box = doc.paper.objects[i]
+                if (i == selected.floating) box.{crop: crop} else box
+            }
+            setPaper(doc.paper.{objects: boxes})
+        } else {
+            val item = doc.input.objects[selected.inlineIndex]
+            val encoded = doc.objectKind(item.key).split(':')[3L]
+            val kind = imageKind(item.size.inline, item.size.block, encoded, crop)
+            val embeds = Array<Embed>(doc.embeds.size) { i ->
+                val entry = doc.embeds[i]
+                if (entry.key == item.key) entry.{kind: kind} else entry
+            }
+            publish(state.{doc: doc.{embeds: embeds}}, "format", Some(item.range))
+        }
+        return ""
+    }
+
+    public fun setCaption(text: String): String {
+        if (text.contains('\n') || text.contains('\r')) return "请使用单行题注"
+        val next = captionRevision(text, version()) ?: return "请将光标放在图片、表格或已有题注上"
+        publish(next, "caption")
+        return ""
+    }
+
     public fun setPaper(paper: Paper) {
         publish(state.{doc: doc.{paper: paper}})
     }
+    /** Move the heading and every subordinate paragraph as one undoable operation.
+     * Offsets must be starts of current heading paragraphs. */
+    public fun moveChapter(source: Long, target: Long, place: ChapterPosition): Boolean {
+        if (marked != None) return false
+        val result = chapterRevision(state, source, target, place, version()) ?: return false
+        publish(result.revision, "move", Some(result.span))
+        return true
+    }
+    public fun applyNumbering(list: DocxNumbering, linked: Boolean = true) {
+        val result = applyListTemplate(doc, range, list, linked)
+        publish(
+            state.{doc: result},
+            "format",
+            Some(if (linked) ByteRange(0L, doc.length) else range)
+        )
+    }
+    internal fun continueNumbering(first: Long, id: String, list: DocxNumbering) {
+        val rules = Array<Format>(doc.formats.size) { i ->
+            val f = doc.formats[i]
+            if (i >= first && f.number?.id == Some(id))
+                f.usingLevel(list.{level: minSize(f.listLevel, list.levels.size - 1L)})
+            else
+                f
+        }
+        publish(
+            state.{doc: doc.{formats: rules}},
+            "format",
+            Some(ByteRange(range.start, doc.length))
+        )
+    }
+    public fun defineStyle(entry: DocxNamedStyle, apply: Boolean = false) {
+        val sheet = editedStyles(doc, Some(entry))
+        val updated = styleRevision(state, sheet, version())
+        val next = if (!apply)
+            updated
+        else if (entry.kind == "character" && range.start == range.end) {
+            val rule = updated.doc.ruleAt(range.start)
+            val face = fontStyle(
+                sheet.character(sheet.resolve(updated.doc.styleId(rule)).font, entry.id)
+            )
+            updated.{typing: Some(face), character: Some(entry.id)}
+        } else
+            styleRevision(updated, sheet, version(), Some(entry))
+        publish(next, "style", Some(ByteRange(0L, doc.length)))
+    }
+    public fun activeStyle(character: Boolean = false): String {
+        if (character) return state.character ?: doc.characterAt(range.start)?.id ?: ""
+        return doc.styleId(doc.ruleAt(range.start))
+    }
+    public fun deleteStyle(id: String) {
+        val entry = doc.styles().lookup(id) ?: throw IllegalArgumentException(Some("找不到样式"))
+        val sheet = editedStyles(doc, None, id)
+        val fallback = if (entry.basedOn != "") entry.basedOn else sheet.defaultId(entry.kind)
+        publish(
+            styleRevision(state, sheet, version(), removed = id, fallback = fallback),
+            "style",
+            Some(ByteRange(0L, doc.length))
+        )
+    }
+    public fun applyNamedStyle(id: String) {
+        val sheet = doc.styles()
+        val entry = sheet.lookup(id) ?: throw IllegalArgumentException(Some("找不到样式"))
+        if (entry.kind == "character" && range.start == range.end) {
+            val rule = doc.ruleAt(range.start)
+            val face = fontStyle(sheet.character(sheet.resolve(doc.styleId(rule)).font, id))
+            history.amend(state.{typing: Some(face), character: Some(id)})
+            return
+        }
+        publishStyle(styleRevision(state, sheet, version(), Some(entry)), entry.kind == "paragraph")
+    }
     public fun applyStyle(name: String) {
+        if (doc.styleSheet?.definitions?.size != None)
+            for (entry in doc.styles().definitions)
+                if (entry.name == name && entry.kind == "paragraph") {
+                    applyNamedStyle(entry.id)
+                    return
+                }
         publishStyle(styledRevision(state, name, version(), current), true)
     }
     public fun formatParagraph(change: (Format) -> Format) {
@@ -260,6 +395,36 @@ public class Editor public constructor(initial: Story) {
         if (!accepts(next)) return false
         publishStyle(state.{doc: next}, true)
         return true
+    }
+    /** Clear local character formatting and the associated named character
+     * style. The paragraph's inherited face remains available. */
+    public fun clearCharacterFormat() {
+        if (range.start == range.end) {
+            val rule = doc.ruleAt(range.start)
+            history.amend(state.{typing: Some(doc.styleRun(rule)), character: Some("")})
+            return
+        }
+        val p = doc.input
+        val data = RichBuffer()
+        data.addStory(doc, ByteRange(0L, range.start))
+        val rows = paragraphs(p)
+        val first = blockAt(rows, range.start)
+        val last = blockAt(rows, range.end - 1L)
+        for (i in first..last) {
+            val end = if (i < last) rows[i + 1L].start else range.end
+            val face = doc.styleRun(doc.formats[i])
+            data.add(p, ByteRange(maxSize(range.start, rows[i].start), end)) { _ -> face }
+        }
+        data.addStory(doc, ByteRange(range.end, doc.length))
+        val changed = data.build(p.stamp.{revision: version()}, p.base, p.style)
+        val result = resolvedParagraph(
+            changed.stamp, p.text, p.base, changed.runs,
+            p.objects, p.style, p.ruby, p.combined, Some(p.index)
+        )
+        publishStyle(
+            state.{doc: doc.{input: result, characters: data.characters()}, character: None},
+            false
+        )
     }
     public fun format(change: (RunStyle) -> RunStyle) {
         if (range.start == range.end) {
@@ -284,7 +449,7 @@ public class Editor public constructor(initial: Story) {
         )
         publishStyle(state.{doc: doc.{input: result}}, false)
     }
-    // Plain paragraph breaks at the end of a heading start body text in one undo and review step.
+    // Honor the following style in one undo and review step.
     // Splitting existing text, soft line breaks and rich paste keep their original styles.
     private fun inputRevision(
         doc: Story,
@@ -293,23 +458,24 @@ public class Editor public constructor(initial: Story) {
         typing: RunStyle?,
         clip: Story? = None
     ): Revision {
-        val startBody = if (clip?.length == None && p.text.contains('\n')) {
-            val blocks = paragraphs(doc.input)
-            val i = blockAt(blocks, cut.start)
-            val f = doc.formats[i]
-            f.heading > 0L && !f.table && f.row?.first == None && cut.end == blocks[i].end
-        } else
-            false
+        val following = if (clip?.length == None && p.text.contains('\n'))
+            doc.followingStyle(cut)
+        else
+            None
+        val nextFace = if (following?.sourceStyle != None && following!!.sourceStyle != "")
+            doc.styleRun(following!!)
+        else
+            body
         // A paste or IME commit may finish the heading and add several paragraphs.
-        // Keep the prefix in its original face and reset the whole suffix to body.
-        val inserted = if (startBody) {
+        // Keep the prefix in its original face and apply the following style to the suffix.
+        val inserted = if (following?.styleName != None) {
             val start = p.text.substringBefore('\n').byteLength + 1L
             if (start < p.text.byteLength)
                 resolvedParagraph(
                     p.stamp,
                     p.text,
                     p.base,
-                    [StyleRun(ByteRange(start, p.text.byteLength), body)],
+                    [StyleRun(ByteRange(start, p.text.byteLength), nextFace)],
                     p.objects,
                     p.style,
                     p.ruby,
@@ -324,10 +490,16 @@ public class Editor public constructor(initial: Story) {
         val next = doc
             .replace(
                 cut, inserted, version(), clip, removeAnchors = attached, recorder = Some(review),
-                following = if (startBody) Some(Format(styleName = "正文")) else None
+                following = following,
+                character = state.character
             )
         val caret = next.input.index.snap(Position(cut.start + p.text.byteLength))
-        return Revision(next, EditorSelection(caret, caret), if (startBody) Some(body) else typing)
+        return Revision(
+            next,
+            EditorSelection(caret, caret),
+            if (following?.styleName != None) Some(nextFace) else typing,
+            character = if (following?.styleName != None) None else state.character
+        )
     }
     private fun replace(cut: ByteRange, p: ParagraphInput, clip: Story? = None) {
         publish(
@@ -616,7 +788,7 @@ public class Editor public constructor(initial: Story) {
             }
             snapshot = stage
         }
-        val result = Revision(next, aim, typing, original.step)
+        val result = Revision(next, aim, typing, original.step, original.character)
         markedBytes = applied.markedRange
         if (markedBytes != None) {
             composition = Some(original)

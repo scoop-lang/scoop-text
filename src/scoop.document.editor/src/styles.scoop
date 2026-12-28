@@ -25,7 +25,7 @@ internal val wordStyles = StyleSheet(
 )
 
 private fun inherited(f: Format): DocumentStyle {
-    if (f.styleName != "") return wordStyles.resolve(f.styleName)
+    if (f.styleName != "" && f.sourceStyle == "") return wordStyles.resolve(f.styleName)
     // The original sample predates named styles.
     if (f.heading == 1L) return wordStyles.resolve("标题 1")
     if (f.heading == 2L) return wordStyles.resolve("标题 2")
@@ -44,12 +44,18 @@ public fun typingAt(doc: Story, offset: Long): RunStyle {
         // An empty paragraph may still have the preceding heading's old line-break run.
         if (input.breakAt(offset) && (offset == 0L || input.breakAt(offset - 1L))) {
             val i = blockAt(paragraphs(input), offset)
+            if (doc.styleSheet?.definitions?.size != None) return doc.styleRun(doc.formats[i])
             if (doc.formats[i].styleName == "正文") return body
         }
         return input.styleAt(offset)
     }
     val last = doc.formats[doc.formats.size - 1L]
     val previous = input.index.graphemeAt(Position(offset))
+    if (doc.styleSheet?.definitions?.size !=
+        None &&
+        (previous == None || input.index.slice(previous!!) == "\n")
+    )
+        return doc.styleRun(last)
     if (last.styleName != "" && (previous == None || input.index.slice(previous!!) == "\n"))
         return inherited(last).run
     return input.styleAt(previous?.start ?: 0L)
@@ -97,6 +103,8 @@ internal fun styledRevision(
             val indent = f.paragraph.startIndent
             f.{
                 styleName: name,
+                sourceStyle: "",
+                direct: 0L,
                 heading: next.heading,
                 keepNext: next.keepNext,
                 before: next.before,
@@ -211,7 +219,7 @@ internal fun validateNumbering(f: Format) {
     ListNumbering(outline).next(f.listLevel, pattern = f.listPattern)
 }
 
-private fun markersFit(doc: Story): Boolean {
+internal fun markersFit(doc: Story): Boolean {
     val p = doc.paper
     val page = p.sheet()
     val labels = listMarkers(doc)
@@ -221,7 +229,9 @@ private fun markersFit(doc: Story): Boolean {
         columns = f.sectionColumns ?: columns
         if (labels[i] == "" || f.table) continue
         val available = page.columnWidth(columns) - f.paragraph.startIndent - f.paragraph.endIndent
-        if (markerIndent(labels[i], f.listLevel) >= available) return false
+        if (markerIndent(labels[i], f.listLevel) >= available || (f.markerWidth ?: 0.0) >= available
+        )
+            return false
     }
     return true
 }
@@ -229,26 +239,55 @@ private fun markersFit(doc: Story): Boolean {
 internal fun numberingCommand(editor: Editor, name: String, clipboard: String): String {
     if (name == "自定编号" && clipboard == "") return "先复制编号模板，如 第%1章 或 %1.%2"
     try {
+        val doc = editor.doc
+        val first = blockAt(paragraphs(doc.input), editor.range.start)
+        val number = doc.formats[first].number
+        if (number?.id != None && (name == "重新编号" || name == "继续编号")) {
+            var list = number!!.{id: doc.freshListId()}
+            if (name == "继续编号") {
+                var prior = first
+                while (prior > 0L) {
+                    prior -= 1L
+                    if (doc.formats[prior].number?.id != None) {
+                        list = doc.formats[prior].number!!
+                        break
+                    }
+                }
+                if (prior == 0L && doc.formats[prior].number?.id == None) return "前文没有可继续的编号"
+            }
+            editor.continueNumbering(first, number!!.id, list)
+            return ""
+        }
         val accepted = editor
             .formatSelected(::markersFit) { offset, f ->
-                val item = f.{list: ListKind.Decimal, number: None, markerWidth: None}
-                when (name) {
-                    case "降级" ->
-                        item.{
-                            listLevel: minSize(outline.size - 1L, f.listLevel + 1L),
-                            listPattern: ""
+                val template = f.number
+                if (template?.id != None && (name == "升级" || name == "降级")) {
+                    val level = if (name == "升级")
+                        maxSize(0L, f.listLevel - 1L)
+                    else
+                        minSize(template!!.levels.size - 1L, f.listLevel + 1L)
+                    f.usingLevel(template!!.{level: level})
+                } else {
+                    val item = f.{list: ListKind.Decimal, number: None, markerWidth: None}
+                    when (name) {
+                        case "降级" ->
+                            item.{
+                                listLevel: minSize(outline.size - 1L, f.listLevel + 1L),
+                                listPattern: ""
+                            }
+                        case "升级" ->
+                            item.{listLevel: maxSize(0L, f.listLevel - 1L), listPattern: ""}
+                        case "重新编号" -> item.{listRestart: offset == 0L, listContinue: false}
+                        case "继续编号" -> item.{listRestart: false, listContinue: offset == 0L}
+
+                        case "自定编号" -> {
+                            val custom = item.{listPattern: clipboard}
+                            validateNumbering(custom)
+                            custom
                         }
-                    case "升级" -> item.{listLevel: maxSize(0L, f.listLevel - 1L), listPattern: ""}
-                    case "重新编号" -> item.{listRestart: offset == 0L, listContinue: false}
-                    case "继续编号" -> item.{listRestart: false, listContinue: offset == 0L}
 
-                    case "自定编号" -> {
-                        val custom = item.{listPattern: clipboard}
-                        validateNumbering(custom)
-                        custom
+                        case _ -> item.{listPattern: ""}
                     }
-
-                    case _ -> item.{listPattern: ""}
                 }
             }
         if (!accepted) return "编号过宽，请缩短模板或减少缩进"

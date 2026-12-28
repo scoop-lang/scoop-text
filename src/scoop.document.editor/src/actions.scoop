@@ -26,7 +26,7 @@ private val defaultTools = [
         "应用格式",
         "清除格式"
     ],
-    ["正文样式", "标题 1", "标题 2", "引用", "多级编号", "升级", "降级", "重新编号", "继续编号", "自定编号"],
+    ["管理样式", "正文样式", "标题 1", "标题 2", "引用", "编号模板", "多级编号", "升级", "降级", "重新编号", "继续编号", "自定编号"],
     [
         "居左",
         "居中",
@@ -44,7 +44,33 @@ private val defaultTools = [
         "双倍行距",
         "段前距"
     ],
-    ["组件", "图片", "表格", "表头", "文本框", "锚定框", "目录", "分页符", "分栏符", "制表符", "软回车", "上标", "下标", "特殊符号"],
+    [
+        "组件",
+        "图片",
+        "裁剪图片",
+        "重置裁剪",
+        "题注",
+        "插入表格",
+        "表格",
+        "表头",
+        "上方插行",
+        "下方插行",
+        "删除行",
+        "左侧插列",
+        "右侧插列",
+        "删除列",
+        "删除表格",
+        "文本框",
+        "锚定框",
+        "目录",
+        "分页符",
+        "分栏符",
+        "制表符",
+        "软回车",
+        "上标",
+        "下标",
+        "特殊符号"
+    ],
     ["单栏", "双栏", "横向", "纵向", "竖排", "横排", "窄边距", "常规", "段中不分", "与下段同页"],
     ["批注", "下一批注", "回复批注", "解决批注", "删除批注", "书签", "链接", "脚注", "尾注", "全选", "移除链接", "字数统计"],
     ["新建", "打开", "另存为", "导出 RTF", "导出本页", "页眉", "页脚", "移除图片"]
@@ -134,6 +160,10 @@ public class Actions public constructor(
         val e = editor
         val paper = e.doc.paper
         message = ""
+        if (isTableCommand(name)) {
+            message = e.editTable(name, clipboard)
+            return
+        }
         when (name) {
             case "新建" -> {
                 proof.clear()
@@ -157,7 +187,7 @@ public class Actions public constructor(
                 if (style?.language == None) message = "请先用格式刷复制格式" else e.format { _ -> style!! }
             }
 
-            case "清除格式" -> e.format { _ -> body }
+            case "清除格式" -> e.clearCharacterFormat()
             case "单倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(1.0)} }
             case "1.5 倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(1.5)} }
             case "双倍行距" -> paragraph { p -> p.{lineHeight: LineHeight.Multiple(2.0)} }
@@ -283,6 +313,9 @@ public class Actions public constructor(
             case "段距" -> e.formatParagraph { f -> f.{after: if (f.after == 12.0) 0.0 else 12.0} }
             case "图片" -> message = "请从窗口选择图片"
             case "移除图片" -> removePicture(e)
+            case "裁剪图片" -> message = e.cropInput(clipboard)
+            case "重置裁剪" -> message = e.cropInput("0,0,0,0")
+            case "题注" -> message = e.setCaption(clipboard)
             case "表头" ->
                 e
                     .formatParagraph { f ->
@@ -322,16 +355,8 @@ public class Actions public constructor(
                 e.setPaper(paper.{objects: all.toArray()})
             }
 
-            case "分页符" ->
-                e
-                    .formatParagraph { f ->
-                        f.{start: if (f.start == Start.Page) Start.Flow else Start.Page}
-                    }
-            case "分栏符" ->
-                e
-                    .formatParagraph { f ->
-                        f.{start: if (f.start == Start.Column) Start.Flow else Start.Column}
-                    }
+            case "分页符" -> e.type("\u{c}")
+            case "分栏符" -> e.type("\u{b}")
             case "制表符" -> e.type("\t")
             case "软回车" -> e.type("\u{2028}")
             case "特殊符号" -> e.type("§")

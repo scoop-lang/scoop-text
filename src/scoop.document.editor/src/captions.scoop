@@ -1,0 +1,94 @@
+package scoop.document.editor
+
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun Story.captionStyle(): String {
+    val sheet = styles()
+    if (sheet.lookup("Caption")?.kind == Some("paragraph")) return "Caption"
+    for (style in sheet.definitions)
+        if (style.kind ==
+            "paragraph" &&
+            (style.name.lowercaseAscii() == "caption" || style.name == "题注")
+        )
+            return style.id
+    return "Caption"
+}
+
+private fun Story.isCaption(index: Long): Boolean {
+    val rule = formats[index]
+    return rule.sourceStyle ==
+        captionStyle() ||
+        rule.styleName ==
+        "题注" ||
+        rule.styleName.lowercaseAscii() ==
+        "caption"
+}
+
+private fun Editor.captionOwner(rows: Array<ByteRange>): Long {
+    var i = blockAt(rows, range.start)
+    if (doc.isCaption(i)) return i - 1L
+    if (doc.formats[i].table)
+        while (
+            i +
+                1L <
+                rows.size &&
+                doc.formats[i + 1L].table &&
+                doc.formats[i + 1L].row?.first !=
+                Some(true) &&
+                doc.formats[i + 1L].sectionColumns ==
+                None
+        )
+            i += 1L
+    return i
+}
+
+/** Captions are real paragraphs so other editors can select, copy and
+ * restyle them. The picture's accessibility description remains separate. */
+public fun Editor.captionText(): String {
+    val rows = paragraphs(doc.input)
+    val i = captionOwner(rows) + 1L
+    return if (i < rows.size && doc.isCaption(i)) doc.text(rows[i]) else ""
+}
+
+internal fun Editor.captionRevision(text: String, version: Long): Revision? {
+    val rows = paragraphs(doc.input)
+    val owner = captionOwner(rows)
+    val i = owner + 1L
+    val existing = i < rows.size && doc.isCaption(i)
+    val inserting = !existing && text != ""
+    if (owner < 0L && !existing) return None
+    if (inserting && !doc.formats[owner].table && pictureAtCaret()?.crop == None) return None
+    if (!existing && !inserting) return None
+    val cut = if (inserting)
+        ByteRange(rows[owner].end, rows[owner].end)
+    else if (text == "" && owner >= 0L) ByteRange(rows[owner].end, rows[i].end) else rows[i]
+    val source = if (inserting) doc.{styleSheet: Some(doc.ensureCaptionStyle())} else doc
+    val id = source.captionStyle()
+    val rule = if (inserting)
+        importedFormat(source.styles().resolve(id), fromPoints(source.paper.defaultTabStop ?: 36.0))
+    else
+        source.formats[i]
+    val run = if (existing) doc.input.styleAt(rows[i].start) else source.styleRun(rule)
+    val next = source
+        .replace(
+            cut, plainParagraph(doc.input.stamp, if (inserting) "\n" + text else text, run),
+            version, recorder = Some(review), following = Some(rule)
+        )
+    val paper = if (inserting)
+        next
+            .paper.{
+                objects: Array<FloatBox>(doc.paper.objects.size) { j ->
+                    val box = doc.paper.objects[j]
+                    if (box.anchor == Some(cut.start)) box else next.paper.objects[j]
+                }
+            }
+    else
+        next.paper
+    return Some(
+        Revision(
+            next.{paper: paper},
+            collapsed(cut.start + (if (inserting) 1L else 0L) + text.byteLength)
+        )
+    )
+}

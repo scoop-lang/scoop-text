@@ -226,6 +226,15 @@ private class Reader(val pkg: OpcPackage) {
         for (e in anchor.elements())
             if (e.localName.startsWith("wrap")) wrap = e.localName
         val behind = anchor.attribute("behindDoc") ?: ""
+        val rect = anchor.first("srcRect")
+        fun edge(key: String): Long {
+            val raw = rect.attribute(key) ?: return 0L
+            return if (raw.endsWith("%"))
+                ((raw.substringBefore('%').toDoubleOrNone() ?: 0.0) * 1000.0).toLong()
+            else
+                raw.toLongOrNone() ?: 0L
+        }
+        val crop = DocxCrop(edge("l"), edge("t"), edge("r"), edge("b"))
         return Some(
             DocxPicture(
                 path, pkg.requireBytes(path), extent.emu("cx"), extent.emu("cy"),
@@ -233,7 +242,10 @@ private class Reader(val pkg: OpcPackage) {
                 wrap,
                 behind == "1" || behind == "true", h.attribute("relativeFrom") ?: "column",
                 v.attribute("relativeFrom") ?: "paragraph", h.offset(), v.offset(),
-                h.first("align").textContent, v.first("align").textContent
+                h.first("align").textContent, v.first("align").textContent, if (crop.valid)
+                    crop
+                else
+                    DocxCrop()
             )
         )
     }
@@ -334,16 +346,22 @@ private class Reader(val pkg: OpcPackage) {
                 }
 
                 case "fldSimple" -> {
-                    val field = e.attr("instr").trim().substringBefore(' ')
+                    val field = e.attr("instr").trim().substringBefore(' ').uppercaseAscii()
                     if (field == "PAGE" || field == "NUMPAGES")
-                        out.add(DocxRun("", font, field = field))
+                        out
+                            .add(
+                                DocxRun(
+                                    e.textContent,
+                                    styles.font(font, e.child("r").child("rPr")),
+                                    field = field
+                                )
+                            )
                     else
                         inlineContent(e, font, rels, out, url, tag)
                 }
 
                 case "fldChar" -> out.add(DocxRun("", font, field = e.attr("fldCharType")))
-                case "instrText" ->
-                    out.add(DocxRun("", font, field = e.textContent.trim().substringBefore(' ')))
+                case "instrText" -> out.add(DocxRun(e.textContent, font, field = "code"))
 
                 case "commentRangeStart" -> {
                     val id = e.attr("id");
@@ -470,27 +488,34 @@ private class Reader(val pkg: OpcPackage) {
         if (props.child("rPr").name != "_")
             style = style.{font: styles.font(style.font, props.child("rPr"))}
         val result = ArrayList<DocxRun>()
-        var field = ""
-        var skip = false
-        for (r in runs) {
-            when (r.field) {
-                case "begin" -> field = "?"
-
-                case "end" -> {
-                    field = "";
-                    skip = false
-                }
-
-                case "separate" -> {
-                    skip = field == "PAGE" || field == "NUMPAGES"
-                    if (skip) result.add(r.{field: field})
-                    field = ""
-                }
-
-                else -> {
-                    if (field != "" && r.field != "") field = r.field else if (!skip) result.add(r)
+        // Field codes and their cached display may span several runs. Ignore
+        // unknown instructions, keeping their visible result and nested fields.
+        var i = 0L
+        while (i < runs.size) {
+            val r = runs[i]
+            i += 1L
+            if (r.field != "begin") {
+                if (r.field != "end" && r.field != "code" && r.field != "separate") result.add(r)
+                continue
+            }
+            val code = StringBuilder()
+            while (i < runs.size && runs[i].field == "code") {
+                code.append(runs[i].text)
+                i += 1L
+            }
+            val field = code.toString().trim().substringBefore(' ').uppercaseAscii()
+            if (field != "PAGE" && field != "NUMPAGES") continue
+            val display = StringBuilder()
+            var font = r.font
+            if (i < runs.size && runs[i].field == "separate") {
+                i += 1L
+                if (i < runs.size) font = runs[i].font
+                while (i < runs.size && runs[i].field == "") {
+                    display.append(runs[i].text)
+                    i += 1L
                 }
             }
+            result.add(DocxRun(display.toString(), font, field = field))
         }
         return DocxParagraph(style, result.toArray())
     }
@@ -638,7 +663,7 @@ private class Reader(val pkg: OpcPackage) {
             blocks.toArray(),
             sections.toArray(),
             settings.on("evenAndOddHeaders"), mode(), if (tab > 0.0) Some(tab) else None, separators
-                .toArray()
+                .toArray(), styles.sheet()
         )
     }
 }

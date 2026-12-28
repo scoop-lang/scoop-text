@@ -58,28 +58,40 @@ private fun xmlPart(root: String, contents: (XmlWriter) -> Unit): Array<Byte> {
     return buffer.toString().toByteArray()
 }
 
-private fun XmlWriter.font(f: DocxFont, superscript: Boolean = false) {
+private fun XmlWriter.font(f: DocxFont, superscript: Boolean = false, mask: Long = -1L) {
+    if (mask == 0L && f.characterStyle == "" && !superscript) return
     begin("rPr")
-    val family = [w("ascii", f.latin), w("hAnsi", f.latin)]
-    if (f.eastAsia == "")
-        emptyElement("w:rFonts", family)
-    else
-        emptyElement("w:rFonts", [family[0L], family[1L], w("eastAsia", f.eastAsia)])
-    if (f.bold) emptyElement("w:b")
-    if (f.italic) emptyElement("w:i")
-    if (f.strike) emptyElement("w:strike")
-    if (f.color != "") prop("color", f.color)
-    if (f.tracking != 0.0) prop("spacing", units(f.tracking))
-    // Standalone parts must not inherit pair kerning from the host's Normal template.
-    prop("kern", units(f.kerningFrom, 2.0))
-    if (f.shift != 0.0) prop("position", units(f.shift, 2.0))
-    prop("sz", units(f.size, 2.0))
-    if (f.highlight != "") prop("highlight", f.highlight)
-    if (f.underline) prop("u", "single")
+    if (f.characterStyle != "") prop("rStyle", f.characterStyle)
+    val family = ArrayList<XmlAttribute>()
+    if ((mask and styleLatin) != 0L) {
+        family.add(w("ascii", f.latin))
+        family.add(w("hAnsi", f.latin))
+    }
+    if ((mask and styleEastAsia) != 0L && f.eastAsia != "") family.add(w("eastAsia", f.eastAsia))
+    if (family.size > 0L) emptyElement("w:rFonts", family.toArray())
+    if ((mask and styleBold) != 0L && (mask >= 0L || f.bold)) prop("b", if (f.bold) "1" else "0")
+    if ((mask and styleItalic) != 0L && (mask >= 0L || f.italic))
+        prop("i", if (f.italic) "1" else "0")
+    if ((mask and styleStrike) != 0L && (mask >= 0L || f.strike))
+        prop("strike", if (f.strike) "1" else "0")
+    if ((mask and styleColor) != 0L && (mask >= 0L || f.color != ""))
+        prop("color", if (f.color == "") "auto" else f.color)
+    if ((mask and styleTracking) != 0L && (mask >= 0L || f.tracking != 0.0))
+        prop("spacing", units(f.tracking))
+    if ((mask and styleKerningFrom) != 0L) prop("kern", units(f.kerningFrom, 2.0))
+    if ((mask and styleShift) != 0L && (mask >= 0L || f.shift != 0.0))
+        prop("position", units(f.shift, 2.0))
+    if ((mask and styleSize) != 0L) prop("sz", units(f.size, 2.0))
+    if ((mask and styleHighlight) != 0L && (mask >= 0L || f.highlight != ""))
+        prop("highlight", if (f.highlight == "") "none" else f.highlight)
+    if ((mask and styleUnderline) != 0L && (mask >= 0L || f.underline))
+        prop("u", if (f.underline) "single" else "none")
     if (superscript)
         prop("vertAlign", "superscript")
-    else if (f.script == "superscript" || f.script == "subscript") prop("vertAlign", f.script)
-    if (f.language != "und") emptyElement("w:lang", [w("val", f.language)])
+    else if ((mask and styleScript) != 0L && (mask >= 0L || f.script != ""))
+        prop("vertAlign", if (f.script == "") "baseline" else f.script)
+    if ((mask and styleLanguage) != 0L && f.language != "und")
+        emptyElement("w:lang", [w("val", f.language)])
     endElement()
 }
 
@@ -149,6 +161,17 @@ private fun XmlWriter.image(p: DocxPicture, id: String, number: String) {
     endElement()
     startElement("pic:blipFill")
     emptyElement("a:blip", [a("r:embed", id)])
+    val crop = p.crop
+    if (crop != DocxCrop() && crop.valid)
+        emptyElement(
+            "a:srcRect",
+            [
+                a("l", crop.left.toString()),
+                a("t", crop.top.toString()),
+                a("r", crop.right.toString()),
+                a("b", crop.bottom.toString())
+            ]
+        )
     startElement("a:stretch")
     emptyElement("a:fillRect")
     endElement()
@@ -173,6 +196,7 @@ private struct CommentThread(val root: DocxMarker, val first: Long, val replies:
 
 private class Writer(val doc: DocxDocument) {
     private val pkg = OpcBuilder()
+    private var hasPageFields = false
     private val numbers = ArrayList<DocxNumbering>()
     private val ids = HashMap<String, String>()
     private val comments = ArrayList<CommentThread>()
@@ -294,7 +318,7 @@ private class Writer(val doc: DocxDocument) {
         x.image(p, id, serial.toString())
     }
 
-    private fun run(x: XmlWriter, source: String, r: DocxRun) {
+    private fun run(x: XmlWriter, source: String, r: DocxRun, mask: Long = -1L) {
         if (r.marker?.kind != None) {
             val m = r.marker!!
             val id = [w("id", m.id)]
@@ -347,7 +371,7 @@ private class Writer(val doc: DocxDocument) {
             run(
                 x,
                 source,
-                r.{tag: label, embedded: None, text: if (r.text == "") "[对象]" else r.text}
+                r.{tag: label, embedded: None, text: if (r.text == "") "[对象]" else r.text}, mask
             )
             return
         }
@@ -366,10 +390,18 @@ private class Writer(val doc: DocxDocument) {
             x.startElement("w:hyperlink", [attr])
         }
         if (r.field == "PAGE" || r.field == "NUMPAGES") {
-            x.emptyElement("w:fldSimple", [w("instr", " " + r.field + " ")])
+            hasPageFields = true
+            x.startElement("w:fldSimple", [w("instr", " " + r.field + " "), w("dirty", "true")])
+            if (r.text != "") {
+                x.begin("r")
+                x.font(r.font)
+                x.literal(r.text)
+                x.endElement()
+            }
+            x.endElement()
         } else {
             x.begin("r")
-            x.font(r.font, r.note != "")
+            x.font(r.font, r.note != "", mask)
             if (r.note != "") {
                 val notes = if (r.endnote) end else foot
                 notes.add(r)
@@ -408,6 +440,94 @@ private class Writer(val doc: DocxDocument) {
         return id
     }
 
+    private fun paragraphProperties(x: XmlWriter, p: DocxParagraphStyle, mask: Long) {
+        if ((mask and styleKeepNext) != 0L && (mask >= 0L || p.keepNext))
+            x.prop("keepNext", if (p.keepNext) "1" else "0")
+        if ((mask and styleKeepLines) != 0L && (mask >= 0L || p.keepLines))
+            x.prop("keepLines", if (p.keepLines) "1" else "0")
+        if ((mask and stylePageBefore) != 0L && (mask >= 0L || p.pageBefore))
+            x.prop("pageBreakBefore", if (p.pageBefore) "1" else "0")
+        if ((mask and styleWidows) != 0L) x.prop("widowControl", if (p.widows) "1" else "0")
+        if ((mask and styleNumbering) != 0L && (p.numbering?.id != None || mask >= 0L)) {
+            x.begin("numPr")
+            if (p.numbering?.id != None) {
+                x.prop("ilvl", p.numbering!!.level.toString())
+                x.prop("numId", number(p.numbering!!))
+            } else
+                x.prop("numId", "0")
+            x.endElement()
+        }
+        if ((mask and styleTabs) != 0L && p.tabs.size > 0L) {
+            x.begin("tabs")
+            for (tab in p.tabs)
+                x.emptyElement("w:tab", [w("val", tab.alignment), w("pos", units(tab.distance))])
+            x.endElement()
+        }
+        if ((mask and styleOverflowPunctuation) != 0L && (mask >= 0L || !p.overflowPunctuation))
+            x.prop("overflowPunct", if (p.overflowPunctuation) "1" else "0")
+        val space = ArrayList<XmlAttribute>()
+        if ((mask and styleBefore) != 0L) space.add(w("before", units(p.before)))
+        if ((mask and styleAfter) != 0L) space.add(w("after", units(p.after)))
+        if ((mask and styleLine) != 0L)
+            space.add(w("line", units(p.line, if (p.lineRule == "auto") 240.0 else 20.0)))
+        if ((mask and styleLineRule) != 0L) space.add(w("lineRule", p.lineRule))
+        if (space.size > 0L && !p.implicitSpacing) x.emptyElement("w:spacing", space.toArray())
+        val ind = ArrayList<XmlAttribute>()
+        if ((mask and styleLeft) != 0L) ind.add(w("left", units(p.left)))
+        if ((mask and styleRight) != 0L) ind.add(w("right", units(p.right)))
+        if ((mask and styleFirstLine) != 0L)
+            ind
+                .add(
+                    if (p.firstLine < 0.0)
+                        w("hanging", units(-p.firstLine))
+                    else
+                        w("firstLine", units(p.firstLine))
+                )
+        if (ind.size > 0L) x.emptyElement("w:ind", ind.toArray())
+        if ((mask and styleContextual) != 0L && (mask >= 0L || p.contextual))
+            x.prop("contextualSpacing", if (p.contextual) "1" else "0")
+        if ((mask and styleAlignment) != 0L) x.prop("jc", p.alignment)
+        if ((mask and styleHeading) != 0L && (mask >= 0L || p.heading > 0L))
+            x.prop("outlineLvl", if (p.heading == 0L) "9" else (p.heading - 1L).toString())
+    }
+
+    private fun writeStyles() {
+        val sheet = doc.styles ?: return
+        val data = xmlPart("styles") { x ->
+            x.begin("docDefaults")
+            x.begin("rPrDefault")
+            x.font(sheet.defaults.font)
+            x.endElement()
+            x.begin("pPrDefault")
+            x.begin("pPr")
+            paragraphProperties(x, sheet.defaults, -1L)
+            x.endElement()
+            x.endElement()
+            x.endElement()
+            for (style in sheet.definitions) {
+                val attrs = ArrayList<XmlAttribute>()
+                attrs.add(w("styleId", style.id))
+                attrs.add(w("type", style.kind))
+                if (style.standard) attrs.add(w("default", "1"))
+                x.startElement("w:style", attrs.toArray())
+                x.prop("name", style.name)
+                if (style.basedOn != "") x.prop("basedOn", style.basedOn)
+                if (style.next != "") x.prop("next", style.next)
+                if (style.linked != "") x.prop("link", style.linked)
+                x.emptyElement("w:qFormat")
+                if (style.kind == "paragraph") {
+                    x.begin("pPr")
+                    paragraphProperties(x, style.properties, style.defined)
+                    x.endElement()
+                }
+                val runMask = style.defined and styleFontMask
+                if (runMask != 0L) x.font(style.properties.font, mask = runMask)
+                x.endElement()
+            }
+        }
+        val _ = extra("styles", data)
+    }
+
     private fun paragraph(
         x: XmlWriter,
         para: DocxParagraph,
@@ -418,54 +538,26 @@ private class Writer(val doc: DocxDocument) {
         val p = para.style
         x.begin("p")
         x.begin("pPr")
-        if (p.keepNext) x.emptyElement("w:keepNext")
-        if (p.keepLines) x.emptyElement("w:keepLines")
-        if (p.pageBefore) x.emptyElement("w:pageBreakBefore")
-        x.prop("widowControl", if (p.widows) "1" else "0")
-        when (p.numbering) {
-            case Some(val n) -> {
-                x.begin("numPr")
-                x.prop("ilvl", n.level.toString())
-                x.prop("numId", number(n))
-                x.endElement()
-            }
-
-            case None -> Unit
-        }
-        if (p.tabs.size > 0L) {
-            x.begin("tabs")
-            for (tab in p.tabs)
-                x.emptyElement("w:tab", [w("val", tab.alignment), w("pos", units(tab.distance))])
-            x.endElement()
-        }
-        if (!p.overflowPunctuation) x.prop("overflowPunct", "0")
-        if (!p.implicitSpacing)
-            x
-                .emptyElement(
-                    "w:spacing",
-                    [
-                        w("before", units(p.before)),
-                        w("after", units(p.after)),
-                        w("line", units(p.line, if (p.lineRule == "auto") 240.0 else 20.0)),
-                        w("lineRule", p.lineRule)
-                    ]
-                )
+        if (p.id != "") x.prop("pStyle", p.id)
+        val sheet = doc.styles
+        val inherited = sheet?.resolve(p.id) ?: DocxParagraphStyle()
+        val mask = if (sheet?.definitions?.size == None)
+            -1L
+        else
+            p.direct or docxParagraphDifference(p, inherited)
+        val properties = if (mask >= 0L && (mask and styleTabs) != 0L)
+            p.{tabs: tabOverrides(inherited.tabs, p.tabs)}
+        else
+            p
+        paragraphProperties(x, properties, mask)
         x
-            .emptyElement(
-                "w:ind",
-                [
-                    w("left", units(p.left)),
-                    w("right", units(p.right)),
-                    if (p.firstLine < 0.0)
-                        w("hanging", units(-p.firstLine))
-                    else
-                        w("firstLine", units(p.firstLine))
-                ]
+            .font(
+                p.font,
+                mask = if (sheet?.definitions?.size == None)
+                    -1L
+                else
+                    docxFontDifference(p.font, inherited.font)
             )
-        if (p.contextual) x.emptyElement("w:contextualSpacing")
-        x.prop("jc", p.alignment)
-        if (p.heading > 0L) x.prop("outlineLvl", (p.heading - 1L).toString())
-        x.font(p.font)
         if (sect?.firstBlock != None) section(x, sect!!)
         x.endElement()
         if (separator != "") {
@@ -475,7 +567,19 @@ private class Writer(val doc: DocxDocument) {
             x.endElement()
         }
         for (r in para.runs)
-            run(x, source, r)
+            run(
+                x,
+                source,
+                r,
+                if (sheet?.definitions?.size == None)
+                    -1L
+                else
+                    r.font.direct or
+                        docxFontDifference(
+                            r.font,
+                            sheet!!.character(inherited.font, r.font.characterStyle)
+                        )
+            )
         x.endElement()
     }
 
@@ -609,14 +713,37 @@ private class Writer(val doc: DocxDocument) {
             for (i in 0L..<numbers.size) {
                 x.startElement("w:abstractNum", [w("abstractNumId", i.toString())])
                 val levels = numbers[i].levels
+                x
+                    .prop(
+                        "multiLevelType",
+                        if (levels.size == 1L) "singleLevel" else "hybridMultilevel"
+                    )
                 for (j in 0L..<levels.size) {
                     val level = levels[j]
                     x.startElement("w:lvl", [w("ilvl", j.toString())])
                     x.prop("start", level.start.toString())
                     x.prop("numFmt", level.format)
                     if (level.restart >= 0L) x.prop("lvlRestart", level.restart.toString())
+                    if (level.styleId != "") x.prop("pStyle", level.styleId)
+                    if (level.legal) x.emptyElement("w:isLgl")
                     x.prop("suff", level.suffix)
                     x.prop("lvlText", level.pattern)
+                    x.prop("lvlJc", level.alignment)
+                    if (level.left != None || level.hanging != None) {
+                        x.begin("pPr")
+                        val properties = DocxParagraphStyle(
+                            left = level.left ?: 0.0,
+                            firstLine = -(level.hanging ?: 0.0)
+                        )
+                        paragraphProperties(
+                            x,
+                            properties,
+                            (if (level.left != None) styleLeft else 0L) or
+                                (if (level.hanging != None) styleFirstLine else 0L)
+                        )
+                        x.endElement()
+                    }
+                    if (level.fontMask != 0L) x.font(level.font, mask = level.fontMask)
                     x.endElement()
                 }
                 x.endElement()
@@ -713,7 +840,8 @@ private class Writer(val doc: DocxDocument) {
             x.endElement()
         }
         pkg.add(mainPath, contentPrefix + "document.main+xml", data)
-        if (doc.evenAndOdd ||
+        if (hasPageFields ||
+            doc.evenAndOdd ||
             doc.compatibilityMode !=
             None ||
             doc.defaultTabStop !=
@@ -725,6 +853,7 @@ private class Writer(val doc: DocxDocument) {
                 if (doc.defaultTabStop != None)
                     x.prop("defaultTabStop", units(doc.defaultTabStop!!))
                 if (doc.evenAndOdd) x.emptyElement("w:evenAndOddHeaders")
+                if (hasPageFields) x.prop("updateFields", "true")
                 if (foot.size > 0L) noteRules(x, "footnote", true)
                 if (end.size > 0L) noteRules(x, "endnote", true)
                 if (doc.compatibilityMode != None) {
@@ -744,6 +873,7 @@ private class Writer(val doc: DocxDocument) {
             val _ = extra("settings", settings)
         }
         writeComments()
+        writeStyles()
         numbering()
         notes("footnote", foot)
         notes("endnote", end)
@@ -751,5 +881,5 @@ private class Writer(val doc: DocxDocument) {
     }
 }
 
-/** Writes the resolved formatting as direct properties. The source package is not mutated. */
+/** Preserve named definitions and explicit overrides without changing the source package. */
 public fun writeDocx(document: DocxDocument): Array<Byte> = Writer(document).build()

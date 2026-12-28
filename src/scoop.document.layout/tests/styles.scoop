@@ -124,6 +124,26 @@ private class OutlineNumbering {
     }
 
     @Test
+    fun wordNumberingFormatsAndExplicitRestartLevels() {
+        val list = ListNumbering(
+            [
+                ListLevel(NumberFormat.Chinese, 10L, "第%1章"),
+                ListLevel(NumberFormat.FullWidth, 0L, "%2", allowZero = true),
+                ListLevel(NumberFormat.DecimalZero, 2L, "%3", restartLevel = 1L)
+            ]
+        )
+        assertEquals("第十章", list.next())
+        assertEquals("０", list.next(1L))
+        assertEquals("02", list.next(2L))
+        assertEquals("１", list.next(1L))
+        assertEquals("03", list.next(2L))
+        assertEquals("第一万零一十章", list.next(restartAt = Some(10010L)))
+        assertEquals("02", list.next(2L))
+        assertEquals("第一亿零一万零一章", list.next(restartAt = Some(100010001L)))
+        assertEquals("壹拾贰.", ListNumbering([ListLevel(NumberFormat.ChineseLegal, 12L)]).next())
+    }
+
+    @Test
     fun invalidMarkersAndOverflowDoNotAdvance() {
         assertFailsWith<IllegalArgumentException> { ListNumbering([]) }
         assertFailsWith<IllegalArgumentException> { ListNumbering([ListLevel(start = 0L)]) }

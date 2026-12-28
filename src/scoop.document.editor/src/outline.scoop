@@ -1,6 +1,7 @@
 package scoop.document.editor
 
 import scoop.collections.*
+import scoop.text.layout.host.EditorSelection
 import scoop.text.*
 
 /** A paragraph in the navigation pane. Offsets are UTF-8 bytes in this story. */
@@ -17,4 +18,137 @@ public fun wordHeadings(doc: Story): Array<WordHeading> {
         if (text != "") result.add(WordHeading(level, lines[i], text))
     }
     return result.toArray()
+}
+
+public enum ChapterPosition {
+    Before, After, Inside
+}
+
+internal struct ChapterMove(val revision: Revision, val span: ByteRange)
+
+private fun chapterEnd(doc: Story, start: Long): Long {
+    val level = doc.formats[start].heading
+    var end = start + 1L
+    while (end < doc.formats.size) {
+        val child = doc.formats[end].heading
+        if (child > 0L && child <= level) break
+        end += 1L
+    }
+    return end
+}
+
+private class ParagraphMap(
+    val rows: Array<ByteRange>,
+    val offsets: MutableArray<Long>,
+    val length: Long
+) {
+    fun at(offset: Long): Long = offset + offsets[blockAt(rows, offset)]
+    fun span(range: ByteRange): ByteRange {
+        val start = at(range.start)
+        val end = if (range.start == range.end)
+            start
+        else
+            minSize(length, range.end + offsets[blockAt(rows, range.end - 1L)])
+        return ByteRange(minSize(start, end), maxSize(start, end))
+    }
+}
+
+internal fun chapterRevision(
+    state: Revision,
+    source: Long,
+    target: Long,
+    place: ChapterPosition,
+    revision: Long
+): ChapterMove? {
+    val doc = state.doc
+    val rows = paragraphs(doc.input)
+    val a = blockAt(rows, source)
+    val b = blockAt(rows, target)
+    if (rows[a].start != source || rows[b].start != target) return None
+    val heading = doc.formats[a].heading
+    val parent = doc.formats[b].heading
+    if (heading == 0L || parent == 0L || a == b) return None
+    val end = chapterEnd(doc, a)
+    if (b in a..<end) return None
+    val dest = if (place == ChapterPosition.Before) b else chapterEnd(doc, b)
+    val depth = parent - heading + (if (place == ChapterPosition.Inside) 1L else 0L)
+    if ((dest == a || dest == end) && depth == 0L) return None
+    for (i in a..<end)
+        if (doc.formats[i].heading + depth > 9L) return None
+    val order = ArrayList<Long>()
+    for (i in 0L..rows.size) {
+        if (i == dest)
+            for (j in a..<end)
+                order.add(j)
+        if (i < rows.size && (i < a || i >= end)) order.add(i)
+    }
+    val delta = MutableArray<Long>(rows.size) { _ -> 0L }
+    val buffer = RichBuffer()
+    val tabs = ArrayList<Long>()
+    var offset = 0L
+    var index = 0L
+    // Copy contiguous slices as units. Between slices use one existing
+    // paragraph mark, even when a former last paragraph moves into the body.
+    while (index < order.size) {
+        val first = order[index]
+        var last = first
+        index += 1L
+        while (index < order.size && order[index] == last + 1L) {
+            last += 1L
+            index += 1L
+        }
+        val slice = ByteRange(rows[first].start, rows[last].end)
+        buffer.addStory(doc, slice)
+        for (tab in doc.tabsIn(slice))
+            tabs.add(offset + tab)
+        for (i in first..last)
+            delta[i] = offset - slice.start
+        offset += slice.end - slice.start
+        if (index < order.size) {
+            val boundary = if (last + 1L < rows.size) slice.end else rows[first].start - 1L
+            buffer.add(doc.input, ByteRange(boundary, boundary + 1L))
+            offset += 1L
+        }
+    }
+    val map = ParagraphMap(rows, delta, doc.length)
+    val formats = Array<Format>(order.size) { i ->
+        val old = order[i]
+        val f = doc.formats[old]
+        if (old in a..<end && f.heading > 0L && depth != 0L) f.{heading: f.heading + depth} else f
+    }
+    val changes = ArrayList<TrackedEdit>()
+    for (item in doc.changes) {
+        val span = map.span(item.range)
+        // A tracked patch split by a move cannot be independently rejected.
+        if (span.end - span.start != item.range.end - item.range.start) return None
+        changes.add(item.{range: span})
+    }
+    val input = buffer.build(doc.input.stamp.{revision: revision}, doc.input.base, doc.input.style)
+    val next = doc.{
+        input: input,
+        formats: formats,
+        cellTabs: tabs.toArray(),
+        edit: None,
+        characters: buffer.characters(),
+        notes: Array<Note>(doc.notes.size) { i ->
+            doc.notes[i].{range: map.span(doc.notes[i].range)}
+        },
+        paper: doc
+            .paper.{
+                objects: Array<FloatBox>(doc.paper.objects.size) { i ->
+                    val box = doc.paper.objects[i]
+                    if (box.anchor == None) box else box.{anchor: Some(map.at(box.anchor!!))}
+                }
+            },
+        changes: changes.sortedBy<TrackedEdit, Long> { item -> item.range.start }.toArray()
+    }
+    val sel = state.selection
+    val span = map.span(sel.range)
+    val forward = sel.anchor.offset <= sel.cursor.offset
+    val selection = EditorSelection(
+        sel.anchor.{offset: if (forward) span.start else span.end},
+        sel.cursor.{offset: if (forward) span.end else span.start}
+    )
+    val touched = ByteRange(rows[minSize(a, dest)].start, rows[maxSize(end, dest) - 1L].end)
+    return Some(ChapterMove(state.{doc: next, selection: selection}, touched))
 }

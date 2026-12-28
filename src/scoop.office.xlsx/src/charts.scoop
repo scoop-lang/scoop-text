@@ -1,6 +1,6 @@
 package scoop.office.xlsx
 
-import scoop.collections.HashMap
+import scoop.collections.*
 import scoop.office.objects.OfficeObject
 import scoop.text.*
 import scoop.xml.*
@@ -14,7 +14,11 @@ public struct XlsxSeries(
     val nameRef: String = "",
     val valueRef: String = "",
     val labelRef: String = "",
-    val color: String = ""
+    val color: String = "",
+    val secondary: Boolean = false,
+    val trendline: String = "",
+    val period: Long = 2L,
+    val order: Long = 2L
 )
 
 public struct XlsxChart(
@@ -204,20 +208,18 @@ private class ChartReader {
         val plot = chart.child("plotArea")
         var data = missing
         var line = missing
+        val groups = ArrayList<XmlElement>()
         for (child in plot.elements()) {
             if (!child.localName.endsWith("Chart")) continue
+            groups.add(child)
             if (data === missing)
                 data = child
-            else if (data.localName ==
-                "barChart" &&
-                child.localName ==
-                "lineChart" &&
-                line ===
-                missing
-            )
+            else if (data.localName == "barChart" && child.localName == "lineChart")
                 line = child
-            else
-                return None
+            else if (data.localName == "lineChart" && child.localName == "barChart") {
+                line = data
+                data = child
+            } else if (data.localName != child.localName) return None
         }
         val kind = when (data.localName) {
             case "scatterChart" -> "scatter"
@@ -238,7 +240,20 @@ private class ChartReader {
         else
             title.first("v").textContent
         val series = ArrayList<XlsxSeries>()
-        for (group in [data, line])
+        val order = ArrayList<Long>()
+        val secondaryIds = HashMap<String, Boolean>()
+        for (ax in plot.elements()) {
+            if (ax.localName != "valAx") continue
+            val pos = ax.child("axPos").attr("val")
+            if (pos == (if (kind == "bar") "t" else "r") || ax.child("crosses").attr("val") == "max"
+            )
+                secondaryIds[ax.child("axId").attr("val")] = true
+        }
+        for (group in groups) {
+            var secondary = false
+            for (axis in group.elements())
+                if (axis.localName == "axId" && secondaryIds.containsKey(axis.attr("val")))
+                    secondary = true
             for (s in group.elements()) {
                 if (s.localName != "ser") continue
                 if (series.size >= 255L) return None
@@ -246,6 +261,8 @@ private class ChartReader {
                 val values = s.child(if (kind == "scatter") "yVal" else "val")
                 val name = s.child("tx")
                 val color = s.child("spPr").first("srgbClr").attr("val")
+                val trend = s.child("trendline")
+                order.add(s.child("order").number("val"))
                 series
                     .add(
                         XlsxSeries(
@@ -255,24 +272,40 @@ private class ChartReader {
                             name.first("f").textContent,
                             values.first("f").textContent,
                             label.first("f").textContent,
-                            color
+                            color,
+                            secondary,
+                            trend.child("trendlineType").attr("val"),
+                            if (trend.child("period") === missing)
+                                2L
+                            else
+                                trend.child("period").number("val"),
+                            if (trend.child("order") === missing)
+                                2L
+                            else
+                                trend.child("order").number("val")
                         )
                     )
             }
+        }
         if (series.size == 0L) return None
         var xt = "";
         var yt = ""
         for (axis in plot.elements())
             if (axis.localName == "catAx" || axis.localName == "valAx") {
+                if (secondaryIds.containsKey(axis.child("axId").attr("val")) ||
+                    axis.child("delete").has("val")
+                )
+                    continue
                 val title = axis.child("title").child("tx").textContent.trim()
                 if (axis.child("axPos").attr("val") == "b") xt = title else yt = title
             }
+        val ids = Array<Long>(series.size) { i -> i }.sortedBy { i -> order[i] }
         val g = data.child("grouping").attr("val", "standard")
         return Some(
             XlsxChart(
                 kind,
                 titleText,
-                series.toArray(),
+                Array<XlsxSeries>(series.size) { i -> series[ids[i]] },
                 chart.child("legend") !== missing,
                 if (g == "clustered") "standard" else g, data
                     .child("dLbls")
@@ -283,4 +316,4 @@ private class ChartReader {
     }
 }
 
-internal fun readChart(data: Array<Byte>): XlsxChart? = ChartReader().read(Xml.parse(data).root)
+public fun readChart(data: Array<Byte>): XlsxChart? = ChartReader().read(Xml.parse(data).root)

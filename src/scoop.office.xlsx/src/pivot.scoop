@@ -15,13 +15,44 @@ public struct XlsxPivot(
     val columnField: Long = -1L,
     val operation: String = "sum",
     val row: Long = 0L,
-    val column: Long = 0L
+    val column: Long = 0L,
+    val rowFields: Array<Long> = [],
+    val columnFields: Array<Long> = [],
+    val values: Array<XlsxMeasure> = [],
+    val slicers: Array<XlsxSlicer> = [],
+    val location: XlsxMerge? = None
+) {
+    public val rows: Array<Long> get() = if (rowFields.size == 0L) [rowField] else rowFields
+    public val columns: Array<Long>
+        get() = if (columnFields.size > 0L)
+            columnFields
+        else if (columnField >= 0L) [columnField] else []
+    public val measures: Array<XlsxMeasure>
+        get() = if (values.size > 0L) values else [XlsxMeasure(valueField, operation)]
+}
+
+public struct XlsxMeasure(val field: Long, val operation: String = "sum", val caption: String = "")
+
+/** An empty selection includes all members of that source field. */
+public struct XlsxSlicer(
+    val field: Long,
+    val selected: Array<String> = [],
+    val caption: String = ""
 )
+
+internal fun pivotOperation(op: String): Boolean = op in
+    ["sum", "count", "countNums", "average", "min", "max", "product"]
 
 internal class PivotSource(val sheet: XlsxSheet, val spec: XlsxPivot) {
     val range = spec.range
     val width = range.lastColumn - range.column + 1L
     val height = range.lastRow - range.row
+    val rows = spec.rows
+    val columns = spec.columns
+    val measures = spec.measures
+    val axes = HashMap<Long, String>()
+    val dataFields = HashMap<Long, Boolean>()
+    val slices = HashMap<Long, HashMap<String, Boolean>>()
     private val values = HashMap<Long, XlsxCell>()
     init {
         requireSheet(
@@ -36,24 +67,48 @@ internal class PivotSource(val sheet: XlsxSheet, val spec: XlsxPivot) {
                 height *
                 width <=
                 1000000L &&
-                spec.rowField >=
+                height *
+                measures.size <=
+                1000000L &&
+                range.row >=
                 0L &&
-                spec.rowField <
-                width &&
-                spec.valueField >=
+                range.column >=
                 0L &&
-                spec.valueField <
-                width &&
-                spec.columnField <
-                width &&
-                spec.columnField !=
-                spec.rowField,
-            "Invalid pivot fields"
+                range.lastRow <
+                1048576L &&
+                range.lastColumn <
+                16384L,
+            "透视表数据源超出范围"
         )
-        requireSheet(
-            "|sum|count|countNums|average|min|max|product|".contains("|" + spec.operation + "|"),
-            "Invalid pivot operation"
-        )
+        requireSheet(rows.size > 0L && measures.size > 0L, "请指定行字段和值字段")
+        fun axis(fields: Array<Long>, name: String) {
+            for (field in fields) {
+                requireSheet(
+                    field >= 0L && field < width && !axes.containsKey(field),
+                    "行列字段不能重复或超出选区"
+                )
+                axes[field] = name
+            }
+        }
+        axis(rows, "axisRow")
+        axis(columns, "axisCol")
+        for (m in measures) {
+            requireSheet(
+                m.field >= 0L && m.field < width && pivotOperation(m.operation),
+                "无效的透视值字段或汇总方式"
+            )
+            dataFields[m.field] = true
+        }
+        for (s in spec.slicers) {
+            requireSheet(
+                s.field >= 0L && s.field < width && !slices.containsKey(s.field),
+                "切片器字段重复或超出选区"
+            )
+            val members = HashMap<String, Boolean>()
+            for (value in s.selected)
+                members[value.uppercaseAscii()] = true
+            slices[s.field] = members
+        }
         for (c in sheet.cells)
             if (c.row >=
                 range.row &&
@@ -72,6 +127,18 @@ internal class PivotSource(val sheet: XlsxSheet, val spec: XlsxPivot) {
         val name = cell(0L, i).value
         return if (name == "") "Field" + (i + 1L).toString() else name
     }
+    fun selected(i: Long): Boolean {
+        for (s in spec.slicers) {
+            val members = slices[s.field]!!
+            if (members.size > 0L && !members.containsKey(label(i, s.field).uppercaseAscii()))
+                return false
+        }
+        return true
+    }
+    fun title(m: XlsxMeasure): String = if (m.caption != "")
+        m.caption
+    else
+        m.operation + " · " + caption(m.field)
     fun label(i: Long, j: Long): String {
         if (j < 0L) return ""
         val name = cell(i, j).value
@@ -112,82 +179,271 @@ private class Bucket {
     }
 }
 
-/** Builds a refreshable report on a separate sheet. Totals aggregate source
- * records directly, including for non-additive measures like averages. */
-public fun xlsxPivotSheet(source: XlsxSheet, p: XlsxPivot, title: String): XlsxSheet {
-    val data = PivotSource(source, p)
-    val rows = HashMap<String, Long>();
-    val cols = HashMap<String, Long>()
-    val rowNames = ArrayList<String>();
-    val colNames = ArrayList<String>()
-    val values = HashMap<Long, Bucket>()
-    fun group(map: HashMap<String, Long>, names: ArrayList<String>, s: String): Long {
-        val key = s.uppercaseAscii()
-        val id = map[key]
-        if (id != None) return id!!
-        names.add(s);
-        map[key] = names.size
-        return names.size
-    }
-    fun add(r: Long, c: Long, item: XlsxCell) {
-        val k = r * 1048576L + c
-        val v = values[k] ?: Bucket()
-        v.add(item);
-        values[k] = v
-    }
-    for (i in 1L..data.height) {
-        val r = group(rows, rowNames, data.label(i, p.rowField))
-        val c = group(cols, colNames, data.label(i, p.columnField))
-        val item = data.cell(i, p.valueField)
-        add(r, c, item);
-        add(0L, c, item);
-        add(r, 0L, item);
-        add(0L, 0L, item)
-    }
-    val result = ArrayList<XlsxCell>()
-    val two = p.columnField >= 0L
-    val last = if (two) colNames.size + 1L else 1L
-    val top = p.row + (if (two) 1L else 0L)
-    requireSheet(
-        p.column >=
-            0L &&
-            last +
-            p.column <
-            16384L &&
-            p.row >=
-            0L &&
-            top +
-            rowNames.size +
-            1L <
-            1048576L &&
-            (last + 1L) *
-            (rowNames.size + 2L) <=
-            1000000L,
-        "Pivot exceeds worksheet bounds"
-    )
-    val field = p.operation + " · " + data.caption(p.valueField)
-    if (two) {
-        result.add(XlsxCell(p.row, p.column, field))
-        result.add(XlsxCell(p.row, p.column + 1L, data.caption(p.columnField)))
-    }
-    result.add(XlsxCell(top, p.column, data.caption(p.rowField)))
-    for (j in 1L..last)
-        result
-            .add(
-                XlsxCell(
-                    top,
-                    p.column + j,
-                    if (!two) field else if (j == last) "总计" else colNames[j - 1L]
-                )
-            )
-    for (i in 1L..rowNames.size + 1L) {
-        val total = i > rowNames.size
-        result.add(XlsxCell(top + i, p.column, if (total) "总计" else rowNames[i - 1L]))
-        for (j in 1L..last) {
-            val k = (if (total) 0L else i) * 1048576L + (if (two && j == last) 0L else j)
-            val text = values[k]?.result(p.operation) ?: ""
-            if (text != "") result.add(XlsxCell(top + i, p.column + j, text, "number"))
+// One axis entry per distinct typed tuple. Prefix indexes keep all members
+// of each parent adjacent, preserving encounter order within each level.
+internal class PivotAxis(val data: PivotSource, val fields: Array<Long>) {
+    private val ids = HashMap<Long, Long>()
+    private val ordinals = HashMap<String, Long>()
+    private val paths = ArrayList<Array<Long>>()
+    val records = ArrayList<Long>()
+    val size: Long get() = records.size
+    fun add(record: Long): Long {
+        val parent = MutableArray<Long>(1L) { _ -> -1L }
+        val path = Array<Long>(fields.size) { i ->
+            val cell = data.cell(record, fields[i])
+            val value = cell.value.uppercaseAscii()
+            val prefix = parent[0L].toString() + ":" + cell.kind + ":" + value
+            if (!ordinals.containsKey(prefix)) ordinals[prefix] = ordinals.size
+            parent[0L] = ordinals[prefix]!!
+            parent[0L]
         }
+        val key = parent[0L]
+        val id = ids[key]
+        if (id != None) return id!!
+        ids[key] = records.size
+        records.add(record)
+        paths.add(path)
+        return records.size - 1L
     }
-    return XlsxSheet(title, result.toArray()).{pivots: [p.{source: source.name}]}
+    fun ordered(): Array<Long> {
+        var order = Array<Long>(size) { i -> i }
+        var level = fields.size
+        while (level > 1L) {
+            level -= 1L
+            val index = level - 1L
+            order = order.sortedBy { i -> paths[i][index] }.toArray()
+        }
+        return order
+    }
+}
+
+/** GETPIVOTDATA can request a subtotal of an inner group that does not
+ * occupy an explicit report cell. Aggregate the selected source records
+ * with the same rules as the rendered report. */
+internal fun pivotSubtotal(
+    spec: XlsxPivot,
+    source: XlsxGrid,
+    field: String,
+    criteria: HashMap<String, String>
+): Double? {
+    val range = spec.range
+    fun cell(row: Long, index: Long): XlsxCell = source.get(row * 16384L + range.column + index) ?:
+        XlsxCell(row, range.column + index, kind = "blank")
+    fun caption(index: Long): String {
+        val title = cell(range.row, index).value
+        return if (title == "") "FIELD" + (index + 1L).toString() else title.uppercaseAscii()
+    }
+    val values = spec.measures
+    var index = -1L
+    for (i in 0L..<values.size) {
+        val m = values[i]
+        val name = caption(m.field)
+        val title = if (m.caption != "")
+            m.caption.uppercaseAscii()
+        else
+            m.operation.uppercaseAscii() + " · " + name
+        if (field == title) {
+            index = i;
+            break
+        }
+        if (index < 0L && field == name) index = i
+    }
+    if (index < 0L) return None
+    val measure = values[index]
+    val fields = HashMap<Long, String>()
+    for (axis in [spec.rows, spec.columns])
+        for (entry in axis) {
+            val key = caption(entry)
+            if (criteria.containsKey(key)) fields[entry] = criteria[key]!!
+        }
+    if (fields.size != criteria.size) return None
+    val slices = HashMap<Long, HashMap<String, Boolean>>()
+    for (s in spec.slicers) {
+        if (s.selected.size == 0L) continue
+        val allowed = HashMap<String, Boolean>()
+        for (item in s.selected)
+            allowed[item.uppercaseAscii()] = true
+        slices[s.field] = allowed
+    }
+    fun label(r: Long, j: Long): String {
+        val v = cell(r, j).value
+        return if (v == "") "(BLANK)" else v.uppercaseAscii()
+    }
+    fun selected(r: Long): Boolean {
+        for (j in fields.keys)
+            if (fields[j]!! != label(r, j)) return false
+        for (j in slices.keys)
+            if (!slices[j]!!.containsKey(label(r, j))) return false
+        return true
+    }
+    val total = Bucket()
+    var found = false
+    for (r in (range.row + 1L)..range.lastRow)
+        if (selected(r)) {
+            total.add(cell(r, measure.field))
+            found = true
+        }
+    if (!found && criteria.size > 0L) return None
+    return Some(total.result(measure.operation).toDoubleOrNone() ?: 0.0)
+}
+
+/** The source records shared by rendering and the OOXML item indexes. */
+internal class PivotReport(val data: PivotSource) {
+    val rows = PivotAxis(data, data.rows)
+    val cols = PivotAxis(data, data.columns)
+    val measures = data.measures
+    val split = data.columns.size > 0L
+    val width = data.rows.size
+    val top = data.spec.row + data.columns.size
+    private val values = HashMap<Long, Bucket>()
+    val columnGroups: Long get() = if (split) cols.size + 1L else 1L
+    val bounds: XlsxMerge
+        get() = XlsxMerge(
+            data.spec.row, data.spec.column, top +
+                rows.size +
+                (if (split && measures.size > 1L) 2L else 1L),
+            data.spec.column + width + columnGroups * measures.size - 1L
+        )
+    private fun key(row: Long, col: Long, index: Long): Long = ((row + 1L) * 1048577L + col + 1L) *
+        measures.size +
+        index
+    private fun add(row: Long, col: Long, index: Long, item: XlsxCell) {
+        val k = key(row, col, index)
+        val b = values[k] ?: Bucket()
+        b.add(item)
+        values[k] = b
+    }
+    init {
+        for (i in 1L..data.height) {
+            if (!data.selected(i)) continue
+            val row = rows.add(i)
+            val col = if (split) cols.add(i) else -1L
+            for (j in 0L..<measures.size) {
+                val item = data.cell(i, measures[j].field)
+                add(row, col, j, item)
+                add(-1L, col, j, item)
+                if (split) {
+                    add(row, -1L, j, item)
+                    add(-1L, -1L, j, item)
+                }
+            }
+        }
+        val b = bounds
+        requireSheet(
+            b.row >=
+                0L &&
+                b.column >=
+                0L &&
+                b.row <
+                1048576L &&
+                b.column <
+                16384L &&
+                b.lastRow <
+                1048576L &&
+                b.lastColumn <
+                16384L &&
+                (b.lastRow - b.row + 1L) *
+                (b.lastColumn - b.column + 1L) <=
+                1000000L,
+            "透视表超出工作表范围"
+        )
+    }
+    fun render(title: String): XlsxSheet {
+        val p = data.spec
+        val cells = ArrayList<XlsxCell>()
+        val order = rows.ordered()
+        val groups = cols.ordered()
+        val captions = measures.size > 1L
+        val first = p.column + width
+        if (split) {
+            cells.add(XlsxCell(p.row, p.column, if (captions) "值" else data.title(measures[0L])))
+            for (i in 0L..<min(data.columns.size, columnGroups * measures.size))
+                cells.add(XlsxCell(p.row, first + i, data.caption(data.columns[i])))
+        }
+        for (j in 0L..<width)
+            cells.add(XlsxCell(top, p.column + j, data.caption(data.rows[j])))
+        for (j in 0L..<columnGroups) {
+            val start = first + j * measures.size
+            if (split) {
+                for (k in 0L..<data.columns.size) {
+                    val header = if (j == groups.size)
+                        "总计"
+                    else
+                        data.label(cols.records[groups[j]], data.columns[k])
+                    cells.add(XlsxCell(p.row + 1L + k, start, header))
+                }
+            }
+            if (!split || captions)
+                for (k in 0L..<measures.size)
+                    cells
+                        .add(
+                            XlsxCell(
+                                top + (if (split) 1L else 0L),
+                                start + k,
+                                data.title(measures[k])
+                            )
+                        )
+        }
+        val body = top + (if (split && captions) 2L else 1L)
+        for (i in 0L..rows.size) {
+            val row = if (i < rows.size) order[i] else -1L
+            val y = body + i
+            if (row == -1L)
+                cells.add(XlsxCell(y, p.column, "总计"))
+            else
+                for (k in 0L..<width)
+                    cells
+                        .add(XlsxCell(y, p.column + k, data.label(rows.records[row], data.rows[k])))
+            for (j in 0L..<columnGroups) {
+                val col = if (j < groups.size) groups[j] else -1L
+                for (k in 0L..<measures.size) {
+                    val value = values[key(row, col, k)]?.result(measures[k].operation) ?: ""
+                    if (value != "")
+                        cells.add(XlsxCell(y, first + j * measures.size + k, value, "number"))
+                }
+            }
+        }
+        val updated = p.{
+            source: data.sheet.name,
+            rowField: data.rows[0L],
+            columnField: if (split) data.columns[0L] else -1L,
+            valueField: measures[0L].field,
+            operation: measures[0L].operation,
+            location: Some(bounds)
+        }
+        return XlsxSheet(title, cells.toArray(), pivots = [updated])
+    }
+}
+
+/** Totals, including averages and counts, are aggregated from the filtered source. */
+public fun xlsxPivotSheet(source: XlsxSheet, p: XlsxPivot, title: String): XlsxSheet = PivotReport(
+    PivotSource(source, p)
+)
+    .render(title)
+
+/** Refresh in place as one edit. The previous saved rectangle is the only
+ * area owned by the report. Never overwrite cells in an expanded footprint. */
+public fun refreshXlsxPivot(source: XlsxSheet, sheet: XlsxSheet, spec: XlsxPivot): XlsxSheet {
+    requireSheet(sheet.pivots.size == 1L, "请在只含一张透视表的工作表上刷新")
+    val old = sheet.pivots[0L]
+    val report = xlsxPivotSheet(source, spec, sheet.name)
+    val region = old.location ?: report.pivots[0L].location!!
+    val cells = ArrayList<XlsxCell>()
+    val next = report.pivots[0L].location!!
+    fun inside(c: XlsxCell, r: XlsxMerge): Boolean = c.row >=
+        r.row &&
+        c.column >=
+        r.column &&
+        c.row <=
+        r.lastRow &&
+        c.column <=
+        r.lastColumn
+    for (c in sheet.cells)
+        if (!inside(c, region)) {
+            requireSheet(!inside(c, next), "透视表扩展会覆盖其他数据")
+            cells.add(c)
+        }
+    for (c in report.cells)
+        cells.add(c)
+    return sheet.{cells: cells.toArray(), pivots: report.pivots}
 }

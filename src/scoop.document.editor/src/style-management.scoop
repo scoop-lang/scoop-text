@@ -1,0 +1,507 @@
+package scoop.document.editor
+
+import scoop.text.layout.host.CellInsets
+import scoop.office.docx.*
+import scoop.text.*
+import scoop.text.layout.*
+
+internal fun Story.characterIndex(offset: Long): Long {
+    var left = 0L
+    var right = characters.size
+    while (left < right) {
+        val middle = (left + right) / 2L
+        if (characters[middle].range.end <= offset) left = middle + 1L else right = middle
+    }
+    return left
+}
+
+internal fun Story.characterAt(offset: Long): CharacterRange? {
+    if (characters.size == 0L) return None
+    val at = if (offset == length && length > 0L) offset - 1L else offset
+    val i = characterIndex(at)
+    return if (i < characters.size && characters[i].range.start <= at) Some(characters[i]) else None
+}
+
+internal fun Story.characterSlice(range: ByteRange): Array<CharacterRange> {
+    if (characters.size == 0L) return []
+    val buffer = RichBuffer()
+    buffer.retainStyles(this, range)
+    return buffer.characters()
+}
+
+private val defaultStyles = DocxStyleSheet(
+    [
+        DocxNamedStyle("Normal", "正文", standard = true),
+        DocxNamedStyle(
+            "Heading1", "标题 1", basedOn = "Normal", next = "Normal",
+            properties = DocxParagraphStyle(
+                font = docxFont(title),
+                before = 9.0,
+                after = 7.5,
+                heading = 1L,
+                keepNext = true
+            ),
+            defined = styleSize or
+                styleBold or
+                styleColor or
+                styleBefore or
+                styleAfter or
+                styleHeading or
+                styleKeepNext
+        ),
+        DocxNamedStyle(
+            "Heading2", "标题 2", basedOn = "Heading1", next = "Normal",
+            properties = DocxParagraphStyle(font = docxFont(subhead), before = 6.75, heading = 2L),
+            defined = styleSize or styleBefore or styleHeading
+        ),
+        DocxNamedStyle(
+            "Quote", "引用", basedOn = "Normal",
+            properties = DocxParagraphStyle(
+                font = DocxFont(italic = true, color = "5E6E82"),
+                left = 13.5,
+                before = 4.5
+            ),
+            defined = styleItalic or styleColor or styleLeft or styleBefore
+        ),
+        DocxNamedStyle(
+            "Caption", "题注", basedOn = "Normal", next = "Normal",
+            properties = DocxParagraphStyle(
+                font = DocxFont(size = 10.0, italic = true, color = "5E6E82"),
+                alignment = "center"
+            ),
+            defined = styleSize or styleItalic or styleColor or styleAlignment
+        ),
+        DocxNamedStyle(
+            "Emphasis",
+            "强调",
+            "character",
+            properties = DocxParagraphStyle(font = DocxFont(italic = true)),
+            defined = styleItalic
+        ),
+        DocxNamedStyle(
+            "Strong",
+            "强烈强调",
+            "character",
+            properties = DocxParagraphStyle(font = DocxFont(bold = true)),
+            defined = styleBold
+        )
+    ],
+    DocxParagraphStyle(
+        font = docxFont(body),
+        line = 1.28,
+        after = 6.0,
+        alignment = "left",
+        overflowPunctuation = false
+    )
+)
+
+/** Imported names and stable Word style identifiers are separate. Editing
+ * a display name does not break style references in the document. */
+public fun Story.styles(): DocxStyleSheet = styleSheet ?: defaultStyles
+
+internal fun Story.styleId(f: Format): String {
+    if (f.sourceStyle != "") return f.sourceStyle
+    if (f.styleName != "") {
+        for (definition in styles().definitions)
+            if (definition.kind == "paragraph" && definition.name == f.styleName)
+                return definition.id
+    }
+    return styles().defaultId("paragraph")
+}
+
+/** Ensure an inserted caption references an actual paragraph style, even
+ * in an imported document whose styles.xml omitted the built-in Caption. */
+internal fun Story.ensureCaptionStyle(): DocxStyleSheet {
+    val sheet = styles()
+    if (sheet.lookup("Caption")?.kind == Some("paragraph")) return sheet
+    for (style in sheet.definitions)
+        if (style.kind ==
+            "paragraph" &&
+            (style.name.lowercaseAscii() == "caption" || style.name == "题注")
+        )
+            return sheet
+    val base = sheet.defaultId("paragraph")
+    var id = "Caption"
+    while (sheet.lookup(id)?.kind != None)
+        id += "1"
+    val entry = defaultStyles.lookup("Caption")!!
+    return editedStyles(this, Some(entry.{id: id, basedOn: base, next: base}))
+}
+
+/** When a rich selection comes from another document, bring its missing
+ * definitions and their ancestors. Existing destination IDs keep their
+ * meaning, including the single default per kind. */
+internal fun Story.pastedStyles(source: Story?): DocxStyleSheet? {
+    val clip = source ?: return styleSheet
+    val incoming = clip.styleSheet ?: return styleSheet
+    if (length == 0L && styleSheet?.definitions?.size == None) return Some(incoming)
+    val target = styles()
+    if (incoming === target) return styleSheet
+    val definitions = ArrayList<DocxNamedStyle>()
+    for (entry in target.definitions)
+        definitions.add(entry)
+    for (entry in incoming.definitions) {
+        if (target.lookup(entry.id)?.kind != None) continue
+        definitions.add(entry.{standard: entry.standard && target.defaultId(entry.kind) == ""})
+    }
+    return if (definitions.size == target.definitions.size)
+        styleSheet
+    else
+        Some(DocxStyleSheet(definitions.toArray(), target.defaults))
+}
+
+internal fun Story.exportStyleSheet(): DocxStyleSheet? {
+    if (styleSheet?.definitions?.size != None) return styleSheet
+    for (range in characters)
+        if (range.id != "") return Some(defaultStyles)
+    for (f in formats)
+        if (f.styleName != "" || f.sourceStyle == "Caption") return Some(defaultStyles)
+    return None
+}
+
+internal fun Story.styleRun(f: Format): RunStyle {
+    val styles = styles()
+    val inherited = styles.resolve(styleId(f)).font
+    return fontStyle(styles.character(inherited, ""))
+}
+
+/** Enter at a paragraph end uses the explicitly linked following style.
+ * Splitting a paragraph in the middle keeps the original style. */
+internal fun Story.followingStyle(cut: ByteRange): Format? {
+    val rows = paragraphs(input)
+    val i = blockAt(rows, cut.start)
+    val rule = formats[i]
+    if (rule.table || rule.row?.first != None || cut.end != rows[i].end) return None
+    if (styleSheet?.definitions?.size != None) {
+        val sheet = styles()
+        val id = sheet.lookup(styleId(rule))?.next ?: ""
+        val target = if (id == "" && rule.heading > 0L) sheet.defaultId("paragraph") else id
+        if (target != "" && sheet.lookup(target)?.kind == Some("paragraph"))
+            return Some(changedFormat(this, Format(), sheet, target, true))
+    }
+    return if (rule.heading > 0L) Some(Format(styleName = "正文")) else None
+}
+
+private fun changedFormat(
+    doc: Story,
+    rule: Format,
+    sheet: DocxStyleSheet,
+    id: String,
+    applying: Boolean
+): Format {
+    val style = sheet.resolve(id)
+    val old = doc.styles().resolve(doc.styleId(rule))
+    val current = paragraphProperties(rule, rule.paragraph, old.font, rule.number, id)
+    val mask = if (applying) 0L else rule.direct or docxParagraphDifference(current, old)
+    val merged = mergeDocxParagraph(style, current, mask)
+    val next = importedFormat(merged, fromPoints(doc.paper.defaultTabStop ?: 36.0))
+    val retainList = !applying && rule.list != ListKind.None && rule.number?.id == None
+    return next.{
+        styleName: style.name,
+        sourceStyle: id,
+        direct: mask,
+        section: rule.section,
+        sectionColumns: rule.sectionColumns,
+        shaded: rule.shaded,
+        paragraph: next.paragraph.{writingMode: rule.paragraph.writingMode},
+        list: if (retainList) rule.list else next.list,
+        listLevel: if (retainList) rule.listLevel else next.listLevel,
+        listPattern: if (retainList) rule.listPattern else "",
+        listRestart: retainList && rule.listRestart,
+        listContinue: retainList && rule.listContinue,
+        start: if (!applying && rule.start == Start.Column) Start.Column else next.start
+    }
+}
+
+private fun resolvedFace(
+    current: RunStyle,
+    old: DocxFont,
+    next: DocxFont,
+    explicit: Long,
+    replace: Boolean
+): RunStyle {
+    val value = docxFont(current)
+    val inherited = docxFont(fontStyle(old))
+    val direct = if (replace) 0L else explicit or docxFontDifference(value, inherited)
+    val merged = mergeDocxFont(next, value, direct)
+    if (!replace && docxFontDifference(old, next) == 0L) return current
+    val resolved = fontStyle(merged)
+    return resolved.{
+        wordSpacing: current.wordSpacing,
+        scaleInline: current.scaleInline,
+        orientation: current.orientation,
+        transform: current.transform,
+        noBreak: current.noBreak
+    }
+}
+
+private fun Story.cellParts(cell: ByteRange): Array<ByteRange> {
+    val result = ArrayList<ByteRange>()
+    var pos = cell.start
+    for (line in text(cell).split('\u{2028}')) {
+        result.add(ByteRange(pos, pos + line.byteLength))
+        pos += line.byteLength + 3L
+    }
+    return result.toArray()
+}
+
+internal fun Story.ruleAt(offset: Long): Format {
+    val rows = paragraphs(input)
+    val i = blockAt(rows, offset)
+    val rule = formats[i]
+    val meta = rule.row ?: return rule
+    if (!rule.table) return rule
+    val segments = cellsIn(rows[i])
+    val j = blockAt(segments, offset)
+    if (j >= meta.cells.size) return rule
+    val parts = cellParts(segments[j])
+    val k = blockAt(parts, offset)
+    val cell = meta.cells[j]
+    return if (k < cell.paragraphs.size) cell.paragraphs[k].format else rule
+}
+
+private class StyledPart(
+    val start: Long,
+    val prior: Format,
+    val updated: Format,
+    val active: Boolean
+)
+
+/** Recompute only the resolved layer. Ranges and text never change here. */
+internal fun styleRevision(
+    state: Revision,
+    sheet: DocxStyleSheet,
+    version: Long,
+    apply: DocxNamedStyle? = None,
+    removed: String = "",
+    fallback: String = ""
+): Revision {
+    val doc = state.doc
+    val old = doc.styles()
+    val input = doc.input
+    val rows = paragraphs(input)
+    val selection = state.selection.range
+    val start = blockAt(rows, selection.start)
+    val stop = blockAt(rows, maxSize(selection.start, selection.end - 1L))
+    val character = apply?.kind == Some("character")
+    val redefining = apply?.id == None
+    fun targetId(rule: Format): String {
+        val id = doc.styleId(rule)
+        return if (id == removed && removed != "") fallback else id
+    }
+    fun format(rule: Format, active: Boolean): Format {
+        if (!active) return rule
+        val id = if (redefining) targetId(rule) else apply!!.id
+        if (id == "" && doc.styleId(rule) == "") return rule
+        return changedFormat(doc, rule, sheet, id, !redefining)
+    }
+    val parts = ArrayList<StyledPart>()
+    val formats = Array<Format>(rows.size) { i ->
+        val rule = doc.formats[i]
+        val active = redefining || (!character && i in start..stop)
+        if (rule.table &&
+            (active || character) &&
+            (rule.row?.first != None || (!redefining && !character))
+        ) {
+            val segments = doc.cellsIn(rows[i])
+            val row = rule.row ?:
+                SheetRow(
+                    i == 0L || !doc.formats[i - 1L].table,
+                    [],
+                    [],
+                    0.0,
+                    "left",
+                    true,
+                    0.0,
+                    0.0,
+                    0.0
+                )
+            val cells = Array<SheetCell>(segments.size) { j ->
+                val cell = if (j < row.cells.size)
+                    row.cells[j]
+                else
+                    SheetCell(
+                        j, 1L, CellInsets(8.0, 8.0, 6.0, 6.0), "", "center", rule.paragraph, ""
+                    )
+                val spans = doc.cellParts(segments[j])
+                val entries = Array<CellParagraph>(spans.size) { k ->
+                    val span = spans[k]
+                    val before = if (k < cell.paragraphs.size)
+                        cell.paragraphs[k]
+                    else
+                        CellParagraph(
+                            Format(paragraph = cell.paragraph, after = 0.0),
+                            input.styleAt(span.start)
+                        )
+                    val selected = if (selection.start == selection.end)
+                        selection.start in span.start..span.end
+                    else
+                        selection.start <= span.end && selection.end > span.start
+                    val update = redefining || (active && selected)
+                    val after = format(before.format, update)
+                    parts.add(StyledPart(span.start, before.format, after, update))
+                    if (update)
+                        CellParagraph(after, fontStyle(sheet.resolve(after.sourceStyle).font))
+                    else
+                        before
+                }
+                cell.{
+                    paragraphs: entries,
+                    paragraph: if (entries.size > 0L)
+                        entries[0L].format.paragraph
+                    else
+                        cell.paragraph
+                }
+            }
+            if (active) rule.{row: Some(row.rebuild(row.first, cells, row.grid))} else rule
+        } else {
+            val after = if (rule.table) rule else format(rule, active)
+            parts.add(StyledPart(rows[i].start, rule, after, active))
+            after
+        }
+    }
+    val styles = ArrayList<CharacterRange>()
+    val runs = ArrayList<StyleRun>()
+    var j = 0L
+    var k = 0L
+    var at = 0L
+    for (i in 0L..<parts.size) {
+        val segment = parts[i]
+        val end = if (i + 1L < parts.size) parts[i + 1L].start else doc.length
+        val prior = old.resolve(doc.styleId(segment.prior)).font
+        val updated = sheet
+            .resolve(
+                if (segment.updated.sourceStyle != "")
+                    segment.updated.sourceStyle
+                else
+                    targetId(segment.prior)
+            )
+            .font
+        while (at < end) {
+            var tail = end
+            while (j < input.runs.size && input.runs[j].range.end <= at)
+                j += 1L
+            if (j < input.runs.size) {
+                val edge = input.runs[j].range
+                tail = minSize(tail, if (at < edge.start) edge.start else edge.end)
+            }
+            while (k < doc.characters.size && doc.characters[k].range.end <= at)
+                k += 1L
+            var id = ""
+            var direct = 0L
+            if (k < doc.characters.size) {
+                val edge = doc.characters[k]
+                if (at < edge.range.start)
+                    tail = minSize(tail, edge.range.start)
+                else {
+                    tail = minSize(tail, edge.range.end)
+                    id = edge.id
+                    direct = edge.direct
+                }
+            }
+            if (character && at < selection.start)
+                tail = minSize(tail, selection.start)
+            else if (character && at < selection.end) tail = minSize(tail, selection.end)
+            val selected = character && at >= selection.start && at < selection.end
+            val changed = if (selected)
+                apply!!.id
+            else if (removed != "" && id == removed) fallback else id
+            val range = ByteRange(at, tail)
+            val face = input.styleAt(at)
+            val next = if (segment.active || selected)
+                resolvedFace(
+                    face,
+                    old.character(prior, id),
+                    sheet.character(updated, changed),
+                    direct,
+                    selected
+                )
+            else
+                face
+            runs.add(StyleRun(range, next))
+            if (changed != "" || (direct != 0L && !selected))
+                styles.add(CharacterRange(range, changed, if (selected) 0L else direct))
+            at = tail
+        }
+    }
+    val source = resolvedParagraph(
+        input.stamp.{revision: version}, input.text, input.base, runs.toArray(),
+        input.objects, input.style, input.ruby, input.combined, Some(input.index)
+    )
+    val output = doc.{
+        input: source,
+        formats: formats,
+        characters: styles.toArray(),
+        styleSheet: Some(sheet),
+        edit: None
+    }
+    val typing = if (selection.start == selection.end && !character)
+        Some(
+            if (rows[start].start == rows[start].end || formats[start].table)
+                output.styleRun(output.ruleAt(selection.start))
+            else
+                typingAt(output, selection.start)
+        )
+    else
+        None
+    return state.{doc: output, typing: typing, character: None}
+}
+
+internal fun editedStyles(
+    doc: Story,
+    style: DocxNamedStyle?,
+    removing: String = ""
+): DocxStyleSheet {
+    val sheet = doc.styles()
+    val collection = ArrayList<DocxNamedStyle>()
+    val candidate = style?.id ?: removing
+    val original = sheet.lookup(candidate)
+    if (removing != "" && (original?.id == None || original?.standard == Some(true)))
+        throw IllegalArgumentException(Some("无法删除默认样式"))
+    if (style?.id != None) {
+        val entry = style!!
+        if (entry.name.trim() ==
+            "" ||
+            entry.id ==
+            "" ||
+            (entry.kind != "paragraph" && entry.kind != "character")
+        )
+            throw IllegalArgumentException(Some("请填写有效的样式名称和类型"))
+        if (original?.kind != None && original!!.kind != entry.kind)
+            throw IllegalArgumentException(Some("不能更改样式类型"))
+        if (entry.next !=
+            "" &&
+            (
+                entry.kind !=
+                    "paragraph" ||
+                    (entry.next != entry.id && sheet.lookup(entry.next)?.kind != Some("paragraph"))
+            )
+        )
+            throw IllegalArgumentException(Some("请选择有效的后续段落样式"))
+        if (entry.basedOn != "" && sheet.lookup(entry.basedOn)?.kind != Some(entry.kind))
+            throw IllegalArgumentException(Some("请选择同类型的父样式"))
+    }
+    for (entry in sheet.definitions) {
+        if (entry.id == candidate) {
+            if (style?.id != None) collection.add(style!!)
+        } else if (removing != "") {
+            collection
+                .add(
+                    entry.{
+                        basedOn: if (entry.basedOn == removing)
+                            original!!.basedOn
+                        else
+                            entry.basedOn,
+                        next: if (entry.next == removing) "" else entry.next,
+                        linked: if (entry.linked == removing) "" else entry.linked
+                    }
+                )
+        } else {
+            if (entry.kind == style!!.kind && entry.name == style!!.name)
+                throw IllegalArgumentException(Some("样式名称已存在"))
+            collection.add(entry)
+        }
+    }
+    if (style?.id != None && original?.id == None) collection.add(style!!)
+    return DocxStyleSheet(collection.toArray(), sheet.defaults)
+}

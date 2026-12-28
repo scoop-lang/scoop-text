@@ -32,22 +32,43 @@ private fun XmlWriter.cached(c: XlsxCell) {
     if (tag == "m") emptyElement("m") else emptyElement(tag, [a("v", encodeString(c.value))])
 }
 
-private fun XmlWriter.items(axis: String, field: Long, count: Long) {
-    val grouped = field >= 0L
-    if (grouped) {
-        startElement(axis + "Fields", [a("count", "1")]);
-        emptyElement("field", [a("x", field.toString())]);
+private fun XmlWriter.items(
+    axis: String,
+    groups: PivotAxis,
+    fields: Array<FieldValues>,
+    measureCount: Long
+) {
+    val dimensions = groups.fields
+    val multiple = measureCount > 1L
+    val count = dimensions.size + if (multiple) 1L else 0L
+    if (count > 0L) {
+        startElement(axis + "Fields", [a("count", count.toString())])
+        for (field in dimensions)
+            emptyElement("field", [a("x", field.toString())])
+        if (multiple) emptyElement("field", [a("x", "-2")])
         endElement()
     }
-    startElement(axis + "Items", [a("count", (count + 1L).toString())])
-    for (i in 0L..<count) {
-        startElement("i");
-        emptyElement("x", [a("v", i.toString())]);
+    startElement(axis + "Items", [a("count", ((groups.size + 1L) * measureCount).toString())])
+    for (group in groups.ordered()) {
+        for (m in 0L..<measureCount) {
+            if (m > 0L) startElement("i", [a("i", m.toString())]) else startElement("i")
+            for (field in dimensions) {
+                val c = groups.data.cell(groups.records[group], field)
+                val index = fields[field].index[c.kind + c.value.uppercaseAscii()]!!
+                emptyElement("x", [a("v", index.toString())])
+            }
+            if (multiple) emptyElement("x", [a("v", m.toString())])
+            endElement()
+        }
+    }
+    for (m in 0L..<measureCount) {
+        val attrs = ArrayList<XmlAttribute>()
+        if (dimensions.size > 0L) attrs.add(a("t", "grand"))
+        if (m > 0L) attrs.add(a("i", m.toString()))
+        startElement("i", attrs.toArray())
+        if (multiple) emptyElement("x", [a("v", m.toString())]) else emptyElement("x")
         endElement()
     }
-    if (grouped) startElement("i", [a("t", "grand")]) else startElement("i")
-    emptyElement("x");
-    endElement();
     endElement()
 }
 
@@ -56,9 +77,13 @@ private fun writeReport(
     source: XlsxSheet,
     p: XlsxPivot,
     sheetPath: String,
-    id: String
+    id: String,
+    sheetIndex: String,
+    reportIndex: Long,
+    tabId: Long
 ) {
     val src = PivotSource(source, p)
+    val report = PivotReport(src)
     val def = "xl/pivotCache/pivotCacheDefinition" + id + ".xml"
     val rec = "xl/pivotCache/pivotCacheRecords" + id + ".xml"
     val tbl = "xl/pivotTables/pivotTable" + id + ".xml"
@@ -71,7 +96,7 @@ private fun writeReport(
             xml.startElement("r")
             for (j in 0L..<src.width) {
                 val c = src.cell(i, j)
-                if (j == p.rowField || j == p.columnField)
+                if (src.axes.containsKey(j) || src.slices.containsKey(j))
                     xml.emptyElement("x", [a("v", fields[j].add(c).toString())])
                 else
                     xml.cached(c)
@@ -129,6 +154,29 @@ private fun writeReport(
             xml.endElement()
         }
         xml.endElement()
+        if (p.slicers.size > 0L) {
+            xml.startElement("extLst")
+            xml
+                .startElement(
+                    "ext",
+                    [a("uri", "{725AE2AE-9491-48BE-B2B4-4EB974FC3084}"), a("xmlns:x14", slicerNS)]
+                )
+            xml.emptyElement("x14:pivotCacheDefinition", [a("pivotCacheId", id)])
+            xml.endElement()
+            xml.endElement()
+        }
+    }
+    for (i in 0L..<p.slicers.size) {
+        val slicer = p.slicers[i]
+        writeSlicerCache(
+            builder,
+            src,
+            slicer,
+            slicerCode(sheetIndex, reportIndex, i),
+            id,
+            tabId,
+            fields[slicer.field].values.toArray()
+        )
     }
     builder.add(def, prefix + "pivotCacheDefinition+xml", cache)
     builder
@@ -138,14 +186,8 @@ private fun writeReport(
         )
     builder.relate(tbl, OpcRelationship("rId1", relNS + "/pivotCacheDefinition", def))
     builder.relate(sheetPath, OpcRelationship("pivot" + id, relNS + "/pivotTable", tbl))
-    val nr = fields[p.rowField].values.size
-    val nc = if (p.columnField >= 0L) fields[p.columnField].values.size else 0L
-    val bounds = XlsxMerge(
-        p.row,
-        p.column,
-        p.row + nr + (if (nc > 0L) 2L else 1L),
-        p.column + nc + 1L
-    )
+    val bounds = report.bounds
+    val extended = src.rows.size > 1L || src.columns.size > 1L || src.measures.size > 1L
     val table = xmlPart(
         "pivotTableDefinition",
         [
@@ -157,7 +199,8 @@ private fun writeReport(
             a("createdVersion", "6"),
             a("minRefreshableVersion", "3"),
             a("useAutoFormatting", "1"),
-            a("compact", "1")
+            a("compact", if (extended) "0" else "1"),
+            a("compactData", if (extended) "0" else "1")
         ]
     ) { xml ->
         xml
@@ -166,41 +209,70 @@ private fun writeReport(
                 [
                     a("ref", boxName(bounds)),
                     a("firstHeaderRow", "1"),
-                    a("firstDataRow", if (nc > 0L) "2" else "1"),
-                    a("firstDataCol", "1")
+                    a("firstDataRow", (bounds.lastRow - bounds.row - report.rows.size).toString()),
+                    a("firstDataCol", src.rows.size.toString())
                 ]
             )
         xml.startElement("pivotFields", [a("count", src.width.toString())])
         for (j in 0L..<src.width) {
             val attrs = ArrayList<XmlAttribute>()
             attrs.add(a("showAll", "0"))
-            if (j == p.valueField) attrs.add(a("dataField", "1"))
-            if (j == p.rowField || j == p.columnField)
-                attrs.add(a("axis", if (j == p.rowField) "axisRow" else "axisCol"))
+            if (src.dataFields.containsKey(j)) attrs.add(a("dataField", "1"))
+            if (src.axes.containsKey(j)) {
+                attrs.add(a("axis", src.axes[j]!!))
+                if (extended) {
+                    attrs.add(a("compact", "0"))
+                    attrs.add(a("outline", "0"))
+                    attrs.add(a("defaultSubtotal", "0"))
+                }
+            }
             xml.startElement("pivotField", attrs.toArray())
             val size = fields[j].values.size
             if (size > 0L) {
-                xml.startElement("items", [a("count", (size + 1L).toString())])
-                for (i in 0L..<size)
-                    xml.emptyElement("item", [a("x", i.toString())])
-                xml.emptyElement("item", [a("t", "default")]);
+                xml
+                    .startElement(
+                        "items",
+                        [a("count", (size + (if (extended) 0L else 1L)).toString())]
+                    )
+                val selected = src.slices[j] ?: HashMap<String, Boolean>()
+                for (i in 0L..<size) {
+                    val value = fields[j].values[i].value
+                    val label = if (value == "") "(blank)" else value.uppercaseAscii()
+                    val visible = selected.size == 0L || selected.containsKey(label)
+                    if (visible)
+                        xml.emptyElement("item", [a("x", i.toString())])
+                    else
+                        xml.emptyElement("item", [a("x", i.toString()), a("h", "1")])
+                }
+                if (!extended) xml.emptyElement("item", [a("t", "default")]);
                 xml.endElement()
             }
             xml.endElement()
         }
         xml.endElement()
-        xml.items("row", p.rowField, nr);
-        xml.items("col", p.columnField, nc)
-        xml.startElement("dataFields", [a("count", "1")])
-        xml
-            .emptyElement(
-                "dataField",
-                [
-                    a("name", p.operation + " · " + src.caption(p.valueField)),
-                    a("fld", p.valueField.toString()),
-                    a("subtotal", p.operation)
-                ]
-            )
+        xml.items("row", report.rows, fields, 1L)
+        xml.items("col", report.cols, fields, src.measures.size)
+        xml.startElement("dataFields", [a("count", src.measures.size.toString())])
+        val used = HashMap<String, Boolean>()
+        for (measure in src.measures) {
+            val title = src.title(measure)
+            var name = title
+            var suffix = 2L
+            while (used.containsKey(name.uppercaseAscii())) {
+                name = title + " " + suffix.toString()
+                suffix += 1L
+            }
+            used[name.uppercaseAscii()] = true
+            xml
+                .emptyElement(
+                    "dataField",
+                    [
+                        a("name", name),
+                        a("fld", measure.field.toString()),
+                        a("subtotal", measure.operation)
+                    ]
+                )
+        }
         xml.endElement()
         xml
             .emptyElement(
@@ -220,8 +292,10 @@ private fun writeReport(
 
 internal fun writeReports(builder: OpcBuilder, book: XlsxWorkbook, xml: XmlWriter) {
     var count = 0L
+    val ids = xlsxSheetIds(book.sheets)
     for (i in 0L..<book.sheets.size)
-        for (p in book.sheets[i].pivots) {
+        for (j in 0L..<book.sheets[i].pivots.size) {
+            val p = book.sheets[i].pivots[j]
             for (src in book.sheets)
                 if (src.name == p.source) {
                     if (count == 0L) xml.startElement("pivotCaches")
@@ -233,74 +307,64 @@ internal fun writeReports(builder: OpcBuilder, book: XlsxWorkbook, xml: XmlWrite
                         src,
                         p,
                         "xl/worksheets/sheet" + (i + 1L).toString() + ".xml",
-                        id
+                        id, (i + 1L).toString(), j, ids[i]
                     )
                     break
                 }
         }
     if (count > 0L) xml.endElement()
+    writeSlicerList(book, xml)
 }
 
-internal fun readReports(pkg: OpcPackage, rels: Array<OpcRelationship>): Array<XlsxPivot> {
+internal fun readReports(
+    pkg: OpcPackage,
+    rels: Array<OpcRelationship>,
+    slicers: HashMap<String, ArrayList<XmlElement>>
+): Array<XlsxPivot> {
     val out = ArrayList<XlsxPivot>()
     for (rel in rels) {
         if (rel.external || !rel.type.endsWith("/pivotTable")) continue
         val path = target(pkg.relationships(rel.target), "pivotCacheDefinition")
         if (path == "") continue
-        val src = Xml
-            .parse(pkg.requireBytes(path))
-            .root
-            .child("cacheSource")
-            .child("worksheetSource")
+        val cache = Xml.parse(pkg.requireBytes(path)).root
+        val src = cache.child("cacheSource").child("worksheetSource")
         val box = cellRange(src.attr("ref")) ?: continue
         val report = Xml.parse(pkg.requireBytes(rel.target)).root
         val loc = cellRange(report.child("location").attr("ref")) ?: continue
-        if (report.child("dataFields").elements().size !=
-            1L ||
-            report.child("rowFields").elements().size !=
-            1L ||
-            report.child("colFields").elements().size >
-            1L
-        )
-            continue
-        val row = report.child("rowFields").child("field").number("x", -1L)
-        val col = report.child("colFields").child("field").number("x", -1L)
-        val data = report.child("dataFields").child("dataField")
-        val value = data.number("fld", -1L)
-        val op = data.attr("subtotal", "sum")
         val width = box.lastColumn - box.column + 1L
-        if (row <
-            0L ||
-            value <
-            0L ||
-            row >=
-            width ||
-            value >=
-            width ||
-            col >=
-            width ||
-            col ==
-            row ||
-            box.lastRow <=
-            box.row ||
-            width *
-            (box.lastRow - box.row) >
-            1000000L ||
-            !"|sum|average|count|countNums|min|max|product|".contains("|" + op + "|")
+        if (box.lastRow <= box.row || width * (box.lastRow - box.row) > 1000000L) continue
+        val seen = HashMap<Long, Boolean>()
+        fun fields(axis: String): Array<Long> {
+            val result = ArrayList<Long>()
+            for (node in report.child(axis + "Fields").elements()) {
+                val field = node.number("x", -1L)
+                if (field < 0L || field >= width || seen.containsKey(field)) continue
+                seen[field] = true
+                result.add(field)
+            }
+            return result.toArray()
+        }
+        val rows = fields("row")
+        val cols = fields("col")
+        val values = ArrayList<XlsxMeasure>()
+        for (node in report.child("dataFields").elements()) {
+            val field = node.number("fld", -1L)
+            val op = node.attr("subtotal", "sum")
+            if (field < 0L || field >= width || !pivotOperation(op)) continue
+            values.add(XlsxMeasure(field, op, node.attr("name")))
+        }
+        if (rows.size == 0L || values.size == 0L || values.size * (box.lastRow - box.row) > 1000000L
         )
             continue
+        val name = report.attr("name")
+        val controls = readReportSlicers(slicers[name] ?: ArrayList<XmlElement>(), cache)
         out
             .add(
                 XlsxPivot(
-                    report.attr("name"),
-                    src.attr("sheet"),
-                    box,
-                    row,
-                    value,
-                    col,
-                    op,
-                    loc.row,
-                    loc.column
+                    name, src.attr("sheet"), box, rows[0L], values[0L].field,
+                    if (cols.size > 0L) cols[0L] else -1L, values[0L].operation, loc.row, loc
+                        .column, rows, cols,
+                    values.toArray(), controls, Some(loc)
                 )
             )
     }

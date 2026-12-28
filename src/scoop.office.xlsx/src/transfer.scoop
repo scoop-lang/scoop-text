@@ -147,8 +147,7 @@ public fun transferXlsxRange(
         val position = XlsxMerge(note.row, note.column, note.row, note.column)
         val from = move.contains(position)
         val to = position.intersects(destination)
-        if (from)
-            copiedNotes.add(note.{row: note.row + move.rows, column: note.column + move.columns})
+        if (from) copiedNotes.add(moveNote(note, note.row + move.rows, note.column + move.columns))
         if (to)
             overwrittenNotes[note.row * 16384L + note.column] = note
         else if (copy || !from) notes.add(note)

@@ -166,7 +166,7 @@ internal fun sheetNumber(value: Double): SheetValue {
 
 private fun truth(value: Boolean): SheetValue = SheetValue("boolean", if (value) "1" else "0")
 
-private fun compareValues(x: SheetValue, y: SheetValue): Int {
+internal fun compareValues(x: SheetValue, y: SheetValue): Int {
     if (x.kind == "error") formulaError(x.text)
     if (y.kind == "error") formulaError(y.text)
     if (x.kind == "text" || y.kind == "text") {
@@ -213,30 +213,7 @@ private class Criterion(value: SheetValue) {
             (needle.text.contains("*") || needle.text.contains("?")) &&
             (op == "=" || op == "<>")
         ) {
-            val candidate = value.stringValue().uppercaseAscii().toMutableCharArray()
-            val pattern = needle.text.uppercaseAscii().toMutableCharArray()
-            var i = 0L
-            var j = 0L
-            var star = -1L
-            var last = 0L
-            while (i < candidate.size) {
-                if (j < pattern.size && pattern[j] == '*') {
-                    star = j;
-                    last = i;
-                    j += 1L
-                } else if (j < pattern.size && (pattern[j] == '?' || candidate[i] == pattern[j])) {
-                    i += 1L;
-                    j += 1L
-                } else if (star >= 0L) {
-                    last += 1L;
-                    i = last;
-                    j = star + 1L
-                } else
-                    return op == "<>"
-            }
-            while (j < pattern.size && pattern[j] == '*')
-                j += 1L
-            return (value.kind == "text" && j == pattern.size) == (op == "=")
+            return (value.kind == "text" && sheetWildcard(needle.text, value.text)) == (op == "=")
         }
         if (needle.kind == "number" && value.kind == "text" && op != "<>" && op != "=") return false
         return satisfies(compareValues(value, needle), op)
@@ -1534,51 +1511,49 @@ private class SheetCalculation(
         }
         private fun lookup(name: String, args: Array<SheetValue>): SheetValue {
             if (args.size < 2L) formulaError("#VALUE!")
+            val a = args[0L]
             if (name == "INDEX") {
-                if (args.size > 3L) unsupportedFormula()
-                val span = args[0L].span ?: formulaError("#VALUE!")
-                val n = args[1L].number().toLong() - 1L
-                if (args.size == 2L && span.row == span.lastRow) return atOffset(args[0L], 0L, n)
-                return atOffset(
-                    args[0L],
-                    n,
-                    if (args.size == 3L) args[2L].number().toLong() - 1L else 0L
-                )
-            }
-            if (args.size > 4L || (name != "MATCH" && args.size < 3L)) unsupportedFormula()
-            val range = args[1L].span ?: formulaError("#VALUE!")
-            val vector = name == "XLOOKUP" || name == "MATCH"
-            if (vector && range.lastColumn > range.column && range.lastRow > range.row)
-                formulaError("#VALUE!")
-            val horizontal = if (vector) range.lastColumn > range.column else name == "HLOOKUP"
-            val n = if (horizontal)
-                range.lastColumn - range.column + 1L
-            else
-                range.lastRow - range.row + 1L
-            val mode = if (name == "MATCH")
-                (if (args.size == 3L) args[2L].number().toLong() else 1L)
-            else if (name == "XLOOKUP" || (args.size == 4L && !args[3L].truth())) 0L else 1L
-            var found = -1L
-            for (i in 0L..<n) {
-                val item = if (horizontal) atOffset(args[1L], 0L, i) else atOffset(args[1L], i, 0L)
-                val cmp = compareValues(item, args[0L])
-                if (cmp == 0) {
-                    found = i;
-                    break
+                if (args.size > 3L) formulaError("#VALUE!")
+                val across = args.size == 2L && height(a) == 1L
+                val first = args[1L].number().toLong()
+                val row = if (across) 1L else first
+                val col = if (across)
+                    first
+                else if (args.size == 3L) args[2L].number().toLong() else 1L
+                if (row < 0L || col < 0L) formulaError("#VALUE!")
+                if (row > height(a) || col > width(a)) formulaError("#REF!")
+                if (row != 0L && col != 0L) return element(a, row - 1L, col - 1L)
+                return matrix(if (row == 0L) height(a) else 1L, if (col == 0L) width(a) else 1L) {
+                    r,
+                    c
+                    ->
+                    element(a, if (row == 0L) r else row - 1L, if (col == 0L) c else col - 1L)
                 }
-                if ((mode > 0L && cmp < 0) || (mode < 0L && cmp > 0)) found = i
             }
-            if (found < 0L) {
-                if (name == "XLOOKUP" && args.size == 4L) return args[3L]
-                formulaError("#N/A")
+            val key = args[1L]
+            val position = name == "MATCH"
+            if (position && height(key) > 1L && width(key) > 1L) formulaError("#N/A")
+            if (args.size > (if (position) 3L else 4L) || (!position && args.size < 3L))
+                formulaError("#VALUE!")
+            val horizontal = if (position) height(key) == 1L else name == "HLOOKUP"
+            val field = if (position) 1L else args[2L].number().toLong()
+            if (field < 1L) formulaError("#VALUE!")
+            if (field > (if (horizontal) height(key) else width(key))) formulaError("#REF!")
+            val count = if (horizontal) width(key) else height(key)
+            val exact = if (a.kind == "text") 2L else 0L
+            val mode = if (position && args.size == 3L) {
+                val type = args[2L].number()
+                if (type == 0.0) exact else if (type > 0.0) -1L else 1L
+            } else if (!position && args.size == 4L && !args[3L].truth()) exact else -1L
+            val found = lookupIndex(a, count, mode, 1L, true) { i ->
+                if (horizontal) element(key, 0L, i) else element(key, i, 0L)
             }
-            if (name == "MATCH") return sheetNumber((found + 1L).toDouble())
-            val source = if (vector) args[2L] else args[1L]
-            val field = if (vector) 0L else args[2L].number().toLong() - 1L
+            if (found < 0L) formulaError("#N/A")
+            if (position) return sheetNumber((found + 1L).toDouble())
             return if (horizontal)
-                atOffset(source, field, found)
+                element(key, field - 1L, found)
             else
-                atOffset(source, found, field)
+                element(key, found, field - 1L)
         }
         // Criteria rows are alternatives. Within one row, every non-blank
         // field must match, including repeated headings for bounded intervals.
@@ -2319,6 +2294,26 @@ private class SheetCalculation(
                 ""
             for (spec in p.pivots) {
                 if (address.row < spec.row || address.column < spec.column) continue
+                val region = spec.location
+                if (region !=
+                    None &&
+                    (address.row > region!!.lastRow || address.column > region!!.lastColumn)
+                )
+                    continue
+                if (spec.rows.size > 1L || spec.columns.size > 1L || spec.measures.size > 1L) {
+                    val terms = HashMap<String, String>()
+                    for (i in 1L..<args.size / 2L) {
+                        val name = args[i * 2L].stringValue().uppercaseAscii()
+                        if (terms.containsKey(name)) formulaError("#REF!")
+                        terms[name] = args[i * 2L + 1L].stringValue().uppercaseAscii()
+                    }
+                    calc.visits += (1L + terms.size + spec.slicers.size) *
+                        (spec.range.lastRow - spec.range.row)
+                    if (calc.visits > 3000000L) unsupportedFormula()
+                    val n = pivotSubtotal(spec, calc.page(spec.source), field, terms)
+                    if (n != None) return sheetNumber(n!!)
+                    continue
+                }
                 val two = spec.columnField >= 0L
                 val top = spec.row + (if (two) 1L else 0L)
                 val left = spec.column
@@ -2772,6 +2767,11 @@ private class SheetCalculation(
             val a = args[0L]
             val h = height(a)
             val w = width(a)
+            if (name == "REGEXEXTRACT" || name == "REGEXREPLACE" || name == "REGEXTEST") {
+                val result = sheetRegex(name, args)
+                if (result.size == 1L) return result[0L]
+                return matrix(1L, result.size) { _, i -> result[i] }
+            }
             if (name == "FILTERXML") {
                 val values = filterMarkup(a.stringValue(), arg(1L).stringValue())
                 if (values.size == 1L) return values[0L]
@@ -2888,36 +2888,39 @@ private class SheetCalculation(
             }
             if (name == "XMATCH" || name == "XLOOKUP" || name == "LOOKUP") {
                 val key = arg(1L)
-                val row = height(key) == 1L
-                if (!row && width(key) != 1L) formulaError("#VALUE!")
-                val count = width(key) * height(key)
                 val position = name == "XMATCH"
-                val mode = if (name == "LOOKUP") -1L else index(if (position) 2L else 4L, 0L)
-                val reverse = name != "LOOKUP" && index(if (position) 3L else 5L, 1L) < 0L
-                val wildcard = Criterion(a)
-                var best = -1L
-                var previous = a
-                for (i in 0L..<count) {
-                    val j = if (reverse) count - i - 1L else i
-                    val v = if (row) element(key, 0L, j) else element(key, j, 0L)
-                    val cmp = compareValues(v, a)
-                    if (cmp == 0 || (mode == 2L && wildcard.matches(v))) {
-                        best = j;
-                        break
-                    }
-                    if ((mode == -1L && cmp < 0 && (best < 0L || compareValues(v, previous) > 0)) ||
-                        (mode == 1L && cmp > 0 && (best < 0L || compareValues(v, previous) < 0))
-                    ) {
-                        best = j;
-                        previous = v
-                    }
+                val legacy = name == "LOOKUP"
+                val table = legacy && n == 2L
+                if (n > (if (legacy) 3L else if (position) 4L else 6L)) formulaError("#VALUE!")
+                val row = if (table) width(key) > height(key) else height(key) == 1L
+                if (!table && !row && width(key) != 1L) formulaError("#VALUE!")
+                val count = if (row) width(key) else height(key)
+                val mode = if (legacy) -1L else index(if (position) 2L else 4L, 0L)
+                val search = if (legacy) 1L else index(if (position) 3L else 5L, 1L)
+                val result = if (table || position) key else arg(2L)
+                if (!position && !legacy && (if (row) width(result) else height(result)) != count)
+                    formulaError("#VALUE!")
+                val pos = lookupIndex(a, count, mode, search, legacy) { j ->
+                    if (row) element(key, 0L, j) else element(key, j, 0L)
                 }
-                if (best < 0L)
-                    return if (name == "XLOOKUP" && n > 3L) arg(3L) else formulaError("#N/A")
-                if (position) return sheetNumber((best + 1L).toDouble())
-                val result = if (n < 3L && name == "LOOKUP") key else arg(2L)
-                val pos = best
-                if ((if (row) width(result) else height(result)) != count) formulaError("#VALUE!")
+                if (pos < 0L)
+                    return if (name == "XLOOKUP" && n > 3L && arg(3L).kind != "blank")
+                        arg(3L)
+                    else
+                        formulaError("#N/A")
+                if (position) return sheetNumber((pos + 1L).toDouble())
+                if (table)
+                    return if (row)
+                        element(key, height(key) - 1L, pos)
+                    else
+                        element(key, pos, width(key) - 1L)
+                if (legacy) {
+                    if (height(result) * width(result) != count) formulaError("#N/A")
+                    return if (height(result) == 1L)
+                        element(result, 0L, pos)
+                    else
+                        element(result, pos, 0L)
+                }
                 if ((if (row) height(result) else width(result)) == 1L)
                     return if (row) element(result, 0L, pos) else element(result, pos, 0L)
                 return matrix(if (row) height(result) else 1L, if (row) 1L else width(result)) {

@@ -2,6 +2,7 @@ package scoop.office.docx
 
 import scoop.office.opc.*
 import scoop.test.*
+import scoop.text.*
 
 private fun fixture(
     body: String,
@@ -46,6 +47,83 @@ private fun paragraph(d: DocxDocument, index: Long = 0L): DocxParagraph = when (
 
 @Test
 private class WordprocessingML {
+    @Test fun paragraphAndCharacterInheritanceRetainLocalAndExplicitOffValues() {
+        val definitions =
+            "<p:style p:type='paragraph' p:styleId='Root' p:default='1'><p:name p:val='父样式'/>" +
+                "<p:pPr><p:spacing p:after='240'/><p:keepNext/></p:pPr><p:rPr><p:b/><p:sz p:val='24'/></p:rPr></p:style>" +
+                "<p:style p:type='paragraph' p:styleId='Child'><p:name p:val='子样式'/><p:basedOn p:val='Root'/>" +
+                "<p:pPr><p:spacing p:before='180'/><p:keepNext p:val='0'/></p:pPr></p:style>" +
+                "<p:style p:type='character' p:styleId='Em'><p:name p:val='重点'/><p:rPr><p:i/></p:rPr></p:style>"
+        val body = "<p:p><p:pPr><p:pStyle p:val='Child'/></p:pPr>" +
+            "<p:r><p:rPr><p:rStyle p:val='Em'/><p:b p:val='0'/></p:rPr><p:t>Text</p:t></p:r></p:p>"
+        val bytes = writeDocx(readDocx(fixture(body, definitions)))
+        val doc = readDocx(bytes)
+        val rule = doc.styles!!.lookup("Child")!!
+        assertEquals("Root", rule.basedOn)
+        assertEquals(styleBefore or styleKeepNext, rule.defined)
+        assertEquals(12.0, doc.styles!!.resolve("Child").after)
+        val line = paragraph(doc)
+        assertEquals("Child", line.style.id)
+        assertFalse(line.style.keepNext)
+        assertEquals("Em", line.runs[0L].font.characterStyle)
+        assertTrue(line.runs[0L].font.italic)
+        assertFalse(line.runs[0L].font.bold)
+        val xml = String.fromUtf8(readOpc(bytes).requireBytes("word/document.xml"))
+        assertFalse(xml.contains("w:spacing"))
+        assertFalse(xml.contains("w:sz"))
+    }
+
+    @Test fun inheritedTabsAndStyleBoundNumberingLevelsSurviveRoundTrip() {
+        val styles = "<p:style p:type='paragraph' p:styleId='Parent'><p:pPr><p:tabs>" +
+            "<p:tab p:val='left' p:pos='240'/><p:tab p:val='center' p:pos='480'/></p:tabs></p:pPr></p:style>" +
+            "<p:style p:type='paragraph' p:styleId='Section'><p:basedOn p:val='Parent'/><p:pPr>" +
+            "<p:numPr><p:numId p:val='3'/></p:numPr><p:tabs><p:tab p:val='clear' p:pos='240'/>" +
+            "<p:tab p:val='right' p:pos='720'/></p:tabs></p:pPr></p:style>" +
+            "<p:style p:type='numbering' p:styleId='Sections'><p:pPr><p:numPr><p:numId p:val='4'/></p:numPr></p:pPr></p:style>"
+        val numbers =
+            "<p:abstractNum p:abstractNumId='1'><p:numStyleLink p:val='Sections'/></p:abstractNum>" +
+                "<p:abstractNum p:abstractNumId='2'><p:lvl p:ilvl='2'><p:pStyle p:val='Section'/>" +
+                "<p:lvlText p:val='%1.%2.%3'/><p:pPr><p:ind p:left='720' p:hanging='360'/></p:pPr></p:lvl></p:abstractNum>" +
+                "<p:num p:numId='3'><p:abstractNumId p:val='1'/></p:num><p:num p:numId='4'><p:abstractNumId p:val='2'/></p:num>"
+        val body =
+            "<p:p><p:pPr><p:pStyle p:val='Section'/><p:tabs><p:tab p:val='clear' p:pos='480'/>" +
+                "</p:tabs></p:pPr><p:r><p:t>正文</p:t></p:r></p:p>"
+        val original = readDocx(fixture(body, styles, numbers))
+        for (doc in [original, readDocx(writeDocx(original))]) {
+            val rule = doc.styles!!.resolve("Section")
+            assertEquals(2L, rule.tabs.size)
+            assertEquals("center", rule.tabs[0L].alignment)
+            assertEquals(2L, rule.numbering!!.level)
+            assertEquals(36.0, rule.left)
+            assertEquals(-18.0, rule.firstLine)
+            val line = paragraph(doc).style
+            assertEquals(1L, line.tabs.size)
+            assertEquals(DocxTab(36.0, "right"), line.tabs[0L])
+            assertEquals(2L, line.numbering!!.level)
+        }
+    }
+
+    @Test fun simpleAndComplexPageFieldsKeepDisplayedResultsAndRequestUpdates() {
+        val xml = "<p:p><p:fldSimple p:instr=' PAGE '><p:r><p:t>8</p:t></p:r></p:fldSimple>" +
+            "<p:r><p:fldChar p:fldCharType='begin'/><p:instrText> NUM</p:instrText></p:r>" +
+            "<p:r><p:instrText>PAGES \\* MERGEFORMAT </p:instrText><p:fldChar p:fldCharType='separate'/></p:r>" +
+            "<p:r><p:t>1</p:t><p:t>9</p:t><p:fldChar p:fldCharType='end'/></p:r></p:p>"
+        val bytes = writeDocx(readDocx(fixture(xml)))
+        val result = paragraph(readDocx(bytes))
+        assertEquals(2L, result.runs.size)
+        assertEquals("PAGE", result.runs[0L].field)
+        assertEquals("8", result.runs[0L].text)
+        assertEquals("NUMPAGES", result.runs[1L].field)
+        assertEquals("19", result.runs[1L].text)
+        val pkg = readOpc(bytes)
+        assertTrue(
+            String.fromUtf8(pkg.requireBytes("word/settings.xml")).contains("w:updateFields")
+        )
+        assertTrue(
+            String.fromUtf8(pkg.requireBytes("word/document.xml")).contains("w:dirty=\"true\"")
+        )
+    }
+
     @Test fun wordVmlPicturesSurviveAsDrawingMLWithTheirPhysicalSize() {
         val pkg = OpcBuilder()
         val main = "word/main.xml"

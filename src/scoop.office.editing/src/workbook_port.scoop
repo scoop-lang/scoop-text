@@ -90,6 +90,16 @@ private fun workbookError(code: EditCode): String = when (code) {
 
 /** Extract only the addressed cells. Formula caches and spill children are
  * derived again by the host with the transaction's same local clock sample. */
+/** A validated transaction for synchronous document hosts. The deltas are
+ * ready for a single undo entry. Derived cells are computed from the book. */
+public struct WorkbookUpdate(val book: XlsxWorkbook, val changes: Array<WorkbookDelta>)
+
+public fun applyWorkbookPatch(frame: WorkbookFrame, patch: WorkbookPatch): WorkbookUpdate? {
+    val result = WorkbookEdits().apply(frame, patch) ?: return None
+    val book = result.document.book
+    return Some(WorkbookUpdate(book, workbookDelta(frame.book, book, patch.writes)))
+}
+
 private fun workbookDelta(
     before: XlsxWorkbook,
     after: XlsxWorkbook,

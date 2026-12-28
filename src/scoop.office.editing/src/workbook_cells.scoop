@@ -106,13 +106,18 @@ private class InputStyles(val initial: Array<XlsxStyle>) {
         val format = initial[old.style].numberFormat
         if (format == "@" && text != "") return base
         val day = xlsxDateSerial(text, date1904)
+        val time = xlsxTimeSerial(text)
         val next = if (day != None)
             base.{kind: "number", value: day!!.toString()}
+        else if (time != None)
+            base.{kind: "number", value: time!!.toString()}
         else
             literal(base, text)
         if (format != "" && format != "General") return next
         val auto = if (day != None)
             "yyyy-mm-dd"
+        else if (time != None)
+            "hh:mm:ss"
         else if (text.endsWith('%') && next.kind == "number" && next.formula == "")
             (if (text.contains('.')) "0.00%" else "0%")
         else

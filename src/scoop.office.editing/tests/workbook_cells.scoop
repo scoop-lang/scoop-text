@@ -5,6 +5,26 @@ import scoop.office.xlsx.*
 import scoop.test.*
 
 @Test private class WorkbookCellTests {
+    @Test fun validationSeesResultsAndTheEntireProposedBatch() {
+        val area = XlsxMerge(0L, 1L, 2L, 1L)
+        val rule = XlsxValidation([area], "list", "$A$1:$A$3", showError = true)
+        val sheet = XlsxSheet("T", validations = [rule])
+        val book = XlsxWorkbook([sheet])
+        val view = WorkbookCells({ _, _ -> None }, book.styles)
+        fun change(value: String): WorkbookBatch = view
+            .input([WorkbookInput(0L, 0L, "甲"), WorkbookInput(0L, 1L, value)])
+        validateWorkbookBatch(change("甲"), book)
+        assertFailsWith<IllegalArgumentException> { validateWorkbookBatch(change("乙"), book) }
+        val quantity = XlsxValidation([area], "whole", "1", "8", showError = true)
+        val numbers = book.{sheets: [sheet.{validations: [quantity]}]}
+        validateWorkbookBatch(change("=2*3"), numbers)
+        assertFailsWith<IllegalArgumentException> { validateWorkbookBatch(change("=3*4"), numbers) }
+        assertFailsWith<IllegalArgumentException> { validateWorkbookBatch(change("=1/0"), numbers) }
+        assertFailsWith<IllegalArgumentException> { validateWorkbookBatch(change("2.5"), numbers) }
+        val times = view.input([WorkbookInput(0L, 0L, "12:00")])
+        assertEquals("0.5", times.changes[0L].next!!.value)
+    }
+
     @Test fun typedDatesPercentagesAndText() {
         val inputs = [
             "001",

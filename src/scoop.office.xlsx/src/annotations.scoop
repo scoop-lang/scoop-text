@@ -5,8 +5,18 @@ import scoop.office.opc.*
 import scoop.text.*
 import scoop.xml.*
 
-/** Plain text from Excel's legacy notes. Notes can be attached to empty cells. */
-public struct XlsxNote(val row: Long, val column: Long, val author: String, val text: String)
+/** The plain value remains directly editable. Rich text is the normalized
+ * SpreadsheetML text element, anchor is the eight VML cell/offset coordinates. */
+public struct XlsxNote(
+    val row: Long,
+    val column: Long,
+    val author: String,
+    val text: String,
+    val rich: String = "",
+    val anchor: String = "",
+    val position: String = "",
+    val visible: Boolean = false
+)
 
 /** SpreadsheetML data validation. Ranges share a formula relative to the first cell. */
 public struct XlsxValidation(
@@ -111,6 +121,7 @@ internal fun readNotes(pkg: OpcPackage, rels: Array<OpcRelationship>, limit: Lon
     if (path == "") return []
     val root = Xml.parse(pkg.requireBytes(path)).root
     val authors = root.child("authors").elements()
+    val boxes = noteBoxes(pkg, rels, limit)
     val notes = ArrayList<XlsxNote>()
     for (item in root.child("commentList").elements()) {
         if (!item.ss("comment")) continue
@@ -121,7 +132,9 @@ internal fun readNotes(pkg: OpcPackage, rels: Array<OpcRelationship>, limit: Lon
         else
             ""
         requireSheet(notes.size < limit, "Too many cell notes")
-        notes.add(XlsxNote(ref.row, ref.column, author, stringItem(item.child("text"))))
+        val t = item.child("text")
+        val note = boxes[ref.row * 16384L + ref.column] ?: XlsxNote(ref.row, ref.column, "", "")
+        notes.add(note.{author: author, text: stringItem(t), rich: noteRuns(t)})
     }
     return notes.toArray()
 }
@@ -157,7 +170,7 @@ private fun noteShapes(notes: Array<XlsxNote>): Array<Byte> = xmlPart(
                 [
                     a("id", "_x0000_s" + (1025L + i).toString()),
                     a("type", "#_x0000_t202"),
-                    a("style", "position:absolute;width:124pt;height:76pt;visibility:hidden"),
+                    a("style", noteBoxStyle(note)),
                     a("fillcolor", "#ffffe1")
                 ]
             )
@@ -166,8 +179,10 @@ private fun noteShapes(notes: Array<XlsxNote>): Array<Byte> = xmlPart(
         xml.emptyElement("x:MoveWithCells")
         xml.emptyElement("x:SizeWithCells")
         xml.valueElement("x:AutoFill", "False")
+        if (noteAnchor(note.anchor) != "") xml.valueElement("x:Anchor", note.anchor)
         xml.valueElement("x:Row", note.row.toString())
         xml.valueElement("x:Column", note.column.toString())
+        if (note.visible) xml.emptyElement("x:Visible")
         xml.endElement()
         xml.endElement()
     }
@@ -196,9 +211,7 @@ internal fun writeNotes(builder: OpcBuilder, sheet: String, id: String, notes: A
                     ]
                 )
             xml.startElement("text")
-            xml.startElement("t", [a("xml:space", "preserve")])
-            xml.text(encodeString(note.text))
-            xml.endElement()
+            writeNoteText(xml, note)
             xml.endElement()
             xml.endElement()
         }

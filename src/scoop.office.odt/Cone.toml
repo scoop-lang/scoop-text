@@ -16,7 +16,7 @@ documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.of
 readme = "README.md"
 
 [dependencies]
-"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.3" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.4" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"

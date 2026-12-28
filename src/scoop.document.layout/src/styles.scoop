@@ -101,7 +101,7 @@ public class StyleSheet public constructor(
 }
 
 public enum NumberFormat {
-    Decimal, UpperLetter, LowerLetter, UpperRoman, LowerRoman
+    Decimal, UpperLetter, LowerLetter, UpperRoman, LowerRoman, DecimalZero, Chinese, ChineseLegal, FullWidth
 }
 
 /** Each positive counter has an independent starting value. An empty pattern produces
@@ -111,12 +111,17 @@ public struct ListLevel(
     val format: NumberFormat = NumberFormat.Decimal,
     val start: Long = 1L,
     val pattern: String = "",
-    val restartAfterParent: Boolean = true
+    val restartAfterParent: Boolean = true,
+    /** One-based triggering ancestor. Zero never restarts, -1 uses the immediate parent. */
+    val restartLevel: Long = -1L,
+    val legal: Boolean = false,
+    val allowZero: Boolean = false
 )
 
 private val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".toCharArray()
 
 private fun letters(value: Long): String {
+    if (value == 0L) return "0"
     var n = value
     var label = ""
     while (n > 0L) {
@@ -132,7 +137,7 @@ private val romanValues = [1000L, 900L, 500L, 400L, 100L, 90L, 50L, 40L, 10L, 9L
 private val romanDigits = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
 
 private fun roman(value: Long): String {
-    if (value > 3999L) return value.toString()
+    if (value == 0L || value > 3999L) return value.toString()
     val out = StringBuilder()
     var n = value
     for (i in 0L..<romanValues.size) {
@@ -144,7 +149,49 @@ private fun roman(value: Long): String {
     return out.toString()
 }
 
+private fun chineseNumber(n: Long, financial: Boolean, leading: Boolean = true): String {
+    if (n > 9999999999999999L) return n.toString()
+    val digits = (if (financial) "零壹贰叁肆伍陆柒捌玖" else "零一二三四五六七八九").toCharArray()
+    val units = if (financial) ["", "拾", "佰", "仟"] else ["", "十", "百", "千"]
+    if (n == 0L) return digits[0L].toString()
+    if (n >= 10000L) {
+        val scale = if (n >= 100000000L) 100000000L else 10000L
+        val rest = n % scale
+        return chineseNumber(n / scale, financial, leading) +
+            (if (scale == 10000L) "万" else "亿") +
+            (if (rest > 0L && rest < scale / 10L) "零" else "") +
+            (if (rest > 0L) chineseNumber(rest, financial, false) else "")
+    }
+    var divisor = 1000L
+    var zero = false
+    val result = StringBuilder()
+    for (i in 3L downTo 0L) {
+        val d = (n / divisor) % 10L
+        if (d > 0L) {
+            if (zero) result.append("零")
+            if (financial || !leading || n !in 10L..19L || i != 1L)
+                result.append(digits[d].toString())
+            result.append(units[i])
+            zero = false
+        } else if (n > divisor) zero = true
+        divisor /= 10L
+    }
+    return result.toString()
+}
+
+private fun fullWidth(n: Long): String {
+    val digits = "０１２３４５６７８９".toCharArray()
+    val out = StringBuilder()
+    for (c in n.toString())
+        out.append(digits[(c.code - '0'.code).toLong()].toString())
+    return out.toString()
+}
+
 private fun label(value: Long, format: NumberFormat): String = when (format) {
+    case DecimalZero -> if (value < 10L) "0" + value.toString() else value.toString()
+    case Chinese -> chineseNumber(value, false)
+    case ChineseLegal -> chineseNumber(value, true)
+    case FullWidth -> fullWidth(value)
     case Decimal -> value.toString()
     case UpperLetter -> letters(value)
     case LowerLetter -> letters(value).lowercaseAscii()
@@ -183,18 +230,19 @@ private fun markerText(pattern: String, level: Long, number: (Long) -> String): 
  * for independent lists. Markers never become part of the source text.
  */
 public class ListNumbering public constructor(public val levels: Array<ListLevel>) {
-    private val counters = MutableArray<Long>(levels.size) { _ -> 0L }
+    private val counters = MutableArray<Long>(levels.size) { _ -> -1L }
     init {
         if (levels.size !in 1L..9L) throw IllegalArgumentException(Some("invalid list depth"))
         for (i in 0L..<levels.size) {
-            if (levels[i].start <= 0L) throw IllegalArgumentException(Some("invalid list start"))
+            if (levels[i].start < 0L || (levels[i].start == 0L && !levels[i].allowZero))
+                throw IllegalArgumentException(Some("invalid list start"))
             markerText(levels[i].pattern, i) { _ -> "" }
         }
     }
 
     public fun reset() {
         for (i in 0L..<levels.size)
-            counters[i] = 0L
+            counters[i] = -1L
     }
 
     /** Advances the requested level, initializing any skipped parents. A positive
@@ -207,24 +255,28 @@ public class ListNumbering public constructor(public val levels: Array<ListLevel
         val rule = levels[level]
         val previous = counters[level]
         val value = restartAt ?:
-            if (previous == 0L)
+            if (previous < 0L)
                 rule.start
             else if (previous == Long.MAX_VALUE)
                 throw IllegalStateException(Some("list counter overflow"))
             else
                 previous + 1L
-        if (value <= 0L) throw IllegalArgumentException(Some("invalid list restart"))
+        if (value < 0L || (value == 0L && !rule.allowZero))
+            throw IllegalArgumentException(Some("invalid list restart"))
         val text = markerText(if (pattern == "") rule.pattern else pattern, level) { i ->
             val n = if (i == level)
                 value
-            else if (counters[i] == 0L) levels[i].start else counters[i]
-            label(n, levels[i].format)
+            else if (counters[i] < 0L) levels[i].start else counters[i]
+            label(n, if (rule.legal) NumberFormat.Decimal else levels[i].format)
         }
         for (i in 0L..<level)
-            if (counters[i] == 0L) counters[i] = levels[i].start
+            if (counters[i] < 0L) counters[i] = levels[i].start
         counters[level] = value
         for (i in level + 1L..<levels.size)
-            if (levels[i].restartAfterParent) counters[i] = 0L
+            if (levels[i].restartAfterParent &&
+                (levels[i].restartLevel < 0L || level < levels[i].restartLevel)
+            )
+                counters[i] = -1L
         return text
     }
 }

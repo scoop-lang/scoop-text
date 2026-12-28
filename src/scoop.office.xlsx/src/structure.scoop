@@ -279,7 +279,15 @@ internal class SheetEdit(
             range: range,
             rowField: field(p.rowField),
             valueField: field(p.valueField),
-            columnField: field(p.columnField)
+            columnField: field(p.columnField),
+            rowFields: Array<Long>(p.rowFields.size) { i -> field(p.rowFields[i]) },
+            columnFields: Array<Long>(p.columnFields.size) { i -> field(p.columnFields[i]) },
+            values: Array<XlsxMeasure>(p.values.size) { i ->
+                p.values[i].{field: field(p.values[i].field)}
+            },
+            slicers: Array<XlsxSlicer>(p.slicers.size) { i ->
+                p.slicers[i].{field: field(p.slicers[i].field)}
+            }
         }
     }
     fun apply(page: XlsxSheet, local: Boolean): XlsxSheet {
@@ -330,7 +338,7 @@ internal class SheetEdit(
             val col = if (resize && !rows) point(note.column) else note.column
             if (row < 0L || col < 0L) continue
             requireSheet(row < 1048576L && col < 16384L, "操作会将批注移出工作表")
-            notes.add(note.{row: row, column: col})
+            notes.add(moveNote(note, row, col))
         }
         val validations = ArrayList<XlsxValidation>()
         for (v in page.validations) {
@@ -393,7 +401,7 @@ internal class SheetEdit(
             autoFilter: filter,
             filters: filters.toArray()
         }
-        return if (resize && page.filters.size > 0L) refreshXlsxFilters(edited) else edited
+        return edited
     }
 }
 
@@ -468,7 +476,14 @@ public fun editXlsxSheet(
     )
     for (i in 0L..<book.sheets.size) {
         if (operation == "remove" && i == index) continue
-        result.add(edit.apply(book.sheets[i], i == index))
+        val next = edit.apply(book.sheets[i], i == index)
+        result
+            .add(
+                if (edit.structural && i == index && book.sheets[i].filters.size > 0L)
+                    refreshXlsxFilters(next, book.styles, book.date1904)
+                else
+                    next
+            )
     }
     var active = min(index, result.size - 1L)
     if (active >= 0L && result[active].hidden) {

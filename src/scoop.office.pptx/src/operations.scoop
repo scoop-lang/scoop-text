@@ -1,0 +1,248 @@
+package scoop.office.pptx
+
+import scoop.text.*
+
+private fun dimension(value: String, positive: Boolean = true): Double {
+    val n = value.toDoubleOrNone() ?: throw IllegalArgumentException(Some("请输入以磅为单位的数字"))
+    if (!n.isFinite() || (positive && n <= 0.0) || n < -1000000.0 || n > 1000000.0)
+        throw IllegalArgumentException(Some("尺寸超出范围"))
+    return n
+}
+
+private fun colorValue(value: String): String {
+    val hex = value.uppercaseAscii()
+    if (hex.byteLength !=
+        6L ||
+        hex.toLongOrNone(16) ==
+        None ||
+        hex.contains('-') ||
+        hex.contains('+')
+    )
+        throw IllegalArgumentException(Some("请输入六位十六进制色值"))
+    return hex
+}
+
+private fun cellText(shape: PptxShape, row: Long, column: Long): PptxShape {
+    for (box in pptxTableBoxes(shape)) {
+        if (box.row != row || box.column != column) continue
+        val ps = box.cell.paragraphs
+        val f = if (ps.size > 0L && ps[0L].runs.size > 0L) ps[0L].runs[0L].font else box.font
+        val item = PptxShape(box.text, font = f, align = box.cell.align, paragraphs = ps)
+        return item.{paragraphs: pptxParagraphs(item)}
+    }
+    throw IllegalArgumentException(Some("请选择合并区域左上角的单元格"))
+}
+
+public fun pptxCellFont(shape: PptxShape, row: Long, column: Long): PptxFont = cellText(
+    shape,
+    row,
+    column
+)
+    .font
+
+/** Edit a table and retain all unaffected rows, cells, regions and style IDs.
+ * Width and height resize the entire frame by the delta of the selected track. */
+public fun pptxTableCommand(
+    shape: PptxShape,
+    row: Long,
+    column: Long,
+    action: String,
+    value: String = "",
+    rows: Long = 1L,
+    columns: Long = 1L
+): PptxShape {
+    val grid = pptxTable(shape)
+    val w = grid.widths.size
+    val h = grid.heights.size
+    if (shape.kind != "table" || row < 0L || row >= h || column < 0L || column >= w)
+        throw IllegalArgumentException(Some("请选择表格中的单元格"))
+    if (action ==
+        "color" ||
+        action ==
+        "size" ||
+        action ==
+        "font" ||
+        action ==
+        "bold" ||
+        action ==
+        "italic" ||
+        action ==
+        "underline"
+    ) {
+        val text = pptxShapeProperty(cellText(shape, row, column), action, value)
+        return pptxStyleCell(shape, row, column) { c -> c.{paragraphs: text.paragraphs} }
+    }
+    when (action) {
+        case "merge" -> return pptxMergeCells(shape, row, column, rows, columns)
+        case "split" -> return pptxMergeCells(shape, row, column)
+        case "fill" -> return pptxStyleCell(shape, row, column) { c -> c.{fill: colorValue(value)} }
+        case "stroke" ->
+            return pptxStyleCell(shape, row, column) { c ->
+                c.{stroke: colorValue(value), borders: [], weights: []}
+            }
+        case "weight" ->
+            return pptxStyleCell(shape, row, column) { c ->
+                c.{weight: dimension(value), weights: []}
+            }
+        case "anchor" -> return pptxStyleCell(shape, row, column) { c -> c.{anchor: value} }
+        case "align" ->
+            return pptxStyleCell(shape, row, column) { c ->
+                c.{
+                    align: value,
+                    paragraphs: Array<PptxParagraph>(c.paragraphs.size) { j ->
+                        c.paragraphs[j].{align: value}
+                    }
+                }
+            }
+
+        case "text" -> {
+            val lines = shape.text.split('\n')
+            val out = StringBuilder()
+            for (r in 0L..<h) {
+                if (r > 0L) out.append("\n")
+                val cells = lines[r].split('\t')
+                for (c in 0L..<w) {
+                    if (c > 0L) out.append("\t")
+                    out
+                        .append(
+                            if (r == row && c == column)
+                                value.replace("\n", " ").replace("\t", " ")
+                            else if (c < cells.size) cells[c] else ""
+                        )
+                }
+            }
+            return pptxEditTableText(shape, out.toString())
+        }
+
+        case "width" -> {
+            val x = edges(grid.widths, shape.width)
+            val n = dimension(value)
+            val sizes = Array<Double>(w) { i -> if (i == column) n else x[i + 1L] - x[i] }
+            return shape.{
+                table: Some(grid.{widths: sizes}),
+                width: shape.width + n - x[column + 1L] + x[column]
+            }
+        }
+
+        case "height" -> {
+            val y = edges(grid.heights, shape.height)
+            val n = dimension(value)
+            val sizes = Array<Double>(h) { i -> if (i == row) n else y[i + 1L] - y[i] }
+            return shape.{
+                table: Some(grid.{heights: sizes}),
+                height: shape.height + n - y[row + 1L] + y[row]
+            }
+        }
+
+        else -> Unit
+    }
+    val next = when (action) {
+        case "firstRow" -> grid.{firstRow: !grid.firstRow}
+        case "lastRow" -> grid.{lastRow: !grid.lastRow}
+        case "firstCol" -> grid.{firstCol: !grid.firstCol}
+        case "lastCol" -> grid.{lastCol: !grid.lastCol}
+        case "bandRow" -> grid.{bandRow: !grid.bandRow}
+        case "bandCol" -> grid.{bandCol: !grid.bandCol}
+        else -> throw IllegalArgumentException(Some("无效的表格操作"))
+    }
+    return shape.{table: Some(next)}
+}
+
+/** Assign one local shape property. Geometry changes opt out of placeholder inheritance. */
+public fun pptxShapeProperty(s: PptxShape, key: String, value: String): PptxShape = when (key) {
+    case "text" ->
+        s.{
+            text: value,
+            paragraphs: if (s.paragraphs.size == 0L)
+                []
+            else
+                pptxRewriteRuns(s.paragraphs, value, s.font)
+        }
+    case "x" -> s.{x: dimension(value, false), inherited: false}
+    case "y" -> s.{y: dimension(value, false), inherited: false}
+    case "width" -> s.{width: dimension(value), inherited: false}
+    case "height" -> s.{height: dimension(value), inherited: false}
+    case "rotation" -> s.{rotation: dimension(value, false), inherited: false}
+    case "flipX" -> s.{flipX: !s.flipX, inherited: false}
+    case "flipY" -> s.{flipY: !s.flipY, inherited: false}
+    case "fill" -> s.{fill: colorValue(value)}
+    case "hidden" -> s.{hidden: !s.hidden}
+    case "color" -> fontChange(s) { f -> f.{color: colorValue(value)} }
+    case "font" -> fontChange(s) { f -> f.{family: value} }
+    case "size" -> fontChange(s) { f -> f.{size: dimension(value)} }
+    case "bold" -> fontChange(s) { f -> f.{bold: !s.font.bold} }
+    case "italic" -> fontChange(s) { f -> f.{italic: !s.font.italic} }
+    case "underline" -> fontChange(s) { f -> f.{underline: !s.font.underline} }
+    else -> throw IllegalArgumentException(Some("无效的对象属性"))
+}
+
+private fun fontChange(item: PptxShape, modify: (PptxFont) -> PptxFont): PptxShape = item.{
+    font: modify(item.font),
+    paragraphs: Array<PptxParagraph>(item.paragraphs.size) { i ->
+        val p = item.paragraphs[i]
+        p.{
+            runs: Array<PptxRun>(p.runs.size) { j ->
+                val r = p.runs[j];
+                r.{font: modify(r.font)}
+            }
+        }
+    }
+}
+
+public fun pptxGroupMember(
+    group: PptxShape,
+    id: Long,
+    modify: (PptxShape) -> PptxShape
+): PptxShape {
+    if (group.children.size == 0L) return group
+    return group.{
+        children: Array<PptxShape>(group.children.size) { i ->
+            val child = group.children[i]
+            if (child.id == id) modify(child) else pptxGroupMember(child, id, modify)
+        }
+    }
+}
+
+public fun pptxTemplateProperty(
+    deck: PptxPresentation,
+    id: Long,
+    shape: Long,
+    key: String,
+    value: String
+): PptxPresentation {
+    val t = pptxTemplate(deck, id) ?: throw IllegalArgumentException(Some("未选择母版或版式"))
+    if (key == "background")
+        return pptxUpdateTemplate(
+            deck,
+            t.{background: colorValue(value), picture: PptxBackground()}
+        )
+    if (key == "showMaster") return pptxUpdateTemplate(deck, t.{showMaster: !t.showMaster})
+    val slots = ArrayList<PptxShape>()
+    var nextId = 2L
+    var nextIndex = 1L
+    for (id in pptxShapeTreeIds(t.shapes))
+        if (id >= nextId) nextId = id + 1L
+    for (s in t.shapes) {
+        if (s.placeholderIndex >= nextIndex) nextIndex = s.placeholderIndex + 1L
+        if (s.id == shape && key == "removeShape") continue
+        if (s.id == shape && key != "addText" && key != "addSlot")
+            slots.add(pptxShapeProperty(s, key, value))
+        else
+            slots.add(s)
+    }
+    if (key == "addText" || key == "addSlot") {
+        val ph = key == "addSlot"
+        slots
+            .add(
+                PptxShape(
+                    value, 32.0, if (ph) 100.0 else 24.0, deck.width * 0.45, 45.0, id = nextId,
+                    name = value,
+                    placeholder = if (ph) "body" else "", placeholderIndex = if (ph)
+                        nextIndex
+                    else
+                        0L
+                )
+            )
+    }
+    return pptxUpdateTemplate(deck, t.{shapes: slots.toArray()})
+}

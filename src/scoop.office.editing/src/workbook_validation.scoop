@@ -1,0 +1,49 @@
+package scoop.office.editing
+
+import scoop.collections.*
+import scoop.office.xlsx.*
+import scoop.text.*
+
+/** Check the entire edit against its final values before adding history or
+ * publishing any changes. Range lists see all updates in the same paste. */
+public fun validateWorkbookBatch(batch: WorkbookBatch, book: XlsxWorkbook, millis: Long? = None) {
+    val page = book.sheets[book.active]
+    if (page.validations.size == 0L || batch.changes.size == 0L) return
+    val values = HashMap<Long, XlsxCell>()
+    for (c in page.cells)
+        values[c.row * 16384L + c.column] = c
+    var calculate = false
+    for (patch in batch.changes) {
+        when (patch.next) {
+            case Some(val c) -> {
+                values[patch.key] = c
+                if (c.formula != "") calculate = true
+            }
+
+            case None -> {
+                val _ = values.remove(patch.key)
+            }
+        }
+    }
+    for (rule in page.validations)
+        if (rule.kind == "list" && !rule.formula1.startsWith('"')) calculate = true
+    if (calculate) {
+        val cells = ArrayList<XlsxCell>()
+        for (key in values.keys)
+            cells.add(values[key]!!)
+        val pages = Array<XlsxSheet>(book.sheets.size) { i ->
+            if (i == book.active) page.{cells: cells.toArray()} else book.sheets[i]
+        }
+        val next = calculateXlsx(book.{sheets: pages, styles: batch.styles}, millis)
+        values.clear()
+        for (c in next.sheets[book.active].cells)
+            values[c.row * 16384L + c.column] = c
+    }
+    val validator = XlsxValidator(page.validations, book.date1904) { row, col ->
+        values[row * 16384L + col]
+    }
+    for (patch in batch.changes) {
+        val issue = validator.violation(patch.key / 16384L, patch.key % 16384L)
+        if (issue != None) throw IllegalArgumentException(issue)
+    }
+}

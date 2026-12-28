@@ -1,0 +1,235 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.io.encoding.Base64
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+@Test
+private class ChapterPaginationTests {
+    @Test
+    fun fieldsSurviveUnchangedRoundTripButNotRepagination() {
+        val style = DocxParagraphStyle()
+        val line = DocxParagraph(
+            style,
+            [DocxRun("5", field = "PAGE"), DocxRun("/"), DocxRun("16", field = "NUMPAGES")]
+        )
+        val src = DocxDocument(
+            [DocxBlock.Paragraph(line)],
+            [DocxSection(footer = DocxBand([line]))]
+        )
+        val e = Editor(readStory(saveStory(importDocument(readDocx(writeDocx(src))))))
+        fun footer(): Array<DocxRun> = readDocx(exportDocument(e.doc))
+            .sections[0L]
+            .footer
+            .normal[0L]
+            .runs
+        assertEquals("5", footer()[0L].text)
+        assertEquals("16", footer()[2L].text)
+        e.setPaper(e.doc.paper.{columns: 2L})
+        assertEquals("", footer()[0L].text)
+        assertEquals("NUMPAGES", footer()[2L].field)
+        e.undo()
+        assertEquals("5", footer()[0L].text)
+        e.type("A")
+        assertEquals("", footer()[2L].text)
+        val reloaded = readStory(saveStory(e.doc))
+        assertEquals("", documentModel(reloaded).sections[0L].footer.normal[0L].runs[0L].text)
+        e.undo()
+        assertEquals("16", footer()[2L].text)
+    }
+
+    @Test
+    fun pageAndColumnBreaksKeepOffsetsInOneParagraph() {
+        val line = DocxParagraph(
+            DocxParagraphStyle(),
+            [
+                DocxRun("A"),
+                DocxRun("\n", breakType = "column"),
+                DocxRun("B"),
+                DocxRun("\n", breakType = "page"),
+                DocxRun("C")
+            ]
+        )
+        val src = DocxDocument([DocxBlock.Paragraph(line)], [DocxSection(columns = 2L)])
+        val e = Editor(readStory(saveStory(importDocument(readDocx(writeDocx(src))))))
+        assertEquals("A\u{b}B\u{c}C", e.doc.input.text)
+        assertEquals(1L, e.doc.formats.size)
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val book = layout.layout(e.doc)
+                assertEquals(2L, book.count)
+                assertTrue(book.locate(Position(2L))!!.x > book.locate(Position(0L))!!.x)
+                assertEquals(1L, book.locate(Position(4L))!!.page)
+                e.move(Position(3L))
+                e.erase(true)
+                assertEquals(1L, layout.layout(e.doc).count)
+                e.undo()
+                assertEquals(2L, layout.layout(e.doc).count)
+            }
+        e.move(Position(0L))
+        e.type("前言")
+        val out = readDocx(exportDocument(e.doc))
+        assertEquals(1L, out.blocks.size)
+        when (out.blocks[0L]) {
+            case Paragraph(val p) -> {
+                assertFalse(p.style.pageBefore)
+                assertEquals("前言A\u{b}B\u{c}C", importDocument(out).input.text)
+            }
+
+            else -> assertTrue(false)
+        }
+    }
+
+    @Test
+    fun terminalBreakKeepsTheCaretWithoutAddingAnEmptyLine() {
+        val raw = story(plainParagraph(SourceStamp(2L, 1L), "A\n\u{c}\nB", body))
+        val e = Editor(importDocument(readDocx(exportDocument(raw))))
+        assertEquals(raw.text(), e.doc.text())
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val book = layout.layout(e.doc)
+                val end = book.locate(Position(3L))!!
+                val following = book.locate(Position(4L))!!
+                assertEquals(1L, following.page)
+                assertEquals(end.y, following.y)
+                assertTrue(book.hit(1L, LayoutPoint(following.x, following.y + 1.0))!!.offset >= 4L)
+                e.move(Position(3L))
+                e.type("头")
+                val next = layout.layout(e.doc)
+                assertTrue(next.locate(Position(7L))!!.y > next.locate(Position(3L))!!.y)
+                e.undo()
+                val undo = layout.layout(e.doc)
+                assertEquals(undo.locate(Position(3L))!!.y, undo.locate(Position(4L))!!.y)
+            }
+    }
+
+    @Test
+    fun movingSubtreeRetainsSelectionMetadataAndHistory() {
+        val source = story(plainParagraph(SourceStamp(1L, 1L), "甲\n一\nA\n表\t格\n乙\n二", body))
+        val rows = paragraphs(source.input)
+        val levels = [1L, 0L, 2L, 0L, 1L, 0L]
+        val editor = Editor(
+            source.{
+                formats: Array<Format>(rows.size) { i ->
+                    Format(heading = levels[i], table = i == 3L)
+                },
+                notes: [Note(rows[1L], NoteKind.Comment, "批注")],
+                paper: source
+                    .paper.{
+                        objects: [
+                            FloatBox(
+                                0L,
+                                LayoutRect(0.0, 0.0, 20.0, 20.0),
+                                "框",
+                                Some(rows[2L].start)
+                            )
+                        ]
+                    }
+            }
+        )
+        editor.select(Position(rows[1L].end), Position(rows[1L].start))
+        assertFalse(editor.moveChapter(0L, rows[2L].start, ChapterPosition.After))
+        assertFalse(editor.canUndo)
+        assertTrue(editor.moveChapter(0L, rows[4L].start, ChapterPosition.After))
+        assertEquals("乙\n二\n甲\n一\nA\n表\t格", editor.doc.text())
+        assertTrue(editor.doc.formats[5L].table)
+        assertEquals("一", editor.doc.text(editor.range))
+        assertTrue(editor.selection.anchor.offset > editor.selection.cursor.offset)
+        assertEquals(editor.range, editor.doc.notes[0L].range)
+        assertEquals(
+            Some(wordHeadings(editor.doc)[2L].range.start),
+            editor.doc.paper.objects[0L].anchor
+        )
+        val changed = saveStory(editor.doc)
+        editor.undo()
+        assertEquals(source.text(), editor.doc.text())
+        assertEquals(rows[1L], editor.range)
+        assertFalse(editor.canUndo)
+        editor.redo()
+        assertEquals(changed, saveStory(editor.doc))
+        val moved = wordHeadings(editor.doc)
+        assertTrue(editor.moveChapter(moved[1L].range.start, 0L, ChapterPosition.Before))
+        assertEquals(source.text(), editor.doc.text())
+    }
+}
+
+@Test
+private class WordObjectEdits {
+    @Test
+    fun rectangularTableTransfersLiteralTabsAndNotes() {
+        val e = Editor(story(plainParagraph(SourceStamp(1L, 1L), "", body)))
+        assertEquals("", e.editTable("插入表格", "2 × 2"))
+        e.type("a\tb")
+        e.select(ByteRange(0L, 3L))
+        e.annotate(NoteKind.Comment, "数据")
+        val doc = e.doc
+        assertEquals(2L, doc.cellsIn(paragraphs(doc.input)[0L]).size)
+        val rich = Editor(importDocument(readDocx(exportDocument(doc))))
+        assertEquals("", rich.editTable("左侧插列"))
+        assertEquals(3L, rich.doc.formats[0L].row!!.grid.size)
+        assertEquals(3L, rich.doc.formats[1L].row!!.cells.size)
+        assertEquals("a\tb", rich.doc.text(rich.doc.notes[0L].range))
+        assertEquals(2L, rich.doc.cellTabs[0L])
+        assertEquals("", rich.editTable("删除列"))
+        assertEquals(1L, rich.doc.cellTabs[0L])
+        assertEquals("", rich.editTable("上方插行"))
+        assertTrue(rich.doc.formats[0L].row!!.first)
+        assertFalse(rich.doc.formats[1L].row!!.first)
+        val roundtrip = importDocument(readDocx(exportDocument(readStory(saveStory(rich.doc)))))
+        assertEquals("a\tb", roundtrip.text(roundtrip.notes[0L].range))
+        assertEquals(4L, roundtrip.formats.size)
+        assertEquals("", rich.editTable("删除行"))
+        assertEquals(doc.input.text, rich.doc.input.text)
+        assertEquals("", rich.editTable("删除表格"))
+        assertEquals("", rich.doc.input.text)
+        assertFalse(rich.doc.formats[0L].table)
+        rich.undo()
+        assertEquals(doc.input.text, rich.doc.input.text)
+        rich.redo()
+        assertEquals(1L, rich.doc.formats.size)
+    }
+
+    @Test
+    fun cropAndEditableCaptionRetainOriginalImageAndDescription() {
+        val bytes = Base64.Default.decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+        for (floating in [true, false]) {
+            val image = DocxPicture(
+                "a.gif", bytes, 45.0, 30.0, "alt", floating, "wrapNone", false,
+                "column", "paragraph", 5.0, -1.0, "", ""
+            )
+            val p = DocxParagraph(DocxParagraphStyle(), [DocxRun("", picture = Some(image))])
+            val imported = DocxStyleSheet([DocxNamedStyle("A", "普通", standard = true)])
+            val e = Editor(
+                importDocument(DocxDocument([DocxBlock.Paragraph(p)], styles = Some(imported)))
+            )
+            assertTrue(e.cropInput("50,0,50,0") != "")
+            assertFalse(e.canUndo)
+            assertEquals("", e.cropInput("10, 0, 15, 2"))
+            assertEquals("", e.setCaption("图 1 标题"))
+            assertEquals("", e.setCaption("图 1 现场"))
+            val saved = readDocx(exportDocument(readStory(saveStory(e.doc))))
+            assertEquals(2L, saved.blocks.size)
+            assertEquals("A", saved.styles!!.lookup("Caption")!!.basedOn)
+            when (saved.blocks[0L]) {
+                case Paragraph(val para) -> {
+                    val obj = para.runs[0L].picture!!
+                    assertEquals("alt", obj.description)
+                    assertEquals(DocxCrop(10000L, 0L, 15000L, 2000L), obj.crop)
+                    assertEquals(bytes.size, obj.data.size)
+                }
+
+                else -> assertTrue(false)
+            }
+            val again = Editor(importDocument(saved))
+            assertEquals("图 1 现场", again.captionText())
+            assertEquals("", again.setCaption(""))
+            assertEquals(1L, again.doc.formats.size)
+            again.undo()
+            assertEquals("图 1 现场", again.captionText())
+        }
+    }
+}

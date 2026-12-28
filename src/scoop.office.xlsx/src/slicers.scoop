@@ -1,0 +1,228 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+internal val slicerNS = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+
+private val x14Relations = "http://schemas.microsoft.com/office/2007/relationships/"
+
+private val slicerGraphic = "http://schemas.microsoft.com/office/drawing/2010/slicer"
+
+internal fun slicerCode(sheet: String, pivot: Long, index: Long): String = sheet +
+    "_" +
+    (pivot + 1L).toString() +
+    "_" +
+    (index + 1L).toString()
+
+internal fun hasSlicers(sheet: XlsxSheet): Boolean {
+    for (p in sheet.pivots)
+        if (p.slicers.size > 0L) return true
+    return false
+}
+
+internal fun writeSlicerCache(
+    builder: OpcBuilder,
+    src: PivotSource,
+    s: XlsxSlicer,
+    code: String,
+    cacheId: String,
+    tabId: Long,
+    items: Array<XlsxCell>
+) {
+    val path = "xl/slicerCaches/slicerCache" + code + ".xml"
+    val payload = xmlPart(
+        "slicerCacheDefinition",
+        [a("xmlns", slicerNS), a("name", "Slicer_" + code), a("sourceName", src.caption(s.field))]
+    ) { xml ->
+        xml.startElement("pivotTables")
+        xml.emptyElement("pivotTable", [a("tabId", tabId.toString()), a("name", src.spec.name)])
+        xml.endElement()
+        xml.startElement("data")
+        xml.startElement("tabular", [a("pivotCacheId", cacheId)])
+        xml.startElement("items", [a("count", items.size.toString())])
+        val members = src.slices[s.field]!!
+        for (i in 0L..<items.size) {
+            val label = if (items[i].value == "") "(blank)" else items[i].value.uppercaseAscii()
+            if (members.size == 0L || members.containsKey(label))
+                xml.emptyElement("i", [a("x", i.toString()), a("s", "1")])
+            else
+                xml.emptyElement("i", [a("x", i.toString())])
+        }
+        xml.endElement()
+        xml.endElement()
+        xml.endElement()
+    }
+    builder.add(path, "application/vnd.ms-excel.slicerCache+xml", payload)
+    builder
+        .relate("xl/workbook.xml", OpcRelationship("sc" + code, x14Relations + "slicerCache", path))
+}
+
+internal fun writeSlicerList(book: XlsxWorkbook, xml: XmlWriter) {
+    var opened = false
+    for (i in 0L..<book.sheets.size) {
+        val sheet = book.sheets[i]
+        if (!hasSlicers(sheet)) continue
+        if (!opened) {
+            xml.startElement("extLst")
+            xml
+                .startElement(
+                    "ext",
+                    [a("uri", "{BBE1A952-AA13-448E-AADC-164F8A28A991}"), a("xmlns:x14", slicerNS)]
+                )
+            xml.startElement("x14:slicerCaches")
+            opened = true
+        }
+        for (j in 0L..<sheet.pivots.size)
+            for (k in 0L..<sheet.pivots[j].slicers.size)
+                xml
+                    .emptyElement(
+                        "x14:slicerCache",
+                        [a("r:id", "sc" + slicerCode((i + 1L).toString(), j, k))]
+                    )
+    }
+    if (opened) {
+        xml.endElement()
+        xml.endElement()
+        xml.endElement()
+    }
+}
+
+internal fun writeSheetSlicers(
+    builder: OpcBuilder,
+    path: String,
+    index: String,
+    sheet: XlsxSheet,
+    xml: XmlWriter
+) {
+    if (!hasSlicers(sheet)) return
+    val part = "xl/slicers/slicer" + index + ".xml"
+    val payload = xmlPart("slicers", [a("xmlns", slicerNS)]) { out ->
+        for (j in 0L..<sheet.pivots.size) {
+            val pivot = sheet.pivots[j]
+            for (k in 0L..<pivot.slicers.size) {
+                val s = pivot.slicers[k]
+                val code = slicerCode(index, j, k)
+                val title = if (s.caption != "") s.caption else "字段 " + (s.field + 1L).toString()
+                out
+                    .emptyElement(
+                        "slicer",
+                        [
+                            a("name", "Filter_" + code),
+                            a("cache", "Slicer_" + code),
+                            a("caption", title),
+                            a("rowHeight", "241300"),
+                            a("columnCount", "1"),
+                            a("style", "SlicerStyleLight1")
+                        ]
+                    )
+            }
+        }
+    }
+    builder.add(part, "application/vnd.ms-excel.slicer+xml", payload)
+    builder.relate(path, OpcRelationship("slicer", x14Relations + "slicer", part))
+    xml.startElement("extLst")
+    xml
+        .startElement(
+            "ext",
+            [a("uri", "{A8765BA9-456A-4DAB-B4F3-ACF838C121DE}"), a("xmlns:x14", slicerNS)]
+        )
+    xml.startElement("x14:slicerList")
+    xml.emptyElement("x14:slicer", [a("r:id", "slicer")])
+    xml.endElement()
+    xml.endElement()
+    xml.endElement()
+}
+
+internal fun readSlicerCaches(pkg: OpcPackage, links: Array<OpcRelationship>): HashMap<
+    String,
+    ArrayList<XmlElement>
+> {
+    val byReport = HashMap<String, ArrayList<XmlElement>>()
+    for (rel in links) {
+        if (rel.external || rel.type != x14Relations + "slicerCache") continue
+        val root = Xml.parse(pkg.requireBytes(rel.target)).root
+        if (root.child("data").child("tabular") === missing) continue
+        for (entry in root.child("pivotTables").elements()) {
+            val name = entry.attr("name")
+            if (!byReport.containsKey(name)) byReport[name] = ArrayList<XmlElement>()
+            byReport[name]!!.add(root)
+        }
+    }
+    return byReport
+}
+
+internal fun readReportSlicers(links: ArrayList<XmlElement>, cache: XmlElement): Array<XlsxSlicer> {
+    val controls = ArrayList<XlsxSlicer>()
+    if (links.size == 0L) return []
+    val fields = cache.child("cacheFields").elements()
+    val index = HashMap<String, Long>()
+    for (i in 0L..<fields.size)
+        index[fields[i].attr("name")] = i
+    for (entry in links) {
+        val caption = entry.attr("sourceName")
+        val field = index[caption] ?: continue
+        val items = fields[field].child("sharedItems").elements()
+        val selected = ArrayList<String>()
+        for (i in entry.child("data").child("tabular").child("items").elements()) {
+            val id = i.number("x", -1L)
+            if (i.has("s") && id >= 0L && id < items.size) {
+                val text = decodeString(items[id].attr("v"))
+                selected.add(if (text == "") "(blank)" else text)
+            }
+        }
+        controls
+            .add(
+                XlsxSlicer(
+                    field,
+                    if (selected.size == items.size) [] else selected.toArray(),
+                    caption
+                )
+            )
+    }
+    return controls.toArray()
+}
+
+internal fun slicerFrames(xml: XmlWriter, sheet: XlsxSheet, index: String) {
+    var count = 0L
+    for (j in 0L..<sheet.pivots.size) {
+        val p = sheet.pivots[j]
+        for (k in 0L..<p.slicers.size) {
+            val col = min(16382L, (p.location?.lastColumn ?: p.column + 4L) + 2L + count * 3L)
+            val name = "Filter_" + slicerCode(index, j, k)
+            count += 1L
+            xml.startElement("xdr:oneCellAnchor")
+            xml.startElement("xdr:from")
+            xml.coord("col", col)
+            xml.coord("colOff", 0L)
+            xml.coord("row", p.row)
+            xml.coord("rowOff", 0L)
+            xml.endElement()
+            xml.emptyElement("xdr:ext", [a("cx", "1524000"), a("cy", "2032000")])
+            xml.startElement("xdr:graphicFrame", [a("macro", "")])
+            xml.startElement("xdr:nvGraphicFramePr")
+            xml
+                .emptyElement(
+                    "xdr:cNvPr",
+                    [a("id", (sheet.drawings.size + count).toString()), a("name", name)]
+                )
+            xml.emptyElement("xdr:cNvGraphicFramePr")
+            xml.endElement()
+            xml.startElement("xdr:xfrm")
+            xml.emptyElement("a:off", [a("x", "0"), a("y", "0")])
+            xml.emptyElement("a:ext", [a("cx", "1524000"), a("cy", "2032000")])
+            xml.endElement()
+            xml.startElement("a:graphic")
+            xml.startElement("a:graphicData", [a("uri", slicerGraphic)])
+            xml.emptyElement("sle:slicer", [a("xmlns:sle", slicerGraphic), a("name", name)])
+            xml.endElement()
+            xml.endElement()
+            xml.endElement()
+            xml.emptyElement("xdr:clientData")
+            xml.endElement()
+        }
+    }
+}

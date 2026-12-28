@@ -95,12 +95,13 @@ internal class LinearFit(
             if (n > rank) error[row] = sqrt(sum * residual / (n - rank).toDouble())
         }
     }
-    fun prediction(inputAt: (Long) -> Double): SheetValue {
+    fun predictValue(inputAt: (Long) -> Double): Double {
         var sum = if (constant) coeff[0L] else 0.0
         for (i in 0L..<columns)
             sum += inputAt(i) * coeff[if (constant) i + 1L else i]
-        return sheetNumber(if (exponential) exp(sum) else sum)
+        return if (exponential) exp(sum) else sum
     }
+    fun prediction(inputAt: (Long) -> Double): SheetValue = sheetNumber(predictValue(inputAt))
     fun output(r: Long, c: Long): SheetValue {
         val i = p - c - 1L
         if (r == 0L) {

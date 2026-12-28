@@ -1,0 +1,231 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+/** Convert a clock time to the fraction stored by an Excel time cell. */
+public fun xlsxTimeSerial(text: String): Double? {
+    if (!text.contains(':')) return None
+    return try {
+        Some(timeFraction(text).number())
+    } catch (_: IllegalArgumentException) {
+        None
+    }
+}
+
+public fun xlsxValidationAt(
+    rules: Array<XlsxValidation>,
+    row: Long,
+    column: Long
+): XlsxValidation? {
+    for (rule in rules)
+        for (box in rule.ranges)
+            if (row >=
+                box.row &&
+                row <=
+                box.lastRow &&
+                column >=
+                box.column &&
+                column <=
+                box.lastColumn
+            )
+                return Some(rule)
+    return None
+}
+
+private fun bound(kind: String, raw: String, date1904: Boolean): Double? {
+    val text = raw.trim()
+    val number = text.toDoubleOrNone()
+    if (number?.isFinite() == Some(true)) return number
+    if (kind == "date") return xlsxDateSerial(text, date1904)?.toDouble()
+    if (kind == "time") return xlsxTimeSerial(text)
+    return None
+}
+
+private fun listArea(text: String): XlsxMerge? {
+    val area = cellRange(text) ?: return None
+    return if (area.column == area.lastColumn || area.row == area.lastRow) Some(area) else None
+}
+
+private fun validationRule(rule: XlsxValidation, box: XlsxMerge, system: Boolean): XlsxValidation {
+    val v = rule.{ranges: [box]}
+    requireSheet(
+        v.promptTitle.charLength <=
+            32L &&
+            v.errorTitle.charLength <=
+            32L &&
+            v.prompt.charLength <=
+            255L &&
+            v.error.charLength <=
+            225L,
+        "验证标题最多 32 字，提示最多 255 字，错误信息最多 225 字"
+    )
+    if (v.kind == "list") {
+        val raw = v.formula1.trim()
+        requireSheet(raw != "", "请填写列表项或单行、单列区域")
+        val ref = if (raw.startsWith('=')) raw.substring(1L) else raw
+        if (listArea(ref) != None) return v.{formula1: ref, formula2: "", operator: "between"}
+        requireSheet(!raw.startsWith('='), "请使用单行或单列区域，例如 =$A$1:$A$5")
+        val text = if (raw.startsWith('"') && raw.endsWith('"') && raw.charLength > 1L)
+            raw.substring(1L, raw.charLength - 1L).replace("\"\"", "\"")
+        else
+            raw
+        val list = text.replace("，", ",").replace("\"", "\"\"")
+        requireSheet(list != "" && list.charLength <= 255L, "列表须为 1 至 255 字，较长列表请引用区域")
+        return v.{formula1: "\"" + list + "\"", formula2: "", operator: "between"}
+    }
+    requireSheet(v.kind in ["whole", "decimal", "textLength", "date", "time"], "不支持的验证类型")
+    requireSheet(
+        v.operator in
+            [
+                "equal",
+                "notEqual",
+                "lessThan",
+                "lessThanOrEqual",
+                "greaterThan",
+                "greaterThanOrEqual",
+                "between",
+                "notBetween"
+            ],
+        "不支持的比较符"
+    )
+    fun limit(text: String): Double {
+        val n = bound(v.kind, text, system) ?:
+            throw IllegalArgumentException(Some("请输入数字、年-月-日或时:分"))
+        if (v.kind == "textLength") requireSheet(n >= 0.0 && n == floor(n), "请输入非负整数长度")
+        if (v.kind == "time") requireSheet(n >= 0.0 && n < 1.0, "时间应在 00:00 和 24:00 之间")
+        return n
+    }
+    val x = limit(v.formula1)
+    val both = v.operator == "between" || v.operator == "notBetween"
+    val y = if (both) limit(v.formula2) else x
+    requireSheet(y >= x, "最大值不能小于最小值")
+    return v.{formula1: sheetDecimal(x), formula2: if (both) sheetDecimal(y) else ""}
+}
+
+/** Replace or clear only the selected rectangle. Keep other parts of shared
+ * rules and rebase any relative references when the first cell changes. */
+public fun editXlsxValidation(
+    rules: Array<XlsxValidation>,
+    box: XlsxMerge,
+    rule: XlsxValidation?,
+    date1904: Boolean = false
+): Array<XlsxValidation> {
+    requireSheet(
+        box.row >=
+            0L &&
+            box.column >=
+            0L &&
+            box.row <=
+            box.lastRow &&
+            box.column <=
+            box.lastColumn &&
+            box.lastRow <
+            1048576L &&
+            box.lastColumn <
+            16384L,
+        "验证区域无效"
+    )
+    val result = ArrayList<XlsxValidation>()
+    for (v in rules) {
+        val areas = ArrayList<XlsxMerge>()
+        for (a in v.ranges) {
+            val top = max(a.row, box.row)
+            val bottom = min(a.lastRow, box.lastRow)
+            val left = max(a.column, box.column)
+            val right = min(a.lastColumn, box.lastColumn)
+            if (top > bottom || left > right) {
+                areas.add(a)
+                continue
+            }
+            if (a.row < top) areas.add(a.{lastRow: top - 1L})
+            if (a.column < left) areas.add(XlsxMerge(top, a.column, bottom, left - 1L))
+            if (a.lastColumn > right) areas.add(XlsxMerge(top, right + 1L, bottom, a.lastColumn))
+            if (a.lastRow > bottom) areas.add(a.{row: bottom + 1L})
+        }
+        if (areas.size == 0L) continue
+        val dy = areas[0L].row - v.ranges[0L].row
+        val dx = areas[0L].column - v.ranges[0L].column
+        result
+            .add(
+                v.{
+                    ranges: areas.toArray(),
+                    formula1: shiftXlsxFormula(v.formula1, dy, dx),
+                    formula2: shiftXlsxFormula(v.formula2, dy, dx)
+                }
+            )
+    }
+    if (rule?.kind != None) result.add(validationRule(rule!!, box, date1904))
+    return result.toArray()
+}
+
+/** Evaluate supported stop rules against the proposed batch, including
+ * calculated formula results. Imported custom expressions remain intact. */
+public class XlsxValidator public constructor(
+    private val rules: Array<XlsxValidation>,
+    private val date1904: Boolean,
+    private val cell: (Long, Long) -> XlsxCell?
+) {
+    private val lists = HashMap<String, HashMap<String, Boolean>>()
+    private fun accepts(v: XlsxValidation, c: XlsxCell): Boolean {
+        if (!v.showError || v.errorStyle != "stop" || v.kind == "none" || v.kind == "custom")
+            return true
+        if (c.kind == "blank" || (c.value == "" && c.formula == "")) return v.allowBlank
+        if (v.kind == "list") {
+            val s = v.formula1.trim()
+            val area = listArea(s)
+            if (area == None && !(s.startsWith('"') && s.endsWith('"') && s.charLength > 1L))
+                return true
+            if (!lists.containsKey(s)) {
+                val values = HashMap<String, Boolean>()
+                if (area != None) {
+                    val a = area!!
+                    for (row in a.row..a.lastRow)
+                        for (col in a.column..a.lastColumn) {
+                            val value = cell(row, col) ?: continue
+                            values[value.value.uppercaseAscii()] = true
+                        }
+                } else
+                    for (
+                        value in s.substring(1L, s.charLength - 1L).replace("\"\"", "\"").split(',')
+                    )
+                        values[value.trim().uppercaseAscii()] = true
+                lists[s] = values
+            }
+            return lists[s]!![c.value.uppercaseAscii()] == Some(true)
+        }
+        val x = bound(v.kind, v.formula1, date1904) ?: return true
+        val y = if (v.operator == "between" || v.operator == "notBetween")
+            bound(v.kind, v.formula2, date1904) ?: return true
+        else
+            x
+        val n = if (v.kind == "textLength")
+            c.value.charLength.toDouble()
+        else {
+            if (c.kind != "number" && c.kind != "date" && c.kind != "time") return false
+            bound(v.kind, c.value, date1904) ?: return false
+        }
+        if (v.kind == "whole" && n != floor(n)) return false
+        return when (v.operator) {
+            case "equal" -> n == x
+            case "notEqual" -> n != x
+            case "lessThan" -> n < x
+            case "lessThanOrEqual" -> n <= x
+            case "greaterThan" -> n > x
+            case "greaterThanOrEqual" -> n >= x
+            case "between" -> n >= x && n <= y
+            case "notBetween" -> n < x || n > y
+            else -> true
+        }
+    }
+    public fun violation(row: Long, column: Long): String? {
+        val v = xlsxValidationAt(rules, row, column) ?: return None
+        if (accepts(v, cell(row, column) ?: XlsxCell(row, column, kind = "blank"))) return None
+        val title = if (v.errorTitle == "") "输入不符合验证条件" else v.errorTitle
+        val reason = if (v.error != "") v.error else v.prompt
+        return Some(
+            xlsxAddress(row, column) + " · " + title + (if (reason == "") "" else " · " + reason)
+        )
+    }
+}

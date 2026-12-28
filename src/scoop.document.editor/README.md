@@ -27,6 +27,15 @@ editor.undo()
 
 `Story` 保存正文和富文档属性。`Editor` 管理本地选区、输入法预编辑、撤销和重做。范围使用原文 UTF-8 字节偏移。原生格式由 `saveStory` 与 `readStory` 读写，另有 [Office 文件转换](src/office-files.scoop) 和 [RTF 写出](src/rtf.scoop)。
 
+## 章节、样式、表格和插图
+
+- `wordHeadings` 提供当前章节和位置。`Editor.moveChapter` 以两个标题段落的起始字节和 `ChapterPosition.Before`、`After` 或 `Inside` 为参数，整章连同子标题、批注和对象锚点一起移动。选区随原文移动，一步即可撤销。移入本章子树、超过九级或拆分未处理的文字修订时返回 `false`。
+- `Story.styles()` 和 `Editor.activeStyle` 返回有效定义和当前位置的样式 ID。`defineStyle` 可新增、重命名或修改定义，`applyNamedStyle` 将段落样式应用到所选段落，将字符样式应用到所选文字或随后输入的文字。更改父样式后，后代保留直接格式。`deleteStyle` 将引用回退到父样式或默认样式。
+- `numberingAtCursor` 返回可编辑的九级编号模板。`applyNumbering` 默认同步同一编号实例和关联段落样式。传入 `linked = false` 可为所选段落建立独立列表。
+- 文本中的 `U+000C` 和 `U+000B` 分别表示硬分页符和分栏符。它们各占一个字节，写出时保持段落内位置。版面修改会使导入的页码显示缓存失效，撤销回到原稿可恢复该缓存。
+- `editTable("插入表格", "3 × 4")` 在空段或当前段落后插入表格。矩形表格还支持上方插行、下方插行、左侧插列、右侧插列、删除行、删除列和删除表格。含合并单元格的表格不支持局部行列变更。
+- `cropPicture` 调整光标附近的行内或浮动图片。`setCaption` 在表格或图片段落之后创建或更新题注，空字符串删除题注。题注是可编辑段落，独立于图片替代文本。
+
 ## 宿主接入
 
 - 把 [EditorObserver](src/observer.scoop) 放入 `editor.observer`。历史和日志更新后会同步调用 `onCommit`。选区变化和临时预编辑不触发提交。回调内请避免重入编辑器。

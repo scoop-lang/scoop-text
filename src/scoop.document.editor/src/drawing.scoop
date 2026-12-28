@@ -268,7 +268,7 @@ public class Studio public constructor(
             val r = placement.box
             if (item.foreground) continue
             if (item.image != "") {
-                c.drawImage(pictures.get(item.image), r.rect())
+                drawPicture(c, pictures.get(item.image), r.rect(), item.crop)
                 continue
             }
             c.drawRoundRect(r.rect(), 7.0, 7.0, Paint(tint))
@@ -379,12 +379,12 @@ public class Studio public constructor(
                     box.x + box.width + 4.0
                 else
                     box.x - markerIndent(item.marker, 0L) + 2.0
-                if (p.decor?.title != None) {
-                    val style = item.fragment.input.styleAt(0L)
+                val rule = book.story.formats[item.paragraphIndex]
+                if (p.decor?.title != None || rule.number?.id != None) {
+                    val style = rule.markerFace(item.fragment.input.styleAt(0L))
                     val fragment = layout
                         .prepare(plainParagraph(SourceStamp(0L, 0L), item.marker, style))
                         .natural()
-                    val rule = book.story.formats[blockAt(book.blockRanges, item.start)]
                     val hanging = if (rule.markerWidth == Some(0.0))
                         markerIndent(item.marker, rule.listLevel) + (rule.hanging ?: 0.0)
                     else
@@ -397,7 +397,17 @@ public class Studio public constructor(
                         .draw(
                             c,
                             fragment,
-                            Point(if (rtl) markerX else box.x - hanging, box.y + align),
+                            Point(
+                                if (rtl)
+                                    markerX
+                                else
+                                    box.x +
+                                        item.fragment.input.style.startIndent -
+                                        rule.paragraph.startIndent -
+                                        hanging -
+                                        rule.markerOffset(fragment.size.width),
+                                box.y + align
+                            ),
                             inks
                         )
                 } else
@@ -428,24 +438,36 @@ public class Studio public constructor(
             }
             val origin = Point(item.x, item.y)
             drawComponentText(c, renderer, item.fragment, origin, inks)
-            if (proof || item.repeated)
-                for (o in item.fragment.objects) {
-                    val kind = book.story.objectKind(o.key)
-                    val r = item.rect(o.rect)
-                    if (kind == "badge") {
-                        val control = book
-                            .story
-                            .controlText(layout, o.key, item.fragment.input.style)
-                        if (control?.usedBlock != None)
-                            drawControlText(c, control!!, r.x, r.y)
-                        else
-                            chip(c, r.rect(), false)
-                    } else {
-                        val source = book.story.input.objectItem(o.key)!!.alternateText
-                        val visual = art.resolve(kind, source)
-                        visual.paint(this, c, r.x, r.y)
-                    }
+            for (o in item.fragment.objects) {
+                val kind = book.story.objectKind(o.key)
+                val r = item.rect(o.rect)
+                if (kind.startsWith("page:")) {
+                    val obj = book.story.input.objectItem(o.key)!!
+                    val style = book.story.input.styleAt(obj.range.start)
+                    val text = if (kind.startsWith("page:PAGE:"))
+                        book.pageNumber(page).toString()
+                    else
+                        book.pageTotal
+                    val label = layout
+                        .prepare(plainParagraph(SourceStamp(0L, 0L), text, style))
+                        .natural()
+                    drawControlText(c, label, r.x, r.y)
+                } else if (!proof && !item.repeated)
+                    continue
+                else if (kind == "badge") {
+                    val control = book
+                        .story
+                        .controlText(layout, o.key, item.fragment.input.style)
+                    if (control?.usedBlock != None)
+                        drawControlText(c, control!!, r.x, r.y)
+                    else
+                        chip(c, r.rect(), false)
+                } else {
+                    val source = book.story.input.objectItem(o.key)!!.alternateText
+                    val visual = art.resolve(kind, source)
+                    visual.paint(this, c, r.x, r.y)
                 }
+            }
             if (!item.repeated)
                 for (m in marks)
                     drawMark(c, item, m)
@@ -466,7 +488,7 @@ public class Studio public constructor(
             val placement = book.layout.objects[index]
             val item = p.objects[placement.index]
             if (item.foreground && item.image != "")
-                c.drawImage(pictures.get(item.image), placement.box.rect())
+                drawPicture(c, pictures.get(item.image), placement.box.rect(), item.crop)
         }
         when (selection) {
             case Some(val sel) ->

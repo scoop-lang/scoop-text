@@ -1,0 +1,130 @@
+package scoop.office.pptx
+
+import scoop.text.*
+
+// Map only the changed interval. A replacement spanning several styles keeps
+// those spans proportionally. Endpoints always land on whole grapheme clusters.
+private class RunMap(old: String, next: String) {
+    val before = TextIndex(old)
+    val after = TextIndex(next)
+    private val a = before.graphemes
+    private val b = after.graphemes
+    private var prefix = 0L
+    private var left = a.size - 1L
+    private var right = b.size - 1L
+    init {
+        val x = old.toByteArray()
+        val y = next.toByteArray()
+        var start = 0L
+        while (start < x.size && start < y.size && x[start] == y[start])
+            start += 1L
+        while (
+            prefix <
+                left &&
+                prefix <
+                right &&
+                a[prefix + 1L] <=
+                start &&
+                a[prefix + 1L] ==
+                b[prefix + 1L]
+        )
+            prefix += 1L
+        var end = 0L
+        while (
+            end <
+                x.size -
+                a[prefix] &&
+                end <
+                y.size -
+                b[prefix] &&
+                x[x.size - end - 1L] ==
+                y[y.size - end - 1L]
+        )
+            end += 1L
+        while (
+            left >
+                prefix &&
+                right >
+                prefix &&
+                x.size -
+                a[left - 1L] <=
+                end &&
+                x.size -
+                a[left - 1L] ==
+                y.size -
+                b[right - 1L]
+        ) {
+            left -= 1L
+            right -= 1L
+        }
+    }
+    fun edge(offset: Long): Long {
+        if (offset == before.utf8Length) return after.utf8Length
+        if (offset <= a[prefix]) return offset
+        if (offset >= a[left]) return offset - a[left] + b[right]
+        var low = prefix
+        var high = left
+        while (low < high) {
+            val mid = (low + high) / 2L
+            if (a[mid] < offset) low = mid + 1L else high = mid
+        }
+        return b[
+            prefix + ((low - prefix) * (right - prefix) + (left - prefix) / 2L) / (left - prefix)
+        ]
+    }
+}
+
+/** Retain character attributes, links and paragraph styles across replacements,
+ * paragraph joins, soft breaks and multi-line insertions. */
+public fun pptxRewriteRuns(
+    paragraphs: Array<PptxParagraph>,
+    text: String,
+    fallback: PptxFont
+): Array<PptxParagraph> {
+    val old = pptxText(paragraphs)
+    if (old == text && paragraphs.size != 0L) return paragraphs
+    val map = RunMap(old, text)
+    val result = ArrayList<PptxParagraph>()
+    val runs = ArrayList<PptxRun>()
+    var style = if (paragraphs.size > 0L) paragraphs[0L] else PptxParagraph([])
+    var offset = 0L
+    var cursor = 0L
+    fun flush(p: PptxParagraph, f: PptxFont) {
+        if (runs.size == 0L) runs.add(PptxRun("", f))
+        result.add(p.{runs: runs.toArray()})
+        runs.clear()
+    }
+    val source = if (paragraphs.size == 0L) [style] else paragraphs
+    for (i in 0L..<source.size) {
+        val p = source[i]
+        val parts = if (p.runs.size == 0L) [PptxRun("", fallback)] else p.runs
+        for (j in 0L..parts.size) {
+            val separator = j == parts.size
+            if (separator && i + 1L == source.size) break
+            val run = if (separator) PptxRun("\n", parts[j - 1L].font) else parts[j]
+            offset += run.text.byteLength
+            val end = map.edge(offset)
+            val value = map.after.slice(ByteRange(cursor, end))
+            cursor = end
+            if (value == "\n" && !separator && run.text == value) {
+                runs.add(run)
+                continue
+            }
+            var first = true
+            for (part in value.split('\n')) {
+                if (!first) {
+                    flush(style, run.font)
+                    style = if (separator) source[i + 1L] else p
+                }
+                first = false
+                if (part != "")
+                    runs
+                        .add(
+                            if (part == run.text) run else run.{text: part, field: "", fieldId: ""}
+                        )
+            }
+        }
+    }
+    flush(style, fallback)
+    return result.toArray()
+}

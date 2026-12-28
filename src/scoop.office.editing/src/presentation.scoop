@@ -24,6 +24,91 @@ private fun validColor(color: String): Boolean {
     return true
 }
 
+private fun validGrid(grid: PptxTable): Boolean {
+    val w = grid.widths.size
+    val h = grid.heights.size
+    if (w == 0L || h == 0L || grid.cells.size != w * h) return false
+    for (list in [grid.widths, grid.heights]) {
+        for (n in list)
+            if (!n.isFinite() || n < 0.0 || n > 1000000.0) return false
+    }
+    val occupied = MutableArray<Boolean>(grid.cells.size) { _ -> false }
+    for (i in 0L..<grid.cells.size) {
+        val c = grid.cells[i]
+        if (c.columns <
+            1L ||
+            c.rows <
+            1L ||
+            c.columns >
+            w -
+            i %
+            w ||
+            c.rows >
+            h -
+            i /
+            w ||
+            !c.weight.isFinite() ||
+            c.weight <
+            0.0
+        )
+            return false
+        for (color in [c.fill, c.stroke])
+            if (color != "auto" && color != "" && !validColor(color)) return false
+        if (c.horizontal || c.vertical) {
+            if (!occupied[i]) return false
+            continue
+        }
+        for (r in 0L..<c.rows) {
+            for (j in 0L..<c.columns) {
+                val k = i + r * w + j
+                if (occupied[k]) return false
+                occupied[k] = true
+            }
+        }
+    }
+    return true
+}
+
+private fun validRichShape(s: PptxShape): Boolean {
+    if (s.kind == "chart") {
+        val chart = s.chart ?: return false
+        if (chart.series.size == 0L || chart.series.size > 255L) return false
+        var count = 0L
+        for (series in chart.series)
+            if (series.values.size > count) count = series.values.size
+        if (count * chart.series.size > 100000L) return false
+    } else if (s.chart?.kind != None) return false
+    if (s.table?.styleId != None && (s.kind != "table" || !validGrid(s.table!!))) return false
+    if (s.children.size > 0L && s.kind != "group") return false
+    for (child in s.children) {
+        if (!child.x.isFinite() ||
+            !child.y.isFinite() ||
+            !child.width.isFinite() ||
+            !child.height.isFinite() ||
+            !child.rotation.isFinite() ||
+            child.width <
+            0.0 ||
+            child.height <
+            0.0 ||
+            !validRichShape(child)
+        )
+            return false
+    }
+    return true
+}
+
+private fun validTemplate(t: PptxTemplate): Boolean {
+    if (t.background != "" && !validColor(t.background)) return false
+    val seen = HashMap<Long, Boolean>()
+    for (id in pptxShapeTreeIds(t.shapes)) {
+        if (id < 2L || id > 4294967295L || seen[id] == Some(true)) return false
+        seen[id] = true
+    }
+    for (s in t.shapes)
+        if (!validRichShape(s)) return false
+    return true
+}
+
 private fun validSection(value: String): Boolean {
     if (value.byteLength != 38L || !value.startsWith("{") || !value.endsWith("}")) return false
     val bytes = value.toByteArray()
@@ -95,6 +180,17 @@ private fun sameShape(a: PptxShape, b: PptxShape): Boolean {
         b.flipY
     )
         return false
+    if (a.hidden !=
+        b.hidden ||
+        a.inherited !=
+        b.inherited ||
+        a.viewport !=
+        b.viewport ||
+        !pptxSameTable(a.table, b.table) ||
+        !pptxSameChart(a.chart, b.chart) ||
+        !equivalent(a.children, b.children) { x, y -> sameShape(x, y) }
+    )
+        return false
     if (!equivalent(a.image, b.image) { x, y -> x == y }) return false
     when (a.embedded) {
         case Some(val obj) -> {
@@ -147,8 +243,41 @@ private fun plain(a: PptxShape, b: PptxShape): PptxShape = a.{
 
 private fun shapePath(slide: String, item: String): String = "slide/" + slide + "/shape/" + item
 
+private fun sameTemplate(a: PptxTemplate?, b: PptxTemplate?): Boolean {
+    val x = a ?: return b?.id == None
+    val y = b ?: return false
+    return x.id ==
+        y.id &&
+        x.kind ==
+        y.kind &&
+        x.name ==
+        y.name &&
+        x.parent ==
+        y.parent &&
+        x.layout ==
+        y.layout &&
+        x.showMaster ==
+        y.showMaster &&
+        x.showNumber ==
+        y.showNumber &&
+        x.background ==
+        y.background &&
+        pptxSameBackground(x.picture, y.picture) &&
+        equivalent(x.shapes, y.shapes) { s, t -> sameShape(s, t) }
+}
+
 private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
     val paths = ArrayList<String>()
+    if (!equivalent(a.templates, b.templates) { x, y -> sameTemplate(Some(x), Some(y)) })
+        paths.add("templates")
+    if (a.notesWidth !=
+        b.notesWidth ||
+        a.notesHeight !=
+        b.notesHeight ||
+        a.firstNumber !=
+        b.firstNumber
+    )
+        paths.add("notesSettings")
     if (!sameTheme(a.theme, b.theme)) paths.add("theme")
     if (a.width != b.width || a.height != b.height) paths.add("size")
     if (a.slides === b.slides) return paths.toArray()
@@ -166,6 +295,11 @@ private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
             continue
         }
         val p = previous!!
+        if (p.layoutId != s.layoutId) paths.add(path + "/layoutId")
+        if (p.showMaster != s.showMaster) paths.add(path + "/showMaster")
+        if (!sameTemplate(p.notesPage, s.notesPage)) paths.add(path + "/notesPage")
+        if (p.inheritBackground != s.inheritBackground || !pptxSameBackground(p.picture, s.picture))
+            paths.add(path + "/picture")
         if (p.name != s.name) paths.add(path + "/name")
         if (p.notes != s.notes) paths.add(path + "/notes")
         if (p.hidden != s.hidden) paths.add(path + "/hidden")
@@ -314,6 +448,14 @@ public class PresentationPatch public constructor(
         }
         val shapes = Array<PptxShape>(order.size) { i -> items[order[i].id]!! }
         return current.{
+            layoutId: if (has(path + "/layoutId")) next.layoutId else current.layoutId,
+            showMaster: if (has(path + "/showMaster")) next.showMaster else current.showMaster,
+            notesPage: if (has(path + "/notesPage")) next.notesPage else current.notesPage,
+            picture: if (has(path + "/picture")) next.picture else current.picture,
+            inheritBackground: if (has(path + "/picture"))
+                next.inheritBackground
+            else
+                current.inheritBackground,
             name: if (has(path + "/name")) next.name else current.name,
             notes: if (has(path + "/notes")) next.notes else current.notes,
             hidden: if (has(path + "/hidden")) next.hidden else current.hidden,
@@ -344,6 +486,10 @@ public class PresentationPatch public constructor(
         }
         return current.{
             slides: slides,
+            templates: if (has("templates")) after.templates else current.templates,
+            firstNumber: if (has("notesSettings")) after.firstNumber else current.firstNumber,
+            notesWidth: if (has("notesSettings")) after.notesWidth else current.notesWidth,
+            notesHeight: if (has("notesSettings")) after.notesHeight else current.notesHeight,
             theme: if (has("theme")) after.theme else current.theme,
             width: if (has("size")) after.width else current.width,
             height: if (has("size")) after.height else current.height
@@ -352,6 +498,8 @@ public class PresentationPatch public constructor(
 }
 
 private fun description(doc: PptxPresentation, key: String): String {
+    if (key == "templates") return doc.templates.size.toString() + " 个母版或版式"
+    if (key == "notesSettings") return doc.firstNumber.toString()
     if (key == "theme") return doc.theme.name
     if (key == "size") return doc.width.toString() + "x" + doc.height.toString()
     if (key == "order") {
@@ -365,6 +513,10 @@ private fun description(doc: PptxPresentation, key: String): String {
         if (p.id.toString() != parts[1L]) continue
         if (parts.size == 2L) return p.name + " #" + p.id.toString()
         when (parts[2L]) {
+            case "layoutId" -> return p.layoutId.toString()
+            case "showMaster" -> return p.showMaster.toString()
+            case "notesPage" -> return p.notesPage?.name ?: ""
+            case "picture" -> return p.picture.mime
             case "name" -> return p.name
             case "section" -> return p.section.id
             case "sectionName" -> return p.section.name
@@ -525,12 +677,46 @@ public class PresentationEdits public constructor() :
         if (operation.has("theme"))
             for (color in result.theme.colors)
                 if (!validColor(color)) return Some(EditCode.InvalidRange)
+        val changedTemplates = operation.has("templates")
+        if (changedTemplates) {
+            val templates = HashMap<Long, Boolean>()
+            var notes = false
+            for (t in result.templates) {
+                if (t.id <=
+                    0L ||
+                    t.id >
+                    4294967295L ||
+                    templates[t.id] ==
+                    Some(true) ||
+                    !validTemplate(t)
+                )
+                    return Some(EditCode.InvalidRange)
+                templates[t.id] = true
+                if (t.kind == "layout") {
+                    if (pptxTemplate(result, t.parent)?.kind != Some("master"))
+                        return Some(EditCode.MissingTarget)
+                } else if (t.kind == "notesMaster" && !notes)
+                    notes = true
+                else if (t.kind != "master") return Some(EditCode.InvalidRange)
+            }
+        }
         val seen = HashMap<Long, Boolean>()
         val sections = HashMap<String, Boolean>()
         var checkpoint = PptxSection()
         for (p in result.slides) {
             val path = "slide/" + p.id.toString()
             val changed = operation.has(path)
+            if ((changedTemplates || changed || operation.has(path + "/layoutId")) &&
+                p.layoutId !=
+                0L &&
+                pptxTemplate(result, p.layoutId)?.kind !=
+                Some("layout")
+            )
+                return Some(EditCode.MissingTarget)
+            if ((changed || operation.has(path + "/notesPage")) && p.notesPage?.id != None) {
+                val view = p.notesPage!!
+                if (view.kind != "notes" || !validTemplate(view)) return Some(EditCode.InvalidRange)
+            }
             val key = p.section.id.uppercaseAscii()
             if (key != "") {
                 if ((changed || operation.has(path + "/section")) && !validSection(key))
@@ -551,8 +737,17 @@ public class PresentationEdits public constructor() :
                 if (s.id < 2L || s.id > 4294967295L || ids[s.id] == Some(true))
                     return Some(EditCode.InvalidRange)
                 ids[s.id] = true
+                if (s.children.size > 0L) {
+                    for (child in pptxShapeTreeIds(s.children)) {
+                        if (child < 2L || child > 4294967295L || ids[child] == Some(true))
+                            return Some(EditCode.InvalidRange)
+                        ids[child] = true
+                    }
+                }
                 val item = path + "/shape/" + s.id.toString()
                 val added = changed || operation.has(item)
+                if ((added || operation.has(item + "/content")) && !validRichShape(s))
+                    return Some(EditCode.InvalidRange)
                 if (!s.x.isFinite() ||
                     !s.y.isFinite() ||
                     !s.rotation.isFinite() ||

@@ -1,0 +1,223 @@
+package scoop.office.pptx
+
+import scoop.collections.*
+import scoop.office.xlsx.*
+import scoop.office.opc.*
+import scoop.xml.*
+import scoop.text.*
+
+internal val chartNS = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+
+private val workbookMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+public fun pptxNewChart(title: String = "图表"): PptxShape = PptxShape(
+    title,
+    width = 420.0,
+    height = 250.0,
+    kind = "chart",
+    chart = Some(
+        XlsxChart(
+            "column", title,
+            [XlsxSeries("数值", ["22", "38", "27"], ["一", "二", "三"])]
+        )
+    )
+)
+
+/** A tab-separated table, with series names across the top and labels on the left. */
+public fun pptxChartData(shape: PptxShape): String {
+    val chart = shape.chart ?: return ""
+    val out = StringBuilder()
+    out.append("类别")
+    var rows = 0L
+    for (s in chart.series) {
+        out.append("\t" + s.name)
+        if (s.values.size > rows) rows = s.values.size
+    }
+    for (i in 0L..<rows) {
+        val labels = chart.series[0L].labels
+        out.append("\n" + (if (i < labels.size) labels[i] else (i + 1L).toString()))
+        for (s in chart.series)
+            out.append("\t" + (if (i < s.values.size) s.values[i] else ""))
+    }
+    return out.toString()
+}
+
+public fun pptxEditChart(
+    shape: PptxShape,
+    title: String,
+    text: String,
+    kind: String = ""
+): PptxShape {
+    val original = shape.chart ?: throw IllegalArgumentException(Some("Missing chart"))
+    if (text == pptxChartData(shape))
+        return shape.{
+            chart: Some(original.{title: title, kind: if (kind == "") original.kind else kind})
+        }
+    val rows = text.trimEnd { c -> c == '\n' }.split('\n')
+    val names = rows[0L].split('\t')
+    if (rows.size <
+        2L ||
+        rows.size >
+        100001L ||
+        names.size <
+        2L ||
+        names.size >
+        256L ||
+        (rows.size - 1L) *
+        (names.size - 1L) >
+        100000L
+    )
+        throw IllegalArgumentException(Some("请保留表头、类别和至少一行图表数据"))
+    val labels = ArrayList<String>()
+    val values = Array<ArrayList<String>>(names.size - 1L) { _ -> ArrayList<String>() }
+    for (r in 1L..<rows.size) {
+        val cells = rows[r].split('\t')
+        labels.add(cells[0L])
+        for (i in 0L..<values.size) {
+            val cell = if (i + 1L < cells.size) cells[i + 1L].trim() else ""
+            if (cell != "" && cell.toDoubleOrNone()?.isFinite() != Some(true))
+                throw IllegalArgumentException(Some("图表的数值列只可包含数字或空白"))
+            values[i].add(cell)
+        }
+    }
+    val series = Array<XlsxSeries>(values.size) { i ->
+        val s = if (i < original.series.size) original.series[i] else XlsxSeries("", [])
+        s.{name: names[i + 1L], labels: labels.toArray(), values: values[i].toArray()}
+    }
+    return shape.{
+        chart: Some(
+            original.{title: title, series: series, kind: if (kind == "") original.kind else kind}
+        )
+    }
+}
+
+private fun chartWorkbook(chart: XlsxChart): (XlsxChart, Array<Byte>) {
+    val cells = ArrayList<XlsxCell>()
+    var count = 0L
+    for (s in chart.series)
+        if (s.values.size > count) count = s.values.size
+    if (count ==
+        0L ||
+        count >
+        100000L ||
+        chart.series.size ==
+        0L ||
+        chart.series.size >
+        255L ||
+        count *
+        chart.series.size >
+        1000000L
+    )
+        throw IllegalArgumentException(Some("Invalid chart data"))
+    val rows = count
+    val labels = Array<String>(rows) { i ->
+        val first = chart.series[0L].labels
+        if (i < first.size) first[i] else (i + 1L).toString()
+    }
+    for (i in 0L..<rows)
+        cells
+            .add(XlsxCell(i + 1L, 0L, labels[i], if (chart.kind == "scatter") "number" else "text"))
+    val columns = ArrayList<XlsxSeries>()
+    fun ref(column: Long, row: Long): String {
+        val s = xlsxAddress(row, column)
+        return "$" +
+            s.substring(0L, s.charLength - (row + 1L).toString().charLength) +
+            "$" +
+            (row + 1L).toString()
+    }
+    for (i in 0L..<chart.series.size) {
+        val s = chart.series[i]
+        val column = i + 1L
+        cells.add(XlsxCell(0L, column, s.name))
+        for (r in 0L..<s.values.size)
+            if (s.values[r] != "") cells.add(XlsxCell(r + 1L, column, s.values[r], "number"))
+        columns
+            .add(
+                s.{
+                    labels: labels,
+                    nameRef: "Sheet1!" + ref(column, 0L),
+                    labelRef: "Sheet1!" + ref(0L, 1L) + ":" + ref(0L, rows),
+                    valueRef: "Sheet1!" + ref(column, 1L) + ":" + ref(column, rows)
+                }
+            )
+    }
+    return (
+        chart.{series: columns.toArray()},
+        writeXlsx(XlsxWorkbook([XlsxSheet("Sheet1", cells.toArray())]))
+    )
+}
+
+private fun chartBytes(chart: XlsxChart, workbookId: String): Array<Byte> {
+    val root = Xml.parse(writeChart(chart)).root
+    val buffer = StringBuilder()
+    val w = XmlWriter { s -> buffer.append(s) }
+    w.declaration()
+    w.startElement(root.name, root.attributes)
+    for (node in root.elements())
+        w.writeElement(node)
+    if (workbookId != "") {
+        w
+            .startElement(
+                "c:externalData",
+                [XmlAttribute("xmlns:r", relNS), XmlAttribute("r:id", workbookId)]
+            )
+        w.emptyElement("c:autoUpdate", [XmlAttribute("val", "0")])
+        w.endElement()
+    }
+    w.endElement()
+    w.finish()
+    return buffer.toString().toByteArray()
+}
+
+// Images, chart styles and the embedded workbook use IDs scoped to the chart,
+// independent of the slide or shape IDs. Never create an external data connection.
+internal fun addChart(pkg: OpcBuilder, path: String, shape: PptxShape, serial: String) {
+    val source = shape.source
+    val raw = shape.embedded?.data ?: []
+    val current = shape.chart
+    val original = source?.original?.chart ?: None
+    val unchanged = raw.size > 0L && pptxSameChart(current, original)
+    val assets = source?.links ?: []
+    var packageId = ""
+    var n = 0L
+    val sameValues = when (current) {
+        case Some(val value) ->
+            pptxSameChart(
+                Some(value.{title: original?.title ?: "", kind: original?.kind ?: ""}), original
+            )
+        case None -> true
+    }
+    for (link in assets) {
+        if (link.link != "" || link.data.size == 0L) continue
+        val workbook = link.kind.endsWith("/package")
+        if (workbook && !sameValues) continue
+        n += 1L
+        val filename = if (workbook)
+            "ppt/embeddings/workbook" + serial + ".xlsx"
+        else
+            "ppt/charts/asset" +
+                serial +
+                "-" +
+                n.toString() +
+                (if (link.mime.startsWith("image/")) ".bin" else ".xml")
+        if (workbook) packageId = link.id
+        pkg.add(filename, link.mime, link.data)
+        pkg.relate(path, OpcRelationship(link.id, link.kind, filename))
+    }
+    val data = if (unchanged)
+        raw
+    else {
+        val chart = current ?: throw IllegalArgumentException(Some("Missing chart data"))
+        if (sameValues && packageId != "")
+            chartBytes(chart, packageId)
+        else {
+            val(prepared, workbook) = chartWorkbook(chart)
+            val filename = "ppt/embeddings/workbook" + serial + ".xlsx"
+            pkg.add(filename, workbookMime, workbook)
+            val id = "scoopData" + serial
+            pkg.relate(path, OpcRelationship(id, relNS + "/package", filename))
+            chartBytes(prepared, id)
+        }
+    }
+    pkg.add(path, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml", data)
+}

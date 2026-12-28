@@ -2,12 +2,56 @@ package scoop.office.xlsx
 
 import scoop.collections.*
 import scoop.text.*
+import scoop.math.*
 import scoop.xml.*
 
 /** Values allowed in one worksheet column. Column numbers are absolute and zero-based. */
-public struct XlsxFilter(val column: Long, val values: Array<String>, val blank: Boolean = false)
+public struct XlsxFilter(
+    val column: Long,
+    val values: Array<String> = [],
+    val blank: Boolean = false,
+    val dates: Array<String> = [],
+    val color: String = "",
+    val font: Boolean = false,
+    val iconSet: String = "",
+    val icon: Long = -1L,
+    val operator: String = "",
+    val second: String = "",
+    val either: Boolean = false
+)
 
-internal fun readFilters(sheet: XmlElement, limit: Long): Array<XlsxFilter> {
+private val dateKeys = ["year", "month", "day", "hour", "minute", "second"]
+
+private fun dateGroup(raw: String): String? {
+    val parts = raw
+        .trim()
+        .replace("T", "-")
+        .replace(" ", "-")
+        .replace(":", "-")
+        .replace("/", "-")
+        .split('-')
+    if (parts.size == 0L || parts.size > 6L) return None
+    val limits = [9999L, 12L, 31L, 23L, 59L, 59L]
+    var code = ""
+    for (i in 0L..<parts.size) {
+        val n = parts[i].toLongOrNone() ?: return None
+        if (n > limits[i] || n < (if (i == 0L) 1900L else if (i < 3L) 1L else 0L)) return None
+        if (i > 0L) code += "-"
+        code += n.toString().padStart(if (i == 0L) 4L else 2L, '0')
+    }
+    if (parts.size >=
+        3L &&
+        xlsxDateSerial(code.substring(0L, 10L)) ==
+        None &&
+        !code.startsWith("1900-02-29")
+    )
+        return None
+    return Some(code)
+}
+
+internal fun readFilters(sheet: XmlElement, limit: Long, formats: Array<XmlElement>): Array<
+    XlsxFilter
+> {
     val root = sheet.child("autoFilter")
     val area = cellRange(root.attr("ref")) ?: return []
     val filters = ArrayList<XlsxFilter>()
@@ -16,34 +60,135 @@ internal fun readFilters(sheet: XmlElement, limit: Long): Array<XlsxFilter> {
         if (!child.ss("filterColumn")) continue
         val id = child.number("colId", -1L)
         if (id < 0L || id > area.lastColumn - area.column) continue
+        val col = area.column + id
         val items = child.child("filters")
         val list = ArrayList<String>()
+        val dates = ArrayList<String>()
         for (item in items.elements()) {
-            if (!item.ss("filter")) continue
             requireSheet(remaining > 0L, "Too many filter values")
             remaining -= 1L
-            list.add(decodeString(item.attr("val")))
+            if (item.ss("filter")) list.add(decodeString(item.attr("val")))
+            if (item.ss("dateGroupItem")) {
+                var raw = ""
+                for (key in dateKeys) {
+                    if (raw != "") raw += "-"
+                    raw += item.attr(key)
+                    if (key == item.attr("dateTimeGrouping")) break
+                }
+                dates.add(dateGroup(raw) ?: continue)
+            }
         }
-        if (list.size > 0L || items.has("blank"))
-            filters.add(XlsxFilter(area.column + id, list.toArray(), items.has("blank")))
+        val dxf = child.child("colorFilter")
+        val index = dxf.number("dxfId", -1L)
+        val icon = child.child("iconFilter")
+        val custom = child.child("customFilters")
+        if (list.size > 0L || dates.size > 0L || items.has("blank"))
+            filters.add(XlsxFilter(col, list.toArray(), items.has("blank"), dates.toArray()))
+        else if (index >= 0L && index < formats.size) {
+            val font = dxf.attr("cellColor", "1") in ["0", "false"]
+            val style = formats[index]
+            var color = if (font)
+                rgb(style.child("font").child("color"))
+            else
+                rgb(style.first("bgColor"))
+            if (color == "" && !font) color = rgb(style.first("fgColor"))
+            if (color != "") filters.add(XlsxFilter(col, color = color, font = font))
+        } else if (icon !== missing && icon.attr("iconSet") != "")
+            filters
+                .add(
+                    XlsxFilter(
+                        col,
+                        iconSet = icon.attr("iconSet"),
+                        icon = icon.number("iconId", -1L)
+                    )
+                )
+        else if (custom !== missing) {
+            val ops = ArrayList<String>()
+            for (item in custom.elements()) {
+                if (!item.ss("customFilter") || ops.size >= 2L) continue
+                list.add(decodeString(item.attr("val")))
+                ops.add(item.attr("operator", "equal"))
+            }
+            if (ops.size > 0L)
+                filters
+                    .add(
+                        XlsxFilter(
+                            col, list.toArray(), operator = ops[0L],
+                            second = if (ops.size == 2L) ops[1L] else "", either = !custom
+                                .has("and")
+                        )
+                    )
+        }
     }
     return filters.toArray()
 }
 
-internal fun writeFilters(xml: XmlWriter, sheet: XlsxSheet) {
+internal fun filterStyles(sheet: XlsxSheet): Array<XlsxRule> {
+    val styles = ArrayList<XlsxRule>()
+    for (f in sheet.filters)
+        if (f.color != "")
+            styles
+                .add(
+                    XlsxRule(
+                        XlsxMerge(0L, 0L, 0L, 0L), "colorFilter",
+                        color = if (f.font) "" else f.color, font = if (f.font) f.color else ""
+                    )
+                )
+    return styles.toArray()
+}
+
+internal fun writeFilters(xml: XmlWriter, sheet: XlsxSheet, offset: Long) {
     if (sheet.autoFilter == "") return
     val area = cellRange(sheet.autoFilter) ?: return
     xml.startElement("autoFilter", [a("ref", sheet.autoFilter)])
+    var dxf = offset
     for (f in sheet.filters) {
         requireSheet(
             f.column >= area.column && f.column <= area.lastColumn,
             "Column outside filter"
         )
         xml.startElement("filterColumn", [a("colId", (f.column - area.column).toString())])
-        if (f.blank) xml.startElement("filters", [a("blank", "1")]) else xml.startElement("filters")
-        for (value in f.values)
-            xml.emptyElement("filter", [a("val", encodeString(value))])
-        xml.endElement()
+        if (f.color != "") {
+            xml
+                .emptyElement(
+                    "colorFilter",
+                    [a("dxfId", dxf.toString()), a("cellColor", if (f.font) "0" else "1")]
+                )
+            dxf += 1L
+        } else if (f.iconSet != "") {
+            val attrs = ArrayList<XmlAttribute>()
+            attrs.add(a("iconSet", f.iconSet))
+            if (f.icon >= 0L) attrs.add(a("iconId", f.icon.toString()))
+            xml.emptyElement("iconFilter", attrs.toArray())
+        } else if (f.operator != "") {
+            xml.startElement("customFilters", [a("and", if (f.either) "0" else "1")])
+            for (i in 0L..<min(f.values.size, 2L))
+                xml
+                    .emptyElement(
+                        "customFilter",
+                        [
+                            a("operator", if (i == 0L) f.operator else f.second),
+                            a("val", encodeString(f.values[i]))
+                        ]
+                    )
+            xml.endElement()
+        } else {
+            if (f.blank)
+                xml.startElement("filters", [a("blank", "1")])
+            else
+                xml.startElement("filters")
+            for (value in f.values)
+                xml.emptyElement("filter", [a("val", encodeString(value))])
+            for (value in f.dates) {
+                val parts = (dateGroup(value) ?: continue).split('-')
+                val attrs = ArrayList<XmlAttribute>()
+                for (i in 0L..<parts.size)
+                    attrs.add(a(dateKeys[i], parts[i]))
+                attrs.add(a("dateTimeGrouping", dateKeys[parts.size - 1L]))
+                xml.emptyElement("dateGroupItem", attrs.toArray())
+            }
+            xml.endElement()
+        }
         xml.endElement()
     }
     xml.endElement()
@@ -53,6 +198,19 @@ internal fun writeFilterNames(xml: XmlWriter, book: XlsxWorkbook) {
     var opened = false
     for (i in 0L..<book.sheets.size) {
         val sheet = book.sheets[i]
+        if (hasSlicers(sheet)) {
+            if (!opened) {
+                xml.startElement("definedNames")
+                opened = true
+            }
+            for (j in 0L..<sheet.pivots.size)
+                for (k in 0L..<sheet.pivots[j].slicers.size) {
+                    val code = slicerCode((i + 1L).toString(), j, k)
+                    xml.startElement("definedName", [a("name", "Slicer_" + code)])
+                    xml.text("#N/A")
+                    xml.endElement()
+                }
+        }
         val range = cellRange(sheet.autoFilter) ?: continue
         if (!opened) {
             xml.startElement("definedNames")
@@ -83,11 +241,18 @@ internal fun writeFilterNames(xml: XmlWriter, book: XlsxWorkbook) {
 
 // A row is visible if each filter passes. Count matches sparsely so reading a
 // worksheet filtered over whole columns does not materialize a million rows.
-private class Matches(sheet: XlsxSheet, area: XlsxMerge) {
+private class Matches(
+    sheet: XlsxSheet,
+    area: XlsxMerge,
+    styles: Array<XlsxStyle>,
+    system: Boolean
+) {
     private val hits = HashMap<Long, Long>()
     private var needed = 0L
     init {
+        val filters = HashMap<Long, XlsxFilter>()
         val allowed = HashMap<Long, HashMap<String, Boolean>>()
+        var useStyle = false
         for (f in sheet.filters) {
             val values = HashMap<String, Boolean>()
             for (value in f.values) {
@@ -95,30 +260,98 @@ private class Matches(sheet: XlsxSheet, area: XlsxMerge) {
                 val number = value.toDoubleOrNone()
                 if (number?.isFinite() == Some(true)) values[number!!.toString()] = true
             }
-            if (f.blank) values[""] = true else needed += 1L
+            for (date in f.dates)
+                values["date:" + (dateGroup(date) ?: continue)] = true
+            if (f.color != "" || f.iconSet != "") useStyle = true
+            if (!f.blank) needed += 1L
             allowed[f.column] = values
+            filters[f.column] = f
         }
+        val markers = if (useStyle) xlsxHighlights(sheet) else HashMap<Long, XlsxHighlight>()
         for (c in sheet.cells) {
-            if (c.row <= area.row || c.row > area.lastRow || c.value == "") continue
+            if (c.row <= area.row || c.row > area.lastRow) continue
+            val f = filters[c.column] ?: continue
             val values = allowed[c.column] ?: continue
-            var match = values[c.value.lowercaseAscii()] == Some(true)
-            if (!match && c.kind == "number")
-                match = values[c.value.toDouble().toString()] == Some(true)
-            if (!match && c.kind == "boolean")
-                match = values[if (c.value == "1") "true" else "false"] == Some(true)
-            val blank = values[""] == Some(true)
-            if (match != blank) hits[c.row] = (hits[c.row] ?: 0L) + (if (match) 1L else -1L)
+            val match = if (f.color != "" || f.iconSet != "") {
+                val marker = markers[c.row * 16384L + c.column] ?: XlsxHighlight()
+                if (f.iconSet != "")
+                    marker.iconSet == f.iconSet && marker.icon == f.icon
+                else {
+                    val style = if (c.style >= 0L && c.style < styles.size)
+                        styles[c.style]
+                    else
+                        XlsxStyle()
+                    val color = if (f.font) {
+                        val ink = xlsxFormatColor(c, style)
+                        if (marker.font != "") marker.font else if (ink != "") ink else style.color
+                    } else if (marker.background != "") marker.background else style.background
+                    f.color.uppercaseAscii() == color.uppercaseAscii()
+                }
+            } else if (c.value == "")
+                f.blank
+            else if (f.operator != "")
+                compareFilter(f, c)
+            else {
+                var accepted = values[c.value.lowercaseAscii()] == Some(true)
+                if (!accepted && c.kind == "number")
+                    accepted = values[c.value.toDouble().toString()] == Some(true)
+                if (!accepted && c.kind == "boolean")
+                    accepted = values[if (c.value == "1") "true" else "false"] == Some(true)
+                if (!accepted && f.dates.size > 0L) {
+                    val date = if (c.kind == "number")
+                        xlsxFormatNumber(c.value, "yyyy-mm-dd-hh:mm:ss", system).replace(":", "-")
+                    else
+                        c.value.replace("T", "-").replace(":", "-")
+                    for (length in [4L, 7L, 10L, 13L, 16L, 19L]) {
+                        if (date.charLength < length) break
+                        if (values["date:" + date.substring(0L, length)] == Some(true)) {
+                            accepted = true
+                            break
+                        }
+                    }
+                }
+                accepted
+            }
+            if (match != f.blank) hits[c.row] = (hits[c.row] ?: 0L) + (if (match) 1L else -1L)
         }
     }
     fun accepts(row: Long): Boolean = (hits[row] ?: 0L) == needed
 }
 
+private fun compareFilter(f: XlsxFilter, c: XlsxCell): Boolean {
+    fun test(op: String, value: String): Boolean {
+        val n = value.toDoubleOrNone()
+        if (n != None && c.kind != "number" && op != "equal" && op != "notEqual") return false
+        val numeric = n != None && c.kind == "number"
+        val cmp = if (numeric)
+            c.value.toDouble().compareTo(n!!)
+        else
+            c.value.uppercaseAscii().compareTo(value.uppercaseAscii())
+        return when (op) {
+            case "greaterThan" -> cmp > 0L
+            case "greaterThanOrEqual" -> cmp >= 0L
+            case "lessThan" -> cmp < 0L
+            case "lessThanOrEqual" -> cmp <= 0L
+            else -> (op == "equal") == (if (!numeric) sheetWildcard(value, c.value) else cmp == 0L)
+        }
+    }
+    if (f.values.size == 0L) return false
+    val first = test(f.operator, f.values[0L])
+    if (f.second == "" || f.values.size < 2L) return first
+    val second = test(f.second, f.values[1L])
+    return if (f.either) first || second else first && second
+}
+
 // Excel serializes both manual and filter hiding as hidden="1". Matching
 // hidden rows, and all hidden rows outside the range, are manual.
-internal fun markFilteredRows(sheet: XlsxSheet): XlsxSheet {
+internal fun markFilteredRows(
+    sheet: XlsxSheet,
+    styles: Array<XlsxStyle>,
+    system: Boolean
+): XlsxSheet {
     if (sheet.filters.size == 0L || sheet.rows.size == 0L) return sheet
     val area = cellRange(sheet.autoFilter) ?: return sheet
-    val matches = Matches(sheet, area)
+    val matches = Matches(sheet, area, styles, system)
     return sheet.{
         rows: Array<XlsxRow>(sheet.rows.size) { i ->
             val row = sheet.rows[i]
@@ -143,16 +376,20 @@ public fun clearXlsxFilter(sheet: XlsxSheet): XlsxSheet {
         if (!row.filtered)
             rows.add(row)
         else if (row.height > 0.0 || row.keepHidden)
-            rows.add(XlsxRow(row.index, row.height, row.keepHidden))
+            rows.add(row.{hidden: row.keepHidden, filtered: false, keepHidden: false})
     }
     return sheet.{rows: rows.toArray(), autoFilter: "", filters: []}
 }
 
-internal fun refreshXlsxFilters(sheet: XlsxSheet): XlsxSheet {
+public fun refreshXlsxFilters(
+    sheet: XlsxSheet,
+    styles: Array<XlsxStyle> = [],
+    system: Boolean = false
+): XlsxSheet {
     val visible = clearXlsxFilter(sheet)
     val area = cellRange(sheet.autoFilter) ?: return visible
     if (sheet.filters.size == 0L) return visible.{autoFilter: sheet.autoFilter}
-    val matches = Matches(sheet, area)
+    val matches = Matches(sheet, area, styles, system)
     val records = HashMap<Long, XlsxRow>()
     val rows = ArrayList<XlsxRow>()
     for (row in visible.rows)
@@ -165,9 +402,145 @@ internal fun refreshXlsxFilters(sheet: XlsxSheet): XlsxSheet {
         if (matches.accepts(r)) {
             if (row != None) rows.add(row!!)
         } else
-            rows.add(XlsxRow(r, row?.height ?: 0.0, true, true, row?.hidden == Some(true)))
+            rows
+                .add(
+                    XlsxRow(
+                        r,
+                        row?.height ?: 0.0,
+                        true,
+                        true,
+                        row?.hidden == Some(true),
+                        row?.automatic == Some(true)
+                    )
+                )
     }
     return sheet.{rows: rows.toArray()}
+}
+
+/** Add or replace the criterion of one column. Two ranges with identical
+ * header and end rows refer to one table, even when selected one column at a time. */
+public fun editXlsxFilter(
+    sheet: XlsxSheet,
+    area: XlsxMerge,
+    column: Long,
+    kind: String,
+    value: String,
+    styles: Array<XlsxStyle> = [],
+    date1904: Boolean = false
+): XlsxSheet {
+    val existing = cellRange(sheet.autoFilter)
+    val current = existing !=
+        None &&
+        column >=
+        existing!!.column &&
+        column <=
+        existing!!.lastColumn &&
+        area.row >=
+        existing!!.row &&
+        area.lastRow <=
+        existing!!.lastRow
+    val same = (existing?.row == Some(area.row) && existing?.lastRow == Some(area.lastRow)) ||
+        current
+    val box = if (same)
+        existing!!.{
+            column: min(area.column, existing!!.column),
+            lastColumn: max(area.lastColumn, existing!!.lastColumn)
+        }
+    else
+        area
+    if (kind == "remove" && !same) return sheet
+    requireSheet(
+        box.lastRow > box.row && column >= box.column && column <= box.lastColumn,
+        "请选择带标题行的数据区域"
+    )
+    val filters = ArrayList<XlsxFilter>()
+    if (same)
+        for (f in sheet.filters)
+            if (f.column != column) filters.add(f)
+    if (kind != "remove") {
+        val entries = ArrayList<String>()
+        val f = when (kind) {
+            case "date" -> {
+                for (date in value.replace("，", ",").split(','))
+                    entries
+                        .add(
+                            dateGroup(date) ?:
+                                throw IllegalArgumentException(
+                                    Some("按年、月或日筛选，如 2025,2026-03,2026-04-05")
+                                )
+                        )
+                XlsxFilter(column, dates = entries.toArray())
+            }
+
+            case "font" -> colorFilter(column, value, true)
+            case "fill" -> colorFilter(column, value, false)
+
+            case "icon" -> {
+                val set = if (value.contains(':')) value.substringBefore(':') else "3Arrows"
+                val icon = value.substringAfter(':').trim().toLongOrNone() ?: -1L
+                requireSheet(icon >= 0L && icon < iconCount(set), "请输入图标编号，0 为低，1 为中，2 为高")
+                XlsxFilter(column, iconSet = set, icon = icon)
+            }
+
+            case "compare" -> {
+                val pairs = value.replace("，", ",").split(',')
+                requireSheet(pairs.size <= 2L, "请输入至多两个比较条件")
+                val ops = ArrayList<String>()
+                for (raw in pairs) {
+                    val text = raw.trim()
+                    val symbols = [">=", "<=", "<>", ">", "<", "="]
+                    val names = [
+                        "greaterThanOrEqual",
+                        "lessThanOrEqual",
+                        "notEqual",
+                        "greaterThan",
+                        "lessThan",
+                        "equal"
+                    ]
+                    var matched = false
+                    for (i in 0L..<symbols.size)
+                        if (text.startsWith(symbols[i])) {
+                            ops.add(names[i])
+                            entries.add(text.substring(symbols[i].charLength).trim())
+                            matched = true
+                            break
+                        }
+                    requireSheet(matched, "请输入比较条件，例如 >=10, <50")
+                }
+                XlsxFilter(
+                    column,
+                    entries.toArray(),
+                    operator = ops[0L],
+                    second = if (ops.size > 1L) ops[1L] else ""
+                )
+            }
+
+            case "values" -> {
+                var blank = false
+                for (item in value.replace("，", ",").split(','))
+                    if (item.trim() == "") blank = true else entries.add(item.trim())
+                XlsxFilter(column, entries.toArray(), blank)
+            }
+
+            else ->
+                if (value == "") XlsxFilter(column, blank = true) else XlsxFilter(column, [value])
+        }
+        filters.add(f)
+    }
+    if (filters.size == 0L) return clearXlsxFilter(sheet)
+    return refreshXlsxFilters(
+        sheet.{autoFilter: boxName(box), filters: filters.toArray()},
+        styles,
+        date1904
+    )
+}
+
+private fun colorFilter(column: Long, value: String, font: Boolean): XlsxFilter {
+    val color = value.trim().replace("#", "").uppercaseAscii()
+    requireSheet(color.charLength == 6L, "请输入六位十六进制色值，如 #FFC7CE")
+    for (ch in color.toMutableCharArray())
+        requireSheet("0123456789ABCDEF".contains(ch), "色值无效")
+    return XlsxFilter(column, color = color, font = font)
 }
 
 /** Replace any existing filter. The first row is a header and the first

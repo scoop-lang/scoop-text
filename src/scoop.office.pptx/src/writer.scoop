@@ -1,6 +1,6 @@
 package scoop.office.pptx
 
-import scoop.collections.HashMap
+import scoop.collections.*
 import scoop.office.objects.OfficeObject
 import scoop.office.opc.*
 import scoop.text.*
@@ -73,13 +73,26 @@ private fun XmlWriter.transform(t: PptxShape, table: Boolean = false) {
         )
     emptyElement("a:off", [a("x", units(t.x)), a("y", units(t.y))])
     emptyElement("a:ext", [a("cx", units(t.width)), a("cy", units(t.height))])
+    if (t.kind == "group") {
+        val v = t.viewport
+        emptyElement("a:chOff", [a("x", units(v.x)), a("y", units(v.y))])
+        emptyElement("a:chExt", [a("cx", units(v.width)), a("cy", units(v.height))])
+    }
     endElement()
 }
 
 private fun XmlWriter.identify(tag: String, t: PptxShape, id: Long) {
     startElement("p:nv" + tag + "Pr")
     val name = if (t.name == "") "Shape " + id.toString() else t.name
-    emptyElement("p:cNvPr", [a("id", id.toString()), a("name", name), a("descr", t.description)])
+    emptyElement(
+        "p:cNvPr",
+        [
+            a("id", id.toString()),
+            a("name", name),
+            a("descr", t.description),
+            a("hidden", bit(t.hidden))
+        ]
+    )
     if (tag == "Sp" && t.placeholder == "" && (t.kind == "text" || t.kind == "object"))
         emptyElement("p:cNvSpPr", [a("txBox", "1")])
     else
@@ -243,70 +256,272 @@ private class PowerPoint(private val deck: PptxPresentation) {
         w.endElement()
     }
 
+    private fun runStyle(w: XmlWriter, path: String, run: PptxRun) {
+        val f = run.font
+        w
+            .startElement(
+                "a:rPr",
+                [
+                    a("sz", units(f.size, 100.0)),
+                    a("b", bit(f.bold)),
+                    a("i", bit(f.italic)),
+                    a("u", if (f.underline) "sng" else "none")
+                ]
+            )
+        w.rgb(f.color)
+        w.emptyElement("a:latin", [a("typeface", f.family)])
+        if (run.hyperlink != "")
+            w
+                .emptyElement(
+                    "a:hlinkClick",
+                    [a("r:id", relate(path, "hyperlink", run.hyperlink, true))]
+                )
+        w.endElement()
+    }
+
     private fun text(w: XmlWriter, path: String, t: PptxShape, inCell: Boolean = false) {
+        val src = t.source
+        val body = (src?.element ?: blank).child("txBody")
+        val links = src?.links ?: []
+        val ns = src?.namespaces ?: []
+        val prior = src?.original?.paragraphs ?: []
+        val source = body.elements().filter { e -> e.localName == "p" }
         w.startElement(if (inCell) "a:txBody" else "p:txBody")
-        w.emptyElement("a:bodyPr")
-        w.emptyElement("a:lstStyle")
-        for (p in pptxParagraphs(t)) {
+        for (name in ["bodyPr", "lstStyle"]) {
+            val e = body.child(name)
+            if (e === blank) w.emptyElement("a:" + name) else copyXml(w, path, e, links, ns)
+        }
+        val paragraphs = pptxParagraphs(t)
+        for (i in 0L..<paragraphs.size) {
+            val p = paragraphs[i]
+            val original = if (i < source.size) source[i] else blank
+            val old = if (i < prior.size) prior[i] else PptxParagraph([])
+            // Text-only edits keep paragraph spacing, list counters and run properties
+            // such as language, East Asian faces and baseline from the original XML.
             w.startElement("a:p")
-            val align = when (p.align) {
-                case "center" -> "ctr"
-                case "right" -> "r"
-                case "justify" -> "just"
-                else -> "l"
+            if (i <
+                prior.size &&
+                old.align ==
+                p.align &&
+                old.level ==
+                p.level &&
+                old.bullet ==
+                p.bullet
+            )
+                copyXml(w, path, original.child("pPr"), links, ns)
+            else {
+                val align = when (p.align) {
+                    case "center" -> "ctr"
+                    case "right" -> "r"
+                    case "justify" -> "just"
+                    else -> "l"
+                }
+                w.startElement("a:pPr", [a("algn", align), a("lvl", p.level.toString())])
+                if (p.bullet == "")
+                    w.emptyElement("a:buNone")
+                else
+                    w.emptyElement("a:buChar", [a("char", p.bullet)])
+                w.endElement()
             }
-            w.startElement("a:pPr", [a("algn", align), a("lvl", p.level.toString())])
-            if (p.bullet == "")
-                w.emptyElement("a:buNone")
-            else
-                w.emptyElement("a:buChar", [a("char", p.bullet)])
-            w.endElement()
+            val runs = original
+                .elements()
+                .filter { e -> e.localName == "r" || e.localName == "fld" || e.localName == "br" }
+            var cursor = 0L
             for (run in p.runs) {
-                val f = run.font
+                var index = cursor
+                while (index < old.runs.size && index < runs.size) {
+                    val r = old.runs[index]
+                    if (r.font ==
+                        run.font &&
+                        r.hyperlink ==
+                        run.hyperlink &&
+                        r.field ==
+                        run.field &&
+                        (runs[index].localName == "br") ==
+                        (run.text == "\n")
+                    )
+                        break
+                    index += 1L
+                }
+                val keep = index < old.runs.size && index < runs.size
+                if (keep) cursor = index + 1L
+                if (run.text == "\n" && run.field == "") {
+                    if (keep) copyXml(w, path, runs[index], links, ns) else w.emptyElement("a:br")
+                    continue
+                }
                 var first = true
                 for (piece in run.text.split('\n')) {
                     if (!first) w.emptyElement("a:br")
                     first = false
-                    w.startElement("a:r")
-                    w
-                        .startElement(
-                            "a:rPr",
-                            [
-                                a("sz", units(f.size, 100.0)),
-                                a("b", bit(f.bold)),
-                                a("i", bit(f.italic)),
-                                a("u", if (f.underline) "sng" else "none")
-                            ]
-                        )
-                    w.rgb(f.color)
-                    w.emptyElement("a:latin", [a("typeface", f.family)])
-                    if (run.hyperlink != "")
-                        w
-                            .emptyElement(
-                                "a:hlinkClick",
-                                [a("r:id", relate(path, "hyperlink", run.hyperlink, true))]
-                            )
-                    w.endElement()
+                    if (run.field != "")
+                        w.startElement("a:fld", [a("type", run.field), a("id", run.fieldId)])
+                    else
+                        w.startElement("a:r")
+                    if (keep)
+                        copyXml(w, path, runs[index].child("rPr"), links, ns)
+                    else
+                        runStyle(w, path, run)
+                    if (keep && run.field != "")
+                        copyXml(w, path, runs[index].child("pPr"), links, ns)
                     w.startElement("a:t")
                     w.text(piece)
                     w.endElement()
                     w.endElement()
                 }
             }
+            copyXml(w, path, original.child("endParaRPr"), links, ns)
             w.endElement()
         }
         w.endElement()
     }
 
+    // Copy the original XML with the source's inherited namespaces and remap
+    // only passive resources. Prefixes and relationship identifiers are part-local.
+    private fun copyXml(
+        w: XmlWriter,
+        path: String,
+        node: XmlElement,
+        links: Array<PptxResource>,
+        namespaces: Array<XmlAttribute> = [],
+        replacements: Array<XmlAttribute> = []
+    ) {
+        if (node === blank) return
+        val attrs = ArrayList<XmlAttribute>()
+        for (ns in namespaces)
+            if ((ns.name == "xmlns" || ns.name.startsWith("xmlns:")) &&
+                node.attribute(ns.name) ==
+                None
+            )
+                attrs.add(ns)
+        for (attr in node.attributes) {
+            var omit = false
+            for (replacement in replacements)
+                if (replacement.name == attr.name) omit = true
+            if (omit) continue
+            if (attr.namespaceUri ==
+                Some(relNS) ||
+                attr.namespaceUri ==
+                Some("http://purl.oclc.org/ooxml/officeDocument/relationships")
+            ) {
+                for (r in links)
+                    if (r.id == attr.value) {
+                        if (r.link != "")
+                            attrs.add(a(attr.name, relate(path, "hyperlink", r.link, true)))
+                        else if (r.kind.endsWith("/image") && r.data.size > 0L)
+                            attrs.add(a(attr.name, resource(path, r.data, r.mime, true)))
+                    }
+            } else
+                attrs.add(attr)
+        }
+        for (x in replacements)
+            attrs.add(x)
+        w.startElement(node.name, attrs.toArray())
+        for (child in node.children)
+            when (child) {
+                case XmlNode.Element(val e) -> copyXml(w, path, e, links)
+                case XmlNode.Text(val s) -> w.text(s)
+                case XmlNode.CData(val s) -> w.cdata(s)
+                else -> Unit
+            }
+        w.endElement()
+    }
+
+    private fun originalShape(w: XmlWriter, path: String, t: PptxShape, id: Long): Boolean {
+        val src = t.source ?: return false
+        val old = src.original
+        val node = src.element
+        if (node.namespaceUri !=
+            Some(presentationNS) ||
+            id !=
+            old.id ||
+            id <
+            2L ||
+            old.kind !=
+            t.kind ||
+            t.kind ==
+            "object" ||
+            t.kind ==
+            "chart" ||
+            t.kind ==
+            "group" ||
+            old.name !=
+            t.name ||
+            old.description !=
+            t.description ||
+            old.hidden !=
+            t.hidden ||
+            old.placeholder !=
+            t.placeholder ||
+            old.placeholderIndex !=
+            t.placeholderIndex ||
+            old.fill !=
+            t.fill ||
+            old.stroke !=
+            t.stroke ||
+            old.align !=
+            t.align ||
+            old.font !=
+            t.font ||
+            old.image !==
+            t.image ||
+            !pptxSameTable(old.table, t.table)
+        )
+            return false
+        val sameGeometry = old.x ==
+            t.x &&
+            old.y ==
+            t.y &&
+            old.width ==
+            t.width &&
+            old.height ==
+            t.height &&
+            old.rotation ==
+            t.rotation &&
+            old.flipX ==
+            t.flipX &&
+            old.flipY ==
+            t.flipY
+        val sameText = old.text == t.text && sameRuns(old.paragraphs, t.paragraphs)
+        if (sameText && (sameGeometry || (t.inherited && old.inherited))) {
+            copyXml(w, path, node, src.links, src.namespaces)
+            return true
+        }
+        if (t.kind == "table") return false
+        val attrs = ArrayList<XmlAttribute>()
+        for (attr in src.namespaces)
+            if (node.attribute(attr.name) == None) attrs.add(attr)
+        for (attr in node.attributes)
+            attrs.add(attr)
+        w.startElement(node.name, attrs.toArray())
+        var body = false
+        for (e in node.elements()) {
+            if (e.localName == "txBody") body = true
+            if (!sameText && e.localName == "txBody")
+                text(w, path, t)
+            else if (e.localName == "spPr" && !sameGeometry && !t.inherited) {
+                w.startElement(e.name, e.attributes)
+                w.transform(t)
+                for (child in e.elements())
+                    if (child.localName != "xfrm") copyXml(w, path, child, src.links)
+                w.endElement()
+            } else
+                copyXml(w, path, e, src.links)
+        }
+        if (!sameText && !body) text(w, path, t)
+        w.endElement()
+        return true
+    }
+
     private fun table(w: XmlWriter, path: String, t: PptxShape, id: Long) {
         val rows = t.text.split('\n')
-        var cols = 1L
-        for (row in rows) {
-            val n = row.split('\t').size
-            if (n > cols) cols = n
-        }
-        if (cols > 1000000L / rows.size)
-            throw IllegalArgumentException(Some("too many PPTX table cells"))
+        val grid = pptxTable(t)
+        val cols = grid.widths.size
+        val src = t.source
+        val old = src?.original?.table ?: None
+        val sourceRows = (src?.element ?: blank)
+            .first("tbl")
+            .elements()
+            .filter { x -> x.localName == "tr" }
         w.startElement("p:graphicFrame")
         w.identify("GraphicFrame", t, id)
         w.transform(t, true)
@@ -317,27 +532,131 @@ private class PowerPoint(private val deck: PptxPresentation) {
                 [a("uri", "http://schemas.openxmlformats.org/drawingml/2006/table")]
             )
         w.startElement("a:tbl")
-        w.emptyElement("a:tblPr")
-        w.startElement("a:tblGrid")
-        for (_ in 0L..<cols)
-            w.emptyElement("a:gridCol", [a("w", units(t.width / cols.toDouble()))])
+        w
+            .startElement(
+                "a:tblPr",
+                [
+                    a("firstRow", bit(grid.firstRow)),
+                    a("bandRow", bit(grid.bandRow)),
+                    a("firstCol", bit(grid.firstCol)),
+                    a("lastRow", bit(grid.lastRow)),
+                    a("lastCol", bit(grid.lastCol)),
+                    a("bandCol", bit(grid.bandCol))
+                ]
+            )
+        if (grid.styleId != "") {
+            w.startElement("a:tableStyleId")
+            w.text(grid.styleId)
+            w.endElement()
+        }
         w.endElement()
-        for (row in rows) {
-            w.startElement("a:tr", [a("h", units(t.height / rows.size.toDouble()))])
-            val cells = row.split('\t')
+        w.startElement("a:tblGrid")
+        val xs = edges(grid.widths, t.width)
+        val ys = edges(grid.heights, t.height)
+        for (c in 0L..<cols)
+            w.emptyElement("a:gridCol", [a("w", units(xs[c + 1L] - xs[c]))])
+        w.endElement()
+        for (r in 0L..<rows.size) {
+            w.startElement("a:tr", [a("h", units(ys[r + 1L] - ys[r]))])
+            val cells = rows[r].split('\t')
+            val originals = if (r < sourceRows.size) sourceRows[r].elements() else []
             for (col in 0L..<cols) {
-                w.startElement("a:tc")
-                text(
-                    w,
-                    path,
-                    PptxShape(
-                        if (col < cells.size) cells[col] else "",
-                        font = t.font,
-                        align = t.align
-                    ),
-                    true
+                val cell = grid.cells[r * cols + col]
+                val attrs = ArrayList<XmlAttribute>()
+                if (cell.rows > 1L) attrs.add(a("rowSpan", cell.rows.toString()))
+                if (cell.columns > 1L) attrs.add(a("gridSpan", cell.columns.toString()))
+                if (cell.horizontal) attrs.add(a("hMerge", "1"))
+                if (cell.vertical) attrs.add(a("vMerge", "1"))
+                w.startElement("a:tc", attrs.toArray())
+                val previous = if (col < originals.size) originals[col] else blank
+                val oldGrid = old ?: PptxTable([], [], [])
+                val index = r * oldGrid.widths.size + col
+                val original = if (col < oldGrid.widths.size && index < oldGrid.cells.size)
+                    oldGrid.cells[index]
+                else
+                    PptxCell()
+                val plain = if (col < cells.size) cells[col] else ""
+                val rich = pptxText(cell.paragraphs)
+                val value = if (rich.replace("\n", " ").replace("\t", " ") == plain) rich else plain
+                val priorBody = previous.child("txBody")
+                if (priorBody !==
+                    blank &&
+                    sameRuns(original.paragraphs, cell.paragraphs) &&
+                    textValue(priorBody).replace("\n", " ").replace("\t", " ") ==
+                    plain &&
+                    original.align ==
+                    cell.align &&
+                    src?.original?.font ==
+                    Some(t.font) &&
+                    src?.original?.align ==
+                    Some(t.align)
                 )
-                w.emptyElement("a:tcPr")
+                    copyXml(w, path, priorBody, src!!.links, src!!.namespaces)
+                else
+                    text(
+                        w,
+                        path,
+                        PptxShape(
+                            value, font = t.font, align = if (cell.align != "")
+                                cell.align
+                            else
+                                t.align,
+                            paragraphs = cell.paragraphs,
+                            source = if (src?.links?.size == None || previous === blank)
+                                None
+                            else
+                                Some(
+                                    PptxShapeSource(
+                                        previous,
+                                        PptxShape(paragraphs = original.paragraphs),
+                                        src!!.links,
+                                        src!!.namespaces
+                                    )
+                                )
+                        ),
+                        true
+                    )
+                val props = previous.child("tcPr")
+                if (props !==
+                    blank &&
+                    sameCell(
+                        original,
+                        cell.{
+                            columns: original.columns,
+                            rows: original.rows,
+                            horizontal: original.horizontal,
+                            vertical: original.vertical,
+                            paragraphs: original.paragraphs
+                        }
+                    )
+                )
+                    copyXml(w, path, props, src!!.links, src!!.namespaces)
+                else {
+                    val tags = ["lnL", "lnT", "lnR", "lnB"]
+                    val margins = ["marL", "marT", "marR", "marB"]
+                    val properties = ArrayList<XmlAttribute>()
+                    properties.add(a("anchor", cell.anchor))
+                    if (cell.margins.size == 4L)
+                        for (i in 0L..<4L)
+                            properties.add(a(margins[i], units(cell.margins[i])))
+                    w.startElement("a:tcPr", properties.toArray())
+                    for (i in 0L..<4L) {
+                        val color = if (cell.stroke != "auto" || cell.borders.size != 4L)
+                            cell.stroke
+                        else
+                            cell.borders[i]
+                        if (color == "auto") continue
+                        val weight = if (cell.stroke != "auto" || cell.weights.size != 4L)
+                            cell.weight
+                        else
+                            cell.weights[i]
+                        w.startElement("a:" + tags[i], [a("w", units(weight))])
+                        w.rgb(color)
+                        w.endElement()
+                    }
+                    if (cell.fill != "auto") w.rgb(cell.fill)
+                    w.endElement()
+                }
                 w.endElement()
             }
             w.endElement()
@@ -347,6 +666,36 @@ private class PowerPoint(private val deck: PptxPresentation) {
     }
 
     private fun shape(w: XmlWriter, path: String, t: PptxShape, id: Long) {
+        if (originalShape(w, path, t, id)) return
+        if (t.kind == "group") {
+            w.startElement("p:grpSp")
+            w.identify("GrpSp", t, id)
+            w.startElement("p:grpSpPr")
+            w.transform(t)
+            w.endElement()
+            for (item in t.children)
+                shape(w, path, item, item.id)
+            w.endElement()
+            return
+        }
+        if (t.kind == "chart") {
+            val key = serial.toString()
+            val chart = "ppt/charts/chart" + key + ".xml"
+            addChart(pkg, chart, t, key)
+            w.startElement("p:graphicFrame")
+            w.identify("GraphicFrame", t, id)
+            w.transform(t, true)
+            w.startElement("a:graphic")
+            w.startElement("a:graphicData", [a("uri", chartNS)])
+            w
+                .emptyElement(
+                    "c:chart",
+                    [a("xmlns:c", chartNS), a("r:id", relate(path, "chart", chart))]
+                )
+            for (_ in 0L..<3L)
+                w.endElement()
+            return
+        }
         if (t.kind == "table") {
             table(w, path, t, id)
             return
@@ -363,7 +712,7 @@ private class PowerPoint(private val deck: PptxPresentation) {
             w.endElement()
         }
         w.startElement("p:spPr")
-        w.transform(t)
+        if (!t.inherited || t.placeholder == "") w.transform(t)
         val kind = if (picture || t.kind == "picture" || t.kind == "object" || t.kind == "text")
             "rect"
         else
@@ -376,6 +725,13 @@ private class PowerPoint(private val deck: PptxPresentation) {
         w.rgb(t.stroke)
         w.endElement()
         w.endElement()
+        // Generated IDs or geometry can require a new shell. Runs without
+        // explicit fonts still depend on its original theme font reference.
+        when (t.source) {
+            case Some(val src) ->
+                copyXml(w, path, src.element.child("style"), src.links, src.namespaces)
+            case None -> Unit
+        }
         if (!picture) text(w, path, t)
         when (t.embedded) {
             case Some(val item) -> objectData(w, path, item)
@@ -383,6 +739,12 @@ private class PowerPoint(private val deck: PptxPresentation) {
         }
         w.endElement()
     }
+    private val masters = ArrayList<PptxTemplate>()
+    private val masterPaths = HashMap<Long, String>()
+    private val registered = HashMap<Long, String>()
+    private val parents = HashMap<String, Long>()
+    private val layoutIds = HashMap<String, Long>()
+    private var nextLayout = 2147483649L
     private val layoutPaths = ArrayList<String>()
     private val layouts = HashMap<String, String>()
 
@@ -407,6 +769,8 @@ private class PowerPoint(private val deck: PptxPresentation) {
     }
 
     private fun layoutFor(page: PptxSlide): String {
+        val existing = registered[page.layoutId] ?: ""
+        if (existing != "") return existing
         val key = StringBuilder()
         key.append(page.layout + "|" + page.layoutName + "|")
         val slots = ArrayList<PptxShape>()
@@ -457,43 +821,84 @@ private class PowerPoint(private val deck: PptxPresentation) {
             }
         )
         val _ = relate(path, "slideMaster", master)
+        parents[path] = masters[0L].id
+        layoutIds[path] = nextLayout
+        nextLayout += 1L
         layoutPaths.add(path)
         layouts[signature] = path
         return path
     }
 
-    private fun noteSlots(text: String): Array<PptxShape> = [
-        PptxShape("", 24.0, 36.0, 492.0, 312.0, placeholder = "sldImg"),
-        PptxShape(text, 24.0, 376.0, 492.0, 280.0, placeholder = "body", placeholderIndex = 1L)
-    ]
+    private fun background(
+        w: XmlWriter,
+        path: String,
+        fill: String,
+        picture: PptxBackground,
+        source: PptxPartSource?
+    ) {
+        val prior = source?.root ?: blank
+        val bg = prior.child("cSld").child("bg")
+        val rid = bg.first("blip").rel("embed")
+        if (bg !== blank && fill == (source?.background ?: "")) {
+            var same = rid == "" && picture.bytes.size == 0L
+            for (r in source!!.links)
+                if (r.id == rid && r.data === picture.bytes) same = true
+            if (same && prior.namespaceUri == Some(presentationNS)) {
+                copyXml(w, path, bg, source!!.links, prior.attributes)
+                return
+            }
+        }
+        if (fill == "" && picture.bytes.size == 0L) return
+        w.startElement("p:bg")
+        w.startElement("p:bgPr")
+        if (picture.bytes.size == 0L)
+            w.rgb(fill)
+        else {
+            w.startElement("a:blipFill")
+            w
+                .emptyElement(
+                    "a:blip",
+                    [a("r:embed", resource(path, picture.bytes, picture.mime, true))]
+                )
+            w.startElement("a:stretch")
+            w.emptyElement("a:fillRect")
+            w.endElement()
+            w.endElement()
+        }
+        w.endElement()
+        w.endElement()
+    }
 
     private fun slide(path: String, page: PptxSlide, idx: Long, slideLayout: String) {
-        val data = xml("p:sld", [a("show", bit(!page.hidden))]) { w ->
+        val data = xml(
+            "p:sld",
+            [a("show", bit(!page.hidden)), a("showMasterSp", bit(page.showMaster))]
+        ) { w ->
             w.startElement("p:cSld", [a("name", page.name)])
-            w.startElement("p:bg")
-            w.startElement("p:bgPr")
-            w.rgb(page.background)
-            w.endElement()
-            w.endElement()
+            if (!page.inheritBackground || page.picture.bytes.size > 0L)
+                background(w, path, page.background, page.picture, page.source)
             w.startElement("p:spTree")
             w.group()
-            for (i in 0L..<page.shapes.size)
-                shape(w, path, page.shapes[i], page.shapes[i].id)
+            for (t in page.shapes)
+                shape(w, path, t, t.id)
             w.endElement()
             w.endElement()
-            w.colorMap()
+            val root = page.source?.root ?: blank
+            val colors = root.child("clrMapOvr")
+            if (colors === blank) w.colorMap() else copyXml(w, path, colors, [], root.attributes)
             w.transition(page.transition)
             w.timing(page)
         }
         content(path, "slide", data)
         val _ = relate(path, "slideLayout", slideLayout)
-        if (page.notes != "") {
+        if (page.notes != "" || page.notesPage?.id != None) {
             val notes = "ppt/notesSlides/notesSlide" + idx.toString() + ".xml"
+            val view = pptxNotesPage(deck, idx - 1L)
             content(
                 notes,
                 "notesSlide",
-                xml("p:notes", []) { w ->
-                    template(w, notes, noteSlots(page.notes))
+                xml("p:notes", [a("showMasterSp", bit(view.showMaster))]) { w ->
+                    template(w, notes, view.shapes, view.name, Some(view))
                     w.colorMap()
                 }
             )
@@ -503,13 +908,157 @@ private class PowerPoint(private val deck: PptxPresentation) {
         }
     }
 
-    private fun template(w: XmlWriter, path: String, slots: Array<PptxShape>, name: String = "") {
+    private fun template(
+        w: XmlWriter,
+        path: String,
+        slots: Array<PptxShape>,
+        name: String = "",
+        info: PptxTemplate? = None
+    ) {
         w.startElement("p:cSld", [a("name", name)])
+        when (info) {
+            case Some(val t) -> background(w, path, t.background, t.picture, t.source)
+            case None -> Unit
+        }
         w.startElement("p:spTree")
         w.group()
-        for (i in 0L..<slots.size)
-            shape(w, path, slots[i], i + 2L)
+        for (i in 0L..<slots.size) {
+            val s = slots[i]
+            shape(w, path, s, if (s.id < 2L) i + 2L else s.id)
+        }
         w.endElement()
+        w.endElement()
+    }
+
+    private fun property(w: XmlWriter, path: String, t: PptxTemplate, key: String): Boolean {
+        val source = t.source ?: return false
+        val node = source.root.child(key)
+        if (node === blank || source.root.namespaceUri != Some(presentationNS)) return false
+        val attrs: Array<XmlAttribute> = if (key == "hf" && t.kind == "notesMaster")
+            [a("sldNum", bit(t.showNumber))]
+        else
+            []
+        copyXml(w, path, node, source.links, source.root.attributes, attrs)
+        return true
+    }
+
+    private fun themePart(t: PptxTemplate, path: String, destination: String, mainTheme: Boolean) {
+        val source = t.source
+        val original = source?.design ?: deck.theme
+        val design = if (mainTheme) deck.theme else original
+        var same = original.name ==
+            design.name &&
+            original.heading ==
+            design.heading &&
+            original.body ==
+            design.body &&
+            original.colors.size ==
+            design.colors.size
+        if (same)
+            for (i in 0L..<design.colors.size)
+                if (original.colors[i] != design.colors[i]) same = false
+        val bytes = source?.themeBytes ?: []
+        val data = if (same && bytes.size > 0L) bytes else defaultTheme(design)
+        pkg.add(destination, "application/vnd.openxmlformats-officedocument.theme+xml", data)
+        val _ = relate(path, "theme", destination)
+        if (mainTheme) {
+            val _ = relate(main, "theme", destination)
+        }
+    }
+
+    private fun registerLayouts() {
+        for (t in deck.templates) {
+            if (t.id >= nextLayout) nextLayout = t.id + 1L
+            if (t.kind == "master") masters.add(t)
+        }
+        if (masters.size == 0L) masters.add(PptxTemplate(2147483648L, "master"))
+        for (i in 0L..<masters.size)
+            masterPaths[masters[i].id] = "ppt/slideMasters/slideMaster" +
+                (i + 1L).toString() +
+                ".xml"
+        for (t in deck.templates) {
+            if (t.kind != "layout") continue
+            val parent = if (masterPaths[t.parent] == None) masters[0L].id else t.parent
+            val path = "ppt/slideLayouts/slideLayout" + (layoutPaths.size + 1L).toString() + ".xml"
+            registered[t.id] = path
+            parents[path] = parent
+            layoutIds[path] = t.id
+            layoutPaths.add(path)
+            val _ = relate(path, "slideMaster", masterPaths[parent]!!)
+            content(
+                path,
+                "slideLayout",
+                xml(
+                    "p:sldLayout",
+                    [a("type", t.layout), a("preserve", "1"), a("showMasterSp", bit(t.showMaster))]
+                ) { w ->
+                    template(w, path, t.shapes, t.name, Some(t))
+                    if (!property(w, path, t, "clrMapOvr")) w.colorMap()
+                    for (key in ["transition", "timing", "hf"]) {
+                        val _ = property(w, path, t, key)
+                    }
+                }
+            )
+        }
+    }
+
+    private fun writeMasters() {
+        for (i in 0L..<masters.size) {
+            val t = masters[i]
+            val path = masterPaths[t.id]!!
+            content(
+                path,
+                "slideMaster",
+                xml("p:sldMaster", [a("preserve", "1")]) { w ->
+                    template(w, path, t.shapes, t.name, Some(t))
+                    if (!property(w, path, t, "clrMap")) w.masterColors()
+                    w.startElement("p:sldLayoutIdLst")
+                    for (layout in layoutPaths) {
+                        if (parents[layout] != Some(t.id)) continue
+                        val link = relate(path, "slideLayout", layout)
+                        w
+                            .emptyElement(
+                                "p:sldLayoutId",
+                                [a("id", layoutIds[layout]!!.toString()), a("r:id", link)]
+                            )
+                    }
+                    w.endElement()
+                    for (key in ["transition", "timing", "hf", "txStyles"]) {
+                        val _ = property(w, path, t, key)
+                    }
+                }
+            )
+            themePart(
+                t,
+                path,
+                if (i == 0L) theme else "ppt/theme/theme" + (i + 2L).toString() + ".xml",
+                i == 0L
+            )
+        }
+    }
+
+    private fun notesHeader(w: XmlWriter) {
+        var present = false
+        for (t in deck.templates)
+            if (t.kind == "notesMaster") present = true
+        for (p in deck.slides)
+            if (p.notes != "" || p.notesPage?.id != None) present = true
+        if (!present) return
+        val t = pptxNotesMaster(deck)
+        content(
+            notesMaster,
+            "notesMaster",
+            xml("p:notesMaster", []) { m ->
+                template(m, notesMaster, t.shapes, t.name, Some(t))
+                if (!property(m, notesMaster, t, "clrMap")) m.masterColors()
+                if (!property(m, notesMaster, t, "hf"))
+                    m.emptyElement("p:hf", [a("sldNum", bit(t.showNumber))])
+                val _ = property(m, notesMaster, t, "notesStyle")
+            }
+        )
+        themePart(t, notesMaster, notesTheme, false)
+        w.startElement("p:notesMasterIdLst")
+        w.emptyElement("p:notesMasterId", [a("r:id", relate(main, "notesMaster", notesMaster))])
         w.endElement()
     }
 
@@ -517,69 +1066,41 @@ private class PowerPoint(private val deck: PptxPresentation) {
         if (deck.width <= 0.0 || deck.height <= 0.0)
             throw IllegalArgumentException(Some("invalid slide size"))
         val _ = relate("", "officeDocument", main)
+        registerLayouts()
         val pages = Array<PptxSlide>(deck.slides.size) { i -> normalize(deck.slides[i]) }
         val pageLayouts = Array<String>(pages.size) { i -> layoutFor(pages[i]) }
-        if (pages.size == 0L) {
+        if (layoutPaths.size == 0L) {
             val _ = layoutFor(PptxSlide([]))
         }
-        content(
-            master,
-            "slideMaster",
-            xml("p:sldMaster", []) { w ->
-                template(w, master, [])
-                w.masterColors()
-                w.startElement("p:sldLayoutIdLst")
-                for (i in 0L..<layoutPaths.size) {
-                    val link = relate(master, "slideLayout", layoutPaths[i])
-                    w
-                        .emptyElement(
-                            "p:sldLayoutId",
-                            [a("id", (2147483649L + i).toString()), a("r:id", link)]
-                        )
-                }
-                w.endElement()
-            }
-        )
-        val themeMime = "application/vnd.openxmlformats-officedocument.theme+xml"
-        val themeBytes = defaultTheme(deck.theme)
-        pkg.add(theme, themeMime, themeBytes)
-        val _ = relate(main, "theme", theme)
-        val _ = relate(master, "theme", theme)
+        writeMasters()
+        if (deck.tableStyles.size > 0L) {
+            val path = "ppt/tableStyles.xml"
+            pkg
+                .add(
+                    path,
+                    "application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml",
+                    deck.tableStyles
+                )
+            val _ = relate(main, "tableStyles", path)
+        }
         content(
             main,
             "presentation.main",
-            xml("p:presentation", []) { w ->
+            xml("p:presentation", [a("firstSlideNum", deck.firstNumber.toString())]) { w ->
                 w.startElement("p:sldMasterIdLst")
-                w
-                    .emptyElement(
-                        "p:sldMasterId",
-                        [a("id", "2147483648"), a("r:id", relate(main, "slideMaster", master))]
-                    )
-                w.endElement()
-                for (page in deck.slides)
-                    if (page.notes != "") {
-                        content(
-                            notesMaster,
-                            "notesMaster",
-                            xml("p:notesMaster", []) { m ->
-                                template(m, notesMaster, noteSlots(""))
-                                m.masterColors()
-                            }
+                for (t in masters)
+                    w
+                        .emptyElement(
+                            "p:sldMasterId",
+                            [
+                                a("id", t.id.toString()),
+                                a("r:id", relate(main, "slideMaster", masterPaths[t.id]!!))
+                            ]
                         )
-                        // PowerPoint repairs a package if both masters own the same theme part.
-                        pkg.add(notesTheme, themeMime, themeBytes)
-                        val _ = relate(notesMaster, "theme", notesTheme)
-                        w.startElement("p:notesMasterIdLst")
-                        w
-                            .emptyElement(
-                                "p:notesMasterId",
-                                [a("r:id", relate(main, "notesMaster", notesMaster))]
-                            )
-                        w.endElement()
-                        break
-                    }
+                w.endElement()
+                notesHeader(w)
                 w.startElement("p:sldIdLst")
-                for (i in 0L..<deck.slides.size) {
+                for (i in 0L..<pages.size) {
                     val path = "ppt/slides/slide" + (i + 1L).toString() + ".xml"
                     w
                         .emptyElement(
@@ -593,7 +1114,11 @@ private class PowerPoint(private val deck: PptxPresentation) {
                 }
                 w.endElement()
                 w.emptyElement("p:sldSz", [a("cx", units(deck.width)), a("cy", units(deck.height))])
-                w.emptyElement("p:notesSz", [a("cx", "6858000"), a("cy", "9144000")])
+                w
+                    .emptyElement(
+                        "p:notesSz",
+                        [a("cx", units(deck.notesWidth)), a("cy", units(deck.notesHeight))]
+                    )
                 w.sections(pages)
             }
         )

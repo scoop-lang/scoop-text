@@ -248,8 +248,8 @@ internal class Composition(
         )
             return None
         val item = old.pieces[0L]
-        val height = item.fragment.usedBlock
         val f = blocks[i].format
+        val height = if (f.collapseEmpty && p.input.text == "") 0.0 else item.fragment.usedBlock
         var at = start
         if (height > space.remaining(at)) {
             // Greedy flow has the same lines in equal, unobstructed columns. If a

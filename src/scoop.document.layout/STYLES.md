@@ -48,9 +48,10 @@ val next = list.next()                             // 第2章
 val again = list.next(1L)                          // 2（A）
 ```
 
-- `start` 与 `restartAt` 都须为正数。跳过的上级按各自的起始值补齐。上级推进时下级默认重置，指定 `restartAfterParent = false` 可让该级继续。
+- `start` 与 `restartAt` 默认须为正数。`allowZero = true` 时可从零开始。跳过的上级按各自的起始值补齐。上级推进时下级默认重置，指定 `restartAfterParent = false` 或 `restartLevel = 0L` 可连续计数。正数 `restartLevel` 从一开始，指定该级或更高层级出现时重置。
+- `legal = true` 使当前模板引用的各级编号都按阿拉伯数字显示。
 - `next` 的非空 `pattern` 参数仅覆盖当前项。要跨段继续，保留同一计数器。要整条列表重新开始，调用 `reset()`。
-- 支持十进制、大小写字母和大小写罗马数字。字母在 Z 之后继续 AA。罗马数字超过 3999 后使用十进制。无效级别、起始值或引用抛出 `IllegalArgumentException`，计数溢出抛出 `IllegalStateException`。失败不会消耗编号。
+- 支持十进制、两位补零、全角数字、中文计数与大写数字、大小写字母和大小写罗马数字。字母在 Z 之后继续 AA。罗马数字超过 3999 后使用十进制。无效级别、起始值或引用抛出 `IllegalArgumentException`，计数溢出抛出 `IllegalStateException`。失败不会消耗编号。
 - `BlockFormat.marker` 单独存放生成的标记，`markerWidth` 由宿主预留。排版器只在首片段返回标记，正文 UTF-8 偏移保持不变。
 
 ## Word Lite 验收

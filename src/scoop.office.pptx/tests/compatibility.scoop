@@ -1,0 +1,152 @@
+package scoop.office.pptx
+
+import scoop.test.*
+import scoop.text.*
+import scoop.office.opc.*
+import scoop.office.xlsx.*
+
+@Test
+private class PresentationCompatibility {
+    private fun target(pkg: OpcPackage, path: String, kind: String): String {
+        for (r in pkg.relationships(path))
+            if (r.type == relNS + "/" + kind && !r.external) return r.target
+        throw IllegalArgumentException(Some("Missing " + kind))
+    }
+
+    @Test fun editsMapRunsAcrossParagraphBreaks() {
+        val strong = PptxFont(bold = true)
+        val linked = PptxFont(italic = true)
+        val p = PptxParagraph(
+            [PptxRun("开场", strong), PptxRun("链接", linked, "https://example.org")],
+            "center"
+        )
+        val shape = PptxShape("开场链接", paragraphs = [p])
+        val changed = pptxParagraphs(shape.{text: "新题结论"})
+        assertEquals("新题", changed[0L].runs[0L].text)
+        assertTrue(changed[0L].runs[0L].font.bold)
+        assertEquals("https://example.org", changed[0L].runs[1L].hyperlink)
+        val split = pptxRewriteRuns([p], "开场\n😀链接", strong)
+        assertEquals("开场\n😀链接", pptxText(split))
+        assertTrue(split[1L].runs[0L].font.italic)
+        assertEquals("center", split[1L].align)
+        val soft = PptxParagraph([PptxRun("首行"), PptxRun("\n"), PptxRun("第二行", strong)])
+        val updated = pptxRewriteRuns([soft], "第一行\n第二行", linked)
+        assertTrue(updated[0L].runs[2L].font.bold)
+    }
+
+    @Test fun masterLayoutImageAndNotesNumber() {
+        val marker = PptxShape("母版", id = 27L)
+        val master = PptxTemplate(2147483648L, "master", "母版", shapes = [marker])
+        val slot = PptxShape("", x = 10.0, y = 30.0, placeholder = "title", id = 17L)
+        val layout = PptxTemplate(2147483649L, "layout", "标题", master.id, "title", [slot])
+        val unused = layout.{id: 2147483650L, name: "保留未使用的版式"}
+        val p = PptxSlide(
+            [slot.{text: "标题", inherited: true}], layoutId = layout.id, notes = "备注",
+            picture = PptxBackground("image".toByteArray(), "image/png")
+        )
+        val deck = PptxPresentation([p], templates = [master, layout, unused])
+        val data = writePptx(deck)
+        val packageData = readOpc(data)
+        val note = target(packageData, "ppt/slides/slide1.xml", "notesSlide")
+        for (path in [note, target(packageData, note, "notesMaster")]) {
+            val xml = String.fromUtf8(packageData.requireBytes(path))
+            assertTrue(xml.contains("type=\"sldNum\""))
+            assertTrue(xml.contains("type=\"slidenum\""))
+        }
+        val read = readPptx(data)
+        assertEquals(4L, read.templates.size)
+        assertEquals(27L, pptxTemplate(read, master.id)!!.shapes[0L].id)
+        assertEquals("保留未使用的版式", pptxTemplate(read, unused.id)!!.name)
+        assertEquals("image", String.fromUtf8(read.slides[0L].picture.bytes))
+        val edited = pptxUpdateTemplate(read, layout.{shapes: [slot.{x: 80.0}]})
+        assertEquals(80.0, edited.slides[0L].shapes[0L].x)
+        val hidden = pptxNotesNumber(edited, 0L, false, false) { s ->
+            s.{x: 76.0, inherited: false}
+        }
+        val again = readPptx(writePptx(hidden))
+        val number = again.slides[0L].notesPage!!.shapes[2L]
+        assertTrue(number.hidden)
+        assertEquals(76.0, number.x)
+        assertEquals("备注", again.slides[0L].notes)
+        assertEquals(80.0, again.slides[0L].shapes[0L].x)
+        val moved = pptxArrange(again.slides[0L], [17L], "left", again.width, again.height)
+        assertFalse(moved.shapes[0L].inherited)
+        assertEquals(0.0, readPptx(writePptx(again.{slides: [moved]})).slides[0L].shapes[0L].x)
+        val numbered = pptxNotesNumber(deck, 0L, true, true) { s ->
+            pptxShapeProperty(s, "size", "17")
+        }
+        assertEquals(
+            17.0,
+            readPptx(writePptx(numbered)).slides[0L].notesPage!!.shapes[2L].font.size
+        )
+    }
+
+    @Test fun mergedTableStyleSurvivesResizing() {
+        val cell = PptxCell(fill = "BBDDEE", stroke = "997755", weight = 2.0)
+        val original = PptxShape(
+            "一\t二\n三\t四", width = 120.0, height = 80.0, kind = "table",
+            table = Some(
+                PptxTable(
+                    [40.0, 80.0], [25.0, 55.0], [cell, cell, cell, cell],
+                    "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}", true, true
+                )
+            )
+        )
+        val merged = pptxMergeCells(original, 0L, 0L, 2L, 2L)
+        val resized = pptxResizeTable(merged, 3L, 2L)
+        val back = readPptx(writePptx(PptxPresentation([PptxSlide([resized])])))
+            .slides[0L]
+            .shapes[0L]
+        val table = back.table!!
+        assertTrue(table.firstRow && table.bandRow)
+        assertEquals(original.table!!.styleId, table.styleId)
+        assertTrue(table.cells[3L].vertical && table.cells[3L].horizontal)
+        assertEquals("BBDDEE", table.cells[0L].fill)
+        assertEquals("997755", table.cells[0L].borders[3L])
+        val boxes = pptxTableBoxes(back)
+        assertEquals(3L, boxes.size)
+        assertEquals(120.0, boxes[0L].width)
+        val split = pptxMergeCells(back, 1L, 1L)
+        assertEquals("四", pptxTableBoxes(split)[3L].text)
+    }
+
+    @Test fun nestedGroupTransformsAndChartParts() {
+        val v = PptxViewport(10.0, 5.0, 220.0, 150.0)
+        val g = PptxShape(
+            x = 30.0,
+            y = 20.0,
+            width = 420.0,
+            height = 300.0,
+            kind = "group",
+            rotation = 35.0,
+            flipY = true,
+            viewport = v,
+            id = 5L
+        )
+        val child = g.{id: 6L, rotation: 12.0, flipX: true, children: [pptxNewChart().{id: 7L}]}
+        val page = PptxSlide([g.{children: [child]}], animations = [PptxAnimation(7L)])
+        val source = readPptx(writePptx(PptxPresentation([page])))
+        val item = source.slides[0L].shapes[0L]
+        assertEquals(v, item.viewport)
+        assertEquals(35.0, item.rotation)
+        assertTrue(item.flipY && item.children[0L].flipX)
+        val chart = item.children[0L].children[0L]
+        val edited = pptxEditChart(chart, "新图", "类别\t销售额\n甲\t11\n乙\t26")
+        val changed = pptxGroupMember(item, 7L) { _ -> edited }
+        val current = source.slides[0L].{shapes: [changed]}
+        val result = writePptx(source.{slides: [current]})
+        val pkg = readOpc(result)
+        val part = target(pkg, "ppt/slides/slide1.xml", "chart")
+        val book = readXlsx(pkg.requireBytes(target(pkg, part, "package")))
+        val finished = readPptx(result).slides[0L]
+        val series = finished.shapes[0L].children[0L].children[0L].chart!!
+        assertEquals("新图", series.title)
+        assertEquals("26", series.series[0L].values[1L])
+        assertEquals("26", book.sheets[0L].cells[4L].value)
+        assertEquals(7L, finished.animations[0L].target)
+        assertEquals(0L, pptxRemoveShapes(finished, [5L]).animations.size)
+        val ids = PptxIdentifiers(source)
+        val copy = pptxDuplicateShape(item) { ids.shape() }
+        assertTrue(copy.children[0L].children[0L].id > 7L)
+    }
+}

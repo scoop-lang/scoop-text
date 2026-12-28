@@ -3,6 +3,8 @@ package scoop.document.editor
 import scoop.text.*
 import scoop.office.docx.DocxNumbering
 import scoop.office.docx.DocxReply
+import scoop.office.docx.DocxCrop
+import scoop.office.docx.DocxStyleSheet
 import scoop.text.layout.*
 import scoop.text.layout.host.*
 
@@ -44,7 +46,8 @@ public struct Format(
     val contextual: Boolean = false,
     val hanging: Double? = None,
     val leftOutset: Double = 0.0,
-    val rightOutset: Double = 0.0
+    val rightOutset: Double = 0.0,
+    val direct: Long = 0L
 )
 
 public struct Paper(
@@ -81,7 +84,8 @@ public struct FloatBox(
     val wrap: String = "",
     val foreground: Boolean = false,
     val relativeX: String = "column",
-    val relativeY: String = "paragraph"
+    val relativeY: String = "paragraph",
+    val crop: DocxCrop = DocxCrop()
 )
 
 public enum NoteKind {
@@ -158,6 +162,9 @@ public class StoryEdit internal constructor(
     internal val newTabs: Array<Long>
 )
 
+/** Application of a character style and explicit run overrides in UTF-8 bytes. */
+public struct CharacterRange(val range: ByteRange, val id: String, val direct: Long = 0L)
+
 public struct Story(
     val input: ParagraphInput,
     val formats: Array<Format>,
@@ -168,7 +175,10 @@ public struct Story(
     val edit: StoryEdit? = None,
     // Absolute UTF-8 offsets of literal tabs in cells. All other tabs in
     // table rows delimit cells, including tables created from plain text.
-    val cellTabs: Array<Long> = []
+    val cellTabs: Array<Long> = [],
+    val fieldCache: PageFieldCache? = None,
+    val styleSheet: DocxStyleSheet? = None,
+    val characters: Array<CharacterRange> = []
 ) {
     public fun objectKind(key: ObjectKey): String {
         for (entry in embeds)
@@ -241,6 +251,24 @@ public fun intersect(a: ByteRange, b: ByteRange): ByteRange? {
 internal class RichBuffer {
     private val bytes = StringBuilder()
     private val spans = ArrayList<StyleRun>()
+    private val characterStyles = ArrayList<CharacterRange>()
+    fun characters(): Array<CharacterRange> = characterStyles.toArray()
+    fun retainStyles(doc: Story, part: ByteRange) {
+        var i = doc.characterIndex(part.start)
+        while (i < doc.characters.size && doc.characters[i].range.start < part.end) {
+            val item = doc.characters[i]
+            val clip = intersect(item.range, part)
+            if (clip != None) characterStyles.add(item.{range: clip!!.plusBytes(at - part.start)})
+            i += 1L
+        }
+    }
+    fun addStory(doc: Story, part: ByteRange) {
+        retainStyles(doc, part)
+        add(doc.input, part)
+    }
+    fun addCharacter(range: CharacterRange) {
+        characterStyles.add(range)
+    }
     private val objects = ArrayList<InlineItem>()
     private val ruby = ArrayList<RubySpan>()
     private val combined = ArrayList<CombinedSpan>()
@@ -342,12 +370,27 @@ public fun Story.replace(
     rich: Story? = None,
     removeAnchors: Boolean = false,
     recorder: ReviewSession? = None,
-    following: Format? = None
+    following: Format? = None,
+    character: String? = None
 ): Story {
     val buffer = RichBuffer()
-    buffer.add(input, ByteRange(0L, cut.start))
-    buffer.add(insert, ByteRange(0L, insert.text.byteLength))
-    buffer.add(input, ByteRange(cut.end, length))
+    buffer.addStory(this, ByteRange(0L, cut.start))
+    val added = ByteRange(0L, insert.text.byteLength)
+    if (rich?.length != None)
+        buffer.retainStyles(rich!!, added)
+    else if (added.end > 0L) {
+        val span = if (following?.styleName == None)
+            added
+        else
+            ByteRange(0L, insert.text.substringBefore('\n').byteLength)
+        val inherited = characterAt(cut.start)
+        val id = character ?: inherited?.id ?: ""
+        val properties = if (character == None) inherited?.direct ?: 0L else 0L
+        if (span.end > 0L && (id != "" || properties != 0L))
+            buffer.addCharacter(CharacterRange(span.plusBytes(cut.start), id, properties))
+    }
+    buffer.add(insert, added)
+    buffer.addStory(this, ByteRange(cut.end, length))
     val next = buffer
         .build(
             input.stamp.{revision: revision},
@@ -362,7 +405,18 @@ public fun Story.replace(
     val replacement = cut.start + insert.text.byteLength
     val styles = Array<Format>(fresh.size) { i ->
         val at = fresh[i].start
-        if (at <= cut.start)
+        if (rich?.length !=
+            None &&
+            rich!!.length >
+            0L &&
+            at ==
+            cut.start &&
+            at ==
+            blocks[blockAt(blocks, at)].start &&
+            (cut.end == blocks[blockAt(blocks, at)].end || inserted.size > 1L)
+        )
+            rich!!.formats[0L]
+        else if (at <= cut.start)
             formats[blockAt(blocks, at)]
         else if (at <= replacement)
             following ?:
@@ -439,7 +493,7 @@ public fun Story.replace(
         next, styles, paper.{objects: boxes.toArray()}, notesOut.toArray(),
         retainEmbeds(next, embeds, rich?.embeds ?: []), edit = Some(
             StoryEdit(input, next, cut, formats, styles, cellTabs, newTabs)
-        ), cellTabs = newTabs
+        ), cellTabs = newTabs, styleSheet = pastedStyles(rich), characters = buffer.characters()
     )
     return when (recorder) {
         case Some(val owner) -> owner.changed(this, result, cut, false, removeAnchors)
@@ -471,6 +525,7 @@ internal fun Story.sliceStory(range: ByteRange, completeNotes: Boolean = false):
         Array<Format>(paragraphs(clip).size) { i -> this.formats[start + i] },
         this.paper.{objects: floats.toArray()},
         notes.toArray(),
-        retainEmbeds(clip, this.embeds, []), cellTabs = tabsIn(range)
+        retainEmbeds(clip, this.embeds, []), cellTabs = tabsIn(range), styleSheet = styleSheet,
+        characters = characterSlice(range)
     )
 }

@@ -276,7 +276,7 @@ internal class BlockComposer(
                         markerWidth = f.markerWidth
                     )
                 )
-            at = at.{top: at.top + fragment.usedBlock}
+            if (!f.collapseEmpty || p.input.text != "") at = at.{top: at.top + fragment.usedBlock}
             cursor = flow.next ?: break
             at = space.next(at)
         }

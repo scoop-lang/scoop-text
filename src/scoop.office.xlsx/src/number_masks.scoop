@@ -1,0 +1,197 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+
+private fun fractionMask(
+    f: FormatSection,
+    magnitude: Double,
+    first: Long,
+    slash: Long,
+    negative: Boolean
+): String? {
+    if (magnitude > 1.0e12 || !f.placeholder(slash - 1L)) return None
+    var start = slash - 1L
+    while (f.placeholder(start - 1L))
+        start -= 1L
+    val mixed = start > first
+    var end = slash + 1L
+    var fixed = 0L
+    while (end < f.parts.size) {
+        val digit = f.code(end).toLongOrNone() ?: break
+        fixed = fixed * 10L + digit
+        if (fixed > 100000L) return None
+        end += 1L
+    }
+    if (fixed == 0L)
+        while (f.placeholder(end))
+            end += 1L
+    if (end == slash + 1L) return None
+    val limit = if (fixed > 0L)
+        fixed
+    else
+        min(9999L, pow(10.0, (end - slash - 1L).toDouble()).toLong() - 1L)
+    var whole = if (mixed) magnitude.toLong() else 0L
+    val fraction = magnitude - whole.toDouble()
+    var denominator = 1L
+    var numerator = 0L
+    var best = Double.MAX_VALUE
+    for (d in (if (fixed > 0L) fixed else 1L)..limit) {
+        val p = (fraction * d.toDouble() + 0.5).toLong()
+        val distance = abs(fraction - p.toDouble() / d.toDouble())
+        if (distance < best) {
+            denominator = d
+            numerator = p
+            best = distance
+            if (distance == 0.0) break
+        }
+    }
+    if (mixed && numerator == denominator) {
+        whole += 1L
+        numerator = 0L
+    }
+    val out = StringBuilder()
+    if (negative && (whole != 0L || numerator != 0L)) out.append('-')
+    out.append(f.literal(0L, first))
+    if (mixed && (whole != 0L || numerator == 0L)) {
+        out.append(whole.toString())
+        if (numerator != 0L) out.append(' ')
+    }
+    if (!mixed || numerator != 0L) {
+        out.append(numerator.toString())
+        out.append('/')
+        out.append(denominator.toString())
+    }
+    out.append(f.literal(end, f.parts.size))
+    return Some(out.toString())
+}
+
+internal fun displayNumber(f: FormatSection, n: Double, raw: String): String {
+    val size = f.parts.size
+    var first = -1L
+    var last = -1L
+    var dot = -1L
+    var exponent = -1L
+    var magnitude = abs(n)
+    var general = false
+    var slash = -1L
+    for (i in 0L..<size) {
+        val c = f.code(i)
+        if (c == "general" || c == "@") general = true
+        if (c == "%") magnitude *= 100.0
+        if (c == ".") dot = i
+        if (c == "/" && first >= 0L) slash = i
+        if (c == "e" && f.code(i + 1L) in ["+", "-"] && f.placeholder(i + 2L)) exponent = i
+        if (f.placeholder(i) && exponent < 0L) {
+            if (first < 0L) first = i
+            last = i
+        }
+    }
+    if (first == -1L) {
+        if (!general) return f.literal(0L, size)
+        val out = StringBuilder()
+        for (p in f.parts)
+            out.append(if (p.code == "general" || p.code == "@") raw else p.value)
+        return out.toString()
+    }
+    val negative = n < 0.0 && f.sign
+    if (slash >= 0L) {
+        val ratio = fractionMask(f, magnitude, first, slash, negative)
+        if (ratio != None) return ratio!!
+    }
+    val integerEnd = if (dot >= 0L) dot else last + 1L
+    if (dot >= 0L && dot < first) first = dot
+    val digits = min(15L, if (dot >= 0L) max(0L, last - dot) else 0L)
+    var group = false
+    var minimum = 0L
+    var width = 0L
+    var scaleCommas = 0L
+    for (i in first..<integerEnd) {
+        if (f.code(i) == ",") scaleCommas += 1L
+        if (f.placeholder(i)) {
+            width += 1L
+            if (f.code(i) == "0") minimum += 1L
+            if (scaleCommas != 0L) group = true
+            scaleCommas = 0L
+        }
+    }
+    var tail = max(last + 1L, dot + 1L)
+    while (f.code(tail) == ",") {
+        scaleCommas += 1L
+        tail += 1L
+    }
+    if (scaleCommas > 0L) magnitude /= pow(1000.0, scaleCommas.toDouble())
+    val sci = exponent >= 0L
+    val step = max(1L, width)
+    var power = if (sci && magnitude > 0.0)
+        floor(log10(magnitude) / step.toDouble()).toLong() * step
+    else
+        0L
+    var number = if (sci) magnitude / pow(10.0, power.toDouble()) else magnitude
+    if (sci && excelRound(number, digits) >= pow(10.0, step.toDouble())) {
+        number /= pow(10.0, step.toDouble())
+        power += step
+    }
+    val scale = pow(10.0, digits.toDouble())
+    if (!number.isFinite() || number * scale > 9.0e18) return raw
+    val rounded = (excelRound(number, digits) * scale + 0.5).toLong()
+    val text = rounded.toString().padStart(digits + 1L, '0')
+    val split = text.charLength - digits
+    val integer = if (minimum == 0L && text.substring(0L, split) == "0")
+        ""
+    else
+        text.substring(0L, split).padStart(minimum, '0')
+    val decimal = text.substring(split)
+    val european = f.locale in ["de", "fr", "it", "es", "pt", "ru"]
+    val groupMark = if (f.locale == "fr" || f.locale == "ru") " " else if (european) "." else ","
+    val out = StringBuilder()
+    if (negative && rounded != 0L) out.append('-')
+    out.append(f.literal(0L, first))
+    if (group) {
+        for (i in 0L..<integer.charLength) {
+            if (i > 0L && (integer.charLength - i) % 3L == 0L) out.append(groupMark)
+            out.append(integer.substring(i, i + 1L))
+        }
+    } else {
+        if (integer.charLength > width)
+            out.append(integer.substring(0L, integer.charLength - width))
+        var at = integer.charLength - width
+        for (i in first..<integerEnd) {
+            if (!f.placeholder(i)) {
+                if (f.code(i) != ",") out.append(f.parts[i].value)
+                continue
+            }
+            if (at >= 0L)
+                out.append(integer.substring(at, at + 1L))
+            else if (f.code(i) == "?") out.append(" ")
+            at += 1L
+        }
+    }
+    if (dot >= 0L) {
+        var needed = digits
+        while (
+            needed >
+                0L &&
+                f.code(dot + needed) !=
+                "0" &&
+                decimal.substring(needed - 1L, needed) ==
+                "0"
+        )
+            needed -= 1L
+        if (digits == 0L || needed > 0L || f.code(dot + 1L) == "?")
+            out.append(if (european) "," else ".")
+        out.append(decimal.substring(0L, needed))
+        for (i in needed..<digits)
+            if (f.code(dot + 1L + i) == "?") out.append(" ")
+    }
+    if (sci) {
+        tail = exponent + 2L
+        while (f.placeholder(tail))
+            tail += 1L
+        out.append(if (power < 0L) "E-" else if (f.code(exponent + 1L) == "+") "E+" else "E")
+        out.append(abs(power).toString().padStart(tail - exponent - 2L, '0'))
+    }
+    out.append(f.literal(tail, size))
+    return out.toString()
+}

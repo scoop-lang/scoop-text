@@ -62,7 +62,11 @@ private class PresentationML {
         assertEquals("预览", shapes[2L].description)
         assertTrue(doc.slides[1L].hidden)
         assertEquals("ellipse", doc.slides[1L].shapes[0L].kind)
-        assertEquals("修改", pptxParagraphs(shapes[0L].{text: "修改"})[0L].runs[0L].text)
+        val edited = pptxParagraphs(shapes[0L].{text: "修改"})
+        assertEquals("修改", pptxText(edited))
+        assertTrue(edited[0L].runs[0L].font.bold)
+        assertTrue(edited[0L].runs[1L].font.italic)
+        assertEquals("https://example.org/a?b=c&d=1", edited[0L].runs[1L].hyperlink)
     }
 
     private fun related(pkg: OpcPackage, path: String, name: String): String {

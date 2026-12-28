@@ -1,0 +1,278 @@
+package scoop.office.xlsx
+
+import scoop.test.*
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+@Test private class SheetCompatibility {
+    @Test fun textExtentsAndAutomaticRows() {
+        val right = xlsxTextBounds(90L, 80.0, 20.0, 30.0)
+        assertEquals(-90L, right.degrees)
+        assertEquals(80.0, right.height)
+        assertEquals(20.0, right.width)
+        assertEquals(80.0, right.wrapWidth)
+        val up = xlsxTextBounds(45L, 100.0, 20.0, 72.0)
+        val down = xlsxTextBounds(135L, 100.0, 20.0, 72.0)
+        assertEquals(-45L, up.degrees)
+        assertEquals(45L, down.degrees)
+        assertEquals(up.width, down.width)
+        assertTrue(up.width > 84.8 && up.width < 84.9)
+        assertTrue(up.wrapWidth < 100.0 && up.wrapWidth > 50.0)
+        assertEquals("中\né\n👩‍💻", xlsxLayoutText("中é👩‍💻", 255L))
+        val rows = [
+            XlsxRow(0L, 19.0),
+            XlsxRow(1L, 18.0, true, true),
+            XlsxRow(2L, 22.0, automatic = true)
+        ]
+        val stored = readXlsx(writeXlsx(XlsxWorkbook([XlsxSheet("T", rows = rows)])))
+            .sheets[0L]
+            .rows
+        assertTrue(!stored[0L].automatic && stored[2L].automatic)
+        val heights = HashMap<Long, Double>()
+        for (i in 0L..2L)
+            heights[i] = 80.0
+        val measured = xlsxMeasuredRows(rows, heights)
+        assertEquals(3L, measured.size)
+        assertEquals(19.0, measured[0L].height)
+        assertEquals(80.0, measured[2L].height)
+        val automatic = xlsxAutomaticRows(rows, 0L, 2L)
+        assertEquals(1L, automatic.size)
+        assertTrue(automatic[0L].hidden && automatic[0L].filtered)
+        assertEquals(0.0, automatic[0L].height)
+    }
+
+    @Test fun searches() {
+        val expressions = [
+            "XLOOKUP(3,{1,2,4},{10,20,40},0,-1,2)",
+            "XLOOKUP(3,{4,2,1},{40,20,10},0,1,-2)",
+            "XMATCH(2,{1,2,2},0,-1)",
+            "XMATCH(2,{1,2},0,7)",
+            "XMATCH(1,{\"1\",1},0)",
+            "XMATCH(TRUE,{1,TRUE},0)",
+            "MATCH(\"a~*b\",{\"azb\",\"a*b\"},0)",
+            "MATCH(\"x?\",{\"xaa\",\"x好\"},0)",
+            "LOOKUP(2,{1,10;2,20;3,30})",
+            "VLOOKUP(1,{1,2},0,FALSE)",
+            "VLOOKUP(1,{1,2},3,FALSE)",
+            "XLOOKUP(\"^d[0-9]+\",{\"a\",\"D42\"},{1,2},0,3)",
+            "REGEXTEST(\"AbC\",\"abc\",1)",
+            "REGEXEXTRACT(\"ID 12\",\"[0-9]+\")",
+            "REGEXEXTRACT(\"无\",\"[0-9]+\")",
+            "REGEXREPLACE(\"x1y2\",\"([0-9])\",\"<$1>\",-1)",
+            "REGEXTEST(\"text\",\"[\")",
+            "SUM(INDEX({1,2;3,4},0,2))",
+            "SUM(INDEX({1,2;3,4},2,0))",
+            "REGEXEXTRACT(\"x1y2\",\"[0-9]\",1)"
+        ]
+        val expected = [
+            "20",
+            "40",
+            "3",
+            "#VALUE!",
+            "2",
+            "2",
+            "2",
+            "2",
+            "20",
+            "#VALUE!",
+            "#REF!",
+            "2",
+            "1",
+            "12",
+            "#N/A",
+            "x1y<2>",
+            "#VALUE!",
+            "6",
+            "7",
+            "1"
+        ]
+        val cells = Array<XlsxCell>(expressions.size) { i ->
+            XlsxCell(i, 0L, "", "number", expressions[i])
+        }
+        val next = calculateXlsx(XlsxWorkbook([XlsxSheet("Data", cells)]))
+        val output = xlsxCells(next.sheets[0L])
+        for (i in 0L..<expected.size)
+            assertEquals(expected[i], output[i].value, Some(expressions[i]))
+        assertEquals("2", output[expected.size].value)
+    }
+
+    @Test fun notesPreserveFormattingAndGeometry() {
+        val text = "<text xmlns=\"" +
+            spreadsheetNS +
+            "\"><r><rPr><b/><rFont val=\"Aptos\"/></rPr><t>张三</t></r>" +
+            "<r><rPr><i/><color rgb=\"FF008800\"/></rPr><t>确认</t></r></text>"
+        val anchor = "2, 21, 1, 7, 4, 5, 5, 8"
+        val note = XlsxNote(
+            2L,
+            1L,
+            "张三",
+            "张三已确认",
+            text,
+            anchor,
+            "margin-left:74pt;width:182pt;height:65pt;",
+            true
+        )
+        val book = readXlsx(writeXlsx(XlsxWorkbook([XlsxSheet("Data", notes = [note])])))
+        val stored = book.sheets[0L].notes[0L]
+        assertEquals(note.text, stored.text)
+        assertEquals(note.position, stored.position)
+        assertEquals(anchor, stored.anchor)
+        assertTrue(stored.visible)
+        val runs = Xml.parse(stored.rich).root.elements()
+        assertEquals("张三", runs[0L].child("t").textContent)
+        assertEquals("Aptos", runs[0L].first("rFont").attr("val"))
+        assertEquals("已确认", runs[1L].child("t").textContent)
+        assertEquals("FF008800", runs[1L].first("color").attr("rgb"))
+        val moved = transferXlsxRange(book, XlsxMerge(2L, 1L, 2L, 1L), XlsxAddress(4L, 3L))
+        assertEquals("4, 21, 3, 7, 6, 5, 7, 8", moved.sheets[0L].notes[0L].anchor)
+    }
+
+    @Test fun multiColumnDatesAndAppearance() {
+        val range = XlsxMerge(0L, 0L, 3L, 2L)
+        val cells = [
+            XlsxCell(1L, 0L, "华东"),
+            XlsxCell(1L, 1L, "1", "number"),
+            XlsxCell(1L, 2L, "4", "number"),
+            XlsxCell(2L, 0L, "华东"),
+            XlsxCell(2L, 1L, "40", "number"),
+            XlsxCell(2L, 2L, "8", "number"),
+            XlsxCell(3L, 0L, "华西"),
+            XlsxCell(3L, 1L, "2", "number"),
+            XlsxCell(3L, 2L, "6", "number")
+        ]
+        val page = XlsxSheet(
+            "数据",
+            cells,
+            rules = [
+                XlsxRule(range, "iconSet"),
+                XlsxRule(range, "greaterThan", "5", color = "5500FF")
+            ]
+        )
+        val east = editXlsxFilter(page, range, 0L, "value", "华东")
+        val jan = editXlsxFilter(east, range, 1L, "date", "1904-01", date1904 = true)
+        assertEquals(2L, jan.filters.size)
+        assertEquals(2L, jan.rows.size)
+        assertEquals(2L, jan.rows[0L].index)
+        val clearOne = editXlsxFilter(jan, range, 0L, "remove", "", date1904 = true)
+        assertEquals(1L, clearOne.rows.size)
+        val color = editXlsxFilter(clearOne, range, 2L, "fill", "#5500FF", date1904 = true)
+        val saved = readXlsx(writeXlsx(XlsxWorkbook([color], date1904 = true))).sheets[0L]
+        assertEquals("1904-01", saved.filters[0L].dates[0L])
+        assertEquals("5500FF", saved.filters[1L].color)
+        assertEquals(2L, saved.rows.size)
+        assertEquals(0L, clearXlsxFilter(saved).rows.size)
+        val icons = page.{rules: [XlsxRule(XlsxMerge(1L, 2L, 3L, 2L), "iconSet")]}
+        val high = editXlsxFilter(icons, range, 2L, "icon", "3Arrows:2")
+        assertEquals(2L, high.rows.size)
+        assertEquals(3L, high.rows[1L].index)
+        val again = readXlsx(writeXlsx(XlsxWorkbook([high]))).sheets[0L]
+        assertEquals("3Arrows", again.filters[0L].iconSet)
+        assertEquals(2L, again.filters[0L].icon)
+        assertEquals(2L, xlsxHighlights(again)[2L * 16384L + 2L]!!.icon)
+        val compared = editXlsxFilter(again, range, 2L, "compare", ">5,<=7")
+        assertEquals(2L, compared.rows.size)
+        assertEquals(2L, compared.rows[1L].index)
+    }
+
+    @Test fun groupedMeasuresAndSlicerCache() {
+        val labels = [
+            "地区",
+            "门店",
+            "季度",
+            "金额",
+            "件数",
+            "东",
+            "甲",
+            "一",
+            "10",
+            "2",
+            "西",
+            "乙",
+            "一",
+            "20",
+            "3",
+            "东",
+            "丙",
+            "二",
+            "40",
+            "8",
+            "东",
+            "甲",
+            "一",
+            "12",
+            "6"
+        ]
+        val rows = Array<XlsxCell>(labels.size) { i ->
+            XlsxCell(i / 5L, i % 5L, labels[i], if (i >= 5L && i % 5L >= 3L) "number" else "text")
+        }
+        val source = XlsxSheet("Data", rows)
+        val spec = XlsxPivot(
+            "Pivot1", "Data", XlsxMerge(0L, 0L, 4L, 4L), 0L, 3L, 2L,
+            rowFields = [0L, 1L], values = [XlsxMeasure(3L), XlsxMeasure(4L, "average")],
+            slicers = [XlsxSlicer(0L, ["东"], "地区")]
+        )
+        val page = xlsxPivotSheet(source, spec, "Report")
+        val stored = writeXlsx(XlsxWorkbook([source, page]))
+        val pkg = readOpc(stored)
+        val report = Xml.parse(pkg.requireBytes("xl/pivotTables/pivotTable1.xml")).root
+        assertEquals("2", report.child("rowFields").attr("count"))
+        assertEquals("2", report.child("dataFields").attr("count"))
+        assertEquals("-2", report.child("colFields").elements()[1L].attr("x"))
+        val name = Xml.parse(pkg.requireBytes("xl/workbook.xml")).root.first("definedName")
+        assertEquals("Slicer_2_1_1", name.attr("name"))
+        assertEquals("#N/A", name.textContent)
+        val cache = Xml.parse(pkg.requireBytes("xl/slicerCaches/slicerCache2_1_1.xml")).root
+        assertEquals("1", cache.first("tabular").attr("pivotCacheId"))
+        assertEquals("2", cache.first("pivotTable").attr("tabId"))
+        val book = readXlsx(stored)
+        val opened = book.sheets[1L]
+        val p = opened.pivots[0L]
+        assertEquals(0L, opened.drawings.size)
+        assertEquals(2L, p.rows.size)
+        assertEquals(2L, p.measures.size)
+        assertEquals("东", p.slicers[0L].selected[0L])
+        assertEquals(Some(XlsxMerge(0L, 0L, 5L, 7L)), p.location)
+        fun at(s: XlsxSheet, r: Long, c: Long): String {
+            for (cell in s.cells)
+                if (cell.row == r && cell.column == c) return cell.value
+            return ""
+        }
+        assertEquals("22", at(opened, 3L, 2L))
+        assertEquals("4", at(opened, 3L, 3L))
+        assertEquals("62", at(opened, 5L, 6L))
+        val query = XlsxSheet(
+            "Review",
+            [
+                XlsxCell(0L, 0L, formula = "GETPIVOTDATA(\"金额\",Report!A1,\"地区\",\"东\")"),
+                XlsxCell(1L, 0L, formula = "GETPIVOTDATA(\"件数\",Report!A1,\"季度\",\"一\")"),
+                XlsxCell(2L, 0L, formula = "GETPIVOTDATA(\"金额\",Report!A1,\"地区\",\"西\")")
+            ]
+        )
+        val calculated = calculateXlsx(XlsxWorkbook([source, opened, query])).sheets[2L].cells
+        assertEquals("62", calculated[0L].value)
+        assertEquals("4", calculated[1L].value)
+        assertEquals("#REF!", calculated[2L].value)
+        val all = refreshXlsxPivot(source, opened, p.{slicers: []})
+        assertEquals("82", at(all, 6L, 6L))
+        assertEquals("4.75", at(all, 6L, 7L))
+        val inserted = editXlsxSheet(book, "insertColumns", XlsxMerge(0L, 1L, 0L, 1L))
+        assertEquals(2L, inserted.sheets[1L].pivots[0L].rows[1L])
+        assertEquals(5L, inserted.sheets[1L].pivots[0L].measures[1L].field)
+    }
+
+    @Test fun sharedValidationAreas() {
+        val old = XlsxValidation([XlsxMerge(0L, 0L, 3L, 3L)], "whole", "1", "4", showError = true)
+        val newRule = XlsxValidation([], "list", "大,中,小", showError = true, errorTitle = "请选择")
+        val edited = editXlsxValidation([old], XlsxMerge(1L, 1L, 2L, 2L), Some(newRule))
+        assertEquals(4L, edited[0L].ranges.size)
+        val v = XlsxValidator(edited, false) { r, c -> Some(XlsxCell(r, c, "中")) }
+        assertEquals(None, v.violation(2L, 2L))
+        assertTrue(v.violation(3L, 2L) != None)
+        val cleared = editXlsxValidation(edited, XlsxMerge(1L, 1L, 1L, 1L), None)
+        assertEquals(None, xlsxValidationAt(cleared, 1L, 1L)?.kind)
+        assertEquals(Some("list"), xlsxValidationAt(cleared, 1L, 2L)?.kind)
+        assertEquals(Some("whole"), xlsxValidationAt(cleared, 0L, 0L)?.kind)
+    }
+}

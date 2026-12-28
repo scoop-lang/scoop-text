@@ -1,7 +1,8 @@
 package scoop.office.pptx
 
-import scoop.collections.HashMap
+import scoop.collections.*
 import scoop.office.objects.OfficeObject
+import scoop.office.xlsx.readChart
 import scoop.office.opc.*
 import scoop.text.*
 import scoop.xml.*
@@ -16,15 +17,15 @@ private val strictPresentation = "http://purl.oclc.org/ooxml/presentationml/main
 
 private val strictRel = "http://purl.oclc.org/ooxml/officeDocument/relationships"
 
-private val blank = XmlElement("_")
+internal val blank = XmlElement("_")
 
-private fun XmlElement.child(tag: String): XmlElement {
+internal fun XmlElement.child(tag: String): XmlElement {
     for (e in elements())
         if (e.localName == tag) return e
     return blank
 }
 
-private fun XmlElement.first(tag: String): XmlElement {
+internal fun XmlElement.first(tag: String): XmlElement {
     if (localName == tag) return this
     for (e in elements()) {
         val result = e.first(tag)
@@ -33,20 +34,20 @@ private fun XmlElement.first(tag: String): XmlElement {
     return blank
 }
 
-private fun XmlElement.rel(key: String = "id"): String = attributeNS(Some(relNS), key) ?:
+internal fun XmlElement.rel(key: String = "id"): String = attributeNS(Some(relNS), key) ?:
     attributeNS(Some(strictRel), key) ?:
     ""
 
-private fun XmlElement.str(key: String, fallback: String = ""): String = attribute(key) ?: fallback
+internal fun XmlElement.str(key: String, fallback: String = ""): String = attribute(key) ?: fallback
 
-private fun XmlElement.number(key: String, fallback: Long = 0L): Long = str(key).toLongOrNone() ?:
+internal fun XmlElement.number(key: String, fallback: Long = 0L): Long = str(key).toLongOrNone() ?:
     fallback
 
-private fun XmlElement.emu(key: String, fallback: Double = 0.0): Double {
+internal fun XmlElement.emu(key: String, fallback: Double = 0.0): Double {
     return (str(key).toLongOrNone() ?: return fallback).toDouble() / 12700.0
 }
 
-private fun XmlElement.flag(key: String, fallback: Boolean = false): Boolean {
+internal fun XmlElement.flag(key: String, fallback: Boolean = false): Boolean {
     val value = attribute(key) ?: return fallback
     return value == "1" || value == "true" || value == "on"
 }
@@ -158,7 +159,7 @@ private fun readEffects(node: XmlElement, out: ArrayList<PptxAnimation>) {
         readEffects(c, out)
 }
 
-private fun XmlElement.requireRoot(tag: String) {
+internal fun XmlElement.requireRoot(tag: String) {
     if (localName !=
         tag ||
         (namespaceUri != Some(presentationNS) && namespaceUri != Some(strictPresentation))
@@ -171,6 +172,11 @@ private fun XmlElement.requireRoot(tag: String) {
 private class Part(val pkg: OpcPackage, val path: String) {
     val root = if (path == "") blank else Xml.parse(pkg.requireBytes(path)).root
     private val links = if (path == "") [] else pkg.relationships(path)
+    val resources: Array<PptxResource> = captureResources(pkg, links)
+    fun source(picture: String, theme: Part? = None): PptxPartSource = PptxPartSource(
+        root, resources, pkg.bytes(theme?.path ?: "") ?: [], readTheme(theme?.root ?: blank),
+        picture
+    )
     fun target(kind: String, id: String = ""): String {
         for (r in links) {
             if (r.external || (id != "" && id != r.id)) continue
@@ -191,13 +197,41 @@ private class Part(val pkg: OpcPackage, val path: String) {
     }
 }
 
-private fun XmlElement.schemeValue(): String = child("srgbClr")
+private fun captureResources(pkg: OpcPackage, links: Array<OpcRelationship>): Array<PptxResource> {
+    val result = ArrayList<PptxResource>()
+    for (r in links) {
+        if (r.external) {
+            if (r.type.endsWith("/hyperlink"))
+                result.add(PptxResource(r.id, r.type, "", [], r.target))
+            continue
+        }
+        val mime = pkg.contentType(r.target)
+        if ((r.type.endsWith("/image") && mime.startsWith("image/")) ||
+            (
+                r.type.endsWith("/package") &&
+                    mime ==
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ) ||
+            r.type.endsWith("/chartStyle") ||
+            r.type.endsWith("/chartColorStyle") ||
+            r.type.endsWith("/themeOverride")
+        )
+            result.add(PptxResource(r.id, r.type, mime, pkg.bytes(r.target) ?: []))
+    }
+    return result.toArray()
+}
+
+internal fun XmlElement.schemeValue(): String = child("srgbClr")
     .str("val", child("sysClr").str("lastClr"))
 
 private class Theme(master: XmlElement, theme: XmlElement) {
     private val palette = theme.first("clrScheme")
     private val names = master.child("clrMap")
     private val fonts = theme.first("fontScheme")
+    fun accent(): String {
+        val c = palette.child("accent1").schemeValue();
+        return if (c == "") "0A7365" else c
+    }
     fun color(e: XmlElement, fallback: String): String {
         val rgb = e.schemeValue()
         if (rgb != "") return rgb
@@ -272,13 +306,13 @@ private struct Mapping(
     }
 }
 
-private fun XmlElement.placeholder(): XmlElement {
+internal fun XmlElement.placeholder(): XmlElement {
     for (nv in elements())
         if (nv.localName.startsWith("nv")) return nv.child("nvPr").child("ph")
     return blank
 }
 
-private fun XmlElement.lookup(ph: XmlElement, master: Boolean): XmlElement {
+internal fun XmlElement.lookup(ph: XmlElement, master: Boolean): XmlElement {
     if (ph === blank) return blank
     var fallback = blank
     val key = ph.number("idx")
@@ -301,7 +335,7 @@ private fun XmlElement.lookup(ph: XmlElement, master: Boolean): XmlElement {
     return fallback
 }
 
-private fun textValue(body: XmlElement): String {
+internal fun textValue(body: XmlElement): String {
     val result = StringBuilder()
     var first = true
     for (p in body.elements())
@@ -320,6 +354,8 @@ private fun textValue(body: XmlElement): String {
 }
 
 private fun notes(body: XmlElement): String {
+    for (e in body.child("cSld").child("spTree").elements())
+        if (e.placeholder().str("type") == "body") return textValue(e.child("txBody"))
     val out = StringBuilder()
     var first = true
     for (e in body.child("cSld").child("spTree").elements()) {
@@ -345,7 +381,10 @@ private fun tableText(table: XmlElement): String {
                 if (cell.localName == "tc") {
                     if (!start) text.append("\t")
                     start = false
-                    text.append(textValue(cell.child("txBody")).replace("\n", " "))
+                    text
+                        .append(
+                            textValue(cell.child("txBody")).replace("\n", " ").replace("\t", " ")
+                        )
                 }
         }
     return text.toString()
@@ -356,9 +395,15 @@ private class SlideReader(
     val layout: XmlElement,
     val master: XmlElement,
     val palette: Theme,
-    val defaults: XmlElement
+    val defaults: XmlElement,
+    val styleList: XmlElement = blank
 ) {
     private val shapes = ArrayList<PptxShape>()
+    private val namespaces = slide
+        .root
+        .attributes
+        .filter { x -> x.name == "xmlns" || x.name.startsWith("xmlns:") }
+        .toArray()
     private val layoutBody = layout.child("cSld")
     private val masterBody = master.child("cSld")
     // Layout artwork is not an editable object on each slide. Preserve solid
@@ -470,7 +515,8 @@ private class SlideReader(
                             PptxRun(
                                 r.child("t").textContent,
                                 palette.apply(rp, font),
-                                slide.hyperlink(rp.child("hlinkClick").rel())
+                                slide.hyperlink(rp.child("hlinkClick").rel()), r.str("type"), r
+                                    .str("id")
                             )
                         )
                 }
@@ -487,7 +533,97 @@ private class SlideReader(
         return out.toArray()
     }
 
-    private fun shape(e: XmlElement, map: Mapping) {
+    private fun readTable(table: XmlElement): PptxTable {
+        val props = table.child("tblPr")
+        val id = props.child("tableStyleId").textContent
+        val styles = ArrayList<PptxTableStyle>()
+        for (style in styleList.elements()) {
+            if (style.str("styleId") != (if (id == "") styleList.str("def") else id)) continue
+            for (part in style.elements()) {
+                val text = part.child("tcTxStyle")
+                val cell = part.child("tcStyle")
+                styles
+                    .add(
+                        PptxTableStyle(
+                            part.localName, palette
+                                .color(cell.child("fill").first("solidFill"), ""),
+                            palette.color(text, ""), palette
+                                .color(cell.child("tcBdr").first("solidFill"), ""), text.flag("b"),
+                            text.flag("i")
+                        )
+                    )
+            }
+        }
+        val widths = ArrayList<Double>()
+        val heights = ArrayList<Double>()
+        val cells = ArrayList<PptxCell>()
+        for (col in table.child("tblGrid").elements())
+            if (col.localName == "gridCol") widths.add(col.emu("w"))
+        for (row in table.elements()) {
+            if (row.localName != "tr") continue
+            heights.add(row.emu("h"))
+            for (tc in row.elements()) {
+                if (tc.localName != "tc") continue
+                val p = tc.child("tcPr")
+                val colors = ArrayList<String>()
+                val weights = ArrayList<Double>()
+                for (tag in ["lnL", "lnT", "lnR", "lnB"]) {
+                    val line = p.child(tag)
+                    colors
+                        .add(
+                            if (line.child("noFill") !== blank)
+                                ""
+                            else
+                                palette.color(line.child("solidFill"), "auto")
+                        )
+                    weights.add(line.emu("w", 0.75))
+                }
+                val runs = paragraphs(tc, "otherStyle", blank, blank)
+                val align = if (runs.size == 0L) "" else runs[0L].align
+                val direct = tc.first("rPr") !==
+                    blank ||
+                    tc.first("defRPr") !==
+                    blank ||
+                    tc.first("br") !==
+                    blank ||
+                    runs.size >
+                    1L ||
+                    tc.first("pPr") !==
+                    blank
+                cells
+                    .add(
+                        PptxCell(
+                            tc.number("gridSpan", 1L), tc.number("rowSpan", 1L), tc.flag("hMerge"),
+                            tc.flag("vMerge"),
+                            if (p.child("noFill") !== blank)
+                                ""
+                            else
+                                palette.color(p.child("solidFill"), "auto"),
+                            anchor = p.str("anchor", "t"), align = align, paragraphs = if (direct)
+                                runs
+                            else
+                                [],
+                            margins = [
+                                p.emu("marL", 7.2),
+                                p.emu("marT", 3.6),
+                                p.emu("marR", 7.2),
+                                p.emu("marB", 3.6)
+                            ],
+                            borders = colors.toArray(), weights = weights.toArray()
+                        )
+                    )
+            }
+        }
+        return PptxTable(
+            widths.toArray(), heights.toArray(), cells.toArray(), id, props.flag("firstRow"), props
+                .flag("bandRow"),
+            props.flag("firstCol"), props.flag("lastRow"), props.flag("lastCol"), props
+                .flag("bandCol"), styles.toArray(), palette.accent()
+        )
+    }
+    private fun shape(e: XmlElement, out: ArrayList<PptxShape>) {
+        val map = Mapping()
+        var resources = slide.resources
         val ph = e.placeholder()
         val template = layoutBody.lookup(ph, false)
         val original = masterBody
@@ -502,6 +638,7 @@ private class SlideReader(
         val props = e.child("spPr")
         var tr = props.child("xfrm")
         if (tr === blank) tr = e.child("xfrm")
+        val inherited = tr === blank && ph !== blank
         if (tr === blank) tr = template.child("spPr").child("xfrm")
         if (tr === blank) tr = original.child("spPr").child("xfrm")
         val off = tr.child("off")
@@ -527,7 +664,8 @@ private class SlideReader(
             map.sx * ext.emu("cx", 300.0), map.sy * ext.emu("cy", 54.0), kind, name, font, fill,
             palette.color(outline.child("solidFill"), ""), tr.number("rot").toDouble() / 60000.0,
             align,
-            paragraphs = para, placeholder = role, placeholderIndex = ph.number("idx"),
+            hidden = nv.flag("hidden"), inherited = inherited, paragraphs = para, placeholder =
+                role, placeholderIndex = ph.number("idx"),
             description = nv.str("descr"), flipX = tr.flag("flipH"), flipY = tr.flag("flipV"), id =
                 nv.number("id")
         )
@@ -542,7 +680,7 @@ private class SlideReader(
             val frame = e.first("graphicData")
             val table = frame.child("tbl")
             if (table !== blank)
-                box = box.{kind: "table", text: tableText(table)}
+                box = box.{kind: "table", text: tableText(table), table: Some(readTable(table))}
             else {
                 val ole = frame.first("oleObj")
                 val chart = frame.first("chart")
@@ -558,8 +696,17 @@ private class SlideReader(
                     objectKind, label, slide.pkg.bytes(path) ?: [], slide.pkg.contentType(path),
                     slide.pkg.bytes(preview) ?: [], obj.str("progId", frame.str("uri"))
                 )
+                if (objectKind == "chart" && path != "" && item.data.size > 0L) {
+                    resources = captureResources(slide.pkg, slide.pkg.relationships(path))
+                    val data = try {
+                        readChart(item.data)
+                    } catch (_: Exception) {
+                        None
+                    }
+                    box = box.{chart: data}
+                }
                 box = box.{
-                    kind: "object",
+                    kind: if (objectKind == "chart" && path != "") "chart" else "object",
                     text: if (label == "") objectKind else label,
                     embedded: Some(item)
                 }
@@ -579,23 +726,53 @@ private class SlideReader(
             )
             box = box.{kind: "object", embedded: Some(item)}
         }
-        shapes.add(backedText(box))
+        val result = backedText(box)
+        out.add(result.{source: Some(PptxShapeSource(e, result, resources, namespaces))})
     }
-    private fun tree(node: XmlElement, map: Mapping) {
+    private fun tree(node: XmlElement, out: ArrayList<PptxShape>) {
         for (e in node.elements()) {
             when (e.localName) {
-                case "grpSp" -> tree(e, map.group(e.child("grpSpPr").child("xfrm")))
+                case "grpSp" -> {
+                    val children = ArrayList<PptxShape>()
+                    tree(e, children)
+                    val t = e.child("grpSpPr").child("xfrm")
+                    val off = t.child("off")
+                    val ext = t.child("ext")
+                    val origin = t.child("chOff")
+                    val dims = t.child("chExt")
+                    val nv = e.first("cNvPr")
+                    val group = PptxShape(
+                        x = off.emu("x"), y = off.emu("y"), width = ext.emu("cx"), height = ext
+                            .emu("cy"),
+                        kind = "group", name = nv.str("name"), id = nv.number("id"), description =
+                            nv.str("descr"), hidden = nv.flag("hidden"),
+                        rotation = t.number("rot").toDouble() / 60000.0, flipX = t.flag("flipH"),
+                        flipY = t.flag("flipV"),
+                        children = children.toArray(), viewport = PptxViewport(
+                            origin.emu("x"),
+                            origin.emu("y"),
+                            dims.emu("cx"),
+                            dims.emu("cy")
+                        )
+                    )
+                    out
+                        .add(
+                            group.{
+                                source: Some(PptxShapeSource(e, group, slide.resources, namespaces))
+                            }
+                        )
+                }
 
                 case "AlternateContent" -> {
                     val choice = e.child("Choice")
-                    tree(if (choice === blank) e.child("Fallback") else choice, map)
+                    tree(if (choice === blank) e.child("Fallback") else choice, out)
                 }
 
-                case "sp" -> shape(e, map)
-                case "pic" -> shape(e, map)
-                case "cxnSp" -> shape(e, map)
-                case "graphicFrame" -> shape(e, map)
-                case "control" -> shape(e, map)
+                case "sp" -> shape(e, out)
+                case "pic" -> shape(e, out)
+                case "cxnSp" -> shape(e, out)
+                case "graphicFrame" -> shape(e, out)
+                case "control" -> shape(e, out)
                 else -> Unit
             }
         }
@@ -613,10 +790,12 @@ private class SlideReader(
                 collectBackplates(masterBody.child("spTree"), Mapping())
             collectBackplates(layoutBody.child("spTree"), Mapping())
         }
-        tree(common.child("spTree"), Mapping())
-        tree(common.child("controls"), Mapping())
+        tree(common.child("spTree"), shapes)
+        tree(common.child("controls"), shapes)
         val effects = ArrayList<PptxAnimation>()
         readEffects(slide.root.child("timing"), effects)
+        val embedded = common.child("bg").first("blip").rel("embed")
+        val image = slide.byId(embedded)
         return PptxSlide(
             shapes.toArray(),
             common.str("name"),
@@ -624,7 +803,11 @@ private class SlideReader(
             note,
             !slide.root.flag("show", true), layout = layout.str("type", "cust"), layoutName =
                 layoutBody.str("name"), transition = readTransition(slide.root), animations =
-                effects.toArray()
+                effects.toArray(),
+            showMaster = slide.root.flag("showMasterSp", true),
+            picture = PptxBackground(slide.pkg.bytes(image) ?: [], slide.pkg.contentType(image)),
+            inheritBackground = common.child("bg") === blank,
+            source = Some(slide.source(bg))
         )
     }
 }
@@ -645,8 +828,68 @@ public fun readPptx(bytes: Array<Byte>, limits: OpcLimits = OpcLimits()): PptxPr
     if (width <= 0.0 || height <= 0.0)
         throw IllegalArgumentException(Some("invalid PPTX slide size"))
     val sections = readSections(doc.root)
+    val noteSize = doc.root.child("notesSz")
+    val styleList = Part(pkg, doc.target("tableStyles"))
+    val templates = ArrayList<PptxTemplate>()
+    val ids = HashMap<String, Long>()
+    val nextId = MutableArray<Long>(1L) { _ -> 2147483648L }
+    fun register(
+        part: Part,
+        code: Long,
+        parent: Long,
+        kind: String,
+        master: Part,
+        theme: Part,
+        preferred: Long = 0L
+    ): Long {
+        if (part.path == "") return 0L
+        val existing = ids[part.path] ?: 0L
+        if (existing != 0L) return existing
+        val id = if (code >= 2147483648L) code else if (preferred > 0L) preferred else nextId[0L]
+        nextId[0L] = if (nextId[0L] <= id) id + 1L else nextId[0L] + 1L
+        ids[part.path] = id
+        val value = SlideReader(
+            part,
+            blank,
+            master.root,
+            Theme(master.root, theme.root),
+            doc.root.child("defaultTextStyle"),
+            styleList.root
+        )
+            .compose("")
+        val fill = if (value.inheritBackground) "" else value.background
+        templates
+            .add(
+                PptxTemplate(
+                    id, kind, value.name, parent, part.root.str("type", "cust"), pptxIdentifyTree(
+                        value.shapes
+                    ),
+                    fill, value.picture, value.showMaster, part
+                        .root
+                        .child("hf")
+                        .flag("sldNum", true), Some(part.source(fill, Some(theme)))
+                )
+            )
+        return id
+    }
     var design = readTheme(Part(pkg, doc.target("theme")).root)
     val parts = HashMap<String, Part>()
+    fun get(path: String): Part {
+        val value = parts[path] ?: Part(pkg, path)
+        parts[path] = value
+        return value
+    }
+    for (item in doc.root.child("sldMasterIdLst").elements()) {
+        val m = get(doc.byId(item.rel()))
+        val th = get(m.target("theme"))
+        val id = register(m, item.number("id"), 0L, "master", m, th)
+        for (entry in m.root.child("sldLayoutIdLst").elements()) {
+            val _ = register(get(m.byId(entry.rel())), entry.number("id"), id, "layout", m, th)
+        }
+    }
+    val notesMaster = get(doc.target("notesMaster"))
+    val notesTheme = get(notesMaster.target("theme"))
+    val notesId = register(notesMaster, 0L, 0L, "notesMaster", notesMaster, notesTheme, 1L)
     val result = ArrayList<PptxSlide>()
     val seen = HashMap<String, Boolean>()
     for (e in doc.root.child("sldIdLst").elements()) {
@@ -666,18 +909,61 @@ public fun readPptx(bytes: Array<Byte>, limits: OpcLimits = OpcLimits()): PptxPr
         val tp = master.target("theme")
         val theme = parts[tp] ?: Part(pkg, tp)
         parts[tp] = theme
+        val masterId = register(master, 0L, 0L, "master", master, theme)
+        val layoutId = register(layout, 0L, masterId, "layout", master, theme)
         val speakerNotes = Part(pkg, slide.target("notesSlide"))
         val reader = SlideReader(
             slide,
             layout.root,
             master.root,
             Theme(master.root, theme.root),
-            doc.root.child("defaultTextStyle")
+            doc.root.child("defaultTextStyle"), styleList.root
         )
         if (result.size == 0L && tp != "") design = readTheme(theme.root)
         val id = e.number("id")
         val page = reader.compose(notes(speakerNotes.root))
-        result.add(page.{id: id, section: sections[id] ?: PptxSection()})
+        val notesPage: PptxTemplate? = if (speakerNotes.path == "")
+            None
+        else {
+            val n = SlideReader(
+                speakerNotes,
+                blank,
+                notesMaster.root,
+                Theme(notesMaster.root, notesTheme.root),
+                blank
+            )
+                .compose("")
+            Some(
+                PptxTemplate(
+                    id, "notes", n.name, notesId, shapes = pptxIdentifyTree(n.shapes), background =
+                        if (n
+                            .inheritBackground
+                        )
+                            ""
+                        else
+                            n.background,
+                    picture = n.picture, showMaster = n.showMaster, showNumber = speakerNotes
+                        .root
+                        .child("hf")
+                        .flag("sldNum", true), source = n.source
+                )
+            )
+        }
+        result
+            .add(
+                page.{
+                    id: id,
+                    section: sections[id] ?: PptxSection(),
+                    layoutId: layoutId,
+                    notesPage: notesPage
+                }
+            )
     }
-    return identifyPresentation(PptxPresentation(result.toArray(), width, height, design))
+    return identifyPresentation(
+        PptxPresentation(
+            result.toArray(), width, height, design, templates.toArray(),
+            noteSize.emu("cx", 540.0), noteSize.emu("cy", 720.0), pkg.bytes(styleList.path) ?: [],
+            doc.root.number("firstSlideNum", 1L)
+        )
+    )
 }

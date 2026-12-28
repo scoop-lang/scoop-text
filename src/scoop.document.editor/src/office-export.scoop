@@ -7,7 +7,7 @@ import scoop.text.layout.*
 
 private fun points(size: Double): Double = size * 0.75
 
-private fun docxFont(style: RunStyle): DocxFont {
+internal fun docxFont(style: RunStyle): DocxFont {
     val font = style.font
     val color = if ((style.paintId and wordRgbFlag) != 0L)
         ((style.paintId / 64L) and 0xffffffL).toString(16).padStart(6L, '0').uppercaseAscii()
@@ -51,41 +51,49 @@ private fun docxFont(style: RunStyle): DocxFont {
     )
 }
 
-private fun bandParagraphs(lines: Array<BandLine>): Array<DocxParagraph> = Array<DocxParagraph>(
-    lines.size
-) { i ->
-    val line = lines[i]
-    val font = docxFont(line.style)
-    val items = ArrayList<DocxRun>()
-    val chunks = if (line.positional) line.text.split('\t') else [line.text]
-    for (col in 0L..<chunks.size) {
-        if (col == 1L && chunks.size > 2L && chunks[col] == "") continue
-        if (col > 0L) items.add(DocxRun("\t", font, field = if (col == 1L) "center" else "right"))
-        val pieces = chunks[col].split('{')
-        for (k in 0L..<pieces.size) {
-            val piece = pieces[k]
-            if (k > 0L && (piece.startsWith("PAGE}") || piece.startsWith("NUMPAGES}"))) {
-                items.add(DocxRun("", font, field = piece.substringBefore('}')))
-                if (piece.substringAfter('}') != "")
-                    items.add(DocxRun(piece.substringAfter('}'), font))
-            } else if (k > 0L || piece != "")
-                items.add(DocxRun(if (k > 0L) "{" + piece else piece, font))
+private fun bandParagraphs(lines: Array<BandLine>, cached: Boolean = false): Array<DocxParagraph> =
+    Array<DocxParagraph>(
+        lines.size
+    ) { i ->
+        val line = lines[i]
+        val font = docxFont(line.style)
+        val items = ArrayList<DocxRun>()
+        var index = 0L
+        val chunks = if (line.positional) line.text.split('\t') else [line.text]
+        for (col in 0L..<chunks.size) {
+            if (col == 1L && chunks.size > 2L && chunks[col] == "") continue
+            if (col > 0L)
+                items.add(DocxRun("\t", font, field = if (col == 1L) "center" else "right"))
+            val pieces = chunks[col].split('{')
+            for (k in 0L..<pieces.size) {
+                val piece = pieces[k]
+                if (k > 0L && (piece.startsWith("PAGE}") || piece.startsWith("NUMPAGES}"))) {
+                    val display = if (cached && index < line.cachedFields.size)
+                        line.cachedFields[index]
+                    else
+                        ""
+                    items.add(DocxRun(display, font, field = piece.substringBefore('}')))
+                    index += 1L
+                    if (piece.substringAfter('}') != "")
+                        items.add(DocxRun(piece.substringAfter('}'), font))
+                } else if (k > 0L || piece != "")
+                    items.add(DocxRun(if (k > 0L) "{" + piece else piece, font))
+            }
         }
+        DocxParagraph(
+            DocxParagraphStyle(
+                font = font, alignment = line.align,
+                before = line.before, after = line.after, line = line.leading, lineRule = line.rule,
+                tabs = line.tabs, implicitSpacing = line.implicitSpacing
+            ),
+            items.toArray()
+        )
     }
-    DocxParagraph(
-        DocxParagraphStyle(
-            font = font, alignment = line.align,
-            before = line.before, after = line.after, line = line.leading, lineRule = line.rule,
-            tabs = line.tabs, implicitSpacing = line.implicitSpacing
-        ),
-        items.toArray()
-    )
-}
 
-private fun exportBand(b: PageBand): DocxBand = DocxBand(
-    bandParagraphs(b.normal),
-    bandParagraphs(b.first),
-    bandParagraphs(b.even)
+private fun exportBand(b: PageBand, cached: Boolean): DocxBand = DocxBand(
+    bandParagraphs(b.normal, cached),
+    bandParagraphs(b.first, cached),
+    bandParagraphs(b.even, cached)
 )
 
 private fun picturePart(data: Array<Byte>): String {
@@ -100,12 +108,73 @@ private fun toPicture(box: FloatBox): DocxPicture {
     return DocxPicture(
         picturePart(data), data, points(r.width), points(r.height), box.caption, true,
         if (box.wrap == "") "wrapSquare" else box.wrap, box.wrap != "" && !box.foreground,
-        box.relativeX, box.relativeY, points(r.x), points(r.y), "", ""
+        box.relativeX, box.relativeY, points(r.x), points(r.y), "", "", box.crop
+    )
+}
+
+internal fun paragraphProperties(
+    f: Format,
+    p: ParagraphFormat,
+    font: DocxFont,
+    n: DocxNumbering?,
+    id: String
+): DocxParagraphStyle {
+    val alignment = when (p.alignment) {
+        case End -> "right"
+        case Center -> "center"
+        case Justify -> "both"
+        case Distribute -> "distribute"
+        case Start -> "left"
+    }
+    val leading = when (p.lineHeight) {
+        case Natural -> 1.0
+        case Multiple(val scale) -> scale
+        case AtLeast(val size) -> points(size)
+        case Exact(val size) -> points(size)
+    }
+    val how = when (p.lineHeight) {
+        case AtLeast(_) -> "atLeast"
+        case Exact(_) -> "exact"
+        else -> "auto"
+    }
+    val indent = if (n?.id == None)
+        0.0
+    else
+        points(f.markerWidth ?: (32.0 + f.listLevel.toDouble() * 24.0))
+    val tabs = Array<DocxTab>(p.tabs.size) { j ->
+        val tab = p.tabs[j]
+        DocxTab(
+            points(tab.distance),
+            when (tab.alignment) {
+                case End -> "right"
+                case Center -> "center"
+                case Decimal -> "decimal"
+                else -> "left"
+            }
+        )
+    }
+    return DocxParagraphStyle(
+        id = id, direct = f.direct, font = font, alignment = alignment, before = points(f.before),
+        after = points(f.after), line = leading, lineRule = how, left = points(
+            p.startIndent - f.leftOutset
+        ) +
+            indent,
+        right = points(p.endIndent - f.rightOutset), firstLine = if (n?.id != None)
+            -points(f.hanging ?: 24.0)
+        else
+            points(p.firstLineDelta),
+        keepNext = f.keepNext, keepLines = f.keepTogether, widows = f.widows > 1L, pageBefore = f
+            .start ==
+            Start.Page,
+        heading = f.heading, tabs = tabs, numbering = n, contextual = f.contextual,
+        overflowPunctuation = p.eastAsian.hanging > 0.0
     )
 }
 
 private class Exporter(private val doc: Story) {
     private val paper = doc.paper
+    private val cached = doc.validFields()
+    private val sheet = doc.exportStyleSheet()
     private val ranges = paragraphs(doc.input)
     private val sections = ArrayList<DocxSection>()
     private val blocks = ArrayList<DocxBlock>()
@@ -119,11 +188,11 @@ private class Exporter(private val doc: Story) {
 
     private fun section(first: Long, style: PageDecor?) {
         val header = if (style?.title != None)
-            exportBand(style!!.header)
+            exportBand(style!!.header, cached)
         else
             DocxBand(bandParagraphs([BandLine(paper.header, body, "left")]))
         val footer = if (style?.title != None)
-            exportBand(style!!.footer)
+            exportBand(style!!.footer, cached)
         else
             DocxBand(bandParagraphs([BandLine(paper.footer + "{PAGE}", body, "left")]))
         sections
@@ -240,11 +309,6 @@ private class Exporter(private val doc: Story) {
         val runs = ArrayList<DocxRun>()
         val font = docxFont(mark ?: doc.input.styleAt(range.start))
         if (f.start == Start.Column) runs.add(DocxRun("\n", font, breakType = "column"))
-        for (obj in paper.objects) {
-            val at = obj.anchor ?: continue
-            if (obj.image != "" && at >= range.start && at <= range.end)
-                runs.add(DocxRun("", font, picture = Some(toPicture(obj))))
-        }
         var pos = range.start
         val spans = doc.input.runs
         while (pos < range.end) {
@@ -256,7 +320,28 @@ private class Exporter(private val doc: Story) {
                 val span = spans[styleRun].range
                 stop = minSize(stop, if (span.start > pos) span.start else span.end)
             }
-            val current = docxFont(doc.input.styleAt(pos))
+            val styleIndex = doc.characterIndex(pos)
+            val charStyle = if (styleIndex < doc.characters.size)
+                Some(doc.characters[styleIndex])
+            else
+                None
+            var current = docxFont(doc.input.styleAt(pos))
+            if (charStyle?.id != None) {
+                val entry = charStyle!!
+                if (entry.range.start > pos)
+                    stop = minSize(stop, entry.range.start)
+                else {
+                    current = current.{characterStyle: entry.id, direct: entry.direct}
+                    stop = minSize(stop, entry.range.end)
+                }
+            }
+            for (obj in paper.objects) {
+                val anchor = obj.anchor ?: continue
+                if (obj.image == "") continue
+                if (anchor == pos)
+                    runs.add(DocxRun("", current, picture = Some(toPicture(obj))))
+                else if (anchor > pos) stop = minSize(stop, anchor)
+            }
             var url = ""
             var reference = false
             for (n in doc.notes) {
@@ -327,7 +412,17 @@ private class Exporter(private val doc: Story) {
                 }
                 if (obj.range.start != pos) continue
                 val kind = doc.objectKind(obj.key)
-                if (kind.startsWith("office:")) {
+                if (kind.startsWith("page:")) {
+                    runs
+                        .add(
+                            DocxRun(
+                                if (cached) obj.alternateText else "",
+                                current,
+                                url,
+                                field = kind.split(':')[1L]
+                            )
+                        )
+                } else if (kind.startsWith("office:")) {
                     runs
                         .add(
                             DocxRun(
@@ -338,11 +433,12 @@ private class Exporter(private val doc: Story) {
                             )
                         )
                 } else if (kind.startsWith("image:")) {
-                    val data = Base64.Default.decode(kind.split(':')[3L])
+                    val fields = kind.split(':')
+                    val data = Base64.Default.decode(fields[3L])
                     val image = DocxPicture(
                         picturePart(data), data, points(obj.size.inline), points(obj.size.block),
                         obj.alternateText, false, "wrapNone", false, "column", "paragraph", 0.0,
-                        0.0, "", ""
+                        0.0, "", "", imageCrop(fields)
                     )
                     runs.add(DocxRun("", current, url, Some(image)))
                 } else {
@@ -355,12 +451,30 @@ private class Exporter(private val doc: Story) {
             }
             if (!embedded && !reference) {
                 val text = doc.input.index.slice(ByteRange(pos, stop)).replace("\u{2028}", "\n")
-                runs.add(DocxRun(text, current, url))
+                if (!text.contains('\u{c}') && !text.contains('\u{b}'))
+                    runs.add(DocxRun(text, current, url))
+                else {
+                    var firstPage = true
+                    for (page in text.split('\u{c}')) {
+                        if (!firstPage) runs.add(DocxRun("\n", current, url, breakType = "page"))
+                        firstPage = false
+                        var firstColumn = true
+                        for (chunk in page.split('\u{b}')) {
+                            if (!firstColumn)
+                                runs.add(DocxRun("\n", current, url, breakType = "column"))
+                            firstColumn = false
+                            if (chunk != "") runs.add(DocxRun(chunk, current, url))
+                        }
+                    }
+                }
             }
             if (insert != "") runs.add(DocxRun("", marker = Some(DocxMarker("insertEnd", insert))))
             pos = stop
             boundaries(runs, pos, false)
         }
+        for (obj in paper.objects)
+            if (obj.anchor == Some(range.end) && obj.image != "")
+                runs.add(DocxRun("", font, picture = Some(toPicture(obj))))
         boundaries(runs, range.end, true)
         for (change in doc.changes)
             if (!change.formatting && change.range.start == range.end && change.before.length > 0L
@@ -382,55 +496,12 @@ private class Exporter(private val doc: Story) {
                         )
                     )
             }
-        val alignment = when (p.alignment) {
-            case End -> "right"
-            case Center -> "center"
-            case Justify -> "both"
-            case Distribute -> "distribute"
-            case Start -> "left"
-        }
-        val leading = when (p.lineHeight) {
-            case Natural -> 1.0
-            case Multiple(val scale) -> scale
-            case AtLeast(val size) -> points(size)
-            case Exact(val size) -> points(size)
-        }
-        val how = when (p.lineHeight) {
-            case AtLeast(_) -> "atLeast"
-            case Exact(_) -> "exact"
-            else -> "auto"
-        }
-        val n = numbering(f)
-        val indent = if (n?.id == None)
-            0.0
-        else
-            points(f.markerWidth ?: (32.0 + f.listLevel.toDouble() * 24.0))
-        val tabs = Array<DocxTab>(p.tabs.size) { j ->
-            val tab = p.tabs[j]
-            DocxTab(
-                points(tab.distance),
-                when (tab.alignment) {
-                    case End -> "right"
-                    case Center -> "center"
-                    case Decimal -> "decimal"
-                    else -> "left"
-                }
-            )
-        }
-        val style = DocxParagraphStyle(
-            font = font, alignment = alignment, before = points(f.before),
-            after = points(f.after), line = leading, lineRule = how, left = points(
-                p.startIndent - f.leftOutset
-            ) +
-                indent,
-            right = points(p.endIndent - f.rightOutset), firstLine = if (n?.id != None)
-                -points(f.hanging ?: 24.0)
-            else
-                points(p.firstLineDelta),
-            keepNext = f.keepNext, keepLines = f.keepTogether, widows = f.widows > 1L, pageBefore =
-                f.start == Start.Page,
-            heading = f.heading, tabs = tabs, numbering = n, contextual = f.contextual,
-            overflowPunctuation = p.eastAsian.hanging > 0.0
+        val style = paragraphProperties(
+            f,
+            p,
+            font,
+            numbering(f),
+            if (sheet?.definitions?.size == None) f.sourceStyle else doc.styleId(f)
         )
         return DocxParagraph(style, runs.toArray())
     }
@@ -541,7 +612,7 @@ private class Exporter(private val doc: Story) {
                 // Direct formatting cannot use contextualSpacing across distinct source styles:
                 // Word sees them all as one style after flattening.
                 var output = f
-                if (f.contextual) {
+                if (f.contextual && doc.styleSheet?.definitions?.size == None) {
                     val follows = i >
                         0L &&
                         doc.formats[i - 1L].sourceStyle ==
@@ -572,7 +643,7 @@ private class Exporter(private val doc: Story) {
                     rule.endnote,
                     rule.continuation
                 )
-            }
+            }, doc.exportStyleSheet()
         )
     }
 }

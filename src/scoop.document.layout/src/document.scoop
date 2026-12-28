@@ -71,7 +71,10 @@ public struct BlockFormat(
     val keepInitialSpacing: Boolean = false,
     /** Horizontal text may extend into either physical margin. Indents still apply inside this frame. */
     val leftOutset: Double = 0.0,
-    val rightOutset: Double = 0.0
+    val rightOutset: Double = 0.0,
+    /** Retain an empty insertion point (for example, after a terminal page
+     * break), sharing its baseline with the following paragraph. */
+    val collapseEmpty: Boolean = false
 )
 
 public enum BlockContent {

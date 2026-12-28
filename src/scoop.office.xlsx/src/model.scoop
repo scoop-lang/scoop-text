@@ -64,7 +64,9 @@ public struct XlsxRow(
     val hidden: Boolean = false,
     val filtered: Boolean = false,
     /** Restore manual hiding when a filtered row is revealed. */
-    val keepHidden: Boolean = false
+    val keepHidden: Boolean = false,
+    /** The height in the file is a cached measurement, not a manual override. */
+    val automatic: Boolean = false
 )
 
 public struct XlsxDrawing(

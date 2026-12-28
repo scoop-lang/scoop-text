@@ -1,6 +1,8 @@
 package scoop.document.editor
 
 import scoop.graphics.*
+import scoop.text.*
+import scoop.office.docx.DocxCrop
 import scoop.text.layout.*
 import scoop.io.encoding.Base64
 
@@ -79,4 +81,114 @@ public fun removePicture(editor: Editor) {
         if (box.image == "" || box.anchor == None || blockAt(blocks, box.anchor!!) != row)
             next.add(box)
     if (next.size != doc.paper.objects.size) editor.setPaper(doc.paper.{objects: next.toArray()})
+}
+
+internal fun imageKind(width: Double, height: Double, data: String, crop: DocxCrop): String {
+    val prefix = "image:" + width.toString() + ":" + height.toString() + ":" + data
+    return if (crop == DocxCrop())
+        prefix
+    else
+        prefix + f":${crop.left}:${crop.top}:${crop.right}:${crop.bottom}"
+}
+
+internal fun imageCrop(fields: List<String>): DocxCrop {
+    if (fields.size == 4L) return DocxCrop()
+    if (fields.size != 8L) throw IllegalArgumentException(Some("invalid image"))
+    val crop = DocxCrop(
+        fields[4L].toLong(),
+        fields[5L].toLong(),
+        fields[6L].toLong(),
+        fields[7L].toLong()
+    )
+    if (!crop.valid) throw IllegalArgumentException(Some("invalid image crop"))
+    return crop
+}
+
+internal fun drawPicture(canvas: Canvas, image: Image, box: Rect, crop: DocxCrop) {
+    if (!crop.valid || crop == DocxCrop()) {
+        canvas.drawImage(image, box)
+        return
+    }
+    val dx = box.width / (100000L - crop.left - crop.right).toDouble()
+    val dy = box.height / (100000L - crop.top - crop.bottom).toDouble()
+    canvas.save()
+    try {
+        canvas.clipRect(box)
+        canvas
+            .drawImage(
+                image,
+                Rect(
+                    box.x - crop.left.toDouble() * dx, box.y - crop.top.toDouble() * dy,
+                    dx * 100000.0, dy * 100000.0
+                )
+            )
+    } finally {
+        canvas.restore()
+    }
+}
+
+internal struct SelectedPicture(
+    val crop: DocxCrop,
+    val floating: Long = -1L,
+    val inlineIndex: Long = -1L
+)
+
+internal fun Editor.pictureAtCaret(): SelectedPicture? {
+    val line = paragraphs(doc.input)
+    val row = line[blockAt(line, range.start)]
+    var selected: SelectedPicture? = None
+    var distance = Long.MAX_VALUE
+    for (i in 0L..<doc.paper.objects.size) {
+        val box = doc.paper.objects[i]
+        val at = box.anchor ?: continue
+        if (box.image == "" || at !in row.start..row.end) continue
+        val delta = maxSize(at, range.start) - minSize(at, range.start)
+        if (delta < distance) {
+            selected = Some(SelectedPicture(box.crop, floating = i))
+            distance = delta
+        }
+    }
+    for (i in 0L..<doc.input.objects.size) {
+        val item = doc.input.objects[i]
+        val at = item.range.start
+        if (at !in row.start..row.end) continue
+        val kind = doc.objectKind(item.key)
+        if (!kind.startsWith("image:")) continue
+        val delta = if (range.start > item.range.end)
+            range.start - item.range.end
+        else
+            maxSize(0L, at - range.start)
+        if (delta <= distance) {
+            selected = Some(SelectedPicture(imageCrop(kind.split(':')), inlineIndex = i))
+            distance = delta
+        }
+    }
+    return selected
+}
+
+public fun Editor.cropText(): String {
+    val value = pictureAtCaret()?.crop ?: return ""
+    val result = ArrayList<String>()
+    for (edge in [value.left, value.top, value.right, value.bottom])
+        result
+            .add(
+                if (edge % 1000L == 0L)
+                    (edge / 1000L).toString()
+                else
+                    (edge.toDouble() / 1000.0).toString()
+            )
+    return result[0L] + ", " + result[1L] + ", " + result[2L] + ", " + result[3L]
+}
+
+internal fun Editor.cropInput(value: String): String {
+    val help = "请按左、上、右、下输入四个裁剪百分比，例如 10, 0, 10, 0"
+    val parts = value.replace("，", ",").replace("%", "").split(',')
+    if (parts.size != 4L) return help
+    val edges = ArrayList<Long>()
+    for (part in parts) {
+        val n = part.trim().toDoubleOrNone() ?: return help
+        if (!n.isFinite() || n < 0.0 || n >= 100.0) return help
+        edges.add((n * 1000.0 + 0.5).toLong())
+    }
+    return cropPicture(DocxCrop(edges[0L], edges[1L], edges[2L], edges[3L]))
 }

@@ -19,7 +19,7 @@ readme = "README.md"
 "scoop:scoop.charset" = "0.1.6"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.4" }
+"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.1.3" }
 "scoop:scoop.office.cfb" = { path = "../scoop.office.cfb", version = "0.1.0" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
 

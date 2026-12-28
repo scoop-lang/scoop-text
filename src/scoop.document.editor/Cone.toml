@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.document.editor"
-version = "0.1.2"
+version = "0.1.1"
 kind = "library"
 description = "跨端富文档编辑、校订、分页与格式交换"
 categories = ["text"]
@@ -30,7 +30,7 @@ supported-targets = [
 
 [dependencies]
 "scoop:scoop.office" = { path = "../scoop.office", version = "0.1.1" }
-"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.4" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.1.3" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.1.0" }
 "scoop:scoop.document.view" = { path = "../scoop.document.view", version = "0.1.4" }
 "scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.1.5" }

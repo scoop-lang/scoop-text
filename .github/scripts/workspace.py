@@ -42,6 +42,19 @@ def prepare_graphics(ui, target, sdk, work, version):
     stage(download(version, work), work, plan, sdk / "lib")
 
 
+def test_packages(projects, suite):
+    if suite == "all":
+        return ["--workspace"]
+    selected = []
+    for data in projects.values():
+        cone = data["cone"]
+        if cone["name"].startswith("scoop.office") == (suite == "formats"):
+            selected.extend(["-p", f'{cone["group"]}:{cone["name"]}'])
+    if not selected:
+        raise ValueError(f"No packages in suite {suite}")
+    return selected
+
+
 def test(projects, args, work):
     driver = "sco" if os.name == "nt" else "scoop"
     sdk_args = []
@@ -88,13 +101,18 @@ def test(projects, args, work):
             subprocess.run([driver, "check", *flags], check=True)
             subprocess.run([driver, "test", "--no-run", *flags], check=True)
             return
-        for command in ("check", "test"):
+        # Large Linux test executables and the linked example have independent
+        # build directories on the runners. Keep every workspace member covered.
+        if args.suite != "word-lite":
+            packages = test_packages(projects, args.suite)
+            for command in ("check", "test"):
+                subprocess.run(
+                    [driver, command, *packages, "--release", *sdk_args], check=True
+                )
+        if args.suite in ("all", "word-lite"):
             subprocess.run(
-                [driver, command, "--workspace", "--release", *sdk_args], check=True
+                [driver, "test", "examples/word-lite", "--release", *sdk_args], check=True
             )
-        subprocess.run(
-            [driver, "test", "examples/word-lite", "--release", *sdk_args], check=True
-        )
     finally:
         workspace.write_bytes(original)
 
@@ -105,6 +123,7 @@ def main():
     commands.add_parser("tags")
     run = commands.add_parser("test")
     run.add_argument("--target", required=True)
+    run.add_argument("--suite", choices=("all", "formats", "editors", "word-lite"), default="all")
     run.add_argument("--ui", type=Path, required=True)
     args = parser.parse_args()
     projects = members()

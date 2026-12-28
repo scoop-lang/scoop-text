@@ -21,6 +21,23 @@ private fun XmlElement.offset(): Double = (first("posOffset").textContent.toLong
     .toDouble() /
     12700.0
 
+// Legacy Word pictures use VML dimensions instead of DrawingML EMUs.
+private fun vmlPoints(value: String): Double {
+    val end = value.charLength - 2L
+    if (end <= 0L) return 0.0
+    val scale = when (value.substring(end)) {
+        case "pt" -> 1.0
+        case "in" -> 72.0
+        case "cm" -> 72.0 / 2.54
+        case "mm" -> 72.0 / 25.4
+        case "pc" -> 12.0
+        case "px" -> 0.75
+        else -> return 0.0
+    }
+    val n = value.substring(0L, end).toDoubleOrNone() ?: return 0.0
+    return if (n.isFinite()) n * scale else 0.0
+}
+
 private struct NoteBody(val text: String, val font: DocxFont?)
 
 private class Reader(val pkg: OpcPackage) {
@@ -85,20 +102,35 @@ private class Reader(val pkg: OpcPackage) {
                 c.attr("author"),
                 c.attr("date"),
                 "",
-                done[para] == Some(true)
+                done[para] == Some(true),
+                c.attr("initials")
             )
             if (para != "") {
                 byPara[para] = key;
                 ids.add(para)
             }
         }
+        val replies = HashMap<String, ArrayList<DocxReply>>()
         for (para in ids) {
             val root = byPara[parent[para] ?: ""] ?: continue
-            val item = comments[root] ?: continue
             val response = comments[byPara[para]!!] ?: continue
-            comments[root] = item.{
-                replies: item.replies + (if (item.replies == "") "" else "\n") + response.text
+            if (response.id == root || comments[root]?.id == None) continue
+            val thread = replies[root] ?: ArrayList<DocxReply>()
+            thread.add(DocxReply(response.text, response.author, response.date, response.initials))
+            replies[root] = thread
+            // Word emits ranges for replies too. They belong to the parent thread.
+            val _ = comments.remove(response.id)
+        }
+        for (para in ids) {
+            val key = byPara[para] ?: continue
+            val item = comments[key] ?: continue
+            val details = replies[key] ?: continue
+            val text = StringBuilder()
+            for (i in 0L..<details.size) {
+                if (i > 0L) text.append("\n")
+                text.append(details[i].text)
             }
+            comments[key] = item.{replies: text.toString(), replyDetails: details.toArray()}
         }
     }
     private val footnotes = HashMap<String, NoteBody>()
@@ -150,6 +182,33 @@ private class Reader(val pkg: OpcPackage) {
             }
             notes[note.attr("id")] = NoteBody(text.toString().trim(), font)
         }
+    }
+
+    private fun vmlPicture(node: XmlElement, rels: Array<OpcRelationship>): DocxPicture? {
+        val shape = node.first("shape")
+        val id = shape.first("imagedata").link()
+        if (id == "") return None
+        val path = target(rels, "image", id)
+        if (path == "") return None
+        val style = HashMap<String, String>()
+        for (pair in (shape.attribute("style") ?: "").lowercaseAscii().split(';'))
+            style[pair.substringBefore(':').trim()] = pair.substringAfter(':', "").trim()
+        val width = vmlPoints(style["width"] ?: "")
+        val height = vmlPoints(style["height"] ?: "")
+        if (width <= 0.0 || height <= 0.0) return None
+        val wrap = when (shape.first("wrap").attribute("type") ?: "") {
+            case "square" -> "wrapSquare"
+            case "topAndBottom" -> "wrapTopAndBottom"
+            else -> "wrapNone"
+        }
+        return Some(
+            DocxPicture(
+                path, pkg.requireBytes(path), width, height, shape.attribute("alt") ?: "",
+                style["position"] == Some("absolute"), wrap,
+                (style["z-index"] ?: "").startsWith("-"), "column", "paragraph",
+                vmlPoints(style["margin-left"] ?: ""), vmlPoints(style["margin-top"] ?: ""), "", ""
+            )
+        )
     }
 
     private fun picture(node: XmlElement, rels: Array<OpcRelationship>): DocxPicture? {
@@ -232,6 +291,10 @@ private class Reader(val pkg: OpcPackage) {
                 case "pict" -> {
                     if (e.first("control").name != "_" || e.first("OLEObject").name != "_")
                         out.add(embeddedRun(e, pkg, rels, font, url))
+                    else {
+                        val image = vmlPicture(e, rels) ?: continue
+                        out.add(DocxRun("", font, url, Some(image)))
+                    }
                 }
 
                 case "drawing" -> {

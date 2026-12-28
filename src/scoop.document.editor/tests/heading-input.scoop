@@ -79,6 +79,51 @@ private class HeadingInputTests {
     }
 
     @Test
+    fun multiplePlainParagraphsAfterHeadingStartBodyInOneEdit() {
+        val e = emptyEditor()
+        e.type("开篇")
+        e.applyStyle("标题 1")
+        e.type("\n这里是正文。\n第二节")
+        assertEquals("正文", e.doc.formats[1L].styleName)
+        assertEquals("正文", e.doc.formats[2L].styleName)
+        assertEquals(body.font.weight, e.doc.input.styleAt("开篇\n".byteLength).font.weight)
+        assertEquals(body.font.size, e.current.font.size)
+        e.undo()
+        assertEquals("开篇", e.doc.text())
+        e.redo()
+        e.applyStyle("标题 2")
+        assertEquals(1L, e.doc.formats[0L].heading)
+        assertEquals(0L, e.doc.formats[1L].heading)
+        assertEquals(2L, e.doc.formats[2L].heading)
+    }
+
+    @Test
+    fun multilineCommitRetainsHeadingPrefixAndResetsRunsAfterFirstBreak() {
+        val e = emptyEditor()
+        e.type("开")
+        e.applyStyle("标题 1")
+        val size = e.current.font.size
+        e
+            .native(
+                TextInputBatch(
+                    None,
+                    [TextInputOperation.Commit("篇\n正文\n", TextReplacement.CurrentSelection)]
+                ),
+                1L
+            )
+        assertEquals("开篇\n正文\n", e.doc.text())
+        assertEquals(size, e.doc.input.styleAt("开".byteLength).font.size)
+        assertEquals(body.font.size, e.doc.input.styleAt("开篇\n".byteLength).font.size)
+        assertEquals(0L, e.doc.formats[1L].heading)
+        assertEquals(0L, e.doc.formats[2L].heading)
+        e.type("结尾")
+        assertEquals(body.font.weight, e.current.font.weight)
+        e.undo()
+        e.undo()
+        assertEquals("开", e.doc.text())
+    }
+
+    @Test
     fun softLineBreakHeadingSplitAndOrdinaryListKeepFormatting() {
         val e = emptyEditor()
         e.type("上下")

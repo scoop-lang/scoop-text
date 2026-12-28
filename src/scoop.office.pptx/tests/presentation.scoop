@@ -112,6 +112,99 @@ private class PresentationML {
         assertEquals("subTitle", back.slides[2L].shapes[0L].placeholder)
     }
 
+    @Test fun repeatedBodySlotsAndThemeColorsFromPowerPoint() {
+        val pkg = OpcBuilder()
+        val ns = " xmlns='" +
+            presentationNS +
+            "' xmlns:a='" +
+            drawingNS +
+            "' xmlns:r='" +
+            relNS +
+            "'"
+        fun part(source: String, name: String, body: String) {
+            val path = name + ".xml"
+            pkg.add(path, "application/xml", body.toByteArray())
+            pkg.relate(source, OpcRelationship(name, relNS + "/" + name, path))
+        }
+        fun slot(index: String, x: String, text: String): String {
+            val placement = if (x == "")
+                ""
+            else
+                "<spPr><a:xfrm><a:off x='" +
+                    x +
+                    "' y='12700'/><a:ext cx='127000' cy='127000'/></a:xfrm></spPr>"
+            return "<sp><nvSpPr><nvPr><ph type='body' idx='" +
+                index +
+                "'/></nvPr></nvSpPr>" +
+                placement +
+                "<txBody><a:p><a:r><a:t>" +
+                text +
+                "</a:t></a:r></a:p></txBody></sp>"
+        }
+        part(
+            "",
+            "officeDocument",
+            "<presentation" +
+                ns +
+                "><sldIdLst><sldId id='256' r:id='slide'/></sldIdLst></presentation>"
+        )
+        part(
+            "officeDocument.xml",
+            "slide",
+            "<sld" +
+                ns +
+                "><cSld><spTree>" +
+                slot("1", "", "左") +
+                slot("2", "", "右") +
+                "<sp><style><a:fontRef idx='minor'><a:schemeClr val='lt1'/></a:fontRef></style>" +
+                "<txBody><a:p><a:r><a:t>白色</a:t></a:r><a:r><a:rPr><a:solidFill><a:srgbClr val='123456'/>" +
+                "</a:solidFill></a:rPr><a:t>指定色</a:t></a:r></a:p></txBody></sp>" +
+                "</spTree></cSld></sld>"
+        )
+        part(
+            "slide.xml",
+            "slideLayout",
+            "<sldLayout" +
+                ns +
+                " type='twoColTx'><cSld><spTree>" +
+                "<grpSp><grpSpPr><a:xfrm><a:off x='254000' y='0'/><a:ext cx='254000' cy='254000'/>" +
+                "<a:chOff x='0' y='0'/><a:chExt cx='127000' cy='127000'/></a:xfrm></grpSpPr>" +
+                "<sp><spPr><a:xfrm><a:off x='0' y='0'/><a:ext cx='127000' cy='127000'/></a:xfrm>" +
+                "<a:prstGeom prst='rect'/><a:solidFill><a:schemeClr val='accent1'/></a:solidFill></spPr></sp></grpSp>" +
+                slot("1", "12700", "") +
+                slot("2", "266700", "") +
+                "</spTree></cSld></sldLayout>"
+        )
+        part(
+            "slideLayout.xml",
+            "slideMaster",
+            "<sldMaster" +
+                ns +
+                "><txStyles><otherStyle>" +
+                "<a:lvl1pPr><a:defRPr><a:solidFill><a:srgbClr val='000000'/></a:solidFill></a:defRPr></a:lvl1pPr>" +
+                "</otherStyle></txStyles></sldMaster>"
+        )
+        part(
+            "slideMaster.xml",
+            "theme",
+            "<theme><clrScheme><lt1><sysClr lastClr='FFFFFF'/></lt1>" +
+                "<accent1><srgbClr val='F81B02'/></accent1></clrScheme>" +
+                "<fontScheme><minorFont><latin typeface='Georgia'/></minorFont></fontScheme></theme>"
+        )
+        val deck = readPptx(pkg.build())
+        for (doc in [deck, readPptx(writePptx(deck))]) {
+            val items = doc.slides[0L].shapes
+            assertEquals(3L, items.size)
+            assertEquals(1.0, items[0L].x)
+            assertEquals(21.0, items[1L].x)
+            assertEquals("", items[0L].fill)
+            assertEquals("F81B02", items[1L].fill)
+            assertEquals("FFFFFF", items[2L].font.color)
+            assertEquals("Georgia", items[2L].font.family)
+            assertEquals("123456", items[2L].paragraphs[0L].runs[1L].font.color)
+        }
+    }
+
     @Test fun extensionStoresBytesWithoutActivation() {
         val o = OfficeObject(
             "ole",

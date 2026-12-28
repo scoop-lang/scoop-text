@@ -76,6 +76,7 @@ public fun removePicture(editor: Editor) {
     val row = blockAt(blocks, editor.range.start)
     val next = ArrayList<FloatBox>()
     for (box in doc.paper.objects)
-        if (box.image == "" || blockAt(blocks, box.anchor!!) != row) next.add(box)
+        if (box.image == "" || box.anchor == None || blockAt(blocks, box.anchor!!) != row)
+            next.add(box)
     if (next.size != doc.paper.objects.size) editor.setPaper(doc.paper.{objects: next.toArray()})
 }

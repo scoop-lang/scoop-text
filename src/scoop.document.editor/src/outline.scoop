@@ -1,0 +1,20 @@
+package scoop.document.editor
+
+import scoop.collections.*
+import scoop.text.*
+
+/** A paragraph in the navigation pane. Offsets are UTF-8 bytes in this story. */
+public struct WordHeading(val level: Long, val range: ByteRange, val text: String)
+
+/** Follow paragraph semantics, independent of the page layout or an inserted TOC. */
+public fun wordHeadings(doc: Story): Array<WordHeading> {
+    val result = ArrayList<WordHeading>()
+    val lines = paragraphs(doc.input)
+    for (i in 0L..<lines.size) {
+        val level = doc.formats[i].heading
+        if (level <= 0L) continue
+        val text = doc.text(lines[i]).trim()
+        if (text != "") result.add(WordHeading(level, lines[i], text))
+    }
+    return result.toArray()
+}

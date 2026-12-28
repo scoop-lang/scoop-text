@@ -1,0 +1,242 @@
+package scoop.document.editor
+
+import scoop.io.encoding.Base64
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun wordEditor(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(1L, 1L), text, body))
+)
+
+private fun wordCopy(doc: Story): Story = importDocument(
+    readDocx(exportDocument(readStory(saveStory(doc))))
+)
+
+private fun checkPointSize(style: RunStyle, expected: Double) {
+    val difference = wordPointSize(style) - expected
+    assertTrue(difference > -0.000001 && difference < 0.000001)
+}
+
+@Test
+private class WordCharacterFormat {
+    @Test
+    fun colorAndScriptChangesKeepDecorationsAndOriginalPointSize() {
+        val e = wordEditor("H2O")
+        val actions = Actions(e)
+        e.select(ByteRange(1L, 2L))
+        applyWordSize(e, 20.0)
+        for (command in ["下划线", "删除线", "高亮", "上标"])
+            actions.run(command, 0L)
+        applyWordColor(e, "Bada55")
+        val rich = rtf(e.doc)
+        assertTrue(rich.contains("\\red186\\green218\\blue85;"))
+        assertTrue(rich.contains("\\fs40\\ul\\strike\\highlight7\\cf8\\super"))
+        val original = wordCopy(e.doc)
+        val face = original.input.styleAt(1L)
+        assertEquals("上标", wordScript(face))
+        assertEquals(0xbada55L, (face.paintId / 64L) and 0xffffffL)
+        assertEquals(56L, face.paintId and 56L)
+        checkPointSize(face, 20.0)
+        assertEquals("", wordScript(original.input.styleAt(0L)))
+        val next = Editor(original)
+        next.select(ByteRange(1L, 2L))
+        val tools = Actions(next)
+        tools.run("上标", 0L)
+        assertEquals(0.0, next.current.baselineShift)
+        checkPointSize(next.current, 20.0)
+        tools.run("下标", 0L)
+        applyWordColor(next, "")
+        applyWordSize(next, 10.5)
+        val small = wordCopy(next.doc).input.styleAt(1L)
+        assertEquals("下标", wordScript(small))
+        assertEquals(56L, small.paintId and 0x7fffffffL)
+        checkPointSize(small, 10.5)
+        tools.run("下标", 0L)
+        assertEquals(56L, next.current.paintId)
+        checkPointSize(next.current, 10.5)
+        next.undo()
+        assertEquals("下标", wordScript(next.current))
+    }
+
+    @Test
+    fun validateInputsAndRoundTripTheWholeSizeRange() {
+        val e = wordEditor("A")
+        e.select(ByteRange(0L, 1L))
+        for (bad in ["#", "#FFFFF", "00 209", "01234", "ABCDEF1", "+00012", "１１２２３３"])
+            assertFailsWith<IllegalArgumentException> { applyWordColor(e, bad) }
+        for (bad in [Double.NaN, 0.0, 0.99, 400.1])
+            assertFailsWith<IllegalArgumentException> { applyWordSize(e, bad) }
+        assertFalse(e.canUndo)
+        for (points in [1.0, 10.5, 400.0]) {
+            applyWordSize(e, points)
+            checkPointSize(wordCopy(e.doc).input.styleAt(0L), points)
+            Actions(e).run("下标", 0L)
+            checkPointSize(wordCopy(e.doc).input.styleAt(0L), points)
+            Actions(e).run("下标", 0L)
+        }
+        Actions(e).run("字号+", 0L)
+        checkPointSize(e.current, 400.0)
+        Actions(e).run("字号−", 0L)
+        checkPointSize(e.current, 399.0)
+    }
+
+    @Test
+    fun manualRaiseIsNotAWordSuperscript() {
+        val source = DocxRun("a", DocxFont(size = 13.0, shift = 7.0))
+        val doc = DocxDocument([DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), [source]))])
+        val copy = wordCopy(importDocument(doc)).input.styleAt(0L)
+        assertEquals("", wordScript(copy))
+        checkPointSize(copy, 13.0)
+        assertEquals(7.0 * 4.0 / 3.0, copy.baselineShift)
+    }
+}
+
+@Test
+private class WordDocumentCommands {
+    @Test
+    fun reviewMetadataAndNewReplyAuthorSurviveBothFileFormats() {
+        val date = "2026-12-01T15:00:00Z"
+        val reply = DocxReply("同意\n附言", "乙", "2026-12-02T11:00:00Z", "B")
+        val comment = DocxMarker(
+            "commentStart",
+            "1",
+            "问题",
+            "甲",
+            date,
+            reply.text,
+            false,
+            "A",
+            [reply]
+        )
+        fun boundary(m: DocxMarker): DocxRun = DocxRun("", marker = Some(m))
+        val runs = [
+            boundary(comment),
+            DocxRun("一"),
+            boundary(DocxMarker("commentEnd", "1")),
+            boundary(DocxMarker("insertStart", "2", "", "甲", date)),
+            DocxRun("新"),
+            boundary(DocxMarker("insertEnd", "2")),
+            boundary(DocxMarker("delete", "3", "旧", "乙", reply.date))
+        ]
+        val doc = DocxDocument([DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), runs))])
+        val e = Editor(importDocument(doc))
+        val actions = Actions(e)
+        actions.run("设置作者", 0L, "丙")
+        actions.run("下一批注", 0L)
+        actions.run("回复批注", 0L, "接续")
+        actions.run("解决批注", 0L)
+        val copy = wordCopy(e.doc)
+        assertEquals(1L, copy.notes.size)
+        val saved = copy.notes[0L]
+        assertEquals("甲", saved.author)
+        assertEquals("A", saved.initials)
+        assertEquals(date, saved.date)
+        assertTrue(saved.resolved)
+        assertEquals("同意\n附言\n接续", saved.replies)
+        assertEquals(2L, saved.replyDetails.size)
+        assertEquals("乙", saved.replyDetails[0L].author)
+        assertEquals("B", saved.replyDetails[0L].initials)
+        assertEquals(reply.date, saved.replyDetails[0L].date)
+        assertEquals("丙", saved.replyDetails[1L].author)
+        assertEquals(2L, copy.changes.size)
+        assertEquals(date, copy.changes[0L].date)
+        assertEquals(reply.date, copy.changes[1L].date)
+    }
+
+    @Test
+    fun caretNotesIncludeAnEmptyParagraphAndAnInteriorPosition() {
+        for (text in ["", "前后"]) {
+            val e = wordEditor(text)
+            val at = if (text == "") 0L else 3L
+            e.move(Position(at))
+            val tools = Actions(e)
+            tools.run("脚注", 0L, "参考")
+            tools.run("尾注", 0L, "说明")
+            val copy = wordCopy(e.doc)
+            assertEquals(if (text == "") "11" else "前11后", copy.text())
+            assertEquals(2L, copy.notes.size)
+            assertEquals(NoteKind.Footnote, copy.notes[0L].kind)
+            assertEquals("参考", copy.notes[0L].text)
+            assertEquals(NoteKind.Endnote, copy.notes[1L].kind)
+            assertEquals("说明", copy.notes[1L].text)
+            assertEquals(copy.text(), wordCopy(copy).text())
+        }
+    }
+
+    @Test
+    fun oneReferencePerNoteEvenWhenTheNumericSelectionHasSeveralRuns() {
+        val e = Editor(wordCopy(wordEditor("2026").doc))
+        e.select(ByteRange(1L, 3L))
+        val actions = Actions(e)
+        actions.run("加粗", 0L)
+        actions.run("全选", 0L)
+        actions.run("脚注", 0L, "版本号")
+        actions.run("尾注", 0L, "备注")
+        val saved = wordCopy(e.doc)
+        assertEquals("202611", saved.text())
+        assertEquals(2L, saved.notes.size)
+        assertEquals(ByteRange(4L, 5L), saved.notes[0L].range)
+        assertEquals(ByteRange(5L, 6L), saved.notes[1L].range)
+        assertEquals(700, saved.input.styleAt(1L).font.weight)
+        val second = wordCopy(saved)
+        assertEquals(saved.text(), second.text())
+        assertEquals(2L, second.notes.size)
+    }
+
+    @Test
+    fun headerFooterAndSectionControlsPersistOnImportedPaper() {
+        val p = DocxParagraph(DocxParagraphStyle(), [DocxRun("原文")])
+        val first = DocxParagraph(DocxParagraphStyle(), [DocxRun("首页")])
+        val page = DocxSection(
+            titlePage = true,
+            header = DocxBand([p, p], [first]),
+            footer = DocxBand()
+        )
+        val doc = DocxDocument([DocxBlock.Paragraph(p), DocxBlock.Paragraph(p)], [page])
+        val e = Editor(importDocument(doc))
+        val actions = Actions(e)
+        actions.run("页眉", 0L, "修订版")
+        actions.run("页脚", 0L, "第 {PAGE} 页")
+        actions.run("横向", 0L)
+        actions.run("全选", 0L)
+        actions.run("双栏", 0L)
+        val saved = wordCopy(e.doc)
+        assertEquals(2L, saved.paper.columns)
+        assertEquals(1L, documentModel(e.doc).sections.size)
+        assertEquals(1056.0, saved.paper.width)
+        assertEquals(816.0, saved.paper.height)
+        assertEquals("修订版", saved.paper.header)
+        assertEquals("原文", saved.paper.decor!!.header.normal[1L].text)
+        assertEquals("首页", saved.paper.decor!!.header.first[0L].text)
+        assertEquals("第 {PAGE} 页", saved.paper.footer)
+        actions.run("页眉", 0L, "")
+        assertEquals("", wordCopy(e.doc).paper.header)
+        e.undo()
+        assertEquals("修订版", wordCopy(e.doc).paper.header)
+    }
+
+    @Test
+    fun removeOnlyTheAnchoredPictureInTheCurrentParagraph() {
+        val bytes = Base64.Default.decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+        val image = DocxPicture(
+            "a.gif", bytes, 45.0, 30.0, "alt", true, "wrapNone", false,
+            "column", "paragraph", 5.0, -1.0, "", ""
+        )
+        val p = DocxParagraph(
+            DocxParagraphStyle(),
+            [DocxRun("x"), DocxRun("", picture = Some(image))]
+        )
+        val d = DocxDocument([DocxBlock.Paragraph(p), DocxBlock.Paragraph(p)])
+        val e = Editor(importDocument(d))
+        assertEquals(2L, e.doc.paper.objects.size)
+        assertEquals(Some(1L), e.doc.paper.objects[0L].anchor)
+        e.move(Position(0L))
+        Actions(e).run("移除图片", 0L)
+        assertEquals(1L, e.doc.paper.objects.size)
+        assertEquals(Some(3L), e.doc.paper.objects[0L].anchor)
+        e.undo()
+        assertEquals(2L, e.doc.paper.objects.size)
+    }
+}

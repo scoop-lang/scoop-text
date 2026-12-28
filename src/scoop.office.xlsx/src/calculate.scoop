@@ -22,7 +22,8 @@ public class XlsxGrid public constructor(
     public val spill: ((Long, XlsxCell?) -> Unit)? = None,
     public val merges: Array<XlsxMerge> = [],
     public val hidden: (Long) -> Boolean = { _ -> false },
-    public val pivots: Array<XlsxPivot> = []
+    public val pivots: Array<XlsxPivot> = [],
+    public val filtered: (Long) -> Boolean = { _ -> false }
 )
 
 public fun recalculateXlsx(
@@ -52,7 +53,7 @@ private class SheetBuffer(val sheet: XlsxSheet) {
     private val hidden = HashMap<Long, Boolean>()
     init {
         for (row in sheet.rows)
-            if (row.hidden) hidden[row.index] = true
+            if (row.hidden) hidden[row.index] = row.filtered
         for (c in xlsxCells(sheet)) {
             val k = sheetKey(c.row, c.column)
             store[k] = c
@@ -88,7 +89,7 @@ private class SheetBuffer(val sheet: XlsxSheet) {
                 }
                 dirty = true
             }
-        ), sheet.merges, { r -> hidden[r] == Some(true) }, sheet.pivots
+        ), sheet.merges, { r -> hidden[r] != None }, sheet.pivots, { r -> hidden[r] == Some(true) }
     )
     fun snapshot(): XlsxSheet {
         val result = ArrayList<XlsxCell>()
@@ -2266,7 +2267,7 @@ private class SheetCalculation(
                     val at = a.address
                     if (at?.row != None && a.page?.name != None) {
                         val p = a.page!!
-                        if (filter && p.hidden(at!!.row)) continue
+                        if (if (filter) p.hidden(at!!.row) else p.filtered(at!!.row)) continue
                         if (exclude && nested(p, sheetKey(at!!.row, at!!.column))) continue
                     }
                     add(a)
@@ -2281,7 +2282,7 @@ private class SheetCalculation(
                         continue
                     calc.visits += 1L
                     if (calc.visits > 3000000L) unsupportedFormula()
-                    if (filter && p.hidden(r)) continue
+                    if (if (filter) p.hidden(r) else p.filtered(r)) continue
                     if (exclude && nested(p, k)) continue
                     add(calc.resolve(p, k))
                 }

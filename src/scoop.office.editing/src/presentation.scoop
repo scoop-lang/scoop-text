@@ -37,10 +37,13 @@ private fun validSection(value: String): Boolean {
 }
 
 private fun supportedTransition(t: PptxTransition): Boolean {
-    if (t.effect == "none" || t.effect == "fade" || t.effect == "cut") return true
-    if (t.effect != "push" && t.effect != "wipe" && t.effect != "cover" && t.effect != "pull")
-        return false
-    return t.direction == "l" || t.direction == "r" || t.direction == "u" || t.direction == "d"
+    if (t.effect == "none" || t.effect == "fade" || t.effect == "cut" || t.effect == "dissolve")
+        return true
+    val diagonal = t.effect == "cover" || t.effect == "pull"
+    if (!diagonal && t.effect != "push" && t.effect != "wipe") return false
+    val d = t.direction
+    if (d == "l" || d == "r" || d == "u" || d == "d") return true
+    return diagonal && (d == "lu" || d == "ru" || d == "ld" || d == "rd")
 }
 
 private fun sameTheme(a: PptxTheme, b: PptxTheme): Boolean = a.name ==

@@ -1,0 +1,183 @@
+package scoop.office.xlsx
+
+import scoop.collections.*
+import scoop.text.*
+import scoop.xml.*
+
+/** Values allowed in one worksheet column. Column numbers are absolute and zero-based. */
+public struct XlsxFilter(val column: Long, val values: Array<String>, val blank: Boolean = false)
+
+internal fun readFilters(sheet: XmlElement, limit: Long): Array<XlsxFilter> {
+    val root = sheet.child("autoFilter")
+    val area = cellRange(root.attr("ref")) ?: return []
+    val filters = ArrayList<XlsxFilter>()
+    var remaining = limit
+    for (child in root.elements()) {
+        if (!child.ss("filterColumn")) continue
+        val id = child.number("colId", -1L)
+        if (id < 0L || id > area.lastColumn - area.column) continue
+        val items = child.child("filters")
+        val list = ArrayList<String>()
+        for (item in items.elements()) {
+            if (!item.ss("filter")) continue
+            requireSheet(remaining > 0L, "Too many filter values")
+            remaining -= 1L
+            list.add(decodeString(item.attr("val")))
+        }
+        if (list.size > 0L || items.has("blank"))
+            filters.add(XlsxFilter(area.column + id, list.toArray(), items.has("blank")))
+    }
+    return filters.toArray()
+}
+
+internal fun writeFilters(xml: XmlWriter, sheet: XlsxSheet) {
+    if (sheet.autoFilter == "") return
+    val area = cellRange(sheet.autoFilter) ?: return
+    xml.startElement("autoFilter", [a("ref", sheet.autoFilter)])
+    for (f in sheet.filters) {
+        requireSheet(
+            f.column >= area.column && f.column <= area.lastColumn,
+            "Column outside filter"
+        )
+        xml.startElement("filterColumn", [a("colId", (f.column - area.column).toString())])
+        if (f.blank) xml.startElement("filters", [a("blank", "1")]) else xml.startElement("filters")
+        for (value in f.values)
+            xml.emptyElement("filter", [a("val", encodeString(value))])
+        xml.endElement()
+        xml.endElement()
+    }
+    xml.endElement()
+}
+
+internal fun writeFilterNames(xml: XmlWriter, book: XlsxWorkbook) {
+    var opened = false
+    for (i in 0L..<book.sheets.size) {
+        val sheet = book.sheets[i]
+        val range = cellRange(sheet.autoFilter) ?: continue
+        if (!opened) {
+            xml.startElement("definedNames")
+            opened = true
+        }
+        xml
+            .startElement(
+                "definedName",
+                [
+                    a("name", "_xlnm._FilterDatabase"),
+                    a("localSheetId", i.toString()),
+                    a("hidden", "1")
+                ]
+            )
+        xml
+            .text(
+                "'" +
+                    sheet.name.replace("'", "''") +
+                    "'!" +
+                    absolute(range.row, range.column) +
+                    ":" +
+                    absolute(range.lastRow, range.lastColumn)
+            )
+        xml.endElement()
+    }
+    if (opened) xml.endElement()
+}
+
+// A row is visible if each filter passes. Count matches sparsely so reading a
+// worksheet filtered over whole columns does not materialize a million rows.
+private class Matches(sheet: XlsxSheet, area: XlsxMerge) {
+    private val hits = HashMap<Long, Long>()
+    private var needed = 0L
+    init {
+        val allowed = HashMap<Long, HashMap<String, Boolean>>()
+        for (f in sheet.filters) {
+            val values = HashMap<String, Boolean>()
+            for (value in f.values) {
+                values[value.lowercaseAscii()] = true
+                val number = value.toDoubleOrNone()
+                if (number?.isFinite() == Some(true)) values[number!!.toString()] = true
+            }
+            if (f.blank) values[""] = true else needed += 1L
+            allowed[f.column] = values
+        }
+        for (c in sheet.cells) {
+            if (c.row <= area.row || c.row > area.lastRow || c.value == "") continue
+            val values = allowed[c.column] ?: continue
+            var match = values[c.value.lowercaseAscii()] == Some(true)
+            if (!match && c.kind == "number")
+                match = values[c.value.toDouble().toString()] == Some(true)
+            if (!match && c.kind == "boolean")
+                match = values[if (c.value == "1") "true" else "false"] == Some(true)
+            val blank = values[""] == Some(true)
+            if (match != blank) hits[c.row] = (hits[c.row] ?: 0L) + (if (match) 1L else -1L)
+        }
+    }
+    fun accepts(row: Long): Boolean = (hits[row] ?: 0L) == needed
+}
+
+// Excel serializes both manual and filter hiding as hidden="1". Matching
+// hidden rows, and all hidden rows outside the range, are manual.
+internal fun markFilteredRows(sheet: XlsxSheet): XlsxSheet {
+    if (sheet.filters.size == 0L || sheet.rows.size == 0L) return sheet
+    val area = cellRange(sheet.autoFilter) ?: return sheet
+    val matches = Matches(sheet, area)
+    return sheet.{
+        rows: Array<XlsxRow>(sheet.rows.size) { i ->
+            val row = sheet.rows[i]
+            if (row.hidden &&
+                row.index >
+                area.row &&
+                row.index <=
+                area.lastRow &&
+                !matches.accepts(row.index)
+            )
+                row.{filtered: true}
+            else
+                row
+        }
+    }
+}
+
+/** Remove the worksheet filter and reveal only rows it hid. */
+public fun clearXlsxFilter(sheet: XlsxSheet): XlsxSheet {
+    val rows = ArrayList<XlsxRow>()
+    for (row in sheet.rows) {
+        if (!row.filtered)
+            rows.add(row)
+        else if (row.height > 0.0 || row.keepHidden)
+            rows.add(XlsxRow(row.index, row.height, row.keepHidden))
+    }
+    return sheet.{rows: rows.toArray(), autoFilter: "", filters: []}
+}
+
+internal fun refreshXlsxFilters(sheet: XlsxSheet): XlsxSheet {
+    val visible = clearXlsxFilter(sheet)
+    val area = cellRange(sheet.autoFilter) ?: return visible
+    if (sheet.filters.size == 0L) return visible.{autoFilter: sheet.autoFilter}
+    val matches = Matches(sheet, area)
+    val records = HashMap<Long, XlsxRow>()
+    val rows = ArrayList<XlsxRow>()
+    for (row in visible.rows)
+        if (row.index <= area.row || row.index > area.lastRow)
+            rows.add(row)
+        else
+            records[row.index] = row
+    for (r in (area.row + 1L)..area.lastRow) {
+        val row = records[r]
+        if (matches.accepts(r)) {
+            if (row != None) rows.add(row!!)
+        } else
+            rows.add(XlsxRow(r, row?.height ?: 0.0, true, true, row?.hidden == Some(true)))
+    }
+    return sheet.{rows: rows.toArray()}
+}
+
+/** Replace any existing filter. The first row is a header and the first
+ * column supplies the criterion. An empty value selects blank cells. */
+public fun filterXlsxRows(sheet: XlsxSheet, area: XlsxMerge, value: String): XlsxSheet {
+    requireSheet(area.lastRow > area.row && area.lastColumn >= area.column, "请选择带标题行的数据区域")
+    val ref = boxName(area)
+    val filter = if (value == "")
+        XlsxFilter(area.column, [], true)
+    else
+        XlsxFilter(area.column, [value])
+    return refreshXlsxFilters(sheet.{autoFilter: ref, filters: [filter]})
+}

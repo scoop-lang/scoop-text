@@ -176,6 +176,26 @@ private class PresentationCollaboration {
         assertEquals(0L, session.current.slides[0L].animations.size)
     }
 
+    @Test fun transitionsRespectDirectionSets() {
+        val model = PresentationEdits()
+        for (name in ["dissolve", "cut", "pull", "cover"]) {
+            val transition = PptxTransition(name, "u", 700L)
+            assertEquals(None, model.validate(start, edit(a.{transition: transition})))
+        }
+        for (dir in ["lu", "ru", "ld", "rd"]) {
+            for (name in ["pull", "cover"])
+                assertEquals(
+                    None,
+                    model.validate(start, edit(a.{transition: PptxTransition(name, dir)}))
+                )
+            for (name in ["push", "wipe"])
+                assertEquals(
+                    Some(EditCode.Unsupported),
+                    model.validate(start, edit(a.{transition: PptxTransition(name, dir)}))
+                )
+        }
+    }
+
     @Test fun invalidEffectAndSplitSectionAreRejectedAtomically() {
         val session = EditSession<PptxPresentation, PresentationPatch>(
             "slides",

@@ -139,9 +139,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         val kerning = r.child("kern").number("val", -1L)
         val half = r.child("position").number("val", -100000L)
         val language = r.child("lang")
-        val baseline = r.value("vertAlign")
-        val pts = if (size > 0L) size.toDouble() / 2.0 else old.size
-        val script = baseline == "superscript" || baseline == "subscript"
+        val baseline = r.value("vertAlign", old.script)
         return old.{
             latin: family(
                 f.attr("asciiTheme", f.attr("hAnsiTheme")),
@@ -154,12 +152,9 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
             highlight: r.value("highlight", old.highlight),
             underline: r.on("u", old.underline),
             strike: r.on("strike", old.strike),
-            size: if (script) pts * 0.65 else pts,
-            shift: if (baseline == "superscript")
-                pts * 0.35
-            else if (baseline == "subscript")
-                -pts * 0.2
-            else if (half != -100000L) half.toDouble() / 2.0 else old.shift,
+            size: if (size > 0L) size.toDouble() / 2.0 else old.size,
+            script: if (baseline == "superscript" || baseline == "subscript") baseline else "",
+            shift: if (half != -100000L) half.toDouble() / 2.0 else old.shift,
             tracking: r.child("spacing").points("val", old.tracking),
             kerningFrom: if (kerning < 0L) old.kerningFrom else kerning.toDouble() / 2.0,
             language: language.attr("val", language.attr("eastAsia", old.language)),

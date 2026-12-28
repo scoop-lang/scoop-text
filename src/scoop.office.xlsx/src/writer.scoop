@@ -151,9 +151,10 @@ private fun worksheet(
 ): Array<Byte> {
     val cells = xlsxCells(sheet)
     return xmlPart("worksheet", namespaces) { xml ->
+        if (sheet.filters.size > 0L) xml.emptyElement("sheetPr", [a("filterMode", "1")])
         xml.view(sheet)
         xml.rows(sheet, cells)
-        if (sheet.autoFilter != "") xml.emptyElement("autoFilter", [a("ref", sheet.autoFilter)])
+        writeFilters(xml, sheet)
         if (sheet.merges.size > 0L) {
             xml.startElement("mergeCells", [a("count", sheet.merges.size.toString())])
             for (m in sheet.merges)
@@ -172,10 +173,15 @@ private fun worksheet(
             xml.endElement()
         }
         writeConditions(xml, sheet.rules, offset)
+        writeValidations(xml, sheet.validations)
         xml.urls(cells, builder, path)
         if (sheet.drawings.size > 0L) {
             writeDrawings(builder, path, id, sheet, data)
             xml.emptyElement("drawing", [a("r:id", "drawing1")])
+        }
+        if (sheet.notes.size > 0L) {
+            writeNotes(builder, path, id, sheet.notes)
+            xml.emptyElement("legacyDrawing", [a("r:id", "noteShapes")])
         }
     }
 }
@@ -235,6 +241,7 @@ public fun writeXlsx(book: XlsxWorkbook): Array<Byte> {
                 )
         }
         xml.endElement()
+        writeFilterNames(xml, book)
         xml.emptyElement("calcPr", [a("calcId", "0"), a("fullCalcOnLoad", "1")])
         writeReports(builder, book, xml)
     }

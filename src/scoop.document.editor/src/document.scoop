@@ -2,6 +2,7 @@ package scoop.document.editor
 
 import scoop.text.*
 import scoop.office.docx.DocxNumbering
+import scoop.office.docx.DocxReply
 import scoop.text.layout.*
 import scoop.text.layout.host.*
 
@@ -94,7 +95,12 @@ public struct Note(
     val replies: String = "",
     val resolved: Boolean = false,
     val face: RunStyle? = None,
-    val author: String = ""
+    val author: String = "",
+    /** Only imported footnotes and endnotes have a visible reference in the story. */
+    val reference: String = "",
+    val date: String = "",
+    val initials: String = "",
+    val replyDetails: Array<DocxReply> = []
 )
 
 public struct Embed(val key: ObjectKey, val kind: String)

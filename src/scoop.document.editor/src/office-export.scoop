@@ -9,7 +9,7 @@ private fun points(size: Double): Double = size * 0.75
 
 private fun docxFont(style: RunStyle): DocxFont {
     val font = style.font
-    val color = if (style.paintId >= 1073741824L)
+    val color = if ((style.paintId and wordRgbFlag) != 0L)
         ((style.paintId / 64L) and 0xffffffL).toString(16).padStart(6L, '0').uppercaseAscii()
     else
         when (style.paintId and 7L) {
@@ -18,7 +18,7 @@ private fun docxFont(style: RunStyle): DocxFont {
             case 3L -> "5E6E82"
             case 4L -> "194DAB"
             case 5L -> "C82B2B"
-            else -> "2E3642"
+            else -> ""
         }
     val asian = if (font.families.size > 1L && font.families[1L] != "sans-serif")
         font.families[1L]
@@ -31,15 +31,23 @@ private fun docxFont(style: RunStyle): DocxFont {
     var kern = 0.0
     for (f in style.features)
         if (f.tag == "kern" && f.value != 0) kern = 0.5
+    val script = when (wordScript(style)) {
+        case "上标" -> "superscript"
+        case "下标" -> "subscript"
+        else -> ""
+    }
     return DocxFont(
-        family, asian, points(font.size), font.weight >= 600, font.slant != Slant.Upright,
-        color, style.language, points(style.tracking), points(style.baselineShift),
+        family, asian, wordPointSize(style), font.weight >= 600, font.slant != Slant.Upright,
+        color, style.language, points(style.tracking), if (script == "")
+            points(style.baselineShift)
+        else
+            0.0,
         (style.paintId and 8L) != 0L, (style.paintId and 16L) != 0L, if ((style.paintId and 32L) !=
             0L
         )
             "yellow"
         else
-            "", kerningFrom = kern
+            "", kerningFrom = kern, script = script
     )
 }
 
@@ -186,6 +194,23 @@ private class Exporter(private val doc: Story) {
     private fun boundaries(out: ArrayList<DocxRun>, at: Long, open: Boolean) {
         for (i in 0L..<doc.notes.size) {
             val n = doc.notes[i]
+            if (n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote) {
+                // Each endpoint occurs once, including a caret in an empty paragraph.
+                // A note may overlap another note, a link, or several character runs.
+                if (open && n.range.end == at)
+                    out
+                        .add(
+                            DocxRun(
+                                "", docxFont(doc.input.styleAt(n.range.start)),
+                                note = n.text, endnote = n.kind == NoteKind.Endnote,
+                                noteFont = if (n.face?.language == None)
+                                    None
+                                else
+                                    Some(docxFont(n.face!!))
+                            )
+                        )
+                continue
+            }
             if (n.kind != NoteKind.Comment && n.kind != NoteKind.Bookmark) continue
             if ((if (open) n.range.start else n.range.end) != at) continue
             if (!open && n.range.start == n.range.end) continue
@@ -195,9 +220,11 @@ private class Exporter(private val doc: Story) {
                 i.toString(),
                 n.text,
                 n.author,
-                "",
+                n.date,
                 n.replies,
-                n.resolved
+                n.resolved,
+                n.initials,
+                n.replyDetails
             )
             out.add(DocxRun("", marker = Some(m)))
             if (open && n.range.start == n.range.end)
@@ -231,9 +258,7 @@ private class Exporter(private val doc: Story) {
             }
             val current = docxFont(doc.input.styleAt(pos))
             var url = ""
-            var note = ""
-            var noteFont: DocxFont? = None
-            var endnote = false
+            var reference = false
             for (n in doc.notes) {
                 if (n.range.end <= pos || n.range.start >= stop) continue
                 if (n.range.start > pos) {
@@ -242,11 +267,13 @@ private class Exporter(private val doc: Story) {
                 }
                 stop = minSize(stop, n.range.end)
                 if (n.kind == NoteKind.Link) url = n.text
-                if (n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote) {
-                    note = n.text
-                    if (n.face?.language != None) noteFont = Some(docxFont(n.face!!))
-                    endnote = n.kind == NoteKind.Endnote
-                }
+                if ((n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote) &&
+                    n.reference !=
+                    "" &&
+                    doc.input.index.slice(n.range) ==
+                    n.reference
+                )
+                    reference = true
             }
             var insert = ""
             for (change in doc.changes) {
@@ -264,7 +291,7 @@ private class Exporter(private val doc: Story) {
                                         "delete",
                                         revision.toString(),
                                         change.before.text(),
-                                        change.author
+                                        change.author, change.date
                                     )
                                 )
                             )
@@ -279,7 +306,15 @@ private class Exporter(private val doc: Story) {
                         .add(
                             DocxRun(
                                 "",
-                                marker = Some(DocxMarker("insertStart", insert, "", change.author))
+                                marker = Some(
+                                    DocxMarker(
+                                        "insertStart",
+                                        insert,
+                                        "",
+                                        change.author,
+                                        change.date
+                                    )
+                                )
                             )
                         )
                 }
@@ -318,21 +353,9 @@ private class Exporter(private val doc: Story) {
                 stop = obj.range.end
                 break
             }
-            if (!embedded) {
+            if (!embedded && !reference) {
                 val text = doc.input.index.slice(ByteRange(pos, stop)).replace("\u{2028}", "\n")
-                if (note != "" && (paper.decor?.title == None || text.toLongOrNone() == None))
-                    runs.add(DocxRun(text, current, url))
-                runs
-                    .add(
-                        DocxRun(
-                            text,
-                            current,
-                            url,
-                            note = note,
-                            endnote = endnote,
-                            noteFont = noteFont
-                        )
-                    )
+                runs.add(DocxRun(text, current, url))
             }
             if (insert != "") runs.add(DocxRun("", marker = Some(DocxMarker("insertEnd", insert))))
             pos = stop
@@ -353,7 +376,7 @@ private class Exporter(private val doc: Story) {
                                     "delete",
                                     revision.toString(),
                                     change.before.text(),
-                                    change.author
+                                    change.author, change.date
                                 )
                             )
                         )
@@ -504,6 +527,7 @@ private class Exporter(private val doc: Story) {
     }
 
     fun build(): DocxDocument {
+        if (doc.formats.size > 0L) columns = doc.formats[0L].sectionColumns ?: columns
         section(0L, paper.decor)
         var i = 0L
         while (i < ranges.size) {

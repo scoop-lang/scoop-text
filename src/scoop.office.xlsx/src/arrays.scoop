@@ -37,45 +37,103 @@ internal fun restoreSpills(cells: Array<XlsxCell>, limit: Long): Array<XlsxCell>
 private val prefixed =
     "|AGGREGATE|ARABIC|ARRAYTOTEXT|BETA.DIST|BETA.INV|BINOM.DIST.RANGE|BINOM.INV|CEILING.PRECISE|CHISQ.DIST|CHISQ.DIST.RT|CHISQ.INV|CHISQ.INV.RT|CHISQ.TEST|CONFIDENCE.T|DBCS|DAYS|ENCODEURL|F.DIST|F.DIST.RT|F.INV|F.INV.RT|F.TEST|FILTERXML|FLOOR.PRECISE|GAMMA|GAMMA.DIST|GAMMA.INV|GAMMALN.PRECISE|GROUPBY|HYPGEOM.DIST|IMCOSH|IMCOT|IMCSC|IMCSCH|IMSEC|IMSECH|IMSINH|IMTAN|MODE.MULT|NEGBINOM.DIST|PERCENTOF|PERCENTRANK.EXC|PERCENTRANK.INC|PIVOTBY|SKEW.P|T.DIST|T.DIST.2T|T.DIST.RT|T.INV|T.INV.2T|T.TEST|TRIMRANGE|VALUETOTEXT|Z.TEST|COVARIANCE.P|COVARIANCE.S|FORECAST.LINEAR|SEQUENCE|UNIQUE|SORTBY|RANDARRAY|TOCOL|TOROW|WRAPROWS|WRAPCOLS|HSTACK|VSTACK|TAKE|DROP|CHOOSECOLS|CHOOSEROWS|EXPAND|TEXTSPLIT|TEXTBEFORE|TEXTAFTER|XLOOKUP|XMATCH|LET|LAMBDA|MAP|BYROW|BYCOL|REDUCE|SCAN|MAKEARRAY|ISOMITTED|IFS|MAXIFS|MINIFS|IFNA|SWITCH|TEXTJOIN|CONCAT|STDEV.S|STDEV.P|VAR.S|VAR.P|MODE.SNGL|PERCENTILE.INC|PERCENTILE.EXC|QUARTILE.INC|QUARTILE.EXC|RANK.EQ|RANK.AVG|NORM.DIST|NORM.S.DIST|NORM.INV|NORM.S.INV|LOGNORM.DIST|LOGNORM.INV|CONFIDENCE.NORM|PHI|GAUSS|EXPON.DIST|WEIBULL.DIST|ERF.PRECISE|ERFC.PRECISE|POISSON.DIST|BINOM.DIST|COMBINA|ACOT|ACOTH|BASE|DECIMAL|BITAND|BITOR|BITXOR|BITLSHIFT|BITRSHIFT|PDURATION|RRI|MUNIT|ISOWEEKNUM|WORKDAY.INTL|NETWORKDAYS.INTL|FORMULATEXT|ISFORMULA|SHEET|SHEETS|XOR|NUMBERVALUE|UNICHAR|UNICODE|FLOOR.MATH|CEILING.MATH|"
 
+// Excel stores LET and LAMBDA parameters with an _xlpm. qualifier.
+// Bound names are local to one call, including calls inside its arguments.
+private class ParameterScope(val name: String, val depth: Long, val outer: ParameterScope?) {
+    val bound = ArrayList<String>()
+    var argument = 0L
+    var atStart = true
+    var pending = ""
+    fun separator(names: HashMap<String, Long>) {
+        if (pending != "" && (name == "LAMBDA" || argument % 2L == 1L)) {
+            bound.add(pending)
+            names[pending] = (names[pending] ?: 0L) + 1L
+            pending = ""
+        }
+        argument += 1L
+        atStart = true
+    }
+}
+
+private fun isNameStart(c: Char): Boolean = (c >= 'a' && c <= 'z') ||
+    (c >= 'A' && c <= 'Z') ||
+    c ==
+    '_' ||
+    c ==
+    '$' ||
+    c.code >
+    127
+
 internal fun arrayFormula(raw: String, encode: Boolean): String {
+    if (raw == "" || (!encode && !raw.contains('_'))) return raw
     val s = raw.toMutableCharArray()
     val out = StringBuilder()
+    val names = HashMap<String, Long>()
+    var scope: ParameterScope? = None
+    var depth = 0L
     var i = 0L
     while (i < s.size) {
         val start = i
         val ch = s[i]
         i += 1L
+        val frame = scope
+        val direct = frame?.depth == Some(depth)
+        val first = direct && frame!!.atStart
+        if (direct && ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') frame!!.atStart = false
         if (ch == '"' || ch == '\'' || ch == '[') {
             val closer = if (ch == '[') ']' else ch
             while (i < s.size) {
-                i += 1L;
+                i += 1L
                 if (s[i - 1L] == closer) break
             }
-            out.append(raw.substring(start, i));
+            out.append(raw.substring(start, i))
             continue
         }
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '$')) {
-            out.append(ch);
+        if (!isNameStart(ch)) {
+            if (ch == '(' || ch == '{') depth += 1L
+            if (ch == ')' || ch == '}') {
+                if (direct) {
+                    for (key in frame!!.bound)
+                        names[key] = names[key]!! - 1L
+                    scope = frame!!.outer
+                }
+                depth -= 1L
+            }
+            if (direct && (ch == ',' || ch == ';')) frame!!.separator(names)
+            out.append(ch)
             continue
         }
-        while (i < s.size) {
-            val c = s[i]
-            if ((c >= 'A' && c <= 'Z') ||
-                (c >= 'a' && c <= 'z') ||
-                (c >= '0' && c <= '9') ||
-                c ==
-                '_' ||
-                c ==
-                '.' ||
-                c ==
-                '$'
-            )
-                i += 1L
-            else
-                break
-        }
+        while (i < s.size && (isNameStart(s[i]) || (s[i] >= '0' && s[i] <= '9') || s[i] == '.'))
+            i += 1L
         val part = raw.substring(start, i)
         val id = part.uppercaseAscii()
+        if (id.startsWith("_XLPM.")) {
+            out.append(if (encode) part else part.substring(6L))
+            continue
+        }
+        if (encode && first && (frame!!.name == "LAMBDA" || frame!!.argument % 2L == 0L)) {
+            var end = i
+            while (
+                end <
+                    s.size &&
+                    (s[end] == ' ' || s[end] == '\t' || s[end] == '\n' || s[end] == '\r')
+            )
+                end += 1L
+            if (end < s.size && (s[end] == ',' || s[end] == ';')) {
+                out.append("_xlpm." + part)
+                frame!!.pending = id
+                continue
+            }
+        }
+        if (encode &&
+            (names[id] ?: 0L) >
+            0L &&
+            (i == s.size || s[i] != '!') &&
+            (start == 0L || s[start - 1L] != '!')
+        ) {
+            out.append("_xlpm." + part)
+            continue
+        }
         if (encode && i < s.size && s[i] == '#' && parseXlsxAddress(id) != None) {
             out.append("_xlfn.ANCHORARRAY(" + part + ")");
             i += 1L;
@@ -83,6 +141,8 @@ internal fun arrayFormula(raw: String, encode: Boolean): String {
         }
         if (i < s.size && s[i] == '(') {
             if (encode) {
+                if (id == "LET" || id == "LAMBDA")
+                    scope = Some(ParameterScope(id, depth + 1L, scope))
                 if (id == "FILTER" || id == "SORT")
                     out.append("_xlfn._xlws.")
                 else if (prefixed.contains("|" + id + "|")) out.append("_xlfn.")

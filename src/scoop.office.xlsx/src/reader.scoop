@@ -5,7 +5,7 @@ import scoop.office.opc.*
 import scoop.text.*
 import scoop.xml.*
 
-private fun stringItem(s: XmlElement): String {
+internal fun stringItem(s: XmlElement): String {
     val result = StringBuilder()
     for (child in s.elements()) {
         if (child.ss("t")) result.append(child.textContent)
@@ -168,7 +168,7 @@ private class WorkbookReader(
         val frozen = pane.attr("state").startsWith("frozen")
         val shapes = readDrawings(pkg, sheet, relationships, limits.objects - objects)
         objects += shapes.size
-        return XlsxSheet(
+        val page = XlsxSheet(
             name, restoreSpills(cells.toArray(), limits.cells), merges.toArray(), columns.toArray(),
             rows.toArray(), hidden,
             shapes,
@@ -176,8 +176,12 @@ private class WorkbookReader(
                 pane.measure("xSplit").toLong()
             else
                 0L, sheet.child("autoFilter").attr("ref"), 0L, readConditions(sheet, dxfs),
-            readReports(pkg, relationships)
+            readReports(pkg, relationships),
+            readNotes(pkg, relationships, limits.cells),
+            readValidations(sheet, limits.cells),
+            readFilters(sheet, limits.cells)
         )
+        return markFilteredRows(page)
     }
 
     fun read(path: String): XlsxWorkbook {

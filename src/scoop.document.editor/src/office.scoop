@@ -170,12 +170,12 @@ private fun fontStyle(f: DocxFont): RunStyle {
         case "Times New Roman" -> Some(1.04)
         else -> None
     }
-    val rgb = f.color.toLongOrNone(16) ?: 0L
-    val inkId = ((0x1000000L + (rgb and 0xffffffL)) * 64L) +
+    val rgb = f.color.toLongOrNone(16)
+    val inkId = (if (rgb == None) 0L else wordRgbFlag + (rgb!! and 0xffffffL) * 64L) +
         (if (f.underline) 8L else 0L) +
         (if (f.strike) 16L else 0L) +
         (if (f.highlight != "" && f.highlight != "none") 32L else 0L)
-    return RunStyle(
+    val style = RunStyle(
         FontRequest(
             families, fromPoints(f.size), weight = if (f.bold) 700 else 400,
             slant = if (f.italic) Slant.Italic else Slant.Upright
@@ -185,6 +185,11 @@ private fun fontStyle(f: DocxFont): RunStyle {
             f.shift
         ), paintId = inkId
     )
+    return when (f.script) {
+        case "superscript" -> scriptStyle(style, "上标", style.font.size)
+        case "subscript" -> scriptStyle(style, "下标", style.font.size)
+        else -> style
+    }
 }
 
 private fun bandLines(paragraphs: Array<DocxParagraph>): Array<BandLine> = Array<BandLine>(
@@ -335,7 +340,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                             story(plainParagraph(SourceStamp(1L, 1L), m.text, face)),
                             m.author,
                             false,
-                            true
+                            true,
+                            m.date
                         )
                     )
         } else {
@@ -346,6 +352,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 val prior = if (changes.size == 0L) None else Some(changes[changes.size - 1L])
                 if (prior?.author ==
                     Some(previous.author) &&
+                    prior!!.date ==
+                    previous.date &&
                     prior!!.range.start ==
                     at &&
                     prior!!.range.end ==
@@ -360,7 +368,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                                 story(plainParagraph(SourceStamp(1L, 1L), "", face)),
                                 previous.author,
                                 false,
-                                false
+                                false,
+                                previous.date
                             )
                         )
             }
@@ -373,7 +382,10 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                             previous.text,
                             previous.replies,
                             previous.resolved,
-                            author = previous.author
+                            author = previous.author,
+                            date = previous.date,
+                            initials = previous.initials,
+                            replyDetails = previous.replyDetails
                         )
                     )
             if (m.kind == "bookmarkEnd") notes.add(Note(range, NoteKind.Bookmark, previous.text))
@@ -539,10 +551,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 }
                 var style = fontStyle(if (blank) p.style.font else r.font)
                 if (r.note != "" && style.baselineShift == 0.0)
-                    style = style.{
-                        font: style.font.{size: style.font.size * 0.65},
-                        baselineShift: style.font.size * 0.35
-                    }
+                    style = scriptStyle(style, "上标", style.font.size)
                 append(b, raw, style)
             }
             if (offset > start) {
@@ -557,7 +566,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                                 r.note, face = if (r.noteFont?.size == None)
                                     None
                                 else
-                                    Some(fontStyle(r.noteFont!!))
+                                    Some(fontStyle(r.noteFont!!)),
+                                reference = r.text
                             )
                         )
                 if (r.hyperlink != "") notes.add(Note(range, NoteKind.Link, r.hyperlink))

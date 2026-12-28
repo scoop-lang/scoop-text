@@ -1,6 +1,7 @@
 package scoop.office.docx
 
 import scoop.office.objects.OfficeObject
+import scoop.text.*
 
 /** Physical measurements are in points. Offsets in the page and table models are zero based. */
 public struct DocxFont(
@@ -17,7 +18,9 @@ public struct DocxFont(
     val strike: Boolean = false,
     val highlight: String = "",
     /** Minimum point size for pair kerning. Zero disables it. */
-    val kerningFrom: Double = 0.0
+    val kerningFrom: Double = 0.0,
+    /** Word uses the original point size with superscript or subscript. Manual position is separate. */
+    val script: String = ""
 )
 
 public struct DocxPicture(
@@ -37,6 +40,30 @@ public struct DocxPicture(
     val alignY: String
 )
 
+/** Each Word reply has its own author and may contain multiple paragraphs. */
+public struct DocxReply(
+    val text: String,
+    val author: String,
+    val date: String = "",
+    val initials: String = ""
+)
+
+/** Older clients represent one response per line. Keep their plain text
+ * authoritative if a client replaces the thread without updating its details. */
+public fun docxReplies(text: String, author: String, details: Array<DocxReply>): Array<DocxReply> {
+    if (details.size > 0L) {
+        val all = StringBuilder()
+        for (i in 0L..<details.size) {
+            if (i > 0L) all.append("\n")
+            all.append(details[i].text)
+        }
+        if (text == all.toString()) return details
+    }
+    if (text == "") return []
+    val lines = text.split('\n')
+    return Array<DocxReply>(lines.size) { i -> DocxReply(lines[i], author) }
+}
+
 /** Zero-width boundary in document order. Range markers keep their original
  * identifiers across paragraphs and may overlap. Deleted text is stored on
  * the deletion, outside the visible text stream. */
@@ -47,7 +74,9 @@ public struct DocxMarker(
     val author: String = "",
     val date: String = "",
     val replies: String = "",
-    val resolved: Boolean = false
+    val resolved: Boolean = false,
+    val initials: String = "",
+    val replyDetails: Array<DocxReply> = []
 )
 
 public struct DocxRun(

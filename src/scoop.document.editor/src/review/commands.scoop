@@ -2,6 +2,8 @@ package scoop.document.editor
 
 import scoop.text.*
 import scoop.document.editing.*
+import scoop.office.docx.DocxReply
+import scoop.office.docx.docxReplies
 
 internal fun reviewExtension(): EditExtension<Actions> = EditExtension<Actions>(
     "review",
@@ -66,11 +68,19 @@ public fun commentAction(e: Editor, command: String, payload: String): String {
     }
     if (command == "回复批注" && payload == "") return "请先复制回复内容"
     val changed = when (command) {
-        case "回复批注" ->
+        case "回复批注" -> {
+            val previous = docxReplies(original.replies, original.author, original.replyDetails)
+            val added = DocxReply(payload, e.review.author)
+            val details = Array<DocxReply>(previous.size + 1L) { i ->
+                if (i == previous.size) added else previous[i]
+            }
             original.{
                 resolved: false,
-                replies: if (original.replies == "") payload else original.replies + "\n" + payload
+                replies: if (original.replies == "") payload else original.replies + "\n" + payload,
+                replyDetails: details
             }
+        }
+
         case "解决批注" -> original.{resolved: !original.resolved}
         case _ -> original
     }

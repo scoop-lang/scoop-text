@@ -284,7 +284,7 @@ public class Editor public constructor(initial: Story) {
         )
         publishStyle(state.{doc: doc.{input: result}}, false)
     }
-    // Enter at the end of a heading starts body text in the same undo and review step.
+    // Plain paragraph breaks at the end of a heading start body text in one undo and review step.
     // Splitting existing text, soft line breaks and rich paste keep their original styles.
     private fun inputRevision(
         doc: Story,
@@ -293,21 +293,41 @@ public class Editor public constructor(initial: Story) {
         typing: RunStyle?,
         clip: Story? = None
     ): Revision {
-        val startBody = if (p.text == "\n" && clip?.length == None) {
+        val startBody = if (clip?.length == None && p.text.contains('\n')) {
             val blocks = paragraphs(doc.input)
             val i = blockAt(blocks, cut.start)
             val f = doc.formats[i]
             f.heading > 0L && !f.table && f.row?.first == None && cut.end == blocks[i].end
         } else
             false
+        // A paste or IME commit may finish the heading and add several paragraphs.
+        // Keep the prefix in its original face and reset the whole suffix to body.
+        val inserted = if (startBody) {
+            val start = p.text.substringBefore('\n').byteLength + 1L
+            if (start < p.text.byteLength)
+                resolvedParagraph(
+                    p.stamp,
+                    p.text,
+                    p.base,
+                    [StyleRun(ByteRange(start, p.text.byteLength), body)],
+                    p.objects,
+                    p.style,
+                    p.ruby,
+                    p.combined,
+                    Some(p.index)
+                )
+            else
+                p
+        } else
+            p
         val attached = (clip?.paper?.objects?.size ?: 0L) > 0L || (clip?.notes?.size ?: 0L) > 0L
         val next = doc
             .replace(
-                cut, p, version(), clip, removeAnchors = attached, recorder = Some(review),
+                cut, inserted, version(), clip, removeAnchors = attached, recorder = Some(review),
                 following = if (startBody) Some(Format(styleName = "正文")) else None
             )
         val caret = next.input.index.snap(Position(cut.start + p.text.byteLength))
-        return Revision(next, EditorSelection(caret, caret), if (startBody) None else typing)
+        return Revision(next, EditorSelection(caret, caret), if (startBody) Some(body) else typing)
     }
     private fun replace(cut: ByteRange, p: ParagraphInput, clip: Story? = None) {
         publish(

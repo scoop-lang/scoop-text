@@ -36,7 +36,7 @@ private fun rgb(n: Long): Color = Color(
 
 private class Inks : Palette {
     public override fun resolve(paintId: Long): PaintStyle {
-        val tone = if (paintId >= 1073741824L)
+        val tone = if ((paintId and wordRgbFlag) != 0L)
             rgb(paintId / 64L)
         else
             when (paintId and 7L) {
@@ -106,6 +106,16 @@ public class Studio public constructor(
         bold: Boolean = false
     ) {
         if (text == "") return
+        val f = labelFragment(text, size, bold)
+        renderer.draw(c, f, Point(x, y), uniformPalette(PaintStyle(color)))
+    }
+
+    /** The cached layout used by label, including the actual glyph ink bounds. */
+    public fun labelFragment(
+        text: String,
+        size: Double,
+        bold: Boolean = false
+    ): ParagraphFragment {
         val key = size.toString() + (if (bold) "B" else "R") + text
         val f = when (labels.remove(key)) {
             case Some(val retained) -> retained
@@ -119,7 +129,7 @@ public class Studio public constructor(
             if (labels.size >= 160L) labels.remove(labels.keys.iterator().next()!!)
             labels.put(key, f)
         }
-        renderer.draw(c, f, Point(x, y), uniformPalette(PaintStyle(color)))
+        return f
     }
 
     public fun drawControlText(c: Canvas, fragment: ParagraphFragment, x: Double, y: Double) {

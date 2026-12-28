@@ -101,7 +101,11 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
 }
 
 private fun readStyle(a: JsonValue): RunStyle {
-    check(a.realAt(0L) >= 1.0 && a.realAt(0L) <= 250.0 && a.longAt(1L) in 1L..1000L)
+    val minimum = if ((a.longAt(3L) and wordScriptFlag) != 0L)
+        fromPoints(1.0) * wordScriptScale
+    else
+        1.0
+    check(a.realAt(0L) >= minimum && a.realAt(0L) <= fromPoints(400.0) && a.longAt(1L) in 1L..1000L)
     val f = face.{
         families: if (a.size > 8L)
             Array<String>(a[8L].size) { i -> a[8L][i].asString() }
@@ -643,7 +647,39 @@ private fun storyData(doc: Story): JsonValue {
                     )
             }
         )
-        if (doc.notes.size > 0L)
+        if (doc.notes.size > 0L) {
+            var hasDetails = false
+            for (n in doc.notes)
+                if (n.date != "" || n.initials != "" || n.replyDetails.size > 0L) hasDetails = true
+            if (hasDetails)
+                add(
+                    "commentDetails",
+                    jsonArray {
+                        for (n in doc.notes)
+                            add(
+                                jsonArray {
+                                    add(str(n.date))
+                                    add(str(n.initials))
+                                    for (reply in n.replyDetails)
+                                        add(
+                                            jsonArray {
+                                                add(str(reply.text))
+                                                add(str(reply.author))
+                                                add(str(reply.date))
+                                                add(str(reply.initials))
+                                            }
+                                        )
+                                }
+                            )
+                    }
+                )
+            add(
+                "noteReferences",
+                jsonArray {
+                    for (n in doc.notes)
+                        add(str(n.reference))
+                }
+            )
             add(
                 "noteAuthors",
                 jsonArray {
@@ -651,6 +687,7 @@ private fun storyData(doc: Story): JsonValue {
                         add(str(n.author))
                 }
             )
+        }
         add(
             "notes",
             jsonArray {
@@ -685,6 +722,7 @@ private fun storyData(doc: Story): JsonValue {
                                 add(flag(entry.formatting))
                                 add(flag(entry.cut))
                                 add(storyData(entry.before))
+                                if (entry.date != "") add(str(entry.date))
                             }
                         )
                     }
@@ -792,13 +830,27 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         }
     )
     val authors = v["noteAuthors"]
+    val references = v["noteReferences"]
+    val details = v["commentDetails"]
     val list = v.field("notes")
     val notes = Array<Note>(list.size) { i ->
         val r = list[i].range()
         source.index.check(r)
-        Note(
+        val kind = kinds[list[i].index(2L, kinds.size)]
+        val reference = if (i < (references?.size ?: 0L))
+            references!![i].asString()
+        else if ((kind == NoteKind.Footnote || kind == NoteKind.Endnote) && list[i].size > 6L) {
+            // Older files carried the imported note's typeface, but no explicit reference.
+            val value = source.index.slice(r)
+            if (value.toLongOrNone() != None && source.styleAt(r.start).baselineShift > 0.0)
+                value
+            else
+                ""
+        } else
+            ""
+        val note = Note(
             r,
-            kinds[list[i].index(2L, kinds.size)],
+            kind,
             list[i][3L].asString(),
             if (list[i].size > 4L) list[i][4L].asString() else "",
             if (list[i].size > 5L) list[i][5L].asBoolean() else false,
@@ -807,8 +859,19 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             )
                 authors!![i].asString()
             else
-                ""
+                "", reference
         )
+        if (i >= (details?.size ?: 0L))
+            note
+        else {
+            val item = details!![i]
+            check(item.size >= 2L)
+            val replies = Array<DocxReply>(item.size - 2L) { j ->
+                val r = item[j + 2L]
+                DocxReply(r[0L].asString(), r[1L].asString(), r[2L].asString(), r[3L].asString())
+            }
+            note.{date: item[0L].asString(), initials: item[1L].asString(), replyDetails: replies}
+        }
     }
     val storedTabs = v["cellTabs"]
     val tabs = Array<Long>(storedTabs?.size ?: 0L) { i ->
@@ -841,7 +904,9 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
                 for (existing in prior.before.input.objects)
                     check(existing.key != obj.key)
         }
-        pending.add(TrackedEdit(r, part, a[2L].asString(), a[3L].asBoolean(), a[4L].asBoolean()))
+        val date = if (a.size > 6L) a[6L].asString() else ""
+        pending
+            .add(TrackedEdit(r, part, a[2L].asString(), a[3L].asBoolean(), a[4L].asBoolean(), date))
     }
     return story.{changes: pending.toArray()}
 }

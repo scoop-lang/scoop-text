@@ -217,6 +217,14 @@ private class Theme(master: XmlElement, theme: XmlElement) {
         val v = palette.child(name).schemeValue()
         return if (v != "") v else fallback
     }
+    fun reference(ref: XmlElement, base: PptxFont): PptxFont {
+        val family = when (ref.str("idx")) {
+            case "major" -> fonts.child("majorFont").child("latin").str("typeface", base.family)
+            case "minor" -> fonts.child("minorFont").child("latin").str("typeface", base.family)
+            else -> base.family
+        }
+        return base.{family: family, color: color(ref, base.color)}
+    }
     fun apply(e: XmlElement, base: PptxFont): PptxFont {
         if (e === blank) return base
         val size = e.number("sz")
@@ -278,11 +286,17 @@ private fun XmlElement.lookup(ph: XmlElement, master: Boolean): XmlElement {
     for (item in child("spTree").elements()) {
         val p = item.placeholder()
         if (p === blank) continue
-        if (!master && key == p.number("idx")) return item
+        // Slide-to-layout inheritance is by index. Several columns can
+        // have the same role, so a type match must not mask a later index.
         val here = p.str("type", "obj")
-        if (here == kind) return item
-        if ((kind == "ctrTitle" && here == "title") || (kind != "title" && here == "body"))
-            fallback = item
+        if (!master) {
+            if (key == p.number("idx")) return item
+            if (here == kind && fallback === blank) fallback = item
+        } else {
+            if (here == kind) return item
+            val title = kind == "title" || kind == "ctrTitle"
+            if ((title && here == "title") || (!title && here == "body")) fallback = item
+        }
     }
     return fallback
 }
@@ -347,13 +361,72 @@ private class SlideReader(
     private val shapes = ArrayList<PptxShape>()
     private val layoutBody = layout.child("cSld")
     private val masterBody = master.child("cSld")
+    // Layout artwork is not an editable object on each slide. Preserve solid
+    // backplates behind placeholder text without importing duplicate shape ids.
+    private val backplates = ArrayList<PptxShape>()
+    private fun collectBackplates(node: XmlElement, map: Mapping) {
+        for (e in node.elements()) {
+            val group = e.localName == "grpSp"
+            if (!group && e.localName != "sp") continue
+            val props = e.child(if (group) "grpSpPr" else "spPr")
+            val tr = props.child("xfrm")
+            if (tr === blank || tr.number("rot") != 0L || tr.flag("flipH") || tr.flag("flipV"))
+                continue
+            if (e.first("cNvPr").flag("hidden")) continue
+            if (group) {
+                collectBackplates(e, map.group(tr))
+                continue
+            }
+            if (e.placeholder() !== blank || props.child("prstGeom").str("prst") != "rect") continue
+            val solid = props.child("solidFill")
+            val fill = palette.color(solid, "")
+            if (fill == "" || solid.first("alpha").number("val", 100000L) != 100000L) continue
+            val off = tr.child("off")
+            val ext = tr.child("ext")
+            backplates
+                .add(
+                    PptxShape(
+                        x = map.x + map.sx * off.emu("x"),
+                        y = map.y + map.sy * off.emu("y"),
+                        width = map.sx * ext.emu("cx"),
+                        height = map.sy * ext.emu("cy"),
+                        fill = fill
+                    )
+                )
+        }
+    }
+    private fun backedText(box: PptxShape): PptxShape {
+        if (box.placeholder == "" || box.kind != "text" || box.fill != "" || box.rotation != 0.0)
+            return box
+        var i = backplates.size
+        while (i > 0L) {
+            i -= 1L
+            val rect = backplates[i]
+            if (box.x >=
+                rect.x &&
+                box.y >=
+                rect.y &&
+                box.x +
+                box.width <=
+                rect.x +
+                rect.width &&
+                box.y +
+                box.height <=
+                rect.y +
+                rect.height
+            )
+                return box.{fill: rect.fill}
+        }
+        return box
+    }
     private fun paragraphs(
-        body: XmlElement,
+        element: XmlElement,
         style: String,
         template: XmlElement,
         original: XmlElement
     ): Array<PptxParagraph> {
         val out = ArrayList<PptxParagraph>()
+        val body = element.child("txBody")
         for (p in body.elements())
             if (p.localName == "p") {
                 val props = p.child("pPr")
@@ -366,12 +439,19 @@ private class SlideReader(
                     options in [
                         defaults.child(key),
                         master.child("txStyles").child(style).child(key),
+                        original.child("style"),
                         original.child("txBody").child("lstStyle").child(key),
+                        template.child("style"),
                         template.child("txBody").child("lstStyle").child(key),
+                        element.child("style"),
                         body.child("lstStyle").child(key),
                         props
                     ]
                 ) {
+                    if (options.localName == "style") {
+                        font = palette.reference(options.child("fontRef"), font)
+                        continue
+                    }
                     font = palette.apply(options.child("defRPr"), font)
                     align = options.str("algn", align)
                     if (options.child("buNone") !== blank) bullet = ""
@@ -428,7 +508,7 @@ private class SlideReader(
         val ext = tr.child("ext")
         val nv = e.first("cNvPr")
         val name = nv.str("name")
-        val para = paragraphs(e.child("txBody"), style, template, original)
+        val para = paragraphs(e, style, template, original)
         val font = if (para.size > 0L) para[0L].runs[0L].font else PptxFont()
         val align = if (para.size > 0L) para[0L].align else "left"
         val outline = props.child("ln")
@@ -499,7 +579,7 @@ private class SlideReader(
             )
             box = box.{kind: "object", embedded: Some(item)}
         }
-        shapes.add(box)
+        shapes.add(backedText(box))
     }
     private fun tree(node: XmlElement, map: Mapping) {
         for (e in node.elements()) {
@@ -527,6 +607,11 @@ private class SlideReader(
             val b = e.child("bg")
             bg = palette
                 .color(b.child("bgPr").child("solidFill"), palette.color(b.child("bgRef"), bg))
+        }
+        if (slide.root.flag("showMasterSp", true)) {
+            if (layout.flag("showMasterSp", true))
+                collectBackplates(masterBody.child("spTree"), Mapping())
+            collectBackplates(layoutBody.child("spTree"), Mapping())
         }
         tree(common.child("spTree"), Mapping())
         tree(common.child("controls"), Mapping())

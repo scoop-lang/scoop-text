@@ -92,6 +92,18 @@ public class Actions public constructor(
     private fun paragraph(change: (ParagraphFormat) -> ParagraphFormat) {
         editor.formatParagraph { f -> f.{paragraph: change(f.paragraph)} }
     }
+    private fun columns(count: Long) {
+        // A selection spanning several paragraphs starts just one section.
+        val _ = editor
+            .formatSelected { index, f ->
+                f.{
+                    sectionColumns: if (index == 0L || f.section?.title != None)
+                        Some(count)
+                    else
+                        None
+                }
+            }
+    }
     private fun align(value: Alignment) {
         paragraph { p ->
             p.{
@@ -129,8 +141,8 @@ public class Actions public constructor(
                 e.load(story(plainParagraph(e.doc.input.stamp, "", body)))
             }
 
-            case "页眉" -> e.setPaper(paper.{header: clipboard})
-            case "页脚" -> e.setPaper(paper.{footer: clipboard})
+            case "页眉" -> e.setPaper(paper.withBandText(true, clipboard))
+            case "页脚" -> e.setPaper(paper.withBandText(false, clipboard))
             case "撤销" -> e.undo()
             case "重做" -> e.redo()
             case "全选" -> e.select(ByteRange(0L, e.doc.length))
@@ -234,20 +246,16 @@ public class Actions public constructor(
             case "字色" ->
                 e
                     .format { s ->
-                        s.{paintId: (s.paintId and 56L) + ((s.paintId and 7L) + 1L) % 6L}
+                        s.{
+                            paintId: (s.paintId and (wordScriptFlag + 56L)) +
+                                ((s.paintId and 7L) + 1L) %
+                                6L
+                        }
                     }
-            case "字号+" ->
-                e
-                    .format { s ->
-                        if (s.font.size < 96.0) s.{font: s.font.{size: s.font.size + 1.0}} else s
-                    }
-            case "字号−" ->
-                e
-                    .format { s ->
-                        if (s.font.size > 6.0) s.{font: s.font.{size: s.font.size - 1.0}} else s
-                    }
-            case "上标" -> e.format { s -> s.{baselineShift: 5.0, font: s.font.{size: 12.0}} }
-            case "下标" -> e.format { s -> s.{baselineShift: -3.0, font: s.font.{size: 12.0}} }
+            case "字号+" -> stepWordSize(e, 1.0)
+            case "字号−" -> stepWordSize(e, -1.0)
+            case "上标" -> toggleWordScript(e, name)
+            case "下标" -> toggleWordScript(e, name)
             case "居左" -> align(Alignment.Start)
             case "居中" -> align(Alignment.Center)
             case "居右" -> align(Alignment.End)
@@ -327,10 +335,14 @@ public class Actions public constructor(
             case "制表符" -> e.type("\t")
             case "软回车" -> e.type("\u{2028}")
             case "特殊符号" -> e.type("§")
-            case "单栏" -> e.formatParagraph { f -> f.{sectionColumns: Some(1L)} }
-            case "双栏" -> e.formatParagraph { f -> f.{sectionColumns: Some(2L)} }
-            case "横向" -> e.setPaper(paper.{width: 820.0, height: 660.0})
-            case "纵向" -> e.setPaper(paper.{width: 660.0, height: 820.0})
+            case "单栏" -> columns(1L)
+            case "双栏" -> columns(2L)
+            case "横向" ->
+                if (paper.width < paper.height)
+                    e.setPaper(paper.{width: paper.height, height: paper.width})
+            case "纵向" ->
+                if (paper.width > paper.height)
+                    e.setPaper(paper.{width: paper.height, height: paper.width})
             case "竖排" ->
                 e
                     .formatParagraph { f ->

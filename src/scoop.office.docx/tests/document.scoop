@@ -46,6 +46,63 @@ private fun paragraph(d: DocxDocument, index: Long = 0L): DocxParagraph = when (
 
 @Test
 private class WordprocessingML {
+    @Test fun wordVmlPicturesSurviveAsDrawingMLWithTheirPhysicalSize() {
+        val pkg = OpcBuilder()
+        val main = "word/main.xml"
+        pkg.relate("", OpcRelationship("main", linkNS + "/officeDocument", main))
+        val head = "<w:document xmlns:w='" +
+            wordNS +
+            "' xmlns:r='" +
+            linkNS +
+            "' xmlns:v='urn:schemas-microsoft-com:vml'><w:body><w:p>"
+        fun shape(style: String, id: String): String = "<w:r><w:pict><v:shape alt='Logo' style='" +
+            style +
+            "'><v:imagedata r:id='" +
+            id +
+            "'/></v:shape></w:pict></w:r>"
+        val xml = head +
+            shape("width:1in;height:92pt;mso-width-percent:0", "art") +
+            shape("position:absolute; width:100px; height:0.5in;margin-left:-2pt", "art") +
+            shape("width:2in;height:2in", "remote") +
+            "</w:p></w:body></w:document>"
+        pkg.add(main, "application/xml", xml.toByteArray())
+        pkg.add("word/logo.png", "image/png", [1.toByte(), 2.toByte()])
+        pkg.relate(main, OpcRelationship("art", linkNS + "/image", "word/logo.png"))
+        pkg
+            .relate(
+                main,
+                OpcRelationship("remote", linkNS + "/image", "https://example.invalid/file", true)
+            )
+        val runs = paragraph(readDocx(writeDocx(readDocx(pkg.build())))).runs
+        assertEquals(2L, runs.size)
+        val inline = runs[0L].picture!!
+        assertFalse(inline.floating)
+        assertEquals(72.0, inline.width)
+        assertEquals(92.0, inline.height)
+        assertEquals("Logo", inline.description)
+        assertEquals(2L, inline.data.size)
+        val floating = runs[1L].picture!!
+        assertTrue(floating.floating)
+        assertEquals(75.0, floating.width)
+        assertEquals(36.0, floating.height)
+        assertEquals(-2.0, floating.x)
+    }
+
+    @Test fun scriptsKeepTheBaseSizeAndDoNotReplaceManualPosition() {
+        val xml =
+            "<p:p><p:r><p:rPr><p:sz p:val='40'/><p:vertAlign p:val='superscript'/></p:rPr><p:t>x</p:t></p:r>" +
+                "<p:r><p:rPr><p:sz p:val='21'/><p:vertAlign p:val='subscript'/></p:rPr><p:t>y</p:t></p:r>" +
+                "<p:r><p:rPr><p:position p:val='7'/></p:rPr><p:t>z</p:t></p:r></p:p>"
+        val source = readDocx(fixture(xml))
+        val runs = paragraph(readDocx(writeDocx(source))).runs
+        assertEquals("superscript", runs[0L].font.script)
+        assertEquals(20.0, runs[0L].font.size)
+        assertEquals("subscript", runs[1L].font.script)
+        assertEquals(10.5, runs[1L].font.size)
+        assertEquals("", runs[2L].font.script)
+        assertEquals(3.5, runs[2L].font.shift)
+    }
+
     @Test fun pairKerningUsesHalfPointsAndExplicitZeroOverridesStyle() {
         val style =
             "<p:docDefaults><p:rPrDefault><p:rPr><p:kern p:val='25'/></p:rPr></p:rPrDefault></p:docDefaults>"

@@ -14,14 +14,17 @@ public struct XlsxRule(
     val second: String = "",
     val color: String = "FFC7CE",
     val low: String = "FFF2CC",
-    val font: String = ""
+    val font: String = "",
+    val bold: Boolean = false,
+    val stopIfTrue: Boolean = false
 )
 
 public struct XlsxHighlight(
     val background: String = "",
     val font: String = "",
     val fraction: Double = 0.0,
-    val bar: String = ""
+    val bar: String = "",
+    val bold: Boolean = false
 )
 
 internal fun boxName(m: XlsxMerge): String = xlsxAddress(m.row, m.column) +
@@ -57,6 +60,7 @@ private fun blend(a: String, b: String, t: Double): String {
 public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
     val result = HashMap<Long, XlsxHighlight>()
     if (sheet.rules.size == 0L) return result
+    val stopped = HashMap<Long, Boolean>()
     val cells = xlsxCells(sheet)
     var evaluator: ((String, Long) -> Boolean)? = None
     for (rule in sheet.rules)
@@ -101,6 +105,14 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
             sum += v;
             n += 1L
         }
+        val literal = if (rule.value.charLength >=
+            2L &&
+            rule.value.startsWith('"') &&
+            rule.value.endsWith('"')
+        )
+            rule.value.substring(1L, rule.value.charLength - 1L).replace("\"\"", "\"")
+        else
+            rule.value
         val a = rule.value.toDoubleOrNone()
         val b = rule.second.toDoubleOrNone()
         var cutoff = 0.0
@@ -113,6 +125,7 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
         val formula = if (rule.value.startsWith("=")) rule.value.substring(1L) else rule.value
         for (c in items) {
             val key = c.row * 16384L + c.column
+            if (stopped[key] == Some(true)) continue
             val old = result[key] ?: XlsxHighlight()
             val v = if (c.kind == "number") c.value.toDoubleOrNone() else None
             val scaled = kind == "dataBar" || kind == "colorScale"
@@ -147,17 +160,18 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
                     if (v != None && a != None)
                         v!! == a!!
                     else
-                        c.value == rule.value.replace("\"", "")
+                        c.value.uppercaseAscii() == literal.uppercaseAscii()
                 case "notEqual" ->
                     if (v != None && a != None)
                         v!! != a!!
                     else
-                        c.value != rule.value.replace("\"", "")
+                        c.value.uppercaseAscii() != literal.uppercaseAscii()
                 case "between" -> v != None && a != None && b != None && v!! >= a!! && v!! <= b!!
                 case "notBetween" -> v != None && a != None && b != None && (v!! < a!! || v!! > b!!)
                 else -> scaled && v != None
             }
             if (!matched) continue
+            if (rule.stopIfTrue) stopped[key] = true
             val t = if (hi == lo || v == None) 1.0 else max(0.0, min(1.0, (v!! - lo) / (hi - lo)))
             if (kind == "dataBar") {
                 if (old.bar == "") result[key] = old.{fraction: 0.08 + 0.92 * t, bar: rule.color}
@@ -166,7 +180,8 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
                     background: if (old.background != "")
                         old.background
                     else if (scaled) blend(rule.low, rule.color, t) else rule.color,
-                    font: if (old.font != "") old.font else rule.font
+                    font: if (old.font != "") old.font else rule.font,
+                    bold: old.bold || rule.bold
                 }
         }
     }
@@ -178,9 +193,10 @@ internal fun writeRuleStyles(xml: XmlWriter, rules: Array<XlsxRule>) {
     xml.startElement("dxfs", [a("count", rules.size.toString())])
     for (rule in rules) {
         xml.startElement("dxf")
-        if (rule.font != "") {
-            xml.startElement("font");
-            xml.emptyElement("color", [a("rgb", "FF" + rule.font)]);
+        if (rule.font != "" || rule.bold) {
+            xml.startElement("font")
+            if (rule.bold) xml.emptyElement("b")
+            if (rule.font != "") xml.emptyElement("color", [a("rgb", "FF" + rule.font)])
             xml.endElement()
         }
         if (rule.color != "") {
@@ -221,6 +237,7 @@ internal fun writeConditions(xml: XmlWriter, rules: Array<XlsxRule>, offset: Lon
         val attrs = ArrayList<XmlAttribute>()
         attrs.add(a("type", type));
         attrs.add(a("priority", (i + 1L).toString()))
+        if (r.stopIfTrue) attrs.add(a("stopIfTrue", "1"))
         if (type == "top10") {
             attrs.add(a("rank", max(1L, min(1000L, r.value.toLongOrNone() ?: 10L)).toString()))
             if (k == "bottom10") attrs.add(a("bottom", "1"))
@@ -273,8 +290,10 @@ private fun rgb(e: XmlElement): String {
     return if (s.charLength == 8L) s.substring(2L) else if (s.charLength == 6L) s else ""
 }
 
+private struct OrderedRule(val priority: Long, val rule: XlsxRule)
+
 internal fun readConditions(sheet: XmlElement, styles: Array<XmlElement>): Array<XlsxRule> {
-    val rules = ArrayList<XlsxRule>()
+    val rules = ArrayList<OrderedRule>()
     for (block in sheet.elements()) {
         if (!block.ss("conditionalFormatting")) continue
         for (entry in block.elements()) {
@@ -319,20 +338,28 @@ internal fun readConditions(sheet: XmlElement, styles: Array<XmlElement>): Array
             for (ref in block.attr("sqref").split(' ')) {
                 val box = cellRange(ref) ?: continue
                 requireSheet(rules.size < 65536L, "Too many conditional formats")
-                rules
-                    .add(
-                        XlsxRule(
-                            box,
-                            kind,
-                            first,
-                            second,
-                            color,
-                            low,
-                            rgb(dxf.child("font").child("color"))
-                        )
-                    )
+                val weight = dxf.child("font").child("b")
+                val bold = weight !==
+                    missing &&
+                    weight.attr("val", "1") !=
+                    "0" &&
+                    weight.attr("val") !=
+                    "false"
+                val rule = XlsxRule(
+                    box,
+                    kind,
+                    first,
+                    second,
+                    color,
+                    low,
+                    rgb(dxf.child("font").child("color")),
+                    bold,
+                    entry.has("stopIfTrue")
+                )
+                rules.add(OrderedRule(entry.number("priority", 2147483647L), rule))
             }
         }
     }
-    return rules.toArray()
+    val ordered = rules.toArray().sortedBy { r -> r.priority }
+    return Array<XlsxRule>(ordered.size) { i -> ordered[i].rule }
 }

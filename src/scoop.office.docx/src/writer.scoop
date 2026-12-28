@@ -76,7 +76,9 @@ private fun XmlWriter.font(f: DocxFont, superscript: Boolean = false) {
     prop("sz", units(f.size, 2.0))
     if (f.highlight != "") prop("highlight", f.highlight)
     if (f.underline) prop("u", "single")
-    if (superscript) prop("vertAlign", "superscript")
+    if (superscript)
+        prop("vertAlign", "superscript")
+    else if (f.script == "superscript" || f.script == "subscript") prop("vertAlign", f.script)
     if (f.language != "und") emptyElement("w:lang", [w("val", f.language)])
     endElement()
 }
@@ -163,17 +165,26 @@ private fun XmlWriter.image(p: DocxPicture, id: String, number: String) {
         endElement()
 }
 
+// The document references every message in a thread. Word drops replies
+// without a reference when it saves the document again.
+private struct CommentThread(val root: DocxMarker, val first: Long, val replies: Array<DocxReply>) {
+    fun id(index: Long): String = (first + index).toString()
+}
+
 private class Writer(val doc: DocxDocument) {
     private val pkg = OpcBuilder()
     private val numbers = ArrayList<DocxNumbering>()
     private val ids = HashMap<String, String>()
-    private val comments = ArrayList<DocxMarker>()
+    private val comments = ArrayList<CommentThread>()
+    private val threads = HashMap<String, CommentThread>()
+    private var nextComment = 0L
     private var paraSerial = 10000000L
     private fun attributes(m: DocxMarker, id: String): Array<XmlAttribute> {
         val attrs = ArrayList<XmlAttribute>()
         attrs.add(w("id", id));
         attrs.add(w("author", if (m.author == "") "Scoop Office" else m.author))
         if (m.date != "") attrs.add(w("date", m.date))
+        if (m.initials != "" && m.kind == "commentStart") attrs.add(w("initials", m.initials))
         return attrs.toArray()
     }
     private fun writeComments() {
@@ -187,11 +198,6 @@ private class Writer(val doc: DocxDocument) {
                 [a("xmlns:w15", "http://schemas.microsoft.com/office/word/2012/wordml")]
             )
         val data = xmlPart("comments") { x ->
-            var last = 0L
-            for (m in comments) {
-                val n = m.id.toLongOrNone() ?: 0L;
-                if (n > last) last = n
-            }
             fun entry(m: DocxMarker, id: String, text: String, parent: String): String {
                 x.startElement("w:comment", attributes(m, id))
                 var para = ""
@@ -224,20 +230,25 @@ private class Writer(val doc: DocxDocument) {
                 meta.emptyElement("w15:commentEx", attrs.toArray())
                 return para
             }
-            for (m in comments) {
-                val root = entry(m, m.id, m.text, "")
-                if (m.replies != "")
-                    for (reply in m.replies.split('\n')) {
-                        last += 1L
-                        val _ = entry(m, last.toString(), reply, root)
+            for (thread in comments) {
+                val m = thread.root
+                val root = entry(m, thread.id(0L), m.text, "")
+                for (i in 0L..<thread.replies.size) {
+                    val reply = thread.replies[i]
+                    val author = m.{
+                        author: reply.author,
+                        date: reply.date,
+                        initials: reply.initials
                     }
+                    val _ = entry(author, thread.id(i + 1L), reply.text, root)
+                }
             }
         }
         meta.endElement();
         meta.finish()
         val _ = extra("comments", data)
         val path = "word/commentsExtended.xml"
-        pkg.add(path, "application/vnd.ms-word.commentsExtended+xml", ext.toString().toByteArray())
+        pkg.add(path, contentPrefix + "commentsExtended+xml", ext.toString().toByteArray())
         pkg
             .relate(
                 mainPath,
@@ -289,15 +300,24 @@ private class Writer(val doc: DocxDocument) {
             val id = [w("id", m.id)]
             when (m.kind) {
                 case "commentStart" -> {
-                    comments.add(m);
-                    x.emptyElement("w:commentRangeStart", id)
+                    val replies = docxReplies(m.replies, m.author, m.replyDetails)
+                    val thread = CommentThread(m, nextComment, replies)
+                    comments.add(thread)
+                    threads[m.id] = thread
+                    nextComment += 1L + replies.size
+                    for (i in 0L..replies.size)
+                        x.emptyElement("w:commentRangeStart", [w("id", thread.id(i))])
                 }
 
                 case "commentEnd" -> {
-                    x.emptyElement("w:commentRangeEnd", id);
-                    x.begin("r");
-                    x.emptyElement("w:commentReference", id);
-                    x.endElement()
+                    val thread = threads[m.id] ?: return
+                    for (i in 0L..thread.replies.size) {
+                        val tag = [w("id", thread.id(i))]
+                        x.emptyElement("w:commentRangeEnd", tag)
+                        x.begin("r")
+                        x.emptyElement("w:commentReference", tag)
+                        x.endElement()
+                    }
                 }
 
                 case "bookmarkStart" ->
@@ -349,15 +369,7 @@ private class Writer(val doc: DocxDocument) {
             x.emptyElement("w:fldSimple", [w("instr", " " + r.field + " ")])
         } else {
             x.begin("r")
-            if (r.note != "") {
-                // Preserve the semantic superscript so Word does not expand the line for a shifted glyph.
-                val base = if (r.font.shift > 0.0)
-                    r.font.{size: r.font.size / 0.65, shift: 0.0}
-                else
-                    r.font
-                x.font(base, true)
-            } else
-                x.font(r.font)
+            x.font(r.font, r.note != "")
             if (r.note != "") {
                 val notes = if (r.endnote) end else foot
                 notes.add(r)
@@ -647,7 +659,7 @@ private class Writer(val doc: DocxDocument) {
             noteRules(x, kind, false)
             for (i in 0L..<items.size) {
                 val item = items[i]
-                val face = item.noteFont ?: item.font.{size: 10.0, shift: 0.0}
+                val face = item.noteFont ?: item.font.{size: 10.0, shift: 0.0, script: ""}
                 x.startElement("w:" + kind, [w("id", (i + 1L).toString())])
                 x.begin("p")
                 x.begin("pPr")

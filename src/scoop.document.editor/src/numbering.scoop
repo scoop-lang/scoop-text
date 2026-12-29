@@ -20,8 +20,8 @@ internal fun Format.markerOffset(width: Double): Double {
     }
 }
 
-/** For a non-tab suffix Word places the first text directly after the
- * shaped marker. Following lines keep their configured left indent. */
+/** Following lines keep the list's left indent. If a label extends past
+ * that indent, the first line must advance to the next tab stop. */
 internal fun Format.numberedParagraph(
     engine: LayoutEngine,
     marker: String,
@@ -29,7 +29,7 @@ internal fun Format.numberedParagraph(
 ): ParagraphFormat {
     val n = number ?: return paragraph
     val level = n.levels[n.level]
-    if (marker == "" || level.suffix == "tab") return paragraph
+    if (marker == "") return paragraph
     val style = markerFace(face)
     fun width(text: String): Double = engine
         .prepare(plainParagraph(SourceStamp(0L, 0L), text, style))
@@ -39,6 +39,16 @@ internal fun Format.numberedParagraph(
     val advance = width(marker)
     val space = if (level.suffix == "space") width("\u{a0}") else 0.0
     val gap = advance - markerOffset(advance) + space - (hanging ?: 24.0)
+    if (level.suffix == "tab") {
+        if (gap < 0.0 || markerWidth == None) return paragraph
+        val left = markerWidth!!
+        val edge = left + gap
+        for (tab in paragraph.tabs)
+            if (tab.distance > edge) return paragraph.{firstLineDelta: tab.distance - left}
+        val step = paragraph.defaultTab ?: return paragraph
+        val stop = ((edge / step).toLong() + 1L).toDouble() * step
+        return paragraph.{firstLineDelta: stop - left}
+    }
     val indent = if (gap < 0.0) -gap else 0.0
     return paragraph.{startIndent: paragraph.startIndent + indent, firstLineDelta: gap}
 }

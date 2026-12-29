@@ -13,11 +13,20 @@ public struct PageFormat(
     /** Unspecified edges inherit margin, which always represents the left edge. */
     val marginRight: Double? = None,
     val marginTop: Double? = None,
-    val marginBottom: Double? = None
+    val marginBottom: Double? = None,
+    /** Optional overrides for a title page and facing pages. */
+    val firstTop: Double? = None,
+    val evenTop: Double? = None,
+    val firstNumber: Long? = None
 ) {
     public val right: Double get() = marginRight ?: margin
     public val top: Double get() = marginTop ?: margin
     public val bottom: Double get() = marginBottom ?: margin
+    internal fun topAt(page: Long, start: Long): Double {
+        if (page == start && firstTop != None) return firstTop!!
+        val number = if (firstNumber == None) page + 1L else page - start + firstNumber!!
+        return if (number % 2L == 0L) evenTop ?: top else top
+    }
     public val bodyWidth: Double get() = width - margin - right
     public val bodyHeight: Double get() = height - top - bottom
     public fun columnWidth(count: Long): Double {
@@ -46,6 +55,14 @@ public struct PageFormat(
             128L
         )
             throw IllegalArgumentException(Some("invalid page or column count"))
+        fun valid(value: Double): Boolean = value.isFinite() &&
+            value >=
+            0.0 &&
+            value <
+            height -
+            bottom
+        if (!valid(firstTop ?: top) || !valid(evenTop ?: top))
+            throw IllegalArgumentException(Some("invalid header extent"))
         val result = (bodyWidth - (count - 1L).toDouble() * gap) / count.toDouble()
         if (result <= 0.0) throw IllegalArgumentException(Some("no room for columns"))
         return result
@@ -74,7 +91,14 @@ public struct BlockFormat(
     val rightOutset: Double = 0.0,
     /** Retain an empty insertion point (for example, after a terminal page
      * break), sharing its baseline with the following paragraph. */
-    val collapseEmpty: Boolean = false
+    val collapseEmpty: Boolean = false,
+    /** A structural end mark remains addressable at the foot of its page
+     * even if its nominal line height would make it wrap to an empty page. */
+    val keepEmptyOnPage: Boolean = false,
+    /** A continuous section can return to full width below all previous columns. */
+    val continuous: Boolean = false,
+    /** Effective geometry of this block when it belongs to a different section. */
+    val page: PageFormat? = None
 )
 
 public enum BlockContent {
@@ -104,7 +128,9 @@ public struct FloatingObject(
     val padding: Double = 0.0,
     val side: WrapSide = WrapSide.Both,
     val contour: Array<LayoutRect> = [],
-    val pageY: Boolean = false
+    val pageY: Boolean = false,
+    /** Reserve the bottom edge for a group on an otherwise empty anchor line. */
+    val reserveLine: Boolean = false
 )
 
 public struct DocumentPosition(

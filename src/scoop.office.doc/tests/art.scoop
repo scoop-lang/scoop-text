@@ -1,0 +1,170 @@
+package scoop.office.doc
+
+import scoop.office.cfb.*
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+
+private fun vector(inline: Boolean): DocxPicture {
+    val rect = DocxShape(1L, 0.0, 0.0, 72.0, 22.0, "采集🌐\r\r")
+    val line = DocxShape(20L, 6.0, 32.0, 60.0, 0.0, arrows = true)
+    val art = if (inline)
+        DocxArt(32884L, [], [rect, line, rect.{y: 42.0, text: "CRC 校验\r\r"}])
+    else
+        DocxArt(116L, [], [rect])
+    return DocxPicture(
+        "drawing.vml", [], 72.0, if (inline) 70.0 else 22.0, "", !inline,
+        "wrapNone", false, "column", "paragraph", 4.0, 6.0, "", "", art = Some(art)
+    )
+}
+
+private fun docLine(runs: Array<DocxRun>): DocxDocument = DocxDocument(
+    [DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), runs))]
+)
+
+private fun pictureRuns(doc: DocxDocument): Array<DocxPicture> {
+    val result = ArrayList<DocxPicture>()
+    for (block in doc.blocks) {
+        when (block) {
+            case Paragraph(val p) -> {
+                for (r in p.runs) {
+                    assertTrue(r.embedded?.kind == None)
+                    if (r.picture?.part != None) result.add(r.picture!!)
+                }
+            }
+
+            else -> throw IllegalArgumentException()
+        }
+    }
+    return result.toArray()
+}
+
+@Test
+private class WordDrawingsTest {
+    @Test fun shapeFieldIsOneObjectAndTextFollowsItsNewAnchor() {
+        val doc = docLine(
+            [
+                DocxRun("🌏"),
+                DocxRun("", picture = Some(vector(false))),
+                DocxRun("说明"),
+                DocxRun("", picture = Some(vector(true)))
+            ]
+        )
+        val first = readDoc(writeDoc(doc))
+        val old = pictureRuns(first)
+        assertEquals(2L, old.size)
+        val changed = docLine(
+            [
+                DocxRun("new🌏"),
+                DocxRun("", picture = Some(old[1L])),
+                DocxRun("tail"),
+                DocxRun("", picture = Some(old[0L]))
+            ]
+        )
+        val saved = writeDoc(changed)
+        val streams = readCfb(saved)
+        val file = BinaryFile(
+            cfbStream(streams, "WordDocument")!!,
+            cfbStream(streams, "1Table")!!,
+            DocLimits()
+        )
+        assertEquals(60L + 4L, file.record(40L).size)
+        val reloaded = pictureRuns(readDoc(saved))
+        assertEquals(2L, reloaded.size)
+        assertFalse(reloaded[0L].floating)
+        assertEquals(3L, reloaded[0L].art!!.parts.size)
+        assertEquals("CRC 校验\r\r", reloaded[0L].art!!.parts[2L].text)
+        assertTrue(reloaded[0L].art!!.parts[1L].arrows)
+        assertTrue(reloaded[1L].floating)
+        assertEquals("采集🌐\r\r", reloaded[1L].art!!.parts[0L].text)
+        assertEquals(4.0, reloaded[1L].x)
+        assertEquals(6.0, reloaded[1L].y)
+        val converted = readDocx(writeDocx(first))
+        val back = pictureRuns(readDoc(writeDoc(converted)))
+        assertEquals("CRC 校验", back[1L].art!!.parts[2L].text.trim())
+        val deleted = readDoc(writeDoc(docLine([DocxRun("", picture = Some(old[1L]))])))
+        assertEquals(1L, pictureRuns(deleted).size)
+        assertEquals("采集🌐", pictureRuns(deleted)[0L].art!!.parts[0L].text.trim())
+    }
+
+    @Test fun referenceCannotPointOutsideTheDrawingContainer() {
+        val bytes = writeDoc(docLine([DocxRun("", picture = Some(vector(false)))]))
+        val streams = readCfb(bytes)
+        val word = cfbStream(streams, "WordDocument")!!
+        val table = cfbStream(streams, "1Table")!!
+        val copy = MutableArray<Byte>(table.size) { i -> table[i] }
+        copy.put(word.u32(154L + 50L * 8L) + 4L, 0xffffffffL, 4L)
+        val invalid = writeCfb(
+            [CfbStream("WordDocument", word), CfbStream("1Table", copy.toArray())]
+        )
+        assertFailsWith<IllegalArgumentException> { val _ = readDoc(invalid) }
+    }
+
+    @Test fun delayedPictureSurvivesTextAndStreamRelocation() {
+        val node = Buffer()
+        val sp = Buffer()
+        sp.word(1025L)
+        sp.word(0xa00L)
+        node.record(0xf00aL, 0x4b2L, sp.data())
+        val props = Buffer()
+        props.number(0x4104L, 1L)
+        node.record(0xf00bL, 0x13L, props.data())
+        val shape = Buffer()
+        shape.record(0xf004L, 15L, node.data())
+        val bytes = Array<Byte>(30L) { i ->
+            if (i == 0L) 255.toByte() else if (i == 1L) 216.toByte() else i.toByte()
+        }
+        val picture = vector(false).{
+            part: "logo.jpg",
+            data: bytes,
+            art: Some(DocxArt(116L, shape.data()))
+        }
+        val first = pictureRuns(readDoc(writeDoc(docLine([DocxRun("", picture = Some(picture))]))))
+        val saved = writeDoc(
+            docLine([DocxRun("正文".repeat(2000L)), DocxRun("", picture = Some(first[0L]))])
+        )
+        val image = pictureRuns(readDoc(saved))[0L]
+        assertEquals(bytes.size, image.data.size)
+        for (i in 0L..<bytes.size)
+            assertEquals(bytes[i], image.data[i])
+    }
+
+    @Test fun drawingAndPageFieldStayInTheirOwnStories() {
+        val text = "\u{13} PAGE \\* MERGEFORMAT \u{14}7\u{15}\r\r"
+        val frame = DocxShape(202L, 0.0, 0.0, 72.0, 22.0, text, false, false)
+        val page = vector(false).{art: Some(DocxArt(112L, [], [frame]))}
+        val line = DocxParagraph(DocxParagraphStyle(), [DocxRun("", picture = Some(page))])
+        val second = DocxSection(firstBlock = 1L, footer = DocxBand([line]))
+        val doc = DocxDocument(
+            [
+                docLine([DocxRun("🌏"), DocxRun("", picture = Some(vector(true)))]).blocks[0L],
+                docLine([DocxRun("尾")]).blocks[0L]
+            ],
+            [DocxSection(), second]
+        )
+        val copy = readDoc(writeDoc(readDoc(writeDoc(doc))))
+        assertEquals(2L, copy.sections.size)
+        assertEquals(1L, copy.sections[1L].firstBlock)
+        assertEquals(0L, copy.sections[0L].footer.normal.size)
+        val saved = copy.sections[1L].footer.normal[0L].runs[0L].picture!!
+        assertTrue(saved.art!!.parts[0L].pageNumber)
+        assertEquals(text, saved.art!!.parts[0L].text)
+        assertEquals("采集🌐", pictureRuns(copy)[0L].art!!.parts[0L].text.trim())
+    }
+
+    @Test fun inlineFooterPictureDoesNotRequireFloatingShapes() {
+        val bytes = Array<Byte>(30L) { i ->
+            if (i == 0L) 255.toByte() else if (i == 1L) 216.toByte() else i.toByte()
+        }
+        val picture = vector(false).{part: "footer.jpg", data: bytes, art: None, floating: false}
+        val line = DocxParagraph(DocxParagraphStyle(), [DocxRun("", picture = Some(picture))])
+        val section = DocxSection(footer = DocxBand([line]))
+        val doc = docLine([DocxRun("正文")]).{sections: [section]}
+        val copied = readDoc(writeDoc(doc))
+        assertEquals(0L, pictureRuns(copied).size)
+        val image = copied.sections[0L].footer.normal[0L].runs[0L].picture!!
+        assertEquals(bytes.size, image.data.size)
+        for (i in 0L..<bytes.size)
+            assertEquals(bytes[i], image.data[i])
+    }
+}

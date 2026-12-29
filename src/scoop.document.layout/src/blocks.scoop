@@ -26,10 +26,12 @@ internal class BlockComposer(
     private val stream: PageStream?
 ) {
     private val spec = space.spec
-    private val paper = spec.page
+    private val paper: PageFormat get() = space.paper
 
-    fun begin(i: Long, pos: Location, keep: Double): Location {
+    fun begin(i: Long, pos: Location, keep: Double, usedBottom: Double): Location {
         val f = blocks[i].format
+        space.paper = f.page ?: spec.page
+        if (i > 0L && f.columns != None && !f.continuous) space.sectionStart = pos.page + 1L
         if (!f.before.isFinite() ||
             f.before <
             0.0 ||
@@ -53,7 +55,15 @@ internal class BlockComposer(
         when (f.columns) {
             case Some(val count) -> {
                 val _ = paper.columnWidth(count)
-                at = if (i == 0L) pos.{columns: count} else space.newPage(pos, count)
+                at = if (i == 0L)
+                    pos.{columns: count}
+                else if (f.continuous && f.start == BlockStart.Flow) {
+                    // The new columns share the space below the preceding
+                    // section. Subsequent pages return to the normal top margin.
+                    val top = if (usedBottom > pos.top) usedBottom else pos.top
+                    Location(pos.page, 0L, count, top, Some(top))
+                } else
+                    space.newPage(pos, count)
             }
 
             case None ->
@@ -65,10 +75,21 @@ internal class BlockComposer(
                     }
                 }
         }
-        if (at.top > paper.top || (i == 0L && f.keepInitialSpacing))
+        if (at.top > space.top(at.page) || (i == 0L && f.keepInitialSpacing))
             at = at.{top: at.top + f.before}
+        if (f.keepEmptyOnPage && !space.hasAnchor(i)) {
+            when (blocks[i].content) {
+                case Text(val p) -> {
+                    if (p.text == "") return at
+                }
+
+                else -> Unit
+            }
+        }
         val available = space.remaining(at)
-        if (available == 0.0 || (at.top > paper.top && keep > available && keep <= paper.bodyHeight)
+        if (available ==
+            0.0 ||
+            (at.top > space.top(at.page) && keep > available && keep <= space.height(at.page))
         )
             at = space.next(at)
         return at
@@ -114,7 +135,14 @@ internal class BlockComposer(
                 pos = space.next(pos)
                 continue
             }
-            val end = output.end
+            var end = output.end
+            for (j in fixed..<space.objects.size) {
+                val placement = space.objects[j]
+                if (!spec.objects[placement.index].reserveLine || placement.page != end.page)
+                    continue
+                val bottom = placement.box.y + placement.box.height
+                if (bottom > end.top) end = end.{top: bottom}
+            }
             return output.{end: end.{top: end.top + blocks[i].format.after}}
         }
     }
@@ -152,7 +180,7 @@ internal class BlockComposer(
     }
 
     private fun vertical(i: Long, pos: Location, p: PreparedParagraph): BlockOutput {
-        var at = if (pos.top > paper.top) space.next(pos) else pos
+        var at = if (pos.top > space.top(pos.page)) space.next(pos) else pos
         val items = ArrayList<TextPlacement>()
         var start = at
         var cursor = p.start
@@ -168,7 +196,12 @@ internal class BlockComposer(
                 .flow(cursor, rectRegion(space.remaining(at), Some(width)), control = control)
             val f = flow.fragment
             if (f.lines.size == 0L) {
-                if (at.top > paper.top || space.bottom(at.page) < paper.height - paper.bottom) {
+                if (at.top >
+                    space.top(at.page) ||
+                    space.bottom(at.page) <
+                    paper.height -
+                    paper.bottom
+                ) {
                     at = space.next(at)
                     continue
                 }
@@ -203,6 +236,26 @@ internal class BlockComposer(
         if (width <= p.input.style.startIndent + p.input.style.endIndent || width <= 0.0)
             noRoom("paragraph indents exceed column")
         val gutter = if (p.baseRtl) 0.0 else f.markerWidth
+        // Do not throw away an insertion point, or create a new column just
+        // to hold the mark. Leave the normal character flow untouched.
+        if (f.keepEmptyOnPage && p.input.text == "" && !space.hasAnchor(i)) {
+            val fragment = p.layout(width, control = control).fragment
+            val height = fragment.usedBlock
+            val limit = space.bottom(pos.page)
+            val y = if (pos.top + height > limit) limit - height else pos.top
+            val top = if (y < space.top(pos.page)) space.top(pos.page) else y
+            val x = space.left(pos) - f.leftOutset + gutter
+            val item = TextPlacement(
+                pos.page,
+                i,
+                fragment,
+                x,
+                top,
+                LayoutRect(x, top, width, height)
+            )
+            val end = if (f.collapseEmpty) pos.top else top + height
+            return BlockOutput(pos, pos.{top: end}, [item])
+        }
         val items = ArrayList<TextPlacement>()
         var cursor = p.start
         var at = pos
@@ -222,13 +275,13 @@ internal class BlockComposer(
                 // same geometry at every column top cannot satisfy an oversized keep.
                 val attached = items.size == 0L && space.hasAnchor(i)
                 val fresh = at.top <=
-                    paper.top &&
+                    space.top(at.page) &&
                     (
                         attached ||
                             (
                                 !space.obstructed(at.page, at.page) &&
                                     space.remaining(at) >=
-                                    paper.bodyHeight -
+                                    space.height(at.page) -
                                     0.0001
                             )
                     )
@@ -256,10 +309,10 @@ internal class BlockComposer(
             val fragment = flow.fragment
             if (fragment.lines.size == 0L) {
                 if (at.top <=
-                    paper.top &&
+                    space.top(at.page) &&
                     !space.obstructed(at.page, at.page) &&
                     space.remaining(at) >=
-                    paper.bodyHeight -
+                    space.height(at.page) -
                     0.0001
                 )
                     noRoom("paragraph cannot fit an empty column")

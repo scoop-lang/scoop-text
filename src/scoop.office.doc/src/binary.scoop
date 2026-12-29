@@ -58,13 +58,59 @@ internal class BinaryFile(val word: Array<Byte>, val table: Array<Byte>, val lim
         valid(characters > 0L && characters <= limits.textUnits, "ccpText")
     }
 
+    fun offset(index: Long): Long {
+        valid(
+            index >= 0L && index < word.u16(pairs - 2L) && pairs + index * 8L + 8L <= word.size,
+            "FIB offset"
+        )
+        return word.u32(pairs + index * 8L)
+    }
+
     fun record(index: Long): Array<Byte> {
+        if (index >= word.u16(pairs - 2L)) return []
         val key = pairs + index * 8L
+        valid(key + 8L <= word.size, "FIB record")
         val length = word.u32(key + 4L)
         if (length == 0L) return []
         return table.part(word.u32(key), length)
     }
-    fun pieces(): Array<Piece> {
+    // Textbox CPs follow the main, footnote, header, annotation and
+    // endnote stories. Their CLX pieces can be non-contiguous or compressed.
+    fun textboxStory(header: Boolean): Array<Byte> {
+        val length = word.u32(if (header) 104L else 100L)
+        if (length == 0L) return []
+        val start = characters +
+            word.u32(80L) +
+            word.u32(84L) +
+            word.u32(92L) +
+            word.u32(96L) +
+            (if (header) word.u32(100L) else 0L)
+        return story(start, length)
+    }
+
+    fun story(start: Long, length: Long): Array<Byte> {
+        val limit = start + length
+        valid(limit <= limits.textUnits, "textbox story")
+        val bytes = Buffer()
+        var cp = 0L
+        for (piece in pieces(limit)) {
+            val next = cp + (piece.end - piece.start) / piece.width
+            if (next > start) {
+                val from = if (start > cp) piece.start + (start - cp) * piece.width else piece.start
+                val data = word.part(from, piece.end - from)
+                if (piece.width == 2L)
+                    bytes.add(data)
+                else
+                    bytes.text(Charset.Windows1252.decodeLossy(data))
+            }
+            cp = next
+        }
+        return bytes.data()
+    }
+
+    fun pieces(): Array<Piece> = pieces(characters)
+
+    fun pieces(countUnits: Long): Array<Piece> {
         val clx = record(33L)
         var at = 0L
         while (at < clx.size && clx.u8(at) == 1L) {
@@ -95,7 +141,7 @@ internal class BinaryFile(val word: Array<Byte>, val table: Array<Byte>, val lim
         val list = ArrayList<Piece>()
         var current = 0L
         for (i in 0L..<count) {
-            val next = least(characters, clx.u32(at + 4L + i * 4L))
+            val next = least(countUnits, clx.u32(at + 4L + i * 4L))
             val stored = clx.u32(offsets + 2L + i * 8L)
             val width = if ((stored and 0x40000000L) != 0L) 1L else 2L
             val start = (stored and 0x3fffffffL) / (3L - width)
@@ -103,9 +149,9 @@ internal class BinaryFile(val word: Array<Byte>, val table: Array<Byte>, val lim
             valid(next > current && end <= word.size && start >= word.u32(24L), "text piece")
             list.add(Piece(start, end, width))
             current = next
-            if (current == characters) break
+            if (current == countUnits) break
         }
-        valid(current == characters, "short piece table")
+        valid(current == countUnits, "short piece table")
         return list.toArray()
     }
 

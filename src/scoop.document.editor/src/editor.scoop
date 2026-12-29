@@ -277,11 +277,21 @@ public class Editor public constructor(initial: Story) {
             setPaper(doc.paper.{objects: boxes})
         } else {
             val item = doc.input.objects[selected.inlineIndex]
-            val encoded = doc.objectKind(item.key).split(':')[3L]
-            val kind = imageKind(item.size.inline, item.size.block, encoded, crop)
             val embeds = Array<Embed>(doc.embeds.size) { i ->
                 val entry = doc.embeds[i]
-                if (entry.key == item.key) entry.{kind: kind} else entry
+                if (entry.key != item.key)
+                    entry
+                else
+                    when (entry.picture) {
+                        case Some(val source) -> entry.{picture: Some(source.{crop: crop})}
+
+                        case None -> {
+                            val encoded = entry.kind.split(':')[3L]
+                            entry.{
+                                kind: imageKind(item.size.inline, item.size.block, encoded, crop)
+                            }
+                        }
+                    }
             }
             publish(state.{doc: doc.{embeds: embeds}}, "format", Some(item.range))
         }
@@ -626,8 +636,8 @@ public class Editor public constructor(initial: Story) {
         )
         val embeds = ArrayList<Embed>()
         for (i in 0L..<p.objects.size) {
-            val kind = clip.objectKind(p.objects[i].key)
-            if (kind != "badge") embeds.add(Embed(items[i].key, kind))
+            val entry = clip.embedded(p.objects[i].key)
+            if (entry.kind != "badge") embeds.add(entry.{key: items[i].key})
         }
         return clip.{input: insert, embeds: embeds.toArray()}
     }

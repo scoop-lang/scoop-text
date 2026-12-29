@@ -8,9 +8,9 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.1.0" }
+"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.1.2" }
 "scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.1.2" }
-"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.1.2" }
+"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.1.3" }
 ```
 
 ```scoop
@@ -34,10 +34,16 @@ editor.undo()
 - `numberingAtCursor` 返回可编辑的九级编号模板。`applyNumbering` 默认同步同一编号实例和关联段落样式。传入 `linked = false` 可为所选段落建立独立列表。
 - 文本中的 `U+000C` 和 `U+000B` 分别表示硬分页符和分栏符。它们各占一个字节，写出时保持段落内位置。版面修改会使导入的页码显示缓存失效，撤销回到原稿可恢复该缓存。
 - `editTable("插入表格", "3 × 4")` 在空段或当前段落后插入表格。矩形表格还支持上方插行、下方插行、左侧插列、右侧插列、删除行、删除列和删除表格。含合并单元格的表格不支持局部行列变更。
+- 从 Office 导入的行内图片保留原始字节，按需解码。布局时可用 `Story.embedded` 取得元数据，生成协作稿时用 `Story.objectKind` 取得完整描述。通过 `Studio(decodeExtra = ...)` 接入额外解码器时，返回的图片由 Studio 缓存并释放。无法解码的图片会显示占位提示。
+- 导入的正文图形可随锚点移动，连续空段落上的图形会为后文留出空间。页脚可显示独立图片和页码框。保存编辑器存档时保留绘图和图片数据。
+- 导入 Word 文档时，表格尾部的空段落、手动分页和节边界可共享页边的插入位置。连续的手动分页仍可产生空页。多栏连续切回单栏时，从前面各栏的最低位置继续排版。表格行末的分页符让下一行从下一页开始，编辑和另存时保留表格结构。
+- `Book.paperAt(page)` 返回该页的纸张和边距，`Book.canvasPaper` 提供容纳各节的视口尺寸。自动行高按源字体估算，字体替代、复杂表格和浮动对象仍可能影响分页。
 - `cropPicture` 调整光标附近的行内或浮动图片。`setCaption` 在表格或图片段落之后创建或更新题注，空字符串删除题注。题注是可编辑段落，独立于图片替代文本。
 
 ## 宿主接入
 
+- 要在固定字体包和系统字体间统一常用西文的字宽，可用 `fontPack(documentFontEntries(entries))` 或 `openPlatformFonts(requests, resolve = ::documentFontEntries)`。在排版和绘制之前合并一次字体，原有的 Times New Roman、Arial、Calibri 优先使用。缺失时分别用 Liberation Serif、Liberation Sans、Carlito 的常规、粗体、斜体和粗斜体。通用无衬线字体使用 Liberation Sans 的字宽和基线度量。若宿主已注册 Noto Sans CJK SC，优先用它补齐缺失的汉字。文档仍保存原字体名。
+- 字体文件来自 [Liberation Fonts 2.1.5](https://github.com/liberationfonts/liberation-fonts/releases/tag/2.1.5) 和 [Google Fonts 的 Carlito](https://github.com/google/fonts/tree/main/ofl/carlito)，保留原始字形和文件名。分发时请附带 [Liberation 许可](src/fonts/LICENSE-Liberation.txt) 和 [Carlito 许可](src/fonts/LICENSE-Carlito.txt)。
 - 把 [EditorObserver](src/observer.scoop) 放入 `editor.observer`。历史和日志更新后会同步调用 `onCommit`。选区变化和临时预编辑不触发提交。回调内请避免重入编辑器。
 - `load` 为打开的文档分配新版本，`reset` 保留传入快照的标记。两者都清除历史、撤销旧任务授权、使待完成的保存票据失效并调用 `onReplace`。`useRevision` 将恢复快照记录为当前会话内的一步可撤销编辑。
 - `contribute(draft, steps, rich, author)` 一次提交已获授权的外部草稿。宿主按应用次序提供相对于每一步编辑前文本的 `TextSplice`，本地选区随变换移动。任一会话处于输入法组合态时不能提交。按选区授权与审批可使用 [StoryTask](src/coauthor.scoop)。

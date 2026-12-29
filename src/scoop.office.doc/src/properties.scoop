@@ -12,10 +12,24 @@ private fun hex(n: Long): String = (if (n < 16L) "0" else "") + n.toString(16).u
 internal class Properties(val names: Array<String>) {
     var font = DocxFont(latin = if (names.size > 0L) names[0L] else "Times New Roman")
     var para = DocxParagraphStyle()
+    var listId = -1L
+    var listLevel = 0L
+    var explicitFirst = false
+    var explicitLeft = false
     var inside = false
     var rowEnd = false
     var header = false
+    var rowHeight = 0.0
     var grid: Array<Double> = []
+    private var margins: RowMargins? = None
+    fun padded(index: Long, cell: DocxCell): DocxCell = margins?.cell(index, cell) ?: cell
+
+    private fun padding(b: Array<Byte>, at: Long, len: Long, defaults: Boolean) {
+        if (len != 6L) return
+        val values = margins ?: RowMargins()
+        margins = Some(values)
+        values.read(b, at, defaults)
+    }
     var pic = -1L
     var huge = -1L
     var objectFlag = false
@@ -56,10 +70,27 @@ internal class Properties(val names: Array<String>) {
             val value = if (len >= 2L) b.u16(at) else arg
             val pt = if (len >= 2L) b.i16(at).toDouble() / 20.0 else 0.0
             val flag = arg == 1L || arg == 129L
+            if (code == 0x840fL || code == 0x845eL) explicitLeft = true
+            if (code == 0x8411L || code == 0x8460L) explicitFirst = true
             when (code) {
-                case 0x0835L -> font = font.{bold: flag}
-                case 0x0836L -> font = font.{italic: flag}
-                case 0x0837L -> font = font.{strike: flag}
+                case 0x260aL -> listLevel = arg
+                case 0x460bL -> listId = value
+                case 0x0835L ->
+                    font = font.{
+                        bold: if (arg == 128L) font.bold else if (arg == 129L) !font.bold else flag
+                    }
+                case 0x0836L ->
+                    font = font.{
+                        italic: if (arg == 128L)
+                            font.italic
+                        else if (arg == 129L) !font.italic else flag
+                    }
+                case 0x0837L ->
+                    font = font.{
+                        strike: if (arg == 128L)
+                            font.strike
+                        else if (arg == 129L) !font.strike else flag
+                    }
                 case 0x2a3eL -> font = font.{underline: arg != 0L}
                 case 0x4a43L -> if (value > 0L) font = font.{size: value.toDouble() / 2.0}
                 case 0x4a4fL -> if (value < names.size) font = font.{latin: names[value]}
@@ -77,8 +108,9 @@ internal class Properties(val names: Array<String>) {
                 case 0x2405L -> para = para.{keepLines: flag}
                 case 0x2406L -> para = para.{keepNext: flag}
                 case 0x2407L -> para = para.{pageBefore: flag}
+                case 0x2447L -> para = para.{snapToGrid: flag}
                 case 0x2431L -> para = para.{widows: flag}
-                case 0x2640L -> if (arg < 9L) para = para.{heading: arg + 1L}
+                case 0x2640L -> para = para.{heading: if (arg < 9L) arg + 1L else 0L}
                 case 0x840eL -> para = para.{right: pt}
                 case 0x845dL -> para = para.{right: pt}
                 case 0x840fL -> para = para.{left: pt}
@@ -88,8 +120,10 @@ internal class Properties(val names: Array<String>) {
                 case 0xa413L -> para = para.{before: pt}
                 case 0xa414L -> para = para.{after: pt}
                 case 0x6412L ->
-                    para = if (b.u16(at + 2L) == 1L)
-                        para.{line: value.toDouble() / 240.0}
+                    para = if (value == 0L)
+                        para.{line: 1.0, lineRule: "auto"}
+                    else if (b.u16(at + 2L) == 1L)
+                        para.{line: value.toDouble() / 240.0, lineRule: "auto"}
                     else
                         para.{
                             line: if (pt < 0.0) -pt else pt,
@@ -98,12 +132,21 @@ internal class Properties(val names: Array<String>) {
                 case 0x6646L -> huge = b.u32(at)
                 case 0x2416L -> inside = flag
                 case 0x2417L -> rowEnd = flag
+                case 0x9407L -> rowHeight = pt
                 case 0x3404L -> header = flag
+                case 0xd632L -> padding(b, at, len, false)
+                case 0xd634L -> padding(b, at, len, true)
                 case 0xd608L ->
                     if (arg <= 63L && len >= 3L + 2L * arg)
                         grid = Array<Double>(arg) { i ->
                             (b.i16(at + 3L + i * 2L) - b.i16(at + 1L + i * 2L)).toDouble() / 20.0
                         }
+                case 0x3009L ->
+                    section = section.{start: if (arg == 0L) "continuous" else "nextPage"}
+                case 0x5032L ->
+                    if (value < gridModes.size) section = section.{gridMode: gridModes[value]}
+                case 0x9031L -> if (pt > 0.0) section = section.{linePitch: pt}
+                case 0x300aL -> section = section.{titlePage: value != 0L}
                 case 0xb01fL -> section = section.{width: value.toDouble() / 20.0}
                 case 0xb020L -> section = section.{height: value.toDouble() / 20.0}
                 case 0xb021L -> section = section.{left: pt}
@@ -118,14 +161,29 @@ internal class Properties(val names: Array<String>) {
     }
 }
 
-internal fun BinaryFile.firstSection(): DocxSection {
-    val sections = record(6L)
-    val fields = Properties([])
-    if (sections.size >= 20L) {
-        val count = (sections.size - 4L) / 16L
-        val pos = sections.u32(4L * (count + 1L) + 2L)
-        if (pos + 2L <= word.size && pos + 2L + word.u16(pos) <= word.size)
-            fields.apply(word, pos + 2L, word.u16(pos))
+internal val spacingModes = [
+    "doNotCompress",
+    "compressPunctuation",
+    "compressPunctuationAndJapaneseKana"
+]
+
+internal val gridModes = ["", "linesAndChars", "lines", "snapToChars"]
+
+internal fun BinaryFile.pageSections(
+    records: Array<Byte>,
+    starts: ArrayList<Long>,
+    dop: Array<Byte>
+): Array<DocxSection> {
+    val count = (records.size - 4L) / 16L
+    // Dop2000.copts follows Dop97 and eight bytes of editing preferences.
+    val inTables = dop.size < 514L || (dop.u16(512L) and 0x0808L) == 0L
+    return Array<DocxSection>(starts.size) { i ->
+        val fields = Properties([])
+        if (i < count) {
+            val pos = records.u32(4L * (count + 1L) + 12L * i + 2L)
+            if (pos + 2L <= word.size && pos + 2L + word.u16(pos) <= word.size)
+                fields.apply(word, pos + 2L, word.u16(pos))
+        }
+        fields.section.{firstBlock: starts[i], gridInTables: inTables}
     }
-    return fields.section
 }

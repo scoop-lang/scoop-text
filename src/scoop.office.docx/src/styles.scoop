@@ -49,7 +49,26 @@ internal fun XmlElement.number(key: String, fallback: Long = 0L): Long = attr(ke
     fallback
 
 internal fun XmlElement.points(key: String, fallback: Double = 0.0): Double {
-    return (attr(key).toLongOrNone() ?: return fallback).toDouble() / 20.0
+    val raw = attr(key)
+    val units = raw.toLongOrNone()
+    if (units != None) return units!!.toDouble() / 20.0
+    // Some producers write fractional twips for metric paper sizes. Word
+    // truncates these to integer twips when it writes the section back.
+    if (!raw.contains('.')) return fallback
+    val n = raw.toDoubleOrNone() ?: return fallback
+    if (!n.isFinite() || n <= Long.MIN_VALUE.toDouble() || n >= Long.MAX_VALUE.toDouble())
+        return fallback
+    return n.toLong().toDouble() / 20.0
+}
+
+private fun XmlElement.paragraphSpace(key: String, inherited: Double): Double {
+    // Keep Word's resolved twips if present. With only a line count,
+    // Word materializes a 12pt reference line (100 hundredths = 240 twips).
+    val lines = attr(key + "Lines").toLongOrNone()
+    return points(
+        key,
+        if (lines != None && lines!! >= 0L) lines!!.toDouble() * 12.0 / 100.0 else inherited
+    )
 }
 
 internal fun XmlElement.value(key: String, fallback: String = ""): String = child(key)
@@ -66,6 +85,16 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
     private val styles = HashMap<String, XmlElement>()
     private val ordered = ArrayList<String>()
     private val defaults = root.child("docDefaults")
+    // Word supplies its standard paragraph spacing when docDefaults omits
+    // pPrDefault. An explicitly empty pPrDefault selects single spacing.
+    private val defaultParagraph = if (defaults.name !=
+        "_" &&
+        defaults.child("pPrDefault").name ==
+        "_"
+    )
+        DocxParagraphStyle(after = 8.0, line = 278.0 / 240.0)
+    else
+        DocxParagraphStyle()
     private val fonts = theme.first("fontScheme")
     private val colors = theme.first("clrScheme")
     private val levels = HashMap<String, XmlElement>()
@@ -149,8 +178,9 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         if (ind.attr("left") != "" || ind.attr("start") != "") mask = mask or styleLeft
         if (ind.attr("right") != "" || ind.attr("end") != "") mask = mask or styleRight
         if (ind.attr("hanging") != "" || ind.attr("firstLine") != "") mask = mask or styleFirstLine
-        if (space.attr("before") != "") mask = mask or styleBefore
-        if (space.attr("after") != "") mask = mask or styleAfter
+        if (space.attr("before") != "" || space.attr("beforeLines") != "")
+            mask = mask or styleBefore
+        if (space.attr("after") != "" || space.attr("afterLines") != "") mask = mask or styleAfter
         if (space.attr("line") != "") mask = mask or styleLine
         if (space.attr("lineRule") != "") mask = mask or styleLineRule
         if (p.child("jc").name != "_") mask = mask or styleAlignment
@@ -158,6 +188,9 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         if (p.child("keepLines").name != "_") mask = mask or styleKeepLines
         if (p.child("widowControl").name != "_") mask = mask or styleWidows
         if (p.child("pageBreakBefore").name != "_") mask = mask or stylePageBefore
+        if (p.child("autoSpaceDE").name != "_") mask = mask or styleAutoSpaceDE
+        if (p.child("autoSpaceDN").name != "_") mask = mask or styleAutoSpaceDN
+        if (p.child("snapToGrid").name != "_") mask = mask or styleSnapToGrid
         if (p.child("contextualSpacing").name != "_") mask = mask or styleContextual
         if (p.child("outlineLvl").name != "_") mask = mask or styleHeading
         if (p.child("tabs").name != "_") mask = mask or styleTabs
@@ -168,7 +201,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
 
     fun sheet(): DocxStyleSheet? {
         if (ordered.size == 0L && defaults.name == "_") return None
-        val base = applyParagraph(DocxParagraphStyle(), defaults.child("pPrDefault").child("pPr")).{
+        val base = applyParagraph(defaultParagraph, defaults.child("pPrDefault").child("pPr")).{
             font: applyFont(DocxFont(), defaults.child("rPrDefault").child("rPr"))
         }
         val result = ArrayList<DocxNamedStyle>()
@@ -300,12 +333,15 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
             pageBefore: p.on("pageBreakBefore", old.pageBefore),
             widows: p.on("widowControl", old.widows),
             contextual: p.on("contextualSpacing", old.contextual),
+            snapToGrid: p.on("snapToGrid", old.snapToGrid),
+            autoSpaceDE: p.on("autoSpaceDE", old.autoSpaceDE),
+            autoSpaceDN: p.on("autoSpaceDN", old.autoSpaceDN),
             overflowPunctuation: p.on("overflowPunct", old.overflowPunctuation),
             left: ind.points("start", ind.points("left", old.left)),
             right: ind.points("end", ind.points("right", old.right)),
             firstLine: -ind.points("hanging", -ind.points("firstLine", old.firstLine)),
-            before: space.points("before", old.before),
-            after: space.points("after", old.after),
+            before: space.paragraphSpace("before", old.before),
+            after: space.paragraphSpace("after", old.after),
             lineRule: rule,
             line: if (line <= 0L)
                 old.line
@@ -402,7 +438,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
     fun paragraph(direct: XmlElement, table: Array<XmlElement>): DocxParagraphStyle {
         val id = direct.value("pStyle", normal)
         var p = applyParagraph(
-            DocxParagraphStyle(id = id),
+            defaultParagraph.{id: id},
             defaults.child("pPrDefault").child("pPr")
         )
         var r = applyFont(p.font, defaults.child("rPrDefault").child("rPr"))

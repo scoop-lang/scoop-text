@@ -306,6 +306,11 @@ private class Writer(val doc: DocxDocument) {
     }
 
     private fun picture(x: XmlWriter, source: String, p: DocxPicture) {
+        if ((p.art?.parts?.size ?: 0L) > 0L) {
+            serial += 1L
+            x.vector(p, serial)
+            return
+        }
         val ext = p.part.substring(p.part.lastIndexOf('.') + 1L).lowercaseAscii()
         val mime = when (ext) {
             case "jpg" -> "jpeg"
@@ -463,6 +468,12 @@ private class Writer(val doc: DocxDocument) {
                 x.emptyElement("w:tab", [w("val", tab.alignment), w("pos", units(tab.distance))])
             x.endElement()
         }
+        if ((mask and styleAutoSpaceDE) != 0L && (mask >= 0L || !p.autoSpaceDE))
+            x.prop("autoSpaceDE", if (p.autoSpaceDE) "1" else "0")
+        if ((mask and styleAutoSpaceDN) != 0L && (mask >= 0L || !p.autoSpaceDN))
+            x.prop("autoSpaceDN", if (p.autoSpaceDN) "1" else "0")
+        if ((mask and styleSnapToGrid) != 0L && (mask >= 0L || !p.snapToGrid))
+            x.prop("snapToGrid", if (p.snapToGrid) "1" else "0")
         if ((mask and styleOverflowPunctuation) != 0L && (mask >= 0L || !p.overflowPunctuation))
             x.prop("overflowPunct", if (p.overflowPunctuation) "1" else "0")
         val space = ArrayList<XmlAttribute>()
@@ -704,6 +715,12 @@ private class Writer(val doc: DocxDocument) {
             x.emptyElement("w:pgNumType", [w("start", s.firstNumber!!.toString())])
         x.emptyElement("w:cols", [w("num", s.columns.toString()), w("space", units(s.gap))])
         if (s.titlePage) x.emptyElement("w:titlePg")
+        if (s.linePitch > 0.0) {
+            val attrs = ArrayList<XmlAttribute>()
+            if (s.gridMode != "") attrs.add(w("type", s.gridMode))
+            attrs.add(w("linePitch", units(s.linePitch)))
+            x.emptyElement("w:docGrid", attrs.toArray())
+        }
         x.endElement()
     }
 
@@ -840,7 +857,11 @@ private class Writer(val doc: DocxDocument) {
             x.endElement()
         }
         pkg.add(mainPath, contentPrefix + "document.main+xml", data)
-        if (hasPageFields ||
+        val gridInTables = doc.sections.size > 0L && doc.sections[0L].gridInTables
+        if (doc.characterSpacingControl !=
+            "" ||
+            gridInTables ||
+            hasPageFields ||
             doc.evenAndOdd ||
             doc.compatibilityMode !=
             None ||
@@ -853,20 +874,24 @@ private class Writer(val doc: DocxDocument) {
                 if (doc.defaultTabStop != None)
                     x.prop("defaultTabStop", units(doc.defaultTabStop!!))
                 if (doc.evenAndOdd) x.emptyElement("w:evenAndOddHeaders")
+                if (doc.characterSpacingControl != "")
+                    x.prop("characterSpacingControl", doc.characterSpacingControl)
                 if (hasPageFields) x.prop("updateFields", "true")
                 if (foot.size > 0L) noteRules(x, "footnote", true)
                 if (end.size > 0L) noteRules(x, "endnote", true)
-                if (doc.compatibilityMode != None) {
+                if (doc.compatibilityMode != None || gridInTables) {
                     x.begin("compat")
-                    x
-                        .emptyElement(
-                            "w:compatSetting",
-                            [
-                                w("name", "compatibilityMode"),
-                                w("uri", "http://schemas.microsoft.com/office/word"),
-                                w("val", doc.compatibilityMode!!.toString())
-                            ]
-                        )
+                    if (gridInTables) x.emptyElement("w:adjustLineHeightInTable")
+                    if (doc.compatibilityMode != None)
+                        x
+                            .emptyElement(
+                                "w:compatSetting",
+                                [
+                                    w("name", "compatibilityMode"),
+                                    w("uri", "http://schemas.microsoft.com/office/word"),
+                                    w("val", doc.compatibilityMode!!.toString())
+                                ]
+                            )
                     x.endElement()
                 }
             }

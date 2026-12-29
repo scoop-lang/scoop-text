@@ -11,6 +11,7 @@
 | [scoop.text](src/scoop.text/README.md) | 原文索引、字素、词句边界、双向分析、脚本与断行。无需图形后端。 |
 | [scoop.text.layout](src/scoop.text.layout/README.md) | 增量排版、断词与最优分行、绕排分页、竖排、注音、编辑和办公宿主。 |
 | [scoop.office](src/scoop.office/README.md) | 识别、打开、生成和同类格式转换。文字、工作簿与演示文稿各有独立模型。 |
+| [scoop.office.format](src/scoop.office.format/README.md) | 从文件内容识别 Office、OpenDocument、WPS 和 Scoop Office 格式，独立于编辑器和文档模型。 |
 | [scoop.office.editing](src/scoop.office.editing/README.md) | 三类 Office 模型的[多来源协作、AI 回执、建议审批及协作视图](docs/09-collaboration.md)。 |
 | [scoop.office.objects](src/scoop.office.objects/README.md) | 嵌入项的原始数据、预览与宿主自定义呈现。 |
 | [scoop.office.cfb](src/scoop.office.cfb/README.md) | 二进制复合文件容器，供 DOC、XLS、PPT 和 [WPS 兼容文件](src/scoop.office.wps/README.md)使用。 |
@@ -63,9 +64,9 @@ python3.13 examples/word-lite/run.py --convert report.doc report.odt
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.1.0"
-"scoop:scoop.graphics" = "0.1.11"
-"scoop:scoop.text.layout" = "0.1.2"
-"scoop:scoop.text.layout.skia" = "0.1.2"
+"scoop:scoop.graphics" = "0.1.12"
+"scoop:scoop.text.layout" = "0.1.3"
+"scoop:scoop.text.layout.skia" = "0.1.4"
 ```
 
 ```scoop

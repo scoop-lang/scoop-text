@@ -1,6 +1,8 @@
 package scoop.office.doc
 
+import scoop.collections.any
 import scoop.office.cfb.*
+import scoop.compression.*
 import scoop.office.docx.*
 import scoop.text.*
 
@@ -8,8 +10,18 @@ private fun writePicture(output: Buffer, picture: DocxPicture, sequence: Long): 
     val raw = picture.data
     if (raw.size < 8L) return false
     val png = raw.u32(0L) == 0x474e5089L
-    if (!png && raw.u16(0L) != 0xd8ffL) return false
-    // Inline OfficeArt shape, image reference and one embedded bitmap.
+    val emf = raw.size >= 88L && raw.u32(0L) == 1L && raw.u32(40L) == 0x464d4520L
+    val wmf = raw.size >=
+        18L &&
+        raw.u16(0L) in
+        1L..2L &&
+        raw.u16(2L) ==
+        9L &&
+        raw.u32(6L) *
+        2L ==
+        raw.size
+    if (!png && !emf && !wmf && raw.u16(0L) != 0xd8ffL) return false
+    // Inline OfficeArt shape and one image reference.
     val shape = Buffer()
     val sp = Buffer()
     sp.word(1024L + sequence)
@@ -19,28 +31,10 @@ private fun writePicture(output: Buffer, picture: DocxPicture, sequence: Long): 
     property.number(0x4104L, 1L)
     shape.record(0xf00bL, 0x13L, property.data())
     shape.record(0xf010L, 0L, [0.toByte(), 0.toByte(), 0.toByte(), 128.toByte()])
-    val uid = Buffer()
-    uid.word(sequence)
-    uid.word(raw.size)
-    uid.word(raw.u32(0L))
-    uid.word(raw.u32(raw.size - 4L))
-    val blip = Buffer()
-    blip.add(uid.data())
-    blip.byte(255L)
-    blip.add(raw)
     val entry = Buffer()
-    val kind = if (png) 6L else 5L
-    entry.byte(kind)
-    entry.byte(kind)
-    entry.add(uid.data())
-    entry.short(255L)
-    entry.word(blip.size + 8L)
-    entry.word(1L)
-    entry.word(68L)
-    entry.word(0L)
-    entry.record(if (png) 0xf01eL else 0xf01dL, if (png) 0x6e00L else 0x46a0L, blip.data())
+    writeBlip(entry, picture, sequence, 68L, None)
     val pic = Buffer()
-    pic.word(68L + 16L + shape.size + entry.size)
+    pic.word(68L + 8L + shape.size + entry.size)
     pic.short(68L)
     pic.short(100L)
     pic.pad(6L)
@@ -52,16 +46,90 @@ private fun writePicture(output: Buffer, picture: DocxPicture, sequence: Long): 
     pic.short(1000L)
     pic.pad(32L)
     pic.record(0xf004L, 0xfL, shape.data())
-    pic.record(0xf007L, (kind shl 4L) + 2L, entry.data())
+    pic.add(entry.data())
     output.add(pic.data())
     return true
 }
 
+internal fun writeBlip(
+    output: Buffer,
+    picture: DocxPicture,
+    sequence: Long,
+    offset: Long,
+    delayed: Buffer?
+) {
+    val raw = picture.data
+    val png = raw.u32(0L) == 0x474e5089L
+    val emf = raw.size >= 88L && raw.u32(0L) == 1L && raw.u32(40L) == 0x464d4520L
+    val wmf = raw.size >= 18L && raw.u16(2L) == 9L && raw.u32(6L) * 2L == raw.size
+    valid(png || emf || wmf || raw.u16(0L) == 0xd8ffL, "drawing format")
+    val uid = Buffer()
+    uid.word(sequence)
+    uid.word(raw.size)
+    uid.word(raw.u32(0L))
+    uid.word(raw.u32(raw.size - 4L))
+    val blip = Buffer()
+    blip.add(uid.data())
+    if (emf || wmf) {
+        val compressed = compress(raw, CompressionOptions.Zlib(DeflateOptions(level = 1)))
+        blip.word(raw.size)
+        if (emf)
+            blip.add(raw.part(8L, 16L))
+        else {
+            blip.pad(8L)
+            blip.word(twips(picture.width))
+            blip.word(twips(picture.height))
+        }
+        blip.word((picture.width * 12700.0).toLong())
+        blip.word((picture.height * 12700.0).toLong())
+        blip.word(compressed.size)
+        blip.byte(0L)
+        blip.byte(254L)
+        blip.add(compressed)
+    } else {
+        blip.byte(255L)
+        blip.add(raw)
+    }
+    val entry = Buffer()
+    val kind = if (emf) 2L else if (wmf) 3L else if (png) 6L else 5L
+    entry.byte(kind)
+    entry.byte(kind)
+    entry.add(uid.data())
+    entry.short(255L)
+    entry.word(blip.size + 8L)
+    entry.word(1L)
+    entry.word(offset)
+    entry.word(0L)
+    val instance = if (emf) 0x3d40L else if (wmf) 0x2160L else if (png) 0x6e00L else 0x46a0L
+    (delayed ?: entry).record(0xf018L + kind, instance, blip.data())
+    output.record(0xf007L, (kind shl 4L) + 2L, entry.data())
+}
+
 private class Writer(val doc: DocxDocument) {
+    private val body = DrawingWriter()
+    private val bands = DrawingWriter()
+    private var drawings = body
+    private val boundaries = Buffer()
+    private val sections = ArrayList<DocxSection>()
+    private val cp: Long get() = (word.size - 1024L) / 2L
+    private var origin = 0L
+    private val hasBands = doc
+        .sections
+        .any { section ->
+            fun hasPicture(area: DocxBand): Boolean {
+                for (lines in [area.normal, area.first, area.even])
+                    for (p in lines)
+                        for (r in p.runs)
+                            if (r.picture?.part != None) return true
+                return false
+            }
+            hasPicture(section.header) || hasPicture(section.footer)
+        }
     private val word = Buffer()
     private val table = Buffer()
     private val images = Buffer()
     private val names = ArrayList<String>()
+    private val lists = ListWriter()
     private val characters = ArrayList<Span>()
     private val paragraphs = ArrayList<Span>()
     private var sequence = 0L
@@ -74,7 +142,7 @@ private class Writer(val doc: DocxDocument) {
         names.add(value)
         return names.size - 1L
     }
-    private fun append(value: String, f: DocxFont, picture: Long = -1L) {
+    private fun append(value: String, f: DocxFont, picture: Long = -1L, special: Boolean = false) {
         if (value == "") return
         word.text(value)
         val p = Buffer()
@@ -101,14 +169,39 @@ private class Writer(val doc: DocxDocument) {
                 case None -> Unit
             }
         }
-        if (picture >= 0L) {
-            p.number(0x6a03L, picture);
-            p.flag(0x0855L, true)
-        }
+        if (picture >= 0L) p.number(0x6a03L, picture)
+        p.flag(0x0855L, picture >= 0L || special)
         characters.add(Span(word.size, p.data()))
     }
     private fun run(r: DocxRun) {
-        if (r.picture?.part != None) {
+        if (origin > 0L && (r.field == "PAGE" || r.field == "NUMPAGES")) {
+            drawings.field(cp - origin, if (r.field == "PAGE") 0x2113L else 0x1a13L)
+            append("\u{13}", r.font, special = true)
+            append(" " + r.field + " ", r.font)
+            drawings.field(cp - origin, 0xff14L)
+            append("\u{14}", r.font, special = true)
+            append(r.text, r.font)
+            drawings.field(cp - origin, 0x8015L)
+            append("\u{15}", r.font, special = true)
+        } else if (r.picture?.part != None && r.picture!!.art?.flags != None) {
+            val pic = r.picture!!
+            val inline = !pic.floating
+            if (inline) {
+                drawings.field(cp - origin, 0x5f93L)
+                append("\u{13}", r.font, special = true)
+                append(" SHAPE  \\* MERGEFORMAT ", r.font)
+                drawings.field(cp - origin, 0xff14L)
+                append("\u{14}", r.font, special = true)
+            }
+            val id = drawings.anchor(cp - origin, pic)
+            append("\u{8}", r.font, special = true)
+            if (inline) {
+                append("\u{1}", r.font, images.size)
+                drawings.reference(images, id, pic)
+                drawings.field(cp - origin, 0x9c15L)
+                append("\u{15}", r.font, special = true)
+            }
+        } else if (r.picture?.part != None) {
             sequence += 1L
             val pos = images.size
             if (writePicture(images, r.picture!!, sequence))
@@ -137,22 +230,29 @@ private class Writer(val doc: DocxDocument) {
         cellEnd: Boolean = false,
         row: DocxRow? = None
     ) {
+        val first = cp
         for (r in p.runs)
             run(r)
         val s = p.style
-        append(if (cellEnd) "\u{7}" else "\r", s.font)
+        val numbered = s.numbering?.id != None
+        // A list label inherits character properties from the paragraph mark.
+        val mark = if (numbered && p.runs.size > 0L) p.runs[0L].font else s.font
+        append(if (cellEnd) "\u{7}" else "\r", mark)
         val b = Buffer()
         b.short(0L)
+        if (numbered) lists.paragraph(b, s.numbering!!, first)
         for (i in 1L..<alignments.size)
             if (s.alignment == alignments[i]) b.option(0x2403L, i)
+        if (!s.snapToGrid) b.option(0x2447L, 0L)
         b.flag(0x2405L, s.keepLines)
         b.flag(0x2406L, s.keepNext)
         b.flag(0x2407L, s.pageBefore)
         if (!s.widows) b.option(0x2431L, 0L)
         if (s.heading > 0L) b.option(0x2640L, s.heading - 1L)
-        if (s.left != 0.0) b.metric(0x840fL, twips(s.left))
+        // A direct zero overrides the list level's own indentation.
+        if (numbered || s.left != 0.0) b.metric(0x840fL, twips(s.left))
         if (s.right != 0.0) b.metric(0x840eL, twips(s.right))
-        if (s.firstLine != 0.0) b.metric(0x8411L, twips(s.firstLine))
+        if (numbered || s.firstLine != 0.0) b.metric(0x8411L, twips(s.firstLine))
         if (s.before != 0.0) b.metric(0xa413L, twips(s.before))
         if (s.after != 0.0) b.metric(0xa414L, twips(s.after))
         if (s.lineRule != "auto" || s.line != 1.0) {
@@ -168,6 +268,8 @@ private class Writer(val doc: DocxDocument) {
         if (row?.header != None) {
             b.flag(0x2417L, true)
             b.flag(0x3404L, row!!.header)
+            if (row!!.height > 0.0)
+                b.metric(0x9407L, twips(if (row!!.exact) -row!!.height else row!!.height))
             val items = row!!.cells
             valid(items.size <= 63L, "table column limit")
             b.metric(0x9602L, 108L)
@@ -180,13 +282,42 @@ private class Writer(val doc: DocxDocument) {
                 valid(x < 32768L, "table width")
                 b.short(x)
             }
+            b.writeCellMargins(items)
+            if (b.size > 480L) {
+                // Move the grpprl to a PrcData when an irregular row cannot
+                // fit in one FKP. The style index stays with the pointer.
+                val ref = Buffer()
+                ref.short(0L)
+                ref.number(0x6646L, images.size)
+                val bytes = b.data()
+                images.short(bytes.size - 2L)
+                for (k in 2L..<bytes.size)
+                    images.byte(bytes.u8(k))
+                paragraphs.add(Span(word.size, ref.data()))
+                return
+            }
         }
         paragraphs.add(Span(word.size, b.data()))
     }
     private fun contents() {
         val empty = DocxParagraph(DocxParagraphStyle(), [])
         var needFinal = true
-        for (block in doc.blocks) {
+        sections.add(if (doc.sections.size == 0L) DocxSection() else doc.sections[0L])
+        boundaries.word(0L)
+        for (i in 0L..<doc.blocks.size) {
+            if (sections.size <
+                doc.sections.size &&
+                doc.sections[sections.size].firstBlock ==
+                i &&
+                i >
+                0L
+            ) {
+                append("\u{c}", DocxFont())
+                paragraphs.add(Span(word.size, [0.toByte(), 0.toByte()]))
+                boundaries.word(cp)
+                sections.add(doc.sections[sections.size])
+            }
+            val block = doc.blocks[i]
             when (block) {
                 case Paragraph(val p) -> {
                     paragraph(p);
@@ -209,23 +340,77 @@ private class Writer(val doc: DocxDocument) {
         }
         if (needFinal) paragraph(empty)
     }
+    private fun writeBands(): Array<Byte> {
+        if (!hasBands) return []
+        origin = cp
+        bands.after(body)
+        drawings = bands
+        val table = Buffer()
+        table.pad(24L)
+        fun area(lines: Array<DocxParagraph>) {
+            table.word(cp - origin)
+            if (lines.size == 0L) return
+            for (p in lines)
+                paragraph(p)
+            paragraph(DocxParagraph(DocxParagraphStyle(), []))
+        }
+        for (s in sections) {
+            area(s.header.even)
+            area(s.header.normal)
+            area(s.footer.even)
+            area(s.footer.normal)
+            area(s.header.first)
+            area(s.footer.first)
+        }
+        table.word(cp - origin)
+        paragraph(DocxParagraph(DocxParagraphStyle(), []))
+        table.word(cp - origin + 2L)
+        return table.data()
+    }
+
     fun build(): Array<Byte> {
         names.add("Times New Roman")
         names.add("Symbol")
         names.add("Arial")
         word.pad(1024L)
         contents()
-        val chars = (word.size - 1024L) / 2L
-        val section = sectionTable(
-            word,
-            if (doc.sections.size == 0L) DocxSection() else doc.sections[0L],
-            chars
-        )
+        val chars = cp
+        val hdd = writeBands()
+        val headerUnits = cp - chars
+        // Stories share a piece table but have independent CP spaces.
+        fun textbox(text: String): Long {
+            val start = cp
+            val special = text == "\u{13}" || text == "\u{14}" || text == "\u{15}"
+            append(text, DocxFont(eastAsia = "宋体", size = 10.5), special = special)
+            if (text.endsWith("\r")) {
+                val props = Buffer()
+                props.short(0L)
+                props.option(0x2403L, 1L)
+                paragraphs.add(Span(word.size, props.data()))
+            }
+            return cp - start
+        }
+        body.text { value -> textbox(value) }
+        val bodyBoxes = cp - chars - headerUnits
+        bands.text { value -> textbox(value) }
+        val bandBoxes = cp - chars - headerUnits - bodyBoxes
+        if (cp > chars) {
+            val _ = textbox("\r")
+        }
+        val all = cp
+        boundaries.word(all)
+        for (s in sections)
+            sectionRecord(word, s, boundaries)
         word.pad((512L - word.size % 512L) % 512L)
         val chpx = formatPages(word, characters, false)
         val papx = formatPages(word, paragraphs, true)
         if (word.size < 4096L) word.pad(4096L - word.size)
-        val header = fib(chars, word.size, images.size > 0L)
+        val drawingData = body.build(word, bands)
+        val header = fib(chars, word.size, images.size > 0L || drawingData.size > 0L)
+        header.put(28L, 1024L + all * 2L, 4L)
+        header.put(84L, headerUnits, 4L)
+        header.put(100L, bodyBoxes, 4L)
+        header.put(104L, bandBoxes, 4L)
         fun record(index: Long, data: Array<Byte>) {
             header.put(154L + index * 8L, table.size, 4L)
             header.put(158L + index * 8L, data.size, 4L)
@@ -234,20 +419,37 @@ private class Writer(val doc: DocxDocument) {
         val styles = styleSheet()
         record(1L, styles)
         header.put(158L, styles.size, 4L)
-        record(6L, section)
+        record(6L, boundaries.data())
+        if (headerUnits > 0L) record(11L, hdd)
         record(12L, chpx)
         record(13L, papx)
         record(15L, fontTable(names))
-        record(31L, documentProperties(doc.defaultTabStop ?: 36.0))
-        record(33L, unicodeClx(chars))
+        record(31L, documentProperties(doc.defaultTabStop ?: 36.0, doc.characterSpacingControl))
+        record(33L, unicodeClx(all))
+        if (body.fields.size > 0L) record(16L, body.fieldTable(all))
+        if (bands.fields.size > 0L) record(17L, bands.fieldTable(headerUnits + 2L))
+        if (body.count > 0L) record(40L, body.anchors(all))
+        if (bands.count > 0L) record(41L, bands.anchors(headerUnits + 2L))
+        if (drawingData.size > 0L) record(50L, drawingData)
+        if (body.hasText) {
+            record(56L, body.textTable(all))
+            if (body.hasTextFields) record(57L, body.textFields(bodyBoxes + 2L))
+            record(75L, body.breakTable(bodyBoxes + 1L))
+        }
+        if (bands.hasText) {
+            record(58L, bands.textTable(all))
+            if (bands.hasTextFields) record(59L, bands.textFields(bandBoxes + 2L))
+            record(76L, bands.breakTable(bandBoxes + 1L))
+        }
+        lists.write(table) { index, bytes -> record(index, bytes) }
         if (table.size < 4096L) table.pad(4096L - table.size)
-        val body = word.data()
+        val payload = word.data()
         val streams = ArrayList<CfbStream>()
         streams
             .add(
                 CfbStream(
                     "WordDocument",
-                    Array<Byte>(body.size) { i -> if (i < 1024L) header[i] else body[i] }
+                    Array<Byte>(payload.size) { i -> if (i < 1024L) header[i] else payload[i] }
                 )
             )
         streams.add(CfbStream("1Table", table.data()))

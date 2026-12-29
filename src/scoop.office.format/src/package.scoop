@@ -1,0 +1,134 @@
+package scoop.office.format
+
+import scoop.archive.*
+import scoop.archive.zip.*
+import scoop.platform.io.*
+import scoop.text.*
+import scoop.xml.*
+
+private const val manifest = "[Content_Types].xml"
+
+private struct Directory(val metadata: String, val macros: Boolean)
+
+// ZipArchive.open validates central and local headers, limits, names and
+// offsets. Its sequential next() inflates even skipped data. Visit names in
+// the validated directory for ambiguity and macro flags so that we can stop
+// the reader immediately after the single identifying part.
+private fun directory(data: Array<Byte>): Directory {
+    fun short(at: Long): Long = (data[at].toLong() and 255L) +
+        (data[at + 1L].toLong() and 255L) *
+        256L
+    fun word(at: Long): Long = short(at) + short(at + 2L) * 65536L
+    var end = data.size - 22L
+    while (end >= 0L && data.size - end <= 65557L) {
+        if (word(end) ==
+            0x06054b50L &&
+            end +
+            22L +
+            short(end + 20L) ==
+            data.size &&
+            word(end + 16L) +
+            word(end + 12L) ==
+            end
+        )
+            break
+        end -= 1L
+    }
+    if (end < 0L || data.size - end > 65557L) unknown()
+    var at = word(end + 16L)
+    var metadata = ""
+    var macros = false
+    while (at < end) {
+        if (at + 46L > end || word(at) != 0x02014b50L) unknown()
+        val size = short(at + 28L)
+        val offset = at + 46L
+        val next = offset + size + short(at + 30L) + short(at + 32L)
+        if (next > end) unknown()
+        val name = String.fromUtf8(Array<Byte>(size) { i -> data[offset + i] })
+        if (name == manifest || name == "mimetype") {
+            if (metadata != "") unknown()
+            metadata = name
+        }
+        val lower = name.lowercaseAscii()
+        if (lower.endsWith("/vbaproject.bin") || lower.endsWith("/vbaproject.xml")) macros = true
+        at = next
+    }
+    if (metadata == "") unknown()
+    return Directory(metadata, macros)
+}
+
+private fun packageFormat(xml: Array<Byte>): String {
+    val content = Xml.parse(xml).root
+    val ns = Some("http://schemas.openxmlformats.org/package/2006/content-types")
+    if (content.localName != "Types" || content.namespaceUri != ns) unknown()
+    var main = ""
+    var workspace = false
+    var sheet = false
+    var slides = false
+    for (entry in content.elements()) {
+        if (entry.namespaceUri != ns) continue
+        val value = (entry.attribute("ContentType") ?: "").lowercaseAscii()
+        val part = entry.attribute("PartName") ?: ""
+        if (part == "/workspace.json" && value == "application/vnd.scoop.office.workspace+json")
+            workspace = true
+        if (part ==
+            "/document.xlsx" &&
+            value ==
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+            sheet = true
+        if (part ==
+            "/document.pptx" &&
+            value ==
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        )
+            slides = true
+        if (!value.endsWith(".main+xml")) continue
+        val format = if (value.contains("wordprocessingml.") || value.contains("ms-word."))
+            "docx"
+        else if (value.contains("spreadsheetml.") || value.contains("ms-excel."))
+            "xlsx"
+        else if (value.contains("presentationml.") || value.contains("ms-powerpoint."))
+            "pptx"
+        else
+            continue
+        if (main != "" && main != format) unknown()
+        main = format
+    }
+    if (!workspace) return if (main == "") unknown() else main
+    if (main != "" || sheet == slides) unknown()
+    return if (sheet) "sheetlite" else "slidelite"
+}
+
+internal fun packageInput(data: Array<Byte>): OfficeInput {
+    val limits = ArchiveLimits(8192L, 134217728L, 268435456L)
+    val zip = ZipArchive.open(data, ZipReadOptions(134217728L, limits))
+    try {
+        val index = directory(data)
+        while (true) {
+            val file = zip.next() ?: unknown()
+            if (file.name != index.metadata) continue
+            val format = if (file.name == manifest) {
+                if (file.size > 4194304L) unknown()
+                packageFormat(zip.readAllBytes())
+            } else {
+                if (file.size > 256L) unknown()
+                when (String.fromUtf8(zip.readAllBytes())) {
+                    case "application/vnd.oasis.opendocument.text" -> "odt"
+                    case "application/vnd.oasis.opendocument.spreadsheet" -> "ods"
+                    case "application/vnd.oasis.opendocument.presentation" -> "odp"
+                    else -> unknown()
+                }
+            }
+            val family = if (format == "docx" || format == "odt")
+                "text"
+            else if (format == "xlsx" || format == "ods" || format == "sheetlite")
+                "sheet"
+            else
+                "slide"
+            return OfficeInput(data, format, family, index.macros)
+        }
+    } finally {
+        zip.close()
+    }
+}

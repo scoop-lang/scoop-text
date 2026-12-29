@@ -1,0 +1,100 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.text.layout.skia.*
+
+@Test
+private class DocumentFonts {
+    @Test fun primaryAndGlyphFallbackHaveDifferentPriorities() {
+        val source = [
+            FontEntry("sans-serif", [], resolvedFamily = Some("Helvetica")),
+            FontEntry("Arial", []),
+            FontEntry("Calibri", [], fallback = true)
+        ]
+        val entries = documentFontEntries(source)
+        assertEquals("Helvetica", entries[4].resolvedFamily!!)
+        var arial = 0
+        var calibri = 0
+        for (entry in entries) {
+            if (entry.family == "Arial") arial++
+            if (entry.family == "Calibri" && !entry.fallback) calibri++
+        }
+        assertEquals(1, arial)
+        assertEquals(4, calibri)
+        assertEquals(entries.size, documentFontEntries(entries).size)
+    }
+
+    @Test fun genericLatinPrecedesButKeepsTheCjkFace() {
+        val host = FontEntry("Noto Sans CJK SC", [])
+        val entries = documentFontEntries([host])
+        for (i in 0L..<4L) {
+            assertEquals("sans-serif", entries[i].family)
+            assertEquals("Liberation Sans", entries[i].resolvedFamily!!)
+        }
+        assertEquals("sans-serif", entries[4].family)
+        assertEquals("Noto Sans CJK SC", entries[4].resolvedFamily!!)
+        assertEquals(host.family, entries[5].family)
+        assertEquals(entries.size, documentFontEntries(entries).size)
+    }
+
+    @Test fun legacyFangSongNamesRetainDistinctAutomaticLineBoxes() {
+        fun height(name: String): Double {
+            val run = DocxRun("中文", DocxFont(eastAsia = name))
+            val line = DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), [run]))
+            return importDocument(DocxDocument([line])).input.styleAt(0L).lineBoxEm!!
+        }
+        assertEquals(height("仿宋_GB2312"), height("仿宋GB2312"))
+        assertEquals(1.448, height("方正仿宋_GB2312"))
+    }
+
+    @Test fun missingOfficeFontsSelectTheirOwnWidthsAndAllFourStyles() {
+        val pack = fontPack(documentFontEntries([]))
+        skiaEngine(pack)
+            .use { layout ->
+                fun check(family: String, actual: String, digits: Double) {
+                    val request = FontRequest([family, "sans-serif"], 20.0)
+                    val sample = plainParagraph(
+                        SourceStamp(1L, 0L),
+                        "0123456789",
+                        RunStyle(request)
+                    )
+                    val width = layout.prepare(sample).natural().size.width
+                    assertTrue(width > digits - 0.5 && width < digits + 0.5)
+                    val faces = ArrayList<Long>()
+                    for (weight in [400, 700]) {
+                        for (slant in [Slant.Upright, Slant.Italic]) {
+                            val style = RunStyle(request.{weight: weight, slant: slant})
+                            val input = plainParagraph(SourceStamp(2L, 0L), "A", style)
+                            val font = layout.prepare(input).natural().glyphRuns()[0L].font
+                            assertEquals(actual, font.family)
+                            for (previous in faces)
+                                assertTrue(previous != font.face)
+                            faces.add(font.face)
+                        }
+                    }
+                }
+                check("Times New Roman", "Liberation Serif", 100.0)
+                check("Arial", "Liberation Sans", 111.2)
+                check("Calibri", "Carlito", 101.4)
+            }
+    }
+
+    @Test fun layoutAndDocxRoundTripKeepRequestedNames() {
+        Studio(Some(fontPack(documentFontEntries([]))))
+            .use { studio ->
+                for (name in ["Times New Roman", "Arial", "Calibri"]) {
+                    val run = DocxRun("Office 2026", DocxFont(latin = name, eastAsia = "宋体"))
+                    val line = DocxBlock.Paragraph(DocxParagraph(DocxParagraphStyle(), [run]))
+                    val doc = importDocument(DocxDocument([line]), Some(studio.layout))
+                    assertEquals(1L, WordLayout(studio.layout).layout(doc).count)
+                    val saved = importDocument(readDocx(exportDocument(doc)))
+                    val families = saved.input.styleAt(0L).font.families
+                    assertEquals(name, families[0])
+                    assertEquals("宋体", families[1])
+                }
+            }
+    }
+}

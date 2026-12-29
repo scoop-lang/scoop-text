@@ -4,6 +4,9 @@ import scoop.text.*
 import scoop.office.docx.DocxNumbering
 import scoop.office.docx.DocxReply
 import scoop.office.docx.DocxCrop
+import scoop.office.docx.DocxPicture
+import scoop.office.docx.DocxArt
+import scoop.io.encoding.Base64
 import scoop.office.docx.DocxStyleSheet
 import scoop.text.layout.*
 import scoop.text.layout.host.*
@@ -47,7 +50,8 @@ public struct Format(
     val hanging: Double? = None,
     val leftOutset: Double = 0.0,
     val rightOutset: Double = 0.0,
-    val direct: Long = 0L
+    val direct: Long = 0L,
+    val snapToGrid: Boolean = true
 )
 
 public struct Paper(
@@ -66,7 +70,8 @@ public struct Paper(
     val decor: PageDecor? = None,
     val compatibilityMode: Long? = None,
     val defaultTabStop: Double? = None,
-    val separators: Array<NoteDivider> = []
+    val separators: Array<NoteDivider> = [],
+    val characterSpacingControl: String = ""
 ) {
     public val right: Double get() = marginRight ?: margin
     public val top: Double get() = marginTop ?: margin
@@ -85,8 +90,11 @@ public struct FloatBox(
     val foreground: Boolean = false,
     val relativeX: String = "column",
     val relativeY: String = "paragraph",
-    val crop: DocxCrop = DocxCrop()
-)
+    val crop: DocxCrop = DocxCrop(),
+    val art: DocxArt? = None
+) {
+    public val hasPicture: Boolean get() = image != "" || art?.flags != None
+}
 
 public enum NoteKind {
     Comment, Bookmark, Link, Footnote, Endnote
@@ -107,7 +115,9 @@ public struct Note(
     val replyDetails: Array<DocxReply> = []
 )
 
-public struct Embed(val key: ObjectKey, val kind: String)
+/** Inline Office artwork retains the immutable payload. Only the text
+ * archive and clipboard need the serialized image descriptor. */
+public struct Embed(val key: ObjectKey, val kind: String, val picture: DocxPicture? = None)
 
 internal fun retainEmbeds(
     input: ParagraphInput,
@@ -117,12 +127,15 @@ internal fun retainEmbeds(
     if (previous.size == 0L && added.size == 0L) return []
     val result = ArrayList<Embed>()
     for (obj in input.objects) {
-        var kind = ""
+        var found: Embed? = None
         for (item in previous)
-            if (item.key == obj.key) kind = item.kind
+            if (item.key == obj.key) found = Some(item)
         for (item in added)
-            if (item.key == obj.key) kind = item.kind
-        if (kind != "") result.add(Embed(obj.key, kind))
+            if (item.key == obj.key) found = Some(item)
+        when (found) {
+            case Some(val entry) -> result.add(entry)
+            case None -> Unit
+        }
     }
     return result.toArray()
 }
@@ -180,10 +193,22 @@ public struct Story(
     val styleSheet: DocxStyleSheet? = None,
     val characters: Array<CharacterRange> = []
 ) {
-    public fun objectKind(key: ObjectKey): String {
+    /** Lookup for layout and paint. Never expands the image payload. */
+    public fun embedded(key: ObjectKey): Embed {
         for (entry in embeds)
-            if (entry.key == key) return entry.kind
-        return "badge"
+            if (entry.key == key) return entry
+        return Embed(key, "badge")
+    }
+    /** The complete portable descriptor used in archives and rich text. */
+    public fun objectKind(key: ObjectKey): String {
+        val entry = embedded(key)
+        val image = entry.picture ?: return entry.kind
+        return imageKind(
+            fromPoints(image.width),
+            fromPoints(image.height),
+            Base64.Default.encode(image.data),
+            image.crop
+        )
     }
     public val length: Long get() = input.text.byteLength
     public fun text(range: ByteRange = ByteRange(0L, length)): String {

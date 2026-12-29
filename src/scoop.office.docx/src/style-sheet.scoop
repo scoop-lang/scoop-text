@@ -67,6 +67,12 @@ public const val styleNumbering: Long = 536870912L
 
 public const val styleOverflowPunctuation: Long = 1073741824L
 
+public const val styleSnapToGrid: Long = 2147483648L
+
+public const val styleAutoSpaceDE: Long = 4294967296L
+
+public const val styleAutoSpaceDN: Long = 8589934592L
+
 public const val styleFontMask: Long = 16383L
 
 public struct DocxNamedStyle(
@@ -184,6 +190,9 @@ public fun docxParagraphDifference(a: DocxParagraphStyle, b: DocxParagraphStyle)
     if (a.keepLines != b.keepLines) mask = mask or styleKeepLines
     if (a.widows != b.widows) mask = mask or styleWidows
     if (a.pageBefore != b.pageBefore) mask = mask or stylePageBefore
+    if (a.autoSpaceDE != b.autoSpaceDE) mask = mask or styleAutoSpaceDE
+    if (a.autoSpaceDN != b.autoSpaceDN) mask = mask or styleAutoSpaceDN
+    if (a.snapToGrid != b.snapToGrid) mask = mask or styleSnapToGrid
     if (a.contextual != b.contextual) mask = mask or styleContextual
     if (a.heading != b.heading) mask = mask or styleHeading
     if (!sameTabs(a.tabs, b.tabs)) mask = mask or styleTabs
@@ -210,6 +219,9 @@ public fun mergeDocxParagraph(
     keepLines: if ((mask and styleKeepLines) == 0L) base.keepLines else value.keepLines,
     widows: if ((mask and styleWidows) == 0L) base.widows else value.widows,
     pageBefore: if ((mask and stylePageBefore) == 0L) base.pageBefore else value.pageBefore,
+    autoSpaceDE: if ((mask and styleAutoSpaceDE) == 0L) base.autoSpaceDE else value.autoSpaceDE,
+    autoSpaceDN: if ((mask and styleAutoSpaceDN) == 0L) base.autoSpaceDN else value.autoSpaceDN,
+    snapToGrid: if ((mask and styleSnapToGrid) == 0L) base.snapToGrid else value.snapToGrid,
     contextual: if ((mask and styleContextual) == 0L) base.contextual else value.contextual,
     heading: if ((mask and styleHeading) == 0L) base.heading else value.heading,
     tabs: if ((mask and styleTabs) == 0L) base.tabs else value.tabs,

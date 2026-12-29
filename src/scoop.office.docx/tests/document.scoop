@@ -47,6 +47,20 @@ private fun paragraph(d: DocxDocument, index: Long = 0L): DocxParagraph = when (
 
 @Test
 private class WordprocessingML {
+    @Test fun gridAlignmentCanOverrideAStyleInEitherDirection() {
+        val definitions = "<p:style p:type='paragraph' p:styleId='Off'><p:name p:val='Off'/>" +
+            "<p:pPr><p:snapToGrid p:val='0'/></p:pPr></p:style>"
+        val body = "<p:p><p:pPr><p:pStyle p:val='Off'/></p:pPr></p:p>" +
+            "<p:p><p:pPr><p:pStyle p:val='Off'/><p:snapToGrid/></p:pPr></p:p>" +
+            "<p:sectPr><p:docGrid p:type='lines' p:linePitch='312'/></p:sectPr>"
+        val input = readDocx(fixture(body, definitions))
+        val saved = readDocx(writeDocx(input.{characterSpacingControl: "compressPunctuation"}))
+        assertFalse(paragraph(saved).style.snapToGrid)
+        assertTrue(paragraph(saved, 1L).style.snapToGrid)
+        assertEquals("compressPunctuation", saved.characterSpacingControl)
+        assertEquals(15.6, saved.sections[0L].linePitch)
+    }
+
     @Test fun paragraphAndCharacterInheritanceRetainLocalAndExplicitOffValues() {
         val definitions =
             "<p:style p:type='paragraph' p:styleId='Root' p:default='1'><p:name p:val='父样式'/>" +
@@ -181,6 +195,26 @@ private class WordprocessingML {
         assertEquals(3.5, runs[2L].font.shift)
     }
 
+    @Test fun omittedParagraphDefaultsDifferFromEmptyDefaultsAndSurviveSaving() {
+        val body =
+            "<p:p/><p:p><p:pPr><p:spacing p:beforeLines='50' p:afterLines='0'/></p:pPr></p:p>" +
+                "<p:sectPr><p:pgSz p:w='11905.51' p:h='16837.79'/></p:sectPr>"
+        val doc = readDocx(fixture(body, styles = "<p:docDefaults><p:rPrDefault/></p:docDefaults>"))
+        for (d in [doc, readDocx(writeDocx(doc))]) {
+            assertEquals(8.0, paragraph(d).style.after)
+            assertEquals(278.0 / 240.0, paragraph(d).style.line)
+            assertEquals(6.0, paragraph(d, 1L).style.before)
+            assertEquals(0.0, paragraph(d, 1L).style.after)
+            assertEquals(595.25, d.sections[0L].width)
+            assertEquals(841.85, d.sections[0L].height)
+        }
+        val empty = readDocx(
+            fixture(body, styles = "<p:docDefaults><p:pPrDefault/></p:docDefaults>")
+        )
+        assertEquals(0.0, paragraph(empty).style.after)
+        assertEquals(1.0, paragraph(empty).style.line)
+    }
+
     @Test fun pairKerningUsesHalfPointsAndExplicitZeroOverridesStyle() {
         val style =
             "<p:docDefaults><p:rPrDefault><p:rPr><p:kern p:val='25'/></p:rPr></p:rPrDefault></p:docDefaults>"
@@ -284,6 +318,24 @@ private class WordprocessingML {
         assertEquals(10L, n.levels[1L].start)
         assertEquals("lowerLetter", n.levels[1L].format)
         assertEquals("(%2)", n.levels[1L].pattern)
+    }
+
+    @Test fun blockControlsInCellsRetainTheirVisibleParagraphsInOrder() {
+        val toc = "<p:tbl><p:tr><p:tc><p:p><p:r><p:t>A</p:t></p:r></p:p>" +
+            "<p:sdt><p:sdtContent><p:p><p:r><p:t>B</p:t></p:r></p:p>" +
+            "<p:ins><p:p><p:r><p:t>C</p:t></p:r></p:p></p:ins>" +
+            "<p:del><p:p><p:r><p:t>removed</p:t></p:r></p:p></p:del>" +
+            "</p:sdtContent></p:sdt><p:p/></p:tc></p:tr></p:tbl>"
+        val d = readDocx(writeDocx(readDocx(fixture(toc))))
+        val table = when (d.blocks[0L]) {
+            case Table(val data) -> data
+            else -> throw IllegalArgumentException(Some("table expected"))
+        }
+        val parts = table.rows[0L].cells[0L].paragraphs
+        assertEquals(4L, parts.size)
+        assertEquals("A", parts[0L].runs[0L].text)
+        assertEquals("B", parts[1L].runs[0L].text)
+        assertEquals("C", parts[2L].runs[0L].text)
     }
 
     @Test

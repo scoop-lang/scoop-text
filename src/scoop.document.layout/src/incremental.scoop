@@ -160,6 +160,18 @@ internal class Composition(
         return last.y + last.height
     }
 
+    // A keep chain includes the reserved heights of diagram rows, not
+    // just their empty text. Cache only the intrinsic text measurement.
+    private fun withObjects(index: Long, height: Double): Double {
+        var result = height
+        for (obj in input.objects) {
+            if (!obj.reserveLine || obj.anchor != FloatAnchor.Block(index)) continue
+            val extent = obj.bounds.y + obj.bounds.height
+            if (extent > result) result = extent
+        }
+        return result
+    }
+
     private var columns = paper.columns
     private val widths = MutableArray<Double>(blocks.size) { _ -> 0.0 }
     /** Compute keep-with-next chains only as far ahead as the current group. */
@@ -174,7 +186,10 @@ internal class Composition(
                     matched[i] = Some(old[offset])
             }
             columns = f.columns ?: columns
-            widths[i] = paper.columnWidth(columns) + f.leftOutset + f.rightOutset - f.markerWidth
+            widths[i] = (f.page ?: paper).columnWidth(columns) +
+                f.leftOutset +
+                f.rightOutset -
+                f.markerWidth
             prepared[i] = prepare(i)
         }
         var i = limit
@@ -182,6 +197,7 @@ internal class Composition(
         while (i > start) {
             i -= 1L
             val f = blocks[i].format
+            val height = (f.page ?: paper).bodyHeight
             val before = i >
                 0L &&
                 blocks[i - 1L].format.keepNext &&
@@ -202,20 +218,20 @@ internal class Composition(
                 if (f.keepNext || f.keepTogether) {
                     val all = full ?: p!!.layout(width, control = control).fragment.usedBlock
                     full = Some(all)
-                    val group = all +
+                    val group = withObjects(i, all) +
                         (if (f.keepNext && following > 0.0) f.after + following else 0.0)
-                    keeps[i] = if (group <= paper.bodyHeight) group else all
+                    keeps[i] = if (group <= height) group else all
                 }
                 following = 0.0
                 if (before) {
-                    if (keeps[i] > 0.0 && keeps[i] <= paper.bodyHeight)
+                    if (keeps[i] > 0.0 && keeps[i] <= height)
                         following = f.before + keeps[i]
                     else {
                         // A keep chain must reserve a legal first fragment. A short paragraph
                         // with fewer than twice the widow limit cannot split at all.
                         val line = first ?: firstFragment(p!!, width, f.widows)
                         first = Some(line)
-                        following = f.before + line
+                        following = f.before + withObjects(i, line)
                     }
                 }
                 measures[i] = Some(KeepMeasure(width, full, first))
@@ -235,6 +251,8 @@ internal class Composition(
                 return None
             return Some(old)
         }
+        // A trailing mark can have been clamped to the old page bottom.
+        if (blocks[i].format.keepEmptyOnPage) return None
         val p = c.prepared ?: return None
         if (old.pieces.size !=
             1L ||
@@ -254,7 +272,7 @@ internal class Composition(
         if (height > space.remaining(at)) {
             // Greedy flow has the same lines in equal, unobstructed columns. If a
             // short paragraph cannot satisfy both minima, it must move as a unit.
-            if (at.top <= paper.top) return None
+            if (at.top <= space.top(at.page)) return None
             if (!f.keepTogether && item.fragment.lines.size / 2L >= f.widows) return None
             at = space.next(at)
             if (space.obstructed(at.page, at.page) || height > space.remaining(at)) return None
@@ -284,7 +302,8 @@ internal class Composition(
         val entries = ArrayList<Checkpoint>()
         val texts = ArrayList<TextPlacement>()
         val borders = ArrayList<CellBox>()
-        var pos = Location(0L, 0L, paper.columns, paper.top)
+        var pos = Location(0L, 0L, paper.columns, space.top(0L))
+        var usedBottom = space.top(0L)
         var first: Long? = None
         var last: Long? = None
         var reused = 0L
@@ -301,7 +320,7 @@ internal class Composition(
                 }
                 prepareBlocks(i, ready, true)
             }
-            val start = composer.begin(i, pos, keeps[i])
+            val start = composer.begin(i, pos, keeps[i], usedBottom)
             val prior = matched[i]
             val saved = when (prior) {
                 case Some(val c) -> reuse(i, c, start)
@@ -347,13 +366,44 @@ internal class Composition(
                         }
                 }
             }
+            // The last column may be shorter than the first one. Account
+            // for every fragment on the current page, including replayed ones.
+            if (result.end.page != pos.page) usedBottom = space.top(result.end.page)
             pos = result.end
+            if (pos.columns > 1L && pos.top > usedBottom) usedBottom = pos.top
             val clear = !space.obstructed(start.page, pos.page) && !space.hasAnchor(i)
             entries.add(Checkpoint(blocks[i], prepared[i], start, result, clear, measures[i]))
-            for (item in result.pieces)
+            for (item in result.pieces) {
                 texts.add(item.{block: i})
-            for (box in result.borders)
+                // A collapsed insertion point retains its visual caret box
+                // without extending the bottom of a multi-column section.
+                if (blocks[i].format.collapseEmpty &&
+                    item.fragment.consumed.start ==
+                    item.fragment.consumed.end
+                )
+                    continue
+                if (pos.columns >
+                    1L &&
+                    item.page ==
+                    pos.page &&
+                    item.box.y +
+                    item.box.height >
+                    usedBottom
+                )
+                    usedBottom = item.box.y + item.box.height
+            }
+            for (box in result.borders) {
                 borders.add(box.{block: i})
+                if (pos.columns >
+                    1L &&
+                    box.page ==
+                    pos.page &&
+                    box.box.y +
+                    box.box.height >
+                    usedBottom
+                )
+                    usedBottom = box.box.y + box.box.height
+            }
             when (stream) {
                 case Some(val feed) ->
                     if (pos.page >= feed.threshold) {

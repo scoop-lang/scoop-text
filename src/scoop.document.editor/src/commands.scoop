@@ -19,7 +19,8 @@ internal fun Paper.withBandText(isHeader: Boolean, value: String): Paper {
     val next = PageDecor(
         if (isHeader) d.header.withText(value) else d.header,
         if (isHeader) d.footer else d.footer.withText(value),
-        d.title, d.evenOdd, d.above, d.below, d.firstNumber
+        d.title, d.evenOdd, d.above, d.below, d.firstNumber, d.continuous, d.gridMode, d.linePitch,
+        d.gridInTables, d.page, d.headerClearance
     )
     return changed.{decor: Some(next)}
 }
@@ -49,7 +50,7 @@ internal fun documentCommand(editor: Editor, name: String, page: Long, clipboard
         case "锚定框" -> {
             val boxes = ArrayList<FloatBox>()
             for (box in paper.objects)
-                if (box.anchor != Some(at) || box.image != "") boxes.add(box)
+                if (box.anchor != Some(at) || box.hasPicture) boxes.add(box)
             val insert = boxes.size == paper.objects.size
             if (insert) {
                 val text = if (clipboard == "") "随段落移动" else clipboard

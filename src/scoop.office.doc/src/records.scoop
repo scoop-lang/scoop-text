@@ -163,7 +163,7 @@ internal fun fontTable(names: ArrayList<String>): Array<Byte> {
     return fonts.data()
 }
 
-internal fun sectionTable(word: Buffer, section: DocxSection, chars: Long): Array<Byte> {
+internal fun sectionRecord(word: Buffer, section: DocxSection, result: Buffer) {
     val sepx = Buffer()
     sepx.metric(0xb01fL, twips(section.width))
     sepx.metric(0xb020L, twips(section.height))
@@ -175,19 +175,20 @@ internal fun sectionTable(word: Buffer, section: DocxSection, chars: Long): Arra
         sepx.metric(0x500bL, section.columns - 1L)
         sepx.metric(0x900cL, twips(section.gap))
     }
-    val result = Buffer()
-    result.word(0L)
-    result.word(chars)
+    if (section.start == "continuous") sepx.option(0x3009L, 0L)
+    if (section.linePitch > 0.0) sepx.metric(0x9031L, twips(section.linePitch))
+    for (i in 1L..<gridModes.size)
+        if (gridModes[i] == section.gridMode) sepx.metric(0x5032L, i)
+    sepx.flag(0x300aL, section.titlePage)
     result.short(0L)
     result.word(word.size)
     result.short(0L)
     result.word(-1L)
     word.short(sepx.size)
     word.add(sepx.data())
-    return result.data()
 }
 
-internal fun documentProperties(tab: Double): Array<Byte> {
+internal fun documentProperties(tab: Double, spacing: String): Array<Byte> {
     val dop = MutableArray<Byte>(500L) { _ -> 0.toByte() }
     dop.put(0L, 0x22L)
     dop.put(2L, 0x4L)
@@ -195,6 +196,8 @@ internal fun documentProperties(tab: Double): Array<Byte> {
     dop.put(14L, 360L)
     dop.put(32L, 1L)
     dop.put(54L, 1L)
+    for (i in 1L..<spacingModes.size)
+        if (spacingModes[i] == spacing) dop.put(90L, i shl 1L)
     return dop.toArray()
 }
 

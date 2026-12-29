@@ -1,6 +1,7 @@
 package scoop.document.editor
 
 import scoop.graphics.*
+import scoop.office.docx.DocxPicture
 import scoop.collections.LinkedHashMap
 import scoop.document.layout.*
 import scoop.document.editing.*
@@ -63,7 +64,9 @@ public class Studio public constructor(
         case Some(_) -> None
     },
     private val ownsFaces: Boolean = true,
-    private val headerLabel: String = ""
+    private val headerLabel: String = "",
+    // Optional application decoder. The cache owns any image it returns.
+    private val decodeExtra: (Studio, Array<Byte>) -> Image? = { _, _ -> None }
 ) : Closeable {
     public val faces: SkiaFonts get() = platform!!
     public val layout = when (pinned) {
@@ -79,7 +82,17 @@ public class Studio public constructor(
     private val inks = Inks()
     private val labels = LinkedHashMap<String, ParagraphFragment>()
     private val pictures = PictureCache()
-    public fun picture(data: String): Image = pictures.get(data)
+    public fun picture(data: String): Image = pictures.get(data, this, decodeExtra)
+    /** Paints imported image bytes without serializing them through Base64. */
+    internal fun paintPicture(canvas: Canvas, source: DocxPicture, box: Rect) {
+        if (paintShapes(canvas, source.art, box)) return
+        drawPicture(
+            canvas,
+            pictures.get("", this, decodeExtra, Some(source.data)),
+            box,
+            source.crop
+        )
+    }
     public override fun close() {
         try {
             try {
@@ -155,10 +168,34 @@ public class Studio public constructor(
         var y = if (footer) p.height - distance else distance
         if (footer)
             for (line in lines)
-                y -= line.measureHeight(layout) + fromPoints(line.before + line.after)
+                y -= line.measureHeight(layout, if (footer) 0.0 else p.bodyWidth) +
+                    fromPoints(line.before + line.after)
         for (line in lines) {
             y += fromPoints(line.before)
-            val text = line.text.replace("{PAGE}", number.toString()).replace("{NUMPAGES}", count)
+            var text = line.text.replace("{PAGE}", number.toString()).replace("{NUMPAGES}", count)
+            if (line.picture?.part != None) {
+                val image = line.picture!!
+                if (image.art?.parts?.size == Some(1L) && image.art!!.parts[0L].pageNumber)
+                    text = number.toString()
+                else {
+                    val w = fromPoints(image.width)
+                    val dx = if (line.align == "center") (p.bodyWidth - w) / 2.0 else 0.0
+                    paintPicture(c, image, Rect(p.margin + dx, y, w, fromPoints(image.height)))
+                }
+            }
+            if (!footer && p.bodyWidth > 0.0 && line.picture?.part == None && !text.contains('\t')
+            ) {
+                if (text.trim() != "")
+                    renderer
+                        .draw(
+                            c,
+                            line.paragraph(layout, text, p.bodyWidth),
+                            Point(p.margin, y),
+                            inks
+                        )
+                y += line.measureHeight(layout, p.bodyWidth) + fromPoints(line.after)
+                continue
+            }
             val segments = text.split('\t')
             for (i in 0L..<segments.size) {
                 if (segments[i].trim() == "") continue
@@ -179,13 +216,16 @@ public class Studio public constructor(
                 else if (align == "right" || align == "end") stop - f.size.width else stop
                 renderer.draw(c, f, Point(p.margin + dx, y), inks)
             }
-            y += line.measureHeight(layout) + fromPoints(line.after)
+            y += line.measureHeight(layout, if (footer) 0.0 else p.bodyWidth) +
+                fromPoints(line.after)
         }
     }
 
     private fun importedBands(c: Canvas, book: Book, page: Long, first: PageDecor) {
-        val p = book.story.paper
+        val p = book.paperAt(page)
         var current = first
+        var header = first.header.normal
+        var footer = first.footer.normal
         var start = 0L
         var number = page + (first.firstNumber ?: 1L)
         for (section in book.decorations) {
@@ -194,6 +234,9 @@ public class Studio public constructor(
             if (at > page) break
             val next = section.style
             current = next
+            // An omitted header or footer inherits the previous section.
+            if (next.header.normal.size > 0L) header = next.header.normal
+            if (next.footer.normal.size > 0L) footer = next.footer.normal
             start = at
             if (current.firstNumber != None) number = page - start + current.firstNumber!!
         }
@@ -204,7 +247,7 @@ public class Studio public constructor(
         drawBand(
             c,
             p,
-            if (title) h.first else if (even) h.even else h.normal,
+            if (title) h.first else if (even) h.even else header,
             current.above,
             false,
             number,
@@ -213,7 +256,7 @@ public class Studio public constructor(
         drawBand(
             c,
             p,
-            if (title) f.first else if (even) f.even else f.normal,
+            if (title) f.first else if (even) f.even else footer,
             current.below,
             true,
             number,
@@ -231,7 +274,7 @@ public class Studio public constructor(
         marks: Array<SourceMark> = [],
         showAnnotations: Boolean = true
     ) {
-        val p = book.story.paper
+        val p = book.paperAt(page)
         val edge = p.width - p.right
         c.drawRect(Rect(0.0, 0.0, p.width, p.height), Paint(Color.White))
         if (!book.contains(page)) {
@@ -267,8 +310,9 @@ public class Studio public constructor(
             val item = p.objects[placement.index]
             val r = placement.box
             if (item.foreground) continue
-            if (item.image != "") {
-                drawPicture(c, pictures.get(item.image), r.rect(), item.crop)
+            if (item.hasPicture) {
+                if (!paintShapes(c, item.art, r.rect()))
+                    drawPicture(c, picture(item.image), r.rect(), item.crop)
                 continue
             }
             c.drawRoundRect(r.rect(), 7.0, 7.0, Paint(tint))
@@ -385,10 +429,7 @@ public class Studio public constructor(
                     val fragment = layout
                         .prepare(plainParagraph(SourceStamp(0L, 0L), item.marker, style))
                         .natural()
-                    val hanging = if (rule.markerWidth == Some(0.0))
-                        markerIndent(item.marker, rule.listLevel) + (rule.hanging ?: 0.0)
-                    else
-                        rule.hanging ?: 24.0
+                    val hanging = rule.hanging ?: 24.0
                     val align = if (item.fragment.lines.size > 0L)
                         item.fragment.lines[0L].baseline - fragment.lines[0L].baseline
                     else
@@ -439,7 +480,8 @@ public class Studio public constructor(
             val origin = Point(item.x, item.y)
             drawComponentText(c, renderer, item.fragment, origin, inks)
             for (o in item.fragment.objects) {
-                val kind = book.story.objectKind(o.key)
+                val entry = book.story.embedded(o.key)
+                val kind = entry.kind
                 val r = item.rect(o.rect)
                 if (kind.startsWith("page:")) {
                     val obj = book.story.input.objectItem(o.key)!!
@@ -454,6 +496,8 @@ public class Studio public constructor(
                     drawControlText(c, label, r.x, r.y)
                 } else if (!proof && !item.repeated)
                     continue
+                else if (entry.picture?.part != None)
+                    paintPicture(c, entry.picture!!, r.rect())
                 else if (kind == "badge") {
                     val control = book
                         .story
@@ -487,8 +531,11 @@ public class Studio public constructor(
         for (index in content.objects) {
             val placement = book.layout.objects[index]
             val item = p.objects[placement.index]
-            if (item.foreground && item.image != "")
-                drawPicture(c, pictures.get(item.image), placement.box.rect(), item.crop)
+            if (item.foreground &&
+                item.hasPicture &&
+                !paintShapes(c, item.art, placement.box.rect())
+            )
+                drawPicture(c, picture(item.image), placement.box.rect(), item.crop)
         }
         when (selection) {
             case Some(val sel) ->
@@ -549,13 +596,16 @@ public class Studio public constructor(
     public fun printDocument(book: Book): PrintDocument {
         if (!book.complete || book.preview || book.unavailable)
             throw IllegalArgumentException(Some("IncompleteLayout"))
-        val paper = book.story.paper
-        return PrintDocument(book.count, { _ -> Size(paper.width, paper.height) }) { c, page ->
-            sheet(c, book, page, None, None, true, showAnnotations = false)
-        }
+        return PrintDocument(
+            book.count,
+            { page ->
+                val paper = book.paperAt(page)
+                Size(paper.width, paper.height)
+            }
+        ) { c, page -> sheet(c, book, page, None, None, true, showAnnotations = false) }
     }
     public fun png(book: Book, page: Long): Array<Byte> {
-        val paper = book.story.paper
+        val paper = book.paperAt(page)
         return RasterSurface(paper.width.toInt() * 2, paper.height.toInt() * 2, 2.0)
             .use { surface ->
                 surface.draw { c -> sheet(c, book, page, None, None, true) }

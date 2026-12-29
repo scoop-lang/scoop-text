@@ -135,6 +135,7 @@ def office_members():
             "src/scoop.document.view",
             "src/scoop.document.layout",
             "src/scoop.document.editor",
+            "src/scoop.text.layout",
         )
         or (d.startswith("src/scoop.office.") and d != "src/scoop.office.editing")
     ]
@@ -150,7 +151,7 @@ def prepare_project(project):
         shutil.copytree(source / "src", folder / "src", dirs_exist_ok=True)
         for file in ("Cone.toml", "README.md"):
             shutil.copyfile(source / file, folder / file)
-    # All editor Cones share the Wasm host's registry text and layout engine.
+    # The editor and registry Skia adapter share this checkout's layout engine.
     # Only the manifests in the temporary build tree are rewritten.
     for member in members:
         manifest = project.parent / member / "Cone.toml"

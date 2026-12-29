@@ -14,6 +14,224 @@ private fun paragraph(block: DocxBlock): DocxParagraph = when (block) {
 
 @Test
 private class BinaryWord {
+    @Test fun carriageReturnInsidePapxAtCharacterRunEndPreservesParagraph() {
+        val first = DocxParagraph(
+            DocxParagraphStyle(after = 5.0),
+            [DocxRun("甲🌏\n"), DocxRun("乙", DocxFont(bold = true))]
+        )
+        val original = readCfb(
+            writeDoc(DocxDocument([DocxBlock.Paragraph(first), DocxBlock.Paragraph(text("丙"))]))
+        )
+        val word = cfbStream(original, "WordDocument")!!
+        val index = cfbStream(original, "1Table")!!
+        val cr = word.u32(24L) + 6L
+        assertEquals(11L, word.u16(cr))
+        val data = MutableArray<Byte>(word.size) { i -> word[i] }
+        data[cr] = 13.toByte()
+        val result = readDoc(
+            writeCfb([CfbStream("WordDocument", data.toArray()), CfbStream("1Table", index)])
+        )
+        for (doc in [result, readDoc(writeDoc(result))]) {
+            assertEquals(2L, doc.blocks.size)
+            val p = paragraph(doc.blocks[0L])
+            assertEquals(5.0, p.style.after)
+            assertEquals("甲🌏\n", p.runs[0L].text)
+            assertEquals("乙", p.runs[1L].text)
+            assertTrue(p.runs[1L].font.bold)
+            assertEquals("丙", paragraph(doc.blocks[1L]).runs[0L].text)
+        }
+    }
+
+    @Test fun listInstancesAndMultilevelPatternsSurviveBinarySave() {
+        val levels = [
+            DocxLevel(2L, "chineseCounting", "第%1章", suffix = "nothing"),
+            DocxLevel(
+                1L,
+                "decimal",
+                "%1.%2、",
+                left = Some(36.0),
+                hanging = Some(18.0),
+                legal = true
+            )
+        ]
+        fun item(id: String, depth: Long): DocxBlock = DocxBlock
+            .Paragraph(
+                DocxParagraph(
+                    DocxParagraphStyle(numbering = Some(DocxNumbering(id, depth, levels))),
+                    [DocxRun("中文")]
+                )
+            )
+        val d = readDoc(
+            writeDoc(
+                DocxDocument(
+                    [
+                        item("chapter", 0L),
+                        item("chapter", 1L),
+                        DocxBlock.Paragraph(text("普通段落")),
+                        item("other", 0L)
+                    ]
+                )
+            )
+        )
+        val a = paragraph(d.blocks[0L]).style.numbering!!
+        val b = paragraph(d.blocks[1L]).style
+        assertEquals(a.id, b.numbering!!.id)
+        assertEquals(1L, b.numbering!!.level)
+        assertEquals(2L, a.levels[0L].start)
+        assertEquals("chineseCounting", a.levels[0L].format)
+        assertEquals("第%1章", a.levels[0L].pattern)
+        assertEquals("nothing", a.levels[0L].suffix)
+        assertEquals("%1.%2、", a.levels[1L].pattern)
+        assertTrue(a.levels[1L].legal)
+        assertEquals(Some(36.0), a.levels[1L].left)
+        assertEquals(Some(18.0), a.levels[1L].hanging)
+        assertEquals(0.0, b.left)
+        assertEquals(0.0, b.firstLine)
+        assertTrue(paragraph(d.blocks[2L]).style.numbering?.id == None)
+        assertTrue(paragraph(d.blocks[3L]).style.numbering!!.id != a.id)
+    }
+
+    @Test fun paragraphStyleInheritsSpacingAndCharacterSize() {
+        val sheet = Buffer()
+        sheet.short(18L)
+        sheet.short(2L)
+        sheet.short(10L)
+        sheet.pad(14L)
+        // STD with an empty Xstz name and two UPX records.
+        fun entry(parent: Long, index: Long) {
+            val data = Buffer()
+            data.short(0L)
+            data.short(parent * 16L + 1L)
+            data.short(2L)
+            data.pad(8L)
+            if (index == 0L) {
+                data.short(8L)
+                data.short(index)
+                data.metric(0x6412L, 360L)
+                data.short(1L)
+                data.short(4L)
+                data.metric(0x4a43L, 28L)
+            } else {
+                data.short(5L)
+                data.short(index)
+                data.flag(0x2406L, true)
+                data.pad(1L)
+                data.short(0L)
+            }
+            sheet.short(data.size)
+            sheet.add(data.data())
+        }
+        entry(4095L, 0L)
+        entry(0L, 1L)
+        val styles = BinaryStyles(sheet.data(), [])
+        assertEquals(1.5, styles.paragraph(1L).line)
+        assertEquals(14.0, styles.paragraph(1L).font.size)
+        assertTrue(styles.paragraph(1L).keepNext)
+        assertFalse(styles.paragraph(0L).keepNext)
+        val direct = Properties([])
+        direct.para = styles.paragraph(1L)
+        val spacing = Buffer()
+        spacing.number(0x6412L, 0L)
+        direct.apply(spacing.data(), 0L, spacing.size)
+        assertEquals(1.0, direct.para.line)
+    }
+
+    @Test fun sectionGridAndParagraphOverrideSurviveWithoutHeaderDrawings() {
+        val a = DocxSection(gridMode = "lines", linePitch = 15.6)
+        val b = DocxSection(
+            firstBlock = 1L,
+            start = "continuous",
+            gridMode = "linesAndChars",
+            linePitch = 18.0,
+            left = 63.0
+        )
+        val p = DocxParagraph(DocxParagraphStyle(snapToGrid = false), [DocxRun("第一节")])
+        val content = [DocxBlock.Paragraph(p), DocxBlock.Paragraph(text("第二节"))]
+        val doc = readDoc(
+            writeDoc(DocxDocument(content, [a, b], characterSpacingControl = "compressPunctuation"))
+        )
+        assertEquals("compressPunctuation", doc.characterSpacingControl)
+        assertEquals(2L, doc.blocks.size)
+        assertEquals(2L, doc.sections.size)
+        assertEquals(1L, doc.sections[1L].firstBlock)
+        assertEquals(63.0, doc.sections[1L].left)
+        assertEquals("continuous", doc.sections[1L].start)
+        assertEquals("linesAndChars", doc.sections[1L].gridMode)
+        assertEquals(15.6, doc.sections[0L].linePitch)
+        assertFalse(paragraph(doc.blocks[0L]).style.snapToGrid)
+        assertTrue(paragraph(doc.blocks[1L]).style.snapToGrid)
+    }
+
+    @Test fun cellPaddingOverridesRowDefaultsAndSurvivesLargePropertyRuns() {
+        val first = DocxCell([text("A")], 1L, 15.0, "", "top", "", 4.0, 6.0, 2.0, 4.0)
+        val m = RowMargins()
+        val b = Buffer()
+        b.byte(1L)
+        b.byte(2L)
+        b.byte(5L)
+        b.byte(3L)
+        b.short(0L)
+        b.byte(0L)
+        b.byte(1L)
+        b.byte(15L)
+        b.byte(3L)
+        b.short(80L)
+        m.read(b.data(), 0L, false)
+        m.read(b.data(), 6L, true)
+        assertEquals(4.0, m.cell(0L, first).top)
+        assertEquals(0.0, m.cell(1L, first).bottom)
+        assertEquals(4.0, m.cell(1L, first).right)
+        val cells = Array<DocxCell>(48L) { j -> first.{left: if (j % 2L == 0L) 1.0 else 2.0} }
+        val row = DocxRow(cells, false, true, 0.0, false)
+        val table = DocxTable([row], [], 720.0, 0.0, "start", 0.0, true)
+        val doc = readDoc(writeDoc(DocxDocument([DocxBlock.Table(table)])))
+        when (doc.blocks[0L]) {
+            case Table(val t) -> {
+                val parsed = t.rows[0L].cells
+                assertEquals(48L, parsed.size)
+                assertEquals(4.0, parsed[0L].bottom)
+                assertEquals(2.0, parsed[0L].top)
+                assertEquals(1.0, parsed[0L].left)
+                assertEquals(2.0, parsed[47L].left)
+                assertEquals(6.0, parsed[47L].right)
+            }
+
+            else -> assertTrue(false)
+        }
+    }
+
+    @Test fun mergedCellsFollowTheUnionOfTheRowEdges() {
+        fun cell(w: Double): DocxCell = DocxCell(
+            [text("x")],
+            1L,
+            w,
+            "",
+            "top",
+            "",
+            5.4,
+            5.4,
+            0.0,
+            0.0
+        )
+        val rows = [
+            DocxRow([cell(100.0), cell(300.0)], false, true, 24.0, false),
+            DocxRow([cell(50.0), cell(350.0)], false, true, 26.0, true)
+        ]
+        val table = DocxTable(rows, [], 400.0, 0.0, "start", 0.0, true)
+        val doc = readDoc(writeDoc(DocxDocument([DocxBlock.Table(table)])))
+        when (doc.blocks[0L]) {
+            case Table(val grid) -> {
+                assertEquals(3L, grid.grid.size)
+                assertEquals(2L, grid.rows[0L].cells[0L].span)
+                assertEquals(2L, grid.rows[1L].cells[1L].span)
+                assertEquals(26.0, grid.rows[1L].height)
+                assertTrue(grid.rows[1L].exact)
+            }
+
+            else -> assertTrue(false)
+        }
+    }
+
     @Test fun unicodeAndFormattingCrossPageBoundaries() {
         val blocks = Array<DocxBlock>(160L) { i ->
             DocxBlock
@@ -132,6 +350,56 @@ private class BinaryWord {
         assertEquals(42.0, runs[0L].picture!!.width)
         assertEquals(data.size, runs[0L].picture!!.data.size)
         assertEquals("[公式]", runs[1L].text)
+    }
+
+    @Test fun compressedMetafilesRoundTripWithoutChangingTheirPayload() {
+        val emf = Buffer()
+        emf.word(1L)
+        emf.word(88L)
+        emf.pad(32L)
+        emf.word(0x464d4520L)
+        emf.word(0x10000L)
+        emf.word(108L)
+        emf.word(2L)
+        emf.pad(32L)
+        emf.word(14L)
+        emf.word(20L)
+        emf.pad(12L)
+        val wmf = Buffer()
+        wmf.short(1L)
+        wmf.short(9L)
+        wmf.short(0x300L)
+        wmf.word(12L)
+        wmf.short(1L)
+        wmf.word(3L)
+        wmf.short(0L)
+        wmf.word(3L)
+        wmf.short(0L)
+        for (bytes in [emf.data(), wmf.data()]) {
+            val picture = DocxPicture(
+                "source",
+                bytes,
+                100.0,
+                50.0,
+                "",
+                false,
+                "",
+                false,
+                "",
+                "",
+                0.0,
+                0.0,
+                "",
+                ""
+            )
+            val p = DocxParagraph(DocxParagraphStyle(), [DocxRun("", picture = Some(picture))])
+            val doc = DocxDocument([DocxBlock.Paragraph(p)])
+            val result = paragraph(readDoc(writeDoc(doc)).blocks[0L]).runs[0L].picture!!
+            assertEquals(100.0, result.width)
+            assertEquals(bytes.size, result.data.size)
+            for (i in 0L..<bytes.size)
+                assertEquals(bytes[i], result.data[i])
+        }
     }
 
     @Test fun largeRowPropertiesCanLiveInTheDataStream() {

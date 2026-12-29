@@ -5,6 +5,55 @@ import scoop.test.*
 
 @Test
 private class TypographyTest {
+    @Test fun tallInlineImageFitsOnTheFirstGridLineBelowItsDescent() {
+        val format = ParagraphFormat(
+            lineGrid = Some(LineGrid(13.0, 1.3)),
+            lineHeight = LineHeight.Multiple(1.5)
+        )
+        val value = paragraphInput(SourceStamp(6L, 1L), probeStyle, format) {
+            objectItem(
+                ObjectKey.Text("image"),
+                "",
+                LogicalSize(30.0, 48.0),
+                ObjectAlignment.Baseline(48.0)
+            )
+        }
+        LayoutEngine(Probe(true))
+            .use { engine ->
+                val output = engine.prepare(value).layout(40.0).fragment
+                assertEquals(52.0, output.usedBlock)
+                assertEquals(48.0, output.lines[0L].baseline)
+            }
+    }
+
+    @Test fun paragraphStartsKeepMetricsAcrossFragmentAndReuseBoundaries() {
+        val start = ParagraphStart(
+            6L, 0.0, 0.0, 0.0, Alignment.Start, Alignment.Start,
+            LineHeight.Exact(20.0), None, 0.5, 4.0
+        )
+        fun input(part: ParagraphStart): ParagraphInput = plainParagraph(
+            SourceStamp(9L, 1L), "甲\u{2028}乙", probeStyle,
+            ParagraphFormat(lineHeight = LineHeight.Exact(12.0), paragraphStarts = [part])
+        )
+        assertFailsWith<IllegalArgumentException> { val _ = input(start.{offset: 1L}) }
+        assertFailsWith<IllegalArgumentException> { val _ = input(start.{offset: 3L}) }
+        assertFailsWith<IllegalArgumentException> { val _ = input(start.{offset: 7L}) }
+        LayoutEngine(Probe(true))
+            .use { engine ->
+                val p = engine.prepare(input(start))
+                val full = p.layout(100.0).fragment
+                assertEquals(2L, full.lines.size)
+                assertEquals(36.0, full.usedBlock)
+                val head = p.flow(p.start, rectRegion(100.0, Some(14.0)))
+                assertEquals(12.0, head.fragment.usedBlock)
+                val tail = p.flow(head.next!!, rectRegion(100.0))
+                assertEquals(24.0, tail.fragment.usedBlock)
+                val changed = input(start.{lineHeight: LineHeight.Exact(30.0)})
+                assertFalse(p.input.sameContent(changed))
+                assertEquals(46.0, engine.prepare(changed).layout(100.0).fragment.usedBlock)
+            }
+    }
+
     @Test fun runHeightFitsTheContinuationAndRefittedRows() {
         LayoutEngine(Probe(true))
             .use { e ->
@@ -152,6 +201,28 @@ private fun objectSource(reverse: Boolean, format: ParagraphFormat): ParagraphIn
 
 @Test
 private class BaselineTest {
+    @Test fun gridFitsPictureWithoutReservingAnEmptyFontDescender() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val format = ParagraphFormat(
+                    lineHeight = LineHeight.Multiple(1.5),
+                    lineGrid = Some(LineGrid(13.0, 1.3))
+                )
+                fun row(height: Double, baseline: Double): Double {
+                    val input = paragraphInput(SourceStamp(8L, 1L), probeStyle, format) {
+                        objectItem(
+                            ObjectKey.Text("image"), "", LogicalSize(40.0, height),
+                            ObjectAlignment.Baseline(baseline)
+                        )
+                    }
+                    return engine.prepare(input).natural().lines[0L].rect.height
+                }
+                assertEquals(130.0, row(129.0, 129.0))
+                assertEquals(130.0, row(130.0, 130.0))
+                assertEquals(143.0, row(131.0, 129.0))
+            }
+    }
+
     @Test
     fun objectOrderAndSignedBaseline() {
         LayoutEngine(Probe(ideographic = Some(1.0)))
@@ -173,6 +244,52 @@ private class BaselineTest {
                 val fallback = engine.prepare(objectSource(false, ParagraphFormat())).natural()
                 assertTrue(fallback.note(DiagnosticCode.BaselineFallback))
                 assertEquals(12.0, fallback.lines[0L].baseline)
+            }
+    }
+
+    @Test fun emptyLinesUseTheParagraphMarkFontForAutomaticSpacing() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val format = ParagraphFormat(
+                    lineHeight = LineHeight.Multiple(1.5),
+                    useRunMetrics = true
+                )
+                val base = probeStyle.{lineBoxEm: Some(1.6)}
+                val input = paragraphInput(SourceStamp(8L, 1L), base, format) { text("\nA") }
+                val rows = engine.prepare(input).natural().lines
+                assertEquals(24.0, rows[0L].rect.height)
+                assertEquals(24.0, rows[1L].rect.height)
+            }
+    }
+
+    @Test fun gridRoundsTheTallestRunOnEachLineBeforeApplyingTheMultiple() {
+        LayoutEngine(Probe())
+            .use { engine ->
+                val format = ParagraphFormat(
+                    lineHeight = LineHeight.Multiple(1.5),
+                    lineGrid = Some(LineGrid(13.0, 1.3))
+                )
+                fun sample(style: ParagraphFormat): ParagraphInput = paragraphInput(
+                    SourceStamp(8L, 1L),
+                    probeStyle,
+                    style
+                ) {
+                    text("A\nB")
+                    span(probeStyle.{font: FontRequest(["fixed"], 12.0)}) { text("C") }
+                }
+                val rows = engine.prepare(sample(format)).natural().lines
+                assertEquals(19.5, rows[0L].rect.height)
+                assertEquals(26.0, rows[1L].rect.height)
+                val min = engine
+                    .prepare(sample(format.{lineHeight: LineHeight.AtLeast(15.0)}))
+                    .natural()
+                    .lines
+                assertEquals(15.0, min[0L].rect.height)
+                assertEquals(26.0, min[1L].rect.height)
+                val fixed = engine
+                    .paragraph("A", format.{lineHeight: LineHeight.Exact(11.0)})
+                    .natural()
+                assertEquals(11.0, fixed.usedBlock)
             }
     }
 

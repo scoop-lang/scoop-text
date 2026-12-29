@@ -12,7 +12,21 @@ public class InlineArt internal constructor(
     public val height: Double,
     public val baseline: Double,
     public val paint: (Studio, Canvas, Double, Double) -> Unit
-)
+) {
+    /** Fit the artwork without computing a bottom baseline independently
+     * of the constrained box. The latter can round one ULP past its edge. */
+    public fun measure(constraints: Constraints): LayoutMetrics {
+        val limits = constraints.constrain(Size(width, height))
+        if (width == 0.0 || height == 0.0) return LayoutMetrics(limits, Some(limits.height))
+        val factor = if (limits.width / width < limits.height / height)
+            limits.width / width
+        else
+            limits.height / height
+        val size = constraints.constrain(Size(width * factor, height * factor))
+        val scaled = if (baseline == height) size.height else (baseline / height) * size.height
+        return LayoutMetrics(size, Some(scaled))
+    }
+}
 
 internal class InlineType(val kind: String, val build: (String, LayoutEngine?) -> InlineArt)
 
@@ -57,6 +71,19 @@ internal fun embeddedArt(kind: String, source: String, engine: LayoutEngine? = N
 public class ArtCache internal constructor(private val engine: LayoutEngine) {
     private class Entry(val kind: String, val text: String, val art: InlineArt)
     private val entries = ArrayList<Entry>()
+    /** Use the intrinsic size for layout. Defer splitting encoded image
+     * descriptors and resolving pixel data until the item is visible. */
+    public fun resolve(entry: Embed, item: InlineItem): InlineArt {
+        if (!entry.kind.startsWith("image:")) return resolve(entry.kind, item.alternateText)
+        val w = item.size.inline
+        val h = item.size.block
+        return InlineArt(w, h, h) { studio, canvas, x, y ->
+            when (entry.picture) {
+                case Some(val source) -> studio.paintPicture(canvas, source, Rect(x, y, w, h))
+                case None -> resolve(entry.kind, item.alternateText).paint(studio, canvas, x, y)
+            }
+        }
+    }
     public fun resolve(kind: String, text: String): InlineArt {
         for (entry in entries)
             if (entry.kind == kind && entry.text == text) return entry.art
@@ -73,21 +100,10 @@ public class ArtView public constructor(private val props: Props<ArtProps>, scop
     Element<Unit>(scope) {
     public override fun measure(context: MeasureContext, constraints: Constraints): LayoutResult<
         Unit
-    > {
-        val art = props.value.content
-        val limits = constraints.constrain(Size(art.width, art.height))
-        val factor = if (limits.width / art.width < limits.height / art.height)
-            limits.width / art.width
-        else
-            limits.height / art.height
-        val size = constraints.constrain(Size(art.width * factor, art.height * factor))
-        return LayoutResult(
-            LayoutMetrics(size, Some(art.baseline * size.height / art.height)),
-            Unit
-        )
-    }
+    > = LayoutResult(props.value.content.measure(constraints), Unit)
     public override fun scene(context: SceneContext, value: Unit) {
         val data = props.value
+        if (data.content.width == 0.0 || data.content.height == 0.0) return
         val scale = context.size.width / data.content.width
         context
             .draw { paint ->

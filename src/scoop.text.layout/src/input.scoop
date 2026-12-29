@@ -206,7 +206,12 @@ internal fun validateRunStyle(style: RunStyle) {
         for (j in 0L..<i)
             verify(a.tag != style.features[j].tag, "duplicate feature")
     }
-    verify(positive(style.heightFactor ?: 1.0) && positive(style.scaleInline), "invalid scale")
+    verify(
+        positive(style.lineBoxEm ?: 1.0) &&
+            positive(style.heightFactor ?: 1.0) &&
+            positive(style.scaleInline),
+        "invalid scale"
+    )
     verify(
         style.tracking.isFinite() && style.wordSpacing.isFinite() && style.baselineShift.isFinite(),
         "invalid spacing"
@@ -230,6 +235,10 @@ private fun validate(format: ParagraphFormat) {
     verify(
         positive(format.defaultTab ?: 1.0) && positive(format.baselineGrid ?: 1.0),
         "invalid tab or grid"
+    )
+    verify(
+        positive(format.lineGrid?.pitch ?: 1.0) && positive(format.lineGrid?.emHeight ?: 1.0),
+        "invalid line grid"
     )
     verify(valid(format.hanLatinSpacing), "invalid Han-Latin spacing")
     var tab = 0.0
@@ -264,6 +273,28 @@ public fun resolvedParagraph(
     )
     validateRunStyle(base)
     validate(style)
+    var previous = 0L
+    for (part in style.paragraphStarts) {
+        verify(
+            part.offset > previous && index.isGrapheme(part.offset) && valid(part.spaceBefore),
+            "invalid paragraph start"
+        )
+        val edge = index.scalarAt(part.offset)
+        val separator = index.slice(ByteRange(index.byteAt(edge - 1L), part.offset))
+        verify(
+            separator ==
+                "\u{2028}" ||
+                separator ==
+                "\u{2029}" ||
+                separator ==
+                "\n" ||
+                separator ==
+                "\r",
+            "paragraph start requires a hard break"
+        )
+        validate(style.atStart(Some(part)))
+        previous = part.offset
+    }
     var end = 0L
     for (run in runs) {
         index.check(run.range)

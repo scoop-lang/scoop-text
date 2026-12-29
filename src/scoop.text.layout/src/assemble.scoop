@@ -76,7 +76,8 @@ internal fun assemble(
                     )
                 )
         }
-        val constrained = when (p.input.style.lineHeight) {
+        val constrained = when (p.input.style.startAt(start)?.lineHeight ?: p.input.style.lineHeight
+        ) {
             case Exact(_) -> beyond.block
             case _ -> false
         }

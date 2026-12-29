@@ -1,0 +1,261 @@
+package scoop.office.doc
+
+import scoop.charset.*
+import scoop.collections.*
+import scoop.office.docx.*
+import scoop.text.*
+
+// OfficeArt records are relative to their enclosing container, except for
+// delayed BLIPs. Those offsets address the WordDocument stream directly.
+internal struct ArtRecord(val start: Long, val type: Long, val instance: Long, val end: Long) {
+    val body: Long get() = start + 8L
+}
+
+internal fun Array<Byte>.artRecord(at: Long, limit: Long): ArtRecord {
+    valid(at >= 0L && at + 8L <= limit && limit <= size, "OfficeArt header")
+    val next = at + 8L + u32(at + 4L)
+    valid(next <= limit, "OfficeArt record")
+    return ArtRecord(at, u16(at + 2L), u16(at) shr 4L, next)
+}
+
+internal fun Array<Byte>.children(parent: ArtRecord): Array<ArtRecord> {
+    val result = ArrayList<ArtRecord>()
+    var at = parent.body
+    while (at < parent.end) {
+        valid(result.size < 65536L, "OfficeArt complexity")
+        val r = artRecord(at, parent.end)
+        result.add(r)
+        at = r.end
+    }
+    return result.toArray()
+}
+
+internal fun Array<Byte>.child(parent: ArtRecord, kind: Long, length: Long): ArtRecord? {
+    var at = parent.body
+    while (at < parent.end) {
+        val r = artRecord(at, parent.end)
+        if (r.type == kind) {
+            valid(r.body + length <= r.end, "short OfficeArt property")
+            return Some(r)
+        }
+        at = r.end
+    }
+    return None
+}
+
+internal fun Array<Byte>.property(shape: ArtRecord, id: Long): Long? {
+    val props = child(shape, 0xf00bL, 0L) ?: return None
+    valid(props.body + props.instance * 6L <= props.end, "OfficeArt property count")
+    for (i in 0L..<props.instance) {
+        val at = props.body + i * 6L
+        if ((u16(at) and 0x3fffL) == id) return Some(at + 2L)
+    }
+    return None
+}
+
+private fun Array<Byte>.signed(at: Long): Double = u32(at).toInt().toDouble()
+
+private fun Array<Byte>.value(shape: ArtRecord, id: Long): Long {
+    val at = property(shape, id) ?: return 0L
+    return u32(at)
+}
+
+private struct ArtBlip(val source: Array<Byte>, val record: ArtRecord)
+
+private class ArtIndex(private val file: BinaryFile, header: Boolean) {
+    val data = file.record(50L)
+    private val images = ArrayList<ArtRecord>()
+    private val shapes = HashMap<Long, ArtRecord>()
+    private val boxes = file.record(if (header) 58L else 56L)
+    private val story = if (boxes.size == 0L) [] else file.textboxStory(header)
+    private var textBudget = file.limits.textUnits
+
+    init {
+        val global = data.artRecord(0L, data.size)
+        valid(global.type == 0xf000L, "OfficeArtDggContainer")
+        val store = data.child(global, 0xf001L, 0L)
+        if (store?.body != None) {
+            for (entry in data.children(store!!))
+                images.add(entry)
+        }
+        var at = global.end
+        while (at < data.size) {
+            val root = data.artRecord(at + 1L, data.size)
+            if (data.u8(at) == (if (header) 1L else 0L) && root.type == 0xf002L) {
+                val group = data.child(root, 0xf003L, 0L)
+                if (group?.body != None) {
+                    for (item in data.children(group!!)) {
+                        val shape = if (item.type == 0xf003L)
+                            data.child(item, 0xf004L, 0L) ?: continue
+                        else
+                            item
+                        if (shape.type != 0xf004L) continue
+                        val sp = data.child(shape, 0xf00aL, 8L) ?: continue
+                        shapes[data.u32(sp.body)] = item
+                    }
+                }
+            }
+            at = root.end
+        }
+    }
+
+    private fun blip(number: Long): ArtBlip? {
+        if (number <= 0L || number > images.size) return None
+        val entry = images[number - 1L]
+        if (entry.type != 0xf007L || entry.body + 36L > entry.end) return None
+        val offset = entry.body + 36L + data.u8(entry.body + 33L)
+        if (offset < entry.end) return Some(ArtBlip(data, data.artRecord(offset, entry.end)))
+        val position = data.u32(entry.body + 28L)
+        if (position == 0L || position >= file.word.size) return None
+        return Some(ArtBlip(file.word, file.word.artRecord(position, file.word.size)))
+    }
+
+    private fun caption(shape: ArtRecord): String {
+        val tx = data.child(shape, 0xf00dL, 4L) ?: return ""
+        val index = (data.u32(tx.body) shr 16L) - 1L
+        valid(index >= 0L && index < (boxes.size - 4L) / 26L - 1L, "textbox index")
+        val start = boxes.u32(index * 4L)
+        val end = boxes.u32(index * 4L + 4L)
+        valid(start <= end && 2L * end <= story.size && end - start <= textBudget, "textbox range")
+        textBudget -= end - start
+        return Charset.Utf16LE.decodeLossy(story.part(2L * start, 2L * (end - start)))
+    }
+
+    private fun part(shape: ArtRecord, x: Double, y: Double, w: Double, h: Double): DocxShape? {
+        val sp = data.child(shape, 0xf00aL, 8L) ?: return None
+        val kind = sp.instance
+        if (kind != 1L && kind != 20L && kind != 202L) return None
+        for (v in [x, y, w, h])
+            if (!v.isFinite() || v < -32768.0 || v > 32768.0) return None
+        val line = data.value(shape, 511L)
+        val fill = data.value(shape, 447L)
+        return Some(
+            DocxShape(
+                kind, x, y, w, h, caption(shape),
+                (line and 0x80008L) != 0x80000L, (fill and 0x100010L) != 0x100000L,
+                data.value(shape, 464L) != 0L || data.value(shape, 465L) != 0L,
+                data.value(shape, 462L) != 0L
+            )
+        )
+    }
+
+    private fun group(item: ArtRecord, root: ArtRecord, w: Double, h: Double): Array<DocxShape> {
+        val ref = data.child(root, 0xf009L, 16L) ?: return []
+        val x = data.signed(ref.body)
+        val y = data.signed(ref.body + 4L)
+        val width = data.signed(ref.body + 8L) - x
+        val height = data.signed(ref.body + 12L) - y
+        if (width <= 0.0 || height <= 0.0) return []
+        val result = ArrayList<DocxShape>()
+        for (node in data.children(item)) {
+            if (node.type != 0xf004L || result.size >= 1024L) return []
+            if (node.start == root.start) continue
+            val anchor = data.child(node, 0xf00fL, 16L) ?: return []
+            val u = data.signed(anchor.body)
+            val v = data.signed(anchor.body + 4L)
+            val part = part(
+                node, (u - x) * w / width, (v - y) * h / height,
+                (data.signed(anchor.body + 8L) - u) * w / width, (
+                    data.signed(anchor.body + 12L) - v
+                ) *
+                    h /
+                    height
+            )
+            // A Word drawing canvas has a transparent background shape.
+            if (part?.kind != None)
+                result.add(part!!)
+            else if (data.value(node, 260L) !=
+                0L ||
+                data.child(node, 0xf00aL, 8L)?.instance !=
+                Some(75L)
+            )
+                return []
+        }
+        return result.toArray()
+    }
+
+    fun picture(spa: Array<Byte>, at: Long, budget: Long): DocxPicture? {
+        val id = spa.u32(at)
+        val item = shapes[id] ?: return None
+        val flags = spa.u16(at + 20L)
+        val floating = (flags and 0x8000L) == 0L
+        val x = spa.signed(at + 4L) / 20.0
+        val y = spa.signed(at + 8L) / 20.0
+        val width = spa.signed(at + 12L) / 20.0 - x
+        val height = spa.signed(at + 16L) / 20.0 - y
+        if (width < 0.0 || height < 0.0 || width > 32768.0 || height > 32768.0) return None
+        val w = if (width == 0.0) 1.0 else width
+        val h = if (height == 0.0) 1.0 else height
+        val root = if (item.type == 0xf003L) data.child(item, 0xf004L, 0L) ?: return None else item
+        val image = data.value(root, 260L)
+        var ext = "vml"
+        valid(item.end - item.start <= budget, "drawing size")
+        val raw = data.part(item.start, item.end - item.start)
+        var payload: Array<Byte> = []
+        var parts: Array<DocxShape> = []
+        if (image > 0L) {
+            val b = blip(image) ?: return None
+            val r = b.record
+            ext = when (r.type) {
+                case 0xf01aL -> "emf"
+                case 0xf01bL -> "wmf"
+                case 0xf01dL -> "jpg"
+                case 0xf02aL -> "jpg"
+                case 0xf01eL -> "png"
+                else -> return None
+            }
+            val offset = r.body + (if ((r.instance and 1L) == 0L) 16L else 32L)
+            val remaining = budget - raw.size
+            if (offset + 1L >= r.end || r.end - offset > remaining) return None
+            payload = if (ext == "emf" || ext == "wmf")
+                metafile(b.source, offset, r.end, remaining)
+            else
+                b.source.part(offset + 1L, r.end - offset - 1L)
+        } else {
+            parts = if (item.type == 0xf003L)
+                group(item, root, w, h)
+            else
+                [part(root, 0.0, 0.0, width, height) ?: return None]
+            if (parts.size == 0L) return None
+        }
+        val wrap = when ((flags shr 5L) and 15L) {
+            case 1L -> "wrapTopAndBottom"
+            case 2L -> "wrapSquare"
+            else -> "wrapNone"
+        }
+        val horizontal = when ((flags shr 1L) and 3L) {
+            case 0L -> "margin"
+            case 1L -> "page"
+            else -> "column"
+        }
+        val vertical = when ((flags shr 3L) and 3L) {
+            case 0L -> "margin"
+            case 1L -> "page"
+            else -> "paragraph"
+        }
+        return Some(
+            DocxPicture(
+                "drawing" + id.toString() + "." + ext, payload, w, h, "", floating, wrap,
+                (flags and 0x4000L) != 0L, horizontal, vertical, x, y, "", "", art = Some(
+                    DocxArt(flags, raw, parts)
+                )
+            )
+        )
+    }
+}
+
+internal class WordDrawings(private val file: BinaryFile, private val header: Boolean = false) {
+    private val spa = file.record(if (header) 41L else 40L)
+    private val count = if (spa.size >= 4L) (spa.size - 4L) / 30L else 0L
+    private var next = 0L
+    private var index: ArtIndex? = None
+    fun picture(cp: Long, budget: Long): DocxPicture? {
+        while (next < count && spa.u32(next * 4L) < cp)
+            next += 1L
+        if (next >= count || spa.u32(next * 4L) != cp) return None
+        val at = (count + 1L) * 4L + next * 26L
+        next += 1L
+        if (index?.data?.size == None) index = Some(ArtIndex(file, header))
+        return index!!.picture(spa, at, budget)
+    }
+}

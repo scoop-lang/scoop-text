@@ -194,7 +194,13 @@ private fun changedFormat(
     val current = paragraphProperties(rule, rule.paragraph, old.font, rule.number, id)
     val mask = if (applying) 0L else rule.direct or docxParagraphDifference(current, old)
     val merged = mergeDocxParagraph(style, current, mask)
-    val next = importedFormat(merged, fromPoints(doc.paper.defaultTabStop ?: 36.0))
+    val next = importedFormat(
+        merged,
+        fromPoints(doc.paper.defaultTabStop ?: 36.0),
+        rule.paragraph.lineGrid,
+        rule.paragraph.eastAsian.compression,
+        modernBody = !rule.table && (doc.paper.compatibilityMode ?: 0L) >= 15L
+    )
     val retainList = !applying && rule.list != ListKind.None && rule.number?.id == None
     return next.{
         styleName: style.name,

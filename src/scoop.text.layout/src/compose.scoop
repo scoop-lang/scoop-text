@@ -14,10 +14,11 @@ internal fun composeLine(
     budget: Budget,
     planned: SegmentPlan? = None
 ): Step {
-    val f = p.input.style
+    val start = p.input.style.startAt(from.offset)
+    val f = p.input.style.atStart(start)
     val limit = region.blockLimit ?: Double.MAX_VALUE
     val allow = fit == FitPolicy.AllowFirstOverflow && top == 0.0
-    val left = indent(f, from.lineOrdinal == 0L)
+    val left = indent(f, from.lineOrdinal == 0L || start?.offset == Some(from.offset))
     val right = region.inlineExtent - f.endIndent
     val empty = from.pendingEmpty && right == left
     val rectangular = when (region.source) {
@@ -32,11 +33,11 @@ internal fun composeLine(
     // A rectangular band is independent of the row's height. In a shaped band,
     // probe using the first actual run so that a smaller continuation can fit.
     var extent = if (!f.useRunMetrics || from.item >= p.count) {
-        height(p, [], top, region.gridOrigin).advance
+        height(p, [], top, region.gridOrigin, from.offset).advance
     } else if (rectangular)
         0.0
     else {
-        val probe = Envelope(p)
+        val probe = Envelope(p, from.offset)
         probe.add(p.breaks.atoms[from.item].item)
         probe.solve(top, region.gridOrigin).advance
     }

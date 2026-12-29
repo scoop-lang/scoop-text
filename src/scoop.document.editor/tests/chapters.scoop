@@ -211,6 +211,15 @@ private class WordObjectEdits {
             assertEquals("", e.cropInput("10, 0, 15, 2"))
             assertEquals("", e.setCaption("图 1 标题"))
             assertEquals("", e.setCaption("图 1 现场"))
+            if (!floating) {
+                // Ordinary edits and Office export reuse the imported payload.
+                val key = e.doc.input.objects[0L].key
+                assertTrue(e.doc.embedded(key).picture!!.data === bytes)
+                when (documentModel(e.doc).blocks[0L]) {
+                    case Paragraph(val para) -> assertTrue(para.runs[0L].picture!!.data === bytes)
+                    else -> assertTrue(false)
+                }
+            }
             val saved = readDocx(exportDocument(readStory(saveStory(e.doc))))
             assertEquals(2L, saved.blocks.size)
             assertEquals("A", saved.styles!!.lookup("Caption")!!.basedOn)

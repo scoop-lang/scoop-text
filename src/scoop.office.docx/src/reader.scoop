@@ -22,7 +22,7 @@ private fun XmlElement.offset(): Double = (first("posOffset").textContent.toLong
     12700.0
 
 // Legacy Word pictures use VML dimensions instead of DrawingML EMUs.
-private fun vmlPoints(value: String): Double {
+internal fun vmlPoints(value: String): Double {
     val end = value.charLength - 2L
     if (end <= 0L) return 0.0
     val scale = when (value.substring(end)) {
@@ -46,6 +46,16 @@ private class Reader(val pkg: OpcPackage) {
     private val sheet = part("styles")
     private val styles = Styles(sheet, part("theme"), part("numbering"))
     private val settings = part("settings")
+    private fun embeddedFonts(): Array<String> {
+        val names = ArrayList<String>()
+        for (face in part("fontTable").elements()) {
+            if (face.localName == "font" && face.isWord() && face.child("embedRegular").link() != ""
+            )
+                names.add(face.attr("name"))
+        }
+        return names.toArray()
+    }
+
     private fun mode(): Long? {
         for (e in settings.child("compat").elements()) {
             if (e.isWord() &&
@@ -304,7 +314,7 @@ private class Reader(val pkg: OpcPackage) {
                     if (e.first("control").name != "_" || e.first("OLEObject").name != "_")
                         out.add(embeddedRun(e, pkg, rels, font, url))
                     else {
-                        val image = vmlPicture(e, rels) ?: continue
+                        val image = vmlPicture(e, rels) ?: readVector(e) ?: continue
                         out.add(DocxRun("", font, url, Some(image)))
                     }
                 }
@@ -520,11 +530,31 @@ private class Reader(val pkg: OpcPackage) {
         return DocxParagraph(style, result.toArray())
     }
 
+    // Block content controls (including a generated TOC) are allowed in a
+    // cell just as they are in the main body. Visit visible content in order,
+    // without descending into deleted text, control metadata or text boxes.
+    private fun cellParagraphs(
+        container: XmlElement,
+        chain: Array<XmlElement>,
+        out: ArrayList<DocxParagraph>
+    ) {
+        for (e in container.elements()) {
+            if (!e.isWord()) continue
+            when (e.localName) {
+                case "p" -> out.add(paragraph(e, chain, links))
+                case "sdt" -> cellParagraphs(e.child("sdtContent"), chain, out)
+                case "customXml" -> cellParagraphs(e, chain, out)
+                case "ins" -> cellParagraphs(e, chain, out)
+                case "moveTo" -> cellParagraphs(e, chain, out)
+                else -> Unit
+            }
+        }
+    }
+
     private fun cell(tc: XmlElement, chain: Array<XmlElement>, margins: XmlElement): DocxCell {
         val props = tc.child("tcPr")
         val paras = ArrayList<DocxParagraph>()
-        for (p in tc.elements())
-            if (p.localName == "p" && p.isWord()) paras.add(paragraph(p, chain, links))
+        cellParagraphs(tc, chain, paras)
         if (paras.size == 0L) paras.add(paragraph(emptyElement, chain, links))
         val pad = props.child("tcMar")
         val inset = if (sheet.name == "_") 0.0 else 5.4
@@ -595,7 +625,17 @@ private class Reader(val pkg: OpcPackage) {
         val rels = pkg.relationships(path)
         val paragraphs = ArrayList<DocxParagraph>()
         for (p in Xml.parse(pkg.requireBytes(path)).root.elements())
-            if (p.localName == "p" && p.isWord()) paragraphs.add(paragraph(p, [], rels))
+            if (p.localName == "p" && p.isWord()) {
+                val line = paragraph(p, [], rels)
+                val rule = p.child("pPr").child("pBdr").child("bottom")
+                val kind = rule.attr("val")
+                if (kind == "" || kind == "none" || kind == "nil")
+                    paragraphs.add(line)
+                else {
+                    val gap = rule.number("space").toDouble() + rule.number("sz").toDouble() / 8.0
+                    paragraphs.add(line.{style: line.style.{after: line.style.after + gap}})
+                }
+            }
         return when (e.attr("type")) {
             case "first" -> base.{first: paragraphs.toArray()}
             case "even" -> base.{even: paragraphs.toArray()}
@@ -607,6 +647,8 @@ private class Reader(val pkg: OpcPackage) {
         val size = s.child("pgSz")
         val m = s.child("pgMar")
         val columns = s.child("cols")
+        val grid = s.child("docGrid")
+        val compat = settings.child("compat")
         for (e in s.elements()) {
             if (!e.isWord()) continue
             if (e.localName == "headerReference") headers = band(e, "header", headers)
@@ -622,7 +664,8 @@ private class Reader(val pkg: OpcPackage) {
                         .points("space", 36.0),
                     s.value("type", "nextPage"), s.child("pgNumType").attr("start").toLongOrNone(),
                     m.points("header", 36.0), m.points("footer", 36.0), s.on("titlePg"), headers,
-                    footers
+                    footers, grid.attr("type"), grid.points("linePitch"),
+                    compat.on("adjustLineHeightInTable") && !compat.on("doNotSnapToGridInCell")
                 )
             )
         firstBlock = blocks.size
@@ -663,7 +706,8 @@ private class Reader(val pkg: OpcPackage) {
             blocks.toArray(),
             sections.toArray(),
             settings.on("evenAndOddHeaders"), mode(), if (tab > 0.0) Some(tab) else None, separators
-                .toArray(), styles.sheet()
+                .toArray(), styles.sheet(), settings.value("characterSpacingControl", ""),
+            embeddedFonts()
         )
     }
 }

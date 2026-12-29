@@ -25,7 +25,7 @@ public struct ReadingAnchor(val offset: Long, val fraction: Double) {
                 piece.page.toDouble() *
                     (height + 24.0) +
                     center *
-                    (height / book.story.paper.height) -
+                    (height / book.canvasPaper.height) -
                     extent *
                     fraction
             )
@@ -36,7 +36,7 @@ public struct ReadingAnchor(val offset: Long, val fraction: Double) {
 
 public fun readingAnchor(book: Book, v: PageViewport, stable: Boolean = false): ReadingAnchor? {
     if ((!stable && !book.preview) || v.extent <= 0.0 || !book.contains(v.current)) return None
-    val scale = v.height / book.story.paper.height
+    val scale = v.height / book.canvasPaper.height
     var distance = Double.MAX_VALUE
     var best: ReadingAnchor? = None
     var empty: ReadingAnchor? = None

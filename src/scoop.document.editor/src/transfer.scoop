@@ -22,7 +22,7 @@ internal fun Editor.prepareSelectionDrop(
     target: Long,
     duplicate: Boolean,
     part: Story,
-    version: () -> Long
+    version: () -> Long !{Throw<Throwable>}
 ): SelectionDrop? {
     var working = doc
     var at = target

@@ -26,7 +26,7 @@ public class VisiblePages public constructor(
 ) {
     private val rows = paragraphs(doc.input)
     private val breaks = ArrayList<Long>()
-    private var table: ((Long, WorkControl) -> Book)? = None
+    private var table: ((Long, WorkControl) -> Book !{Throw<Throwable>})? = None
     private var groupPages = 0L
     private var absoluteFloats = false
     init {

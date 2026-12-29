@@ -63,7 +63,7 @@ public struct EngineOptions(
 )
 
 public class WorkControl public constructor(
-    public val isCancelled: () -> Boolean = { false },
+    public val isCancelled: () -> Boolean !{Throw<Throwable>} = { false },
     public val maxCandidates: Long? = None,
     public val maxBandQueries: Long? = None,
     /** Bound a single host band before testing, sorting or allocating derived intervals. */
@@ -180,7 +180,7 @@ public class LayoutEngine public constructor(
                 ")"
         )
     }
-    internal fun <T> withEngine(control: WorkControl?, work: (Budget) -> T): T {
+    internal fun <T> withEngine(control: WorkControl?, work: (Budget) -> T !{Throw<Throwable>}): T {
         if (closed || busy) throw IllegalStateException(Some("layout engine is closed or in use"))
         backend.checkOwner()
         busy = true

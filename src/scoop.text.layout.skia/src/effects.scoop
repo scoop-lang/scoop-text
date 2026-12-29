@@ -132,7 +132,7 @@ internal fun decorationRects(
     baseline: Double,
     bounds: LayoutRect,
     style: PaintStyle,
-    emit: (LayoutRect) -> Unit
+    emit: (LayoutRect) -> Unit !{Throw<Throwable>}
 ) {
     if (!style.strike && !style.underline) return
     val t = style.thickness

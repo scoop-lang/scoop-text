@@ -13,8 +13,8 @@ public interface EditorObserver {
         kind: String,
         author: String,
         span: ByteRange?
-    )
-    public fun onReplace(doc: Story)
+    ) !{Throw<Throwable>}
+    public fun onReplace(doc: Story) !{Throw<Throwable>}
 }
 
 /** Project a local UTF-8 selection through a sequence of committed edits. */

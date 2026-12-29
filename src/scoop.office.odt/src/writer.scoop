@@ -10,7 +10,7 @@ private fun a(name: String, value: String): XmlAttribute = XmlAttribute(name, va
 
 private fun pt(n: Double): String = n.toString() + "pt"
 
-private fun xmlDocument(root: String, body: (XmlWriter) -> Unit): String {
+private fun xmlDocument(root: String, body: (XmlWriter) -> Unit !{Throw<Throwable>}): String {
     val output = StringBuilder()
     val x = XmlWriter { s -> output.append(s) }
     x.declaration()

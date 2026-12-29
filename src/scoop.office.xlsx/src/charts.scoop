@@ -88,7 +88,7 @@ private fun points(
     current: String,
     original: Array<String>,
     numeric: Boolean,
-    lookup: (String, Long, Long) -> XlsxCell?
+    lookup: (String, Long, Long) -> XlsxCell? !{Throw<Throwable>}
 ): Array<String> {
     if (ref == "" || ref.contains('[')) return original
     val parts = ref.split('!')
@@ -120,7 +120,7 @@ private fun points(
 public fun resolveXlsxChart(
     chart: XlsxChart,
     sheet: String,
-    lookup: (String, Long, Long) -> XlsxCell?
+    lookup: (String, Long, Long) -> XlsxCell? !{Throw<Throwable>}
 ): XlsxChart {
     val rows = ArrayList<XlsxSeries>()
     var count = 0L

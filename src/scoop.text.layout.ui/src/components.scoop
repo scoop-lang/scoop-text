@@ -57,7 +57,7 @@ public class InlineComponents public constructor(
     /** Supply a probe for offscreen layout, or call measure from the parent Element. */
     public fun resolve(
         maxInline: Double?,
-        probe: (Long, Constraints) -> LayoutMetrics
+        probe: (Long, Constraints) -> LayoutMetrics !{Throw<Throwable>}
     ): ParagraphInput {
         val vertical = source.style.writingMode != WritingMode.HorizontalTb
         val items = Array<InlineItem>(ordered.size) { i ->
@@ -133,7 +133,7 @@ public class InlineComponents public constructor(
     public fun placements(
         fragment: ParagraphFragment,
         origin: Point,
-        place: (Long, Point) -> Unit
+        place: (Long, Point) -> Unit !{Throw<Throwable>}
     ) {
         if (fragment.stamp != source.stamp || fragment.input.text != source.text)
             throw IllegalArgumentException(Some("stale component layout"))

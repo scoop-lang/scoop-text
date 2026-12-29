@@ -85,7 +85,7 @@ public class ParagraphBuilder internal constructor(private val base: RunStyle) {
         offset = end
     }
 
-    public fun span(style: RunStyle, children: ParagraphBuilder.() -> Unit) {
+    public fun span(style: RunStyle, children: ParagraphBuilder.() -> Unit !{Throw<Throwable>}) {
         checkOpen()
         val previous = current
         current = style
@@ -162,7 +162,7 @@ public fun paragraphInput(
     stamp: SourceStamp,
     base: RunStyle,
     style: ParagraphFormat = paragraphFormat(),
-    build: ParagraphBuilder.() -> Unit
+    build: ParagraphBuilder.() -> Unit !{Throw<Throwable>}
 ): ParagraphInput {
     val builder = ParagraphBuilder(base)
     try {

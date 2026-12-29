@@ -6,7 +6,7 @@ import scoop.text.layout.*
 import scoop.text.layout.skia.*
 import scoop.test.*
 
-private fun withPages(run: (DocumentLayout, Canvas) -> Unit) {
+private fun withPages(run: (DocumentLayout, Canvas) -> Unit !{Throw<Throwable>}) {
     val font = FontRequest(["sans-serif"], 14.0)
     val pack = platformFontPack(font, "ABC")
     skiaEngine(pack, EngineOptions(fontMode = FontMode.Platform))

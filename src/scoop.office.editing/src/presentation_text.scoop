@@ -22,7 +22,10 @@ public fun pptxEditLabel(shape: PptxShape, value: String): PptxShape {
     return shape.{text: value, paragraphs: pptxRewriteRuns(shape.paragraphs, value, shape.font)}
 }
 
-public fun pptxRestyleLabel(shape: PptxShape, modify: (PptxFont) -> PptxFont): PptxShape = shape.{
+public fun pptxRestyleLabel(
+    shape: PptxShape,
+    modify: (PptxFont) -> PptxFont !{Throw<Throwable>}
+): PptxShape = shape.{
     font: modify(shape.font),
     paragraphs: Array<PptxParagraph>(shape.paragraphs.size) { i ->
         val p = shape.paragraphs[i]

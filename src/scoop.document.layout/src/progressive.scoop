@@ -11,7 +11,7 @@ public class DocumentSource public constructor(
     public val blockCount: Long,
     public val objects: Array<FloatingObject> = [],
     public val maxPages: Long = 100000L,
-    internal val load: (Long) -> DocumentBlock
+    internal val load: (Long) -> DocumentBlock !{Throw<Throwable>}
 )
 
 /** Own on the same thread as the engine. A snapshot contains only closed pages.
@@ -31,7 +31,7 @@ public class DocumentPager public constructor(private val engine: LayoutEngine) 
         firstPages: Long = 1L,
         step: Long = 4L,
         control: WorkControl? = None,
-        publish: (DocumentLayout) -> Unit
+        publish: (DocumentLayout) -> Unit !{Throw<Throwable>}
     ): DocumentLayout {
         if (running || engine.isClosed) throw IllegalStateException(Some("engine not available"))
         if (source.blockCount <
@@ -82,7 +82,7 @@ internal class PageStream(
     val source: DocumentSource,
     firstPages: Long,
     private val step: Long,
-    private val publish: (BodyLayout) -> Unit
+    private val publish: (BodyLayout) -> Unit !{Throw<Throwable>}
 ) {
     private var target = firstPages
     val threshold: Long get() = target

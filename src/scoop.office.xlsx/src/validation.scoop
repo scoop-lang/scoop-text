@@ -165,7 +165,7 @@ public fun editXlsxValidation(
 public class XlsxValidator public constructor(
     private val rules: Array<XlsxValidation>,
     private val date1904: Boolean,
-    private val cell: (Long, Long) -> XlsxCell?
+    private val cell: (Long, Long) -> XlsxCell? !{Throw<Throwable>}
 ) {
     private val lists = HashMap<String, HashMap<String, Boolean>>()
     private fun accepts(v: XlsxValidation, c: XlsxCell): Boolean {

@@ -15,8 +15,8 @@ private class WindowStart(doc: Story) : Closeable {
     private val lock = Mutex()
     private var completed = false
     private var failure: Throwable? = None
-    private var signal: () -> Unit = {}
-    private var pending: ((ActiveApplication) -> Unit)? = None
+    private var signal: () -> Unit !{Throw<Throwable>} = {}
+    private var pending: ((ActiveApplication) -> Unit !{Throw<Throwable>})? = None
     private val loading = Thread
         .start {
             try {
@@ -40,7 +40,7 @@ private class WindowStart(doc: Story) : Closeable {
         active: ActiveApplication,
         caption: String,
         opening: OpenProbe?,
-        mount: (Desktop, ActiveApplication) -> Unit
+        mount: (Desktop, ActiveApplication) -> Unit !{Throw<Throwable>}
     ) {
         if (desktop?.window?.id != None) return
         when (pending) {
@@ -56,7 +56,7 @@ private class WindowStart(doc: Story) : Closeable {
             )
         opening?.mark("window")
         val proxy = active.proxy()
-        val wake: () -> Unit = { val _ = proxy.post { _ -> Unit } }
+        val wake: () -> Unit !{Throw<Throwable>} = { val _ = proxy.post { _ -> Unit } }
         pending = Some({ app -> attach(app, host, window, wake, opening, mount) })
         lock.withLock { signal = wake }
         tryAttach(active)
@@ -77,9 +77,9 @@ private class WindowStart(doc: Story) : Closeable {
         active: ActiveApplication,
         host: UiHost,
         window: Window,
-        wake: () -> Unit,
+        wake: () -> Unit !{Throw<Throwable>},
         opening: OpenProbe?,
-        mount: (Desktop, ActiveApplication) -> Unit
+        mount: (Desktop, ActiveApplication) -> Unit !{Throw<Throwable>}
     ) {
         val view = Studio(headerLabel = exampleHeader, platform = Some(fonts!!))
         studio = Some(view)
@@ -140,17 +140,17 @@ internal class Desktop(
     val background: BackgroundPages,
     val host: UiHost,
     val window: Window,
-    val wake: () -> Unit
+    val wake: () -> Unit !{Throw<Throwable>}
 ) {
-    var event: (ActiveApplication, ApplicationEvent) -> Unit = { _, _ -> Unit }
-    var release: () -> Unit = {}
+    var event: (ActiveApplication, ApplicationEvent) -> Unit !{Throw<Throwable>} = { _, _ -> Unit }
+    var release: () -> Unit !{Throw<Throwable>} = {}
 }
 
 internal fun runDesktop(
     caption: String,
     opening: OpenProbe?,
     initialStory: Story,
-    mount: (Desktop, ActiveApplication) -> Unit
+    mount: (Desktop, ActiveApplication) -> Unit !{Throw<Throwable>}
 ) {
     WindowStart(initialStory)
         .use { state ->

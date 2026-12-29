@@ -11,8 +11,8 @@ internal class LinearFit(
     private val columns: Long,
     private val constant: Boolean,
     private val exponential: Boolean,
-    y: (Long) -> Double,
-    x: (Long, Long) -> Double
+    y: (Long) -> Double !{Throw<Throwable>},
+    x: (Long, Long) -> Double !{Throw<Throwable>}
 ) {
     private val p = columns + (if (constant) 1L else 0L)
     private val input = Array<Double>(n) { i ->
@@ -95,13 +95,15 @@ internal class LinearFit(
             if (n > rank) error[row] = sqrt(sum * residual / (n - rank).toDouble())
         }
     }
-    fun predictValue(inputAt: (Long) -> Double): Double {
+    fun predictValue(inputAt: (Long) -> Double !{Throw<Throwable>}): Double {
         var sum = if (constant) coeff[0L] else 0.0
         for (i in 0L..<columns)
             sum += inputAt(i) * coeff[if (constant) i + 1L else i]
         return if (exponential) exp(sum) else sum
     }
-    fun prediction(inputAt: (Long) -> Double): SheetValue = sheetNumber(predictValue(inputAt))
+    fun prediction(inputAt: (Long) -> Double !{Throw<Throwable>}): SheetValue = sheetNumber(
+        predictValue(inputAt)
+    )
     fun output(r: Long, c: Long): SheetValue {
         val i = p - c - 1L
         if (r == 0L) {

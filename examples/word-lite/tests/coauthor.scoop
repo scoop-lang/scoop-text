@@ -20,7 +20,7 @@ private fun task(e: Editor): StoryTask = StoryTask(
 private fun plan(port: StoryTask, target: String, text: String, id: Long = 1L): StoryPlan =
     StoryPlan(id, [StoryRequest(port.find(target), text)], [])
 
-private fun blocked(code: String, action: () -> Unit) {
+private fun blocked(code: String, action: () -> Unit !{Throw<Throwable>}) {
     var reason = ""
     try {
         action()

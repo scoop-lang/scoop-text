@@ -122,7 +122,11 @@ public fun pptxUpdateTemplate(deck: PptxPresentation, template: PptxTemplate): P
     return pptxResolveTemplates(deck.{templates: templates})
 }
 
-private fun applySlots(slide: PptxSlide, layout: PptxTemplate, allocate: () -> Long): PptxSlide {
+private fun applySlots(
+    slide: PptxSlide,
+    layout: PptxTemplate,
+    allocate: () -> Long !{Throw<Throwable>}
+): PptxSlide {
     val used = HashMap<Long, Boolean>()
     val shapes = ArrayList<PptxShape>()
     for (s in slide.shapes) {
@@ -179,7 +183,7 @@ public fun pptxManageTemplate(
     action: String,
     id: Long,
     name: String,
-    allocate: () -> Long
+    allocate: () -> Long !{Throw<Throwable>}
 ): PptxPresentation {
     val templates = ArrayList<PptxTemplate>()
     var next = 2147483648L
@@ -361,7 +365,7 @@ public fun pptxNotesNumber(
     index: Long,
     master: Boolean,
     visible: Boolean,
-    modify: (PptxShape) -> PptxShape
+    modify: (PptxShape) -> PptxShape !{Throw<Throwable>}
 ): PptxPresentation {
     val template = if (master) pptxNotesMaster(deck) else pptxNotesPage(deck, index)
     val slots = ArrayList<PptxShape>()

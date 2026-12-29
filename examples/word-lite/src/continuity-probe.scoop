@@ -78,7 +78,7 @@ internal class ContinuityProbe(reading: Boolean) {
             sleep(Duration.milliseconds(1L))
         }
     }
-    fun drive(scroll: ScrollPosition, repaint: () -> Unit) {
+    fun drive(scroll: ScrollPosition, repaint: () -> Unit !{Throw<Throwable>}) {
         if (finished || awaiting || !gate.load()) return
         skipped = 0L
         step += 1L
@@ -101,7 +101,7 @@ internal class ContinuityProbe(reading: Boolean) {
         }
         repaint()
     }
-    fun accepted(frame: Frame, wake: () -> Unit) {
+    fun accepted(frame: Frame, wake: () -> Unit !{Throw<Throwable>}) {
         if (finished) return
         if (frame.book.waiting) {
             if (!gate.load()) missing += 1L

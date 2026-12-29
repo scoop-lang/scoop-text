@@ -176,7 +176,10 @@ public fun pptxShapeProperty(s: PptxShape, key: String, value: String): PptxShap
     else -> throw IllegalArgumentException(Some("无效的对象属性"))
 }
 
-private fun fontChange(item: PptxShape, modify: (PptxFont) -> PptxFont): PptxShape = item.{
+private fun fontChange(
+    item: PptxShape,
+    modify: (PptxFont) -> PptxFont !{Throw<Throwable>}
+): PptxShape = item.{
     font: modify(item.font),
     paragraphs: Array<PptxParagraph>(item.paragraphs.size) { i ->
         val p = item.paragraphs[i]
@@ -192,7 +195,7 @@ private fun fontChange(item: PptxShape, modify: (PptxFont) -> PptxFont): PptxSha
 public fun pptxGroupMember(
     group: PptxShape,
     id: Long,
-    modify: (PptxShape) -> PptxShape
+    modify: (PptxShape) -> PptxShape !{Throw<Throwable>}
 ): PptxShape {
     if (group.children.size == 0L) return group
     return group.{

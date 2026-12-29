@@ -96,7 +96,7 @@ internal class ListWriter {
         properties.metric(0x460bL, id)
     }
 
-    fun write(table: Buffer, record: (Long, Array<Byte>) -> Unit) {
+    fun write(table: Buffer, record: (Long, Array<Byte>) -> Unit !{Throw<Throwable>}) {
         if (count == 0L) return
         val list = Buffer()
         list.short(count)

@@ -19,9 +19,9 @@ public struct ObjectView(
 /** An application may build its own data view or bind a component to the
  * original object. Return None to keep the default passive representation. */
 public class ObjectPresenter public constructor() {
-    private val views = ArrayList<(OfficeObject) -> ObjectView?>()
+    private val views = ArrayList<(OfficeObject) -> ObjectView? !{Throw<Throwable>}>()
 
-    public fun register(handler: (OfficeObject) -> ObjectView?) {
+    public fun register(handler: (OfficeObject) -> ObjectView? !{Throw<Throwable>}) {
         views.add(handler)
     }
 

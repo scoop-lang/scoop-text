@@ -6,9 +6,12 @@ import scoop.collections.HashMap
 /** Providers return increasing local UTF-8 offsets strictly inside a single original word. */
 public interface Hyphenator {
     public val language: String
+        get() !{Throw<Throwable>}
     public val version: String
+        get() !{Throw<Throwable>}
     public val source: String
-    public fun positions(word: TextIndex): Array<Long>
+        get() !{Throw<Throwable>}
+    public fun positions(word: TextIndex): Array<Long> !{Throw<Throwable>}
 }
 
 public struct HyphenatedWord(val text: String, val positions: Array<Long>)

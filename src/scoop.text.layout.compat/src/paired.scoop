@@ -12,9 +12,10 @@ public struct PairedContent(
 ) {
     /** Call exactly one path. The caller explicitly decides which approximations it accepts. */
     public fun <T> select(
-        current: (ConvertedInput) -> T,
-        fallback: (StyledText, ParagraphStyle, Array<InlineMetrics>, Array<String>) -> T,
-        accept: (Array<String>) -> Boolean = { _ -> false }
+        current: (ConvertedInput) -> T !{Throw<Throwable>},
+        fallback: (StyledText, ParagraphStyle, Array<InlineMetrics>, Array<String>) -> T
+            !{Throw<Throwable>},
+        accept: (Array<String>) -> Boolean !{Throw<Throwable>} = { _ -> false }
     ): T = when (converted) {
         case Exact(val input) -> current(input)
         case Approximate(val input, val differences) ->
@@ -40,7 +41,7 @@ public class PairedTextBuilder internal constructor(
     private fun checkOpen() {
         if (!ready) throw IllegalStateException(Some("inactive rich text scope"))
     }
-    internal fun build(block: PairedTextBuilder.() -> Unit) {
+    internal fun build(block: PairedTextBuilder.() -> Unit !{Throw<Throwable>}) {
         try {
             this.block()
         } finally {
@@ -58,7 +59,7 @@ public class PairedTextBuilder internal constructor(
         target.inlineObject(metric.key, alternateText)
         parts.add(Part("\u{fffc}".byteLength, inherited, Some(metric)))
     }
-    public fun span(overrides: SpanStyle, block: PairedTextBuilder.() -> Unit) {
+    public fun span(overrides: SpanStyle, block: PairedTextBuilder.() -> Unit !{Throw<Throwable>}) {
         checkOpen()
         val resolved = overrides.resolve(inherited)
         val children = ArrayList<Part>()
@@ -83,7 +84,7 @@ public fun pairedContent(
     base: TextStyle,
     paragraph: ParagraphStyle = paragraphStyle(),
     localePolicy: LocalePolicy = LocalePolicy.Undetermined,
-    build: PairedTextBuilder.() -> Unit
+    build: PairedTextBuilder.() -> Unit !{Throw<Throwable>}
 ): PairedContent {
     val parts = ArrayList<Part>()
     val content = styledText {

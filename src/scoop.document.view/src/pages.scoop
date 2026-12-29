@@ -12,10 +12,10 @@ public class ReadOnlyPages public constructor(
     layout: DocumentLayout,
     public val size: Size,
     public val capacity: Long = 12L,
-    render: (Canvas, Long) -> Unit
+    render: (Canvas, Long) -> Unit !{Throw<Throwable>}
 ) : Closeable {
     private var snapshot = layout
-    private var paintPage = render
+    private var paintPage: (Canvas, Long) -> Unit !{Throw<Throwable>} = render
     public val layout: DocumentLayout get() = snapshot
     private val drawings = LinkedHashMap<Long, Drawing>()
     private var closed = false
@@ -47,7 +47,7 @@ public class ReadOnlyPages public constructor(
     }
     /** Retain static drawings only across sealed prefixes from a single solve.
      * The caller must keep the rendering of previously available pages unchanged. */
-    public fun extend(next: DocumentLayout, render: (Canvas, Long) -> Unit) {
+    public fun extend(next: DocumentLayout, render: (Canvas, Long) -> Unit !{Throw<Throwable>}) {
         idle()
         if (!next.extendsPrefix(snapshot))
             throw IllegalArgumentException(Some("expected a longer prefix of this pagination"))

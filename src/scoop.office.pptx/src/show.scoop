@@ -119,7 +119,10 @@ public fun pptxShapeTreeIds(items: Array<PptxShape>): Array<Long> {
 }
 
 /** A pasted group must not reuse the IDs referenced by the source animations. */
-public fun pptxDuplicateShape(item: PptxShape, allocate: () -> Long): PptxShape = item.{
+public fun pptxDuplicateShape(
+    item: PptxShape,
+    allocate: () -> Long !{Throw<Throwable>}
+): PptxShape = item.{
     id: allocate(),
     placeholder: "",
     placeholderIndex: 0L,

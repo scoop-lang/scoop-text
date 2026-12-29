@@ -106,7 +106,7 @@ internal class NavigationProbe(
         }
     }
 
-    fun drive(scroll: ScrollPosition, repaint: () -> Unit) {
+    fun drive(scroll: ScrollPosition, repaint: () -> Unit !{Throw<Throwable>}) {
         if (awaiting || resuming || finished) return
         step += 1L
         awaiting = true
@@ -133,7 +133,7 @@ internal class NavigationProbe(
         repaint()
     }
 
-    fun accepted(frame: Frame, wake: () -> Unit) {
+    fun accepted(frame: Frame, wake: () -> Unit !{Throw<Throwable>}) {
         if (finished || frame.book.waiting) return
         val book = frame.book
         if (book.unavailable) throw IllegalStateException(Some("unavailable during jump"))

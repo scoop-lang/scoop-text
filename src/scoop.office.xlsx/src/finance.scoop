@@ -4,7 +4,7 @@ import scoop.collections.*
 import scoop.math.*
 import scoop.text.*
 
-private fun solveRate(start: Double, value: (Double) -> Double): Double {
+private fun solveRate(start: Double, value: (Double) -> Double !{Throw<Throwable>}): Double {
     if (start <= -1.0) formulaError("#NUM!")
     var rate = start
     for (_ in 0L..<100L) {

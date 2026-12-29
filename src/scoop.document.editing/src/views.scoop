@@ -39,7 +39,7 @@ public class EditView<M, O> internal constructor(private val port: EditPort<M, O
     /** Map a peer selection through the intervening operations, or hide it if stale. */
     public fun locate(
         peer: EditPresence,
-        map: (EditSelection, O) -> EditSelection?
+        map: (EditSelection, O) -> EditSelection? !{Throw<Throwable>}
     ): EditSelection? {
         if (!port.connected) return None
         val events = port.owner.changesSince(peer.revision) ?: return None

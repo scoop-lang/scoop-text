@@ -74,7 +74,7 @@ public struct RunStyle(
     /** Natural line box in em when the source specifies metrics independent of font substitution. */
     val lineBoxEm: Double? = None
 ) {
-    public fun copy(configure: RunStyleBuilder.() -> Unit): RunStyle {
+    public fun copy(configure: RunStyleBuilder.() -> Unit !{Throw<Throwable>}): RunStyle {
         val builder = RunStyleBuilder(this)
         builder.configure()
         return builder.snapshot()
@@ -102,8 +102,10 @@ public class RunStyleBuilder internal constructor(style: RunStyle) {
     )
 }
 
-public fun runStyle(font: FontRequest, configure: RunStyleBuilder.() -> Unit = {}): RunStyle =
-    RunStyle(font).copy(configure)
+public fun runStyle(
+    font: FontRequest,
+    configure: RunStyleBuilder.() -> Unit !{Throw<Throwable>} = {}
+): RunStyle = RunStyle(font).copy(configure)
 
 public enum Direction {
     Auto, Ltr, Rtl
@@ -263,7 +265,9 @@ public class ParagraphFormatBuilder internal constructor() {
     )
 }
 
-public fun paragraphFormat(configure: ParagraphFormatBuilder.() -> Unit = {}): ParagraphFormat {
+public fun paragraphFormat(
+    configure: ParagraphFormatBuilder.() -> Unit !{Throw<Throwable>} = {}
+): ParagraphFormat {
     val builder = ParagraphFormatBuilder()
     builder.configure()
     return builder.snapshot()

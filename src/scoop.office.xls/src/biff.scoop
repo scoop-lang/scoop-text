@@ -54,7 +54,10 @@ internal fun ByteArrayBuilder.record(code: Long, bytes: Array<Byte> = []) {
     append(bytes)
 }
 
-internal fun ByteArrayBuilder.emit(code: Long, write: (ByteArrayBuilder) -> Unit) {
+internal fun ByteArrayBuilder.emit(
+    code: Long,
+    write: (ByteArrayBuilder) -> Unit !{Throw<Throwable>}
+) {
     val body = ByteArrayBuilder()
     write(body)
     record(code, body.toByteArray())

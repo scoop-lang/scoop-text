@@ -31,7 +31,7 @@ public class EditorRequest internal constructor(
     /** A worker returns a bound result. The UI never attaches a new version to a late fragment. */
     public fun measure(
         limits: WorkControl = WorkControl(),
-        layout: (ParagraphInput, WorkControl) -> ParagraphFragment
+        layout: (ParagraphInput, WorkControl) -> ParagraphFragment !{Throw<Throwable>}
     ): EditorResult {
         val job = control(limits)
         if (job.isCancelled()) throw LayoutException(LayoutError.Cancelled, "superseded layout")
@@ -65,7 +65,9 @@ public enum Presentation {
  * One presenter per visible host region, used on its owner thread. Supply the host's thread
  * check when available. A new request supersedes even an identical document revision.
  */
-public class EditorPresenter public constructor(private val checkOwner: () -> Unit = {}) {
+public class EditorPresenter public constructor(
+    private val checkOwner: () -> Unit !{Throw<Throwable>} = {}
+) {
     private var sequence = 0L
     private var pending: EditorRequest? = None
     private var visible: EditorFrame? = None
@@ -118,7 +120,7 @@ public class EditorPresenter public constructor(private val checkOwner: () -> Un
      */
     public fun present(
         result: EditorResult,
-        draw: (ParagraphFragment) -> Boolean
+        draw: (ParagraphFragment) -> Boolean !{Throw<Throwable>}
     ): Presentation {
         checkOwner()
         val request = result.request

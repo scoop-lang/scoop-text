@@ -387,12 +387,12 @@ public class Editor public constructor(initial: Story) {
                 }
         publishStyle(styledRevision(state, name, version(), current), true)
     }
-    public fun formatParagraph(change: (Format) -> Format) {
+    public fun formatParagraph(change: (Format) -> Format !{Throw<Throwable>}) {
         formatSelected { _, f -> change(f) }
     }
     fun formatSelected(
-        accepts: (Story) -> Boolean = { _ -> true },
-        change: (Long, Format) -> Format
+        accepts: (Story) -> Boolean !{Throw<Throwable>} = { _ -> true },
+        change: (Long, Format) -> Format !{Throw<Throwable>}
     ): Boolean {
         val blocks = paragraphs(doc.input)
         val a = blockAt(blocks, range.start)
@@ -436,7 +436,7 @@ public class Editor public constructor(initial: Story) {
             false
         )
     }
-    public fun format(change: (RunStyle) -> RunStyle) {
+    public fun format(change: (RunStyle) -> RunStyle !{Throw<Throwable>}) {
         if (range.start == range.end) {
             history.amend(state.{typing: Some(change(current))})
             return

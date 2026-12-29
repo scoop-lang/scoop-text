@@ -23,7 +23,7 @@ internal class Reader(
     val book: Book get() = current
     private var records = makePages(current)
     val pages: ReadOnlyPages get() = records
-    var refresh: () -> Unit = {}
+    var refresh: () -> Unit !{Throw<Throwable>} = {}
     fun advance(next: Book, repaint: Boolean = true) {
         if (!sameStory(current.story, next.story))
             throw IllegalStateException(Some("wrong document"))
@@ -117,7 +117,7 @@ internal class Reader(
 
 private class ReaderRoot(
     private val reader: Reader,
-    private val presented: (Frame) -> Unit,
+    private val presented: (Frame) -> Unit !{Throw<Throwable>},
     scope: ComponentScope
 ) : Component(scope) {
     public override fun render(): View = element(
@@ -128,7 +128,7 @@ private class ReaderRoot(
 
 private class ReaderDesk(
     private val reader: Reader,
-    private val presented: (Frame) -> Unit,
+    private val presented: (Frame) -> Unit !{Throw<Throwable>},
     scope: ComponentScope
 ) : Element<Frame>(scope) {
     private var area: InputArea? = None

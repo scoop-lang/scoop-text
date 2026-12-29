@@ -218,15 +218,15 @@ private class Session(
     var follow = true
     var child: ReviewBadge? = None
     var edited = false
-    var refresh: () -> Unit = {}
-    var redraw: () -> Unit = {}
-    var wake: () -> Unit = {}
+    var refresh: () -> Unit !{Throw<Throwable>} = {}
+    var redraw: () -> Unit !{Throw<Throwable>} = {}
+    var wake: () -> Unit !{Throw<Throwable>} = {}
     var presentedWidth = 0.0
     var paints = 0L
     var childWidth = 0.0
     var revision = 1L
     var clip: Story? = None
-    var rerender: () -> Unit = {}
+    var rerender: () -> Unit !{Throw<Throwable>} = {}
     fun schedule(doc: Story): Book = background
         .display(
             doc, if (page == 0L) 1L else page + 2L,

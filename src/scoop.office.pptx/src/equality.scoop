@@ -2,7 +2,11 @@ package scoop.office.pptx
 
 import scoop.office.xlsx.*
 
-private fun <T> sameItems(a: Array<T>, b: Array<T>, compare: (T, T) -> Boolean): Boolean {
+private fun <T> sameItems(
+    a: Array<T>,
+    b: Array<T>,
+    compare: (T, T) -> Boolean !{Throw<Throwable>}
+): Boolean {
     if (a === b) return true
     if (a.size != b.size) return false
     for (i in 0L..<a.size)

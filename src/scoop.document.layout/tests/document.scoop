@@ -31,7 +31,7 @@ private fun repeatText(s: String, times: Long): String {
     return b.toString()
 }
 
-private fun withLayout(run: (LayoutEngine) -> Unit) {
+private fun withLayout(run: (LayoutEngine) -> Unit !{Throw<Throwable>}) {
     // These pagination fixtures use Latin text. Keep strict glyph checks without
     // requiring unrelated system fallback fonts on every test host.
     val pack = platformFontPack(face, "abc123XYZ")

@@ -48,7 +48,7 @@ public fun openPlatformFonts(
     /** Optional host-provided faces precede discovery for matching families. */
     additional: Array<FontEntry> = [],
     /** Apply a host's substitution policy to the complete catalog before decoding it. */
-    resolve: (Array<FontEntry>) -> Array<FontEntry> = { entries -> entries }
+    resolve: (Array<FontEntry>) -> Array<FontEntry> !{Throw<Throwable>} = { entries -> entries }
 ): SkiaFonts {
     if (requests.size == 0L) throw IllegalArgumentException(Some("no system font requests"))
     val entries = discover(requests, missing)
@@ -262,13 +262,13 @@ private struct PlatformFace(
 private struct PlatformAxis(val tag: Ptr<UInt8>?, val value: Double)
 
 @Extern(name = "scoop_tl_platform_open")
-private fun newCatalog(): Ptr<Unit>?
+private fun newCatalog(): Ptr<Unit>? !{}
 
 @Extern(name = "scoop_tl_platform_issue")
-private fun faceError(catalog: Ptr<Unit>): PlatformName
+private fun faceError(catalog: Ptr<Unit>): PlatformName !{}
 
 @Extern(name = "scoop_tl_platform_close")
-private fun closeCatalog(catalog: Ptr<Unit>)
+private fun closeCatalog(catalog: Ptr<Unit>) !{}
 
 @Extern(name = "scoop_tl_platform_begin")
 private fun beginRequest(
@@ -278,10 +278,10 @@ private fun beginRequest(
     slant: Int,
     language: Ptr<UInt8>,
     length: Long
-): Int
+): Int !{}
 
 @Extern(name = "scoop_tl_platform_family")
-private fun addFamily(catalog: Ptr<Unit>, family: Ptr<UInt8>, length: Long): Int
+private fun addFamily(catalog: Ptr<Unit>, family: Ptr<UInt8>, length: Long): Int !{}
 
 @Extern(name = "scoop_tl_platform_cover")
 private fun cover(
@@ -291,16 +291,16 @@ private fun cover(
     edges: Ptr<Long>,
     count: Long,
     strict: Boolean
-): Long
+): Long !{}
 
 @Extern(name = "scoop_tl_platform_count")
-private fun faceCount(catalog: Ptr<Unit>): Long
+private fun faceCount(catalog: Ptr<Unit>): Long !{}
 
 @Extern(name = "scoop_tl_platform_read")
-private fun openStream(catalog: Ptr<Unit>, id: Long): PlatformFace
+private fun openStream(catalog: Ptr<Unit>, id: Long): PlatformFace !{}
 
 @Extern(name = "scoop_tl_platform_axis")
-private fun readAxis(catalog: Ptr<Unit>, axis: Int): PlatformAxis
+private fun readAxis(catalog: Ptr<Unit>, axis: Int): PlatformAxis !{}
 
 @Extern(name = "scoop_tl_platform_copy")
-private fun copyStream(catalog: Ptr<Unit>, output: Ptr<Byte>, length: Long): Int
+private fun copyStream(catalog: Ptr<Unit>, output: Ptr<Byte>, length: Long): Int !{}

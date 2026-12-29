@@ -60,6 +60,13 @@ jobs:
           sparse-checkout: .github/scripts
           path: ui
           persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop-pdf
+          ref: a78f3ee214f958e3d5d9550f4fa43bb58a0e01be
+          path: pdf
+          sparse-checkout: src/scoop.pdf.writer
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
@@ -83,7 +90,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fonts-dejavu-core zstd libharfbuzz-dev pkg-config libgtk-4-dev libadwaita-1-dev libdbusmenu-glib-dev libegl-dev libgles-dev libfontconfig-dev libfreetype-dev libx11-dev libxkbcommon-dev
       - name: Build and test against this checkout
         working-directory: project
-        run: python .github/scripts/workspace.py test --target ${{ matrix.target }} --ui ../ui --suite ${{ matrix.suite || 'all' }}
+        run: python .github/scripts/workspace.py test --target ${{ matrix.target }} --ui ../ui --writer ../pdf/src/scoop.pdf.writer --suite ${{ matrix.suite || 'all' }}
 
   candidate:
     needs: plan

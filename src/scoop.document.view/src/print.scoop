@@ -11,8 +11,8 @@ import scoop.pdf.writer.writePdf
  * The drawing callback borrows its canvas and supplies only printable content. */
 public class PrintDocument public constructor(
     public val pageCount: Long,
-    size: (Long) -> Size,
-    draw: (Canvas, Long) -> Unit
+    size: (Long) -> Size !{Throw<Throwable>},
+    draw: (Canvas, Long) -> Unit !{Throw<Throwable>}
 ) {
     private val dimensions = size
     private val paintPage = draw

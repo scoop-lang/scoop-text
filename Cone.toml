@@ -9,6 +9,7 @@ members = [
     "src/scoop.text.layout.ui",
     "src/scoop.document.layout",
     "src/scoop.office.cfb",
+    "src/scoop.office.format",
     "src/scoop.office.objects",
     "src/scoop.office.odf",
     "src/scoop.office.odp",

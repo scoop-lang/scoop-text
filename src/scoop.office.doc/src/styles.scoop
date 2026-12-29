@@ -1,0 +1,80 @@
+package scoop.office.doc
+
+import scoop.office.docx.*
+
+/** STSH records are indexed by istd. A paragraph inherits both PAPX and
+ * CHPX, then its own direct formatting takes precedence. */
+internal class BinaryStyles(
+    private val data: Array<Byte>,
+    private val names: Array<String>,
+    private val lists: BinaryLists? = None
+) {
+    private val fixed = if (data.size >= 6L) data.u16(4L) else 0L
+    private val size = if (fixed >= 10L && data.u16(2L) <= 4095L) data.u16(2L) else 0L
+    private val offsets = MutableArray<Long>(size) { _ -> 0L }
+    private val cache = MutableArray<DocxParagraphStyle?>(size) { _ -> None }
+    private val busy = MutableArray<Boolean>(size) { _ -> false }
+    private var normal = DocxParagraphStyle()
+    init {
+        if (size > 0L) {
+            var at = data.u16(0L) + 2L
+            if (at >= 18L && at <= data.size) {
+                val latin = data.u16(14L)
+                val asian = data.u16(16L)
+                normal = normal.{
+                    font: DocxFont(
+                        latin = if (latin < names.size) names[latin] else "Times New Roman",
+                        eastAsia = if (asian < names.size) names[asian] else ""
+                    )
+                }
+            }
+            for (i in 0L..<size) {
+                if (at + 2L > data.size) break
+                val length = data.u16(at)
+                at += 2L
+                if (at + length > data.size) break
+                if (length >= fixed + 4L) offsets[i] = at
+                at += length
+            }
+        }
+    }
+
+    fun paragraph(index: Long): DocxParagraphStyle {
+        val style = resolve(index, 0L)
+        return style.{
+            id: index.toString(),
+            heading: if (index >= 1L && index <= 9L) index else style.heading
+        }
+    }
+
+    private fun resolve(index: Long, depth: Long): DocxParagraphStyle {
+        if (index >= size || offsets[index] == 0L || depth >= 64L || busy[index]) return normal
+        if (cache[index]?.id != None) return cache[index]!!
+        val offset = offsets[index]
+        val kind = data.u16(offset + 2L)
+        if ((kind and 15L) != 1L) return normal
+        busy[index] = true
+        val inherited = resolve(kind shr 4L, depth + 1L)
+        busy[index] = false
+        val p = Properties(names)
+        p.para = inherited
+        p.font = inherited.font
+        val end = offset + data.u16(offset - 2L)
+        var at = offset + fixed
+        // Xstz name, then length-prefixed even-aligned UPX records.
+        at += 4L + 2L * data.u16(at)
+        for (i in 0L..<(data.u16(offset + 4L) and 15L)) {
+            if (at + 2L > end || i > 1L) break
+            val count = data.u16(at)
+            at += 2L
+            if (at + count > end) break
+            val skip = if (i == 0L) 2L else 0L
+            if (count > skip) p.apply(data, at + skip, count - skip)
+            at += count + count % 2L
+        }
+        lists?.apply(p)
+        val result = p.para.{font: p.font}
+        cache[index] = Some(result)
+        return result
+    }
+}

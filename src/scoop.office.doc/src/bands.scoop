@@ -1,0 +1,136 @@
+package scoop.office.doc
+
+import scoop.charset.Charset
+import scoop.office.docx.*
+import scoop.text.*
+
+// Inline pictures live in PICF records even when there is no header SPA table.
+internal fun BinaryFile.hasBandDrawings(): Boolean {
+    val length = word.u32(84L)
+    if (length == 0L || record(11L).size < 52L) return false
+    if (record(41L).size > 4L) return true
+    val data = story(word.u32(76L) + word.u32(80L), length)
+    for (i in 0L..<length)
+        if (data.u16(2L * i) == 1L) return true
+    return false
+}
+
+/** PlcfHdd stores six note separators followed by six ranges per section.
+ * Its CPs and the header shape table are relative to the header story. */
+internal class DrawingBands(
+    private val file: BinaryFile,
+    private val images: Array<Byte>,
+    private val chpx: Array<Format>,
+    private var available: Long
+) {
+    private val ranges = file.record(11L)
+    private val start = file.word.u32(76L) + file.word.u32(80L)
+    private val length = file.word.u32(84L)
+    private val pictures = WordDrawings(file, true)
+    private val names = file.fonts()
+    private var source: Array<Byte> = []
+    private var pieces: Array<Piece> = []
+    private var piece = 0L
+    private var origin = 0L
+    private val area = ArrayList<DocxSection>()
+    private var end = 0L
+
+    private fun image(offset: Long): DocxPicture? {
+        // Character properties are indexed by the physical stream position.
+        while (piece < pieces.size) {
+            val item = pieces[piece]
+            val size = (item.end - item.start) / item.width
+            if (offset < origin + size) {
+                val format = chpx.at(item.start + (offset - origin) * item.width) ?: return None
+                val ch = Properties(names)
+                ch.apply(file.word, format.offset, format.count)
+                if (ch.objectFlag) return None
+                return inlinePicture(images, ch.pic, available)
+            }
+            origin += size
+            piece += 1L
+        }
+        return None
+    }
+
+    private fun lines(slot: Long): Array<DocxParagraph> {
+        val at = (6L + slot) * 4L
+        val first = ranges.u32(at)
+        val stop = ranges.u32(at + 4L)
+        valid(first >= end && stop >= first && stop <= length, "header range")
+        end = stop
+        if (first == stop) return []
+        val result = ArrayList<DocxParagraph>()
+        val runs = ArrayList<DocxRun>()
+        val style = DocxParagraphStyle(alignment = "center", font = DocxFont(size = 10.5))
+        fun value(a: Long, b: Long): String = Charset
+            .Utf16LE
+            .decodeLossy(source.part(a * 2L, (b - a) * 2L))
+        var i = first
+        while (i < stop - 1L) {
+            val n = source.u16(2L * i)
+            val here = i
+            i += 1L
+            when {
+                n == 13L -> {
+                    result.add(DocxParagraph(style, runs.toArray()))
+                    runs.clear()
+                }
+
+                n == 1L || n == 8L -> {
+                    val pic = if (n == 1L)
+                        image(start + here)
+                    else
+                        pictures.picture(here, available)
+                    if (pic?.part != None) {
+                        available -= pic!!.data.size + (pic!!.art?.container?.size ?: 0L)
+                        valid(available >= 0L, "header picture data")
+                        runs.add(DocxRun("", style.font, picture = pic))
+                    }
+                }
+
+                n == 19L -> {
+                    val a = i
+                    while (i < stop && source.u16(2L * i) != 20L && source.u16(2L * i) != 21L)
+                        i += 1L
+                    val kind = value(a, i).trim().substringBefore(' ')
+                    if (i < stop && source.u16(2L * i) == 20L) {
+                        i += 1L
+                        val b = i
+                        while (i < stop && source.u16(2L * i) != 21L)
+                            i += 1L
+                        val field = if (kind == "PAGE" || kind == "NUMPAGES") kind else ""
+                        runs.add(DocxRun(value(b, i), style.font, field = field))
+                    }
+                }
+
+                else ->
+                    if (n >= 32L || n == 9L) {
+                        while (i < stop && source.u16(i * 2L) >= 32L)
+                            i += 1L
+                        runs.add(DocxRun(value(here, i), style.font))
+                    }
+            }
+            valid(result.size + runs.size <= file.limits.records, "header complexity")
+        }
+        if (runs.size > 0L) result.add(DocxParagraph(style, runs.toArray()))
+        return result.toArray()
+    }
+
+    fun read(pages: Array<DocxSection>): Array<DocxSection> {
+        if (length == 0L || ranges.size < 4L * (7L + pages.size * 6L)) return pages
+        source = file.story(start, length)
+        pieces = file.pieces(start + length)
+        for (j in 0L..<pages.size) {
+            val k = 6L * j
+            val he = lines(k)
+            val hn = lines(k + 1L)
+            val fe = lines(k + 2L)
+            val fn = lines(k + 3L)
+            val hf = lines(k + 4L)
+            val ff = lines(k + 5L)
+            area.add(pages[j].{header: DocxBand(hn, hf, he), footer: DocxBand(fn, ff, fe)})
+        }
+        return area.toArray()
+    }
+}

@@ -2,6 +2,8 @@
 
 统一的输入识别和模型转换入口。只需要单个格式时可直接选用下列库。解析、生成和转换均在 Scoop 中完成。
 
+只需根据文件内容选择解析器时，可以单独依赖 [scoop.office.format](../scoop.office.format/README.md)。`inspectOfficeInput` 返回可交给解析器的字节和检测结果。原有的 `inspectOffice` 接口仍支持同类文件的 WPS 兼容后缀提示。
+
 | 文档类型 | 模型 | Office Open XML | 二进制格式 | OpenDocument | WPS 兼容 |
 |---|---|---|---|---|---|
 | 文字 | `DocxDocument` | [DOCX](../scoop.office.docx/README.md) | [DOC](../scoop.office.doc/README.md) | [ODT](../scoop.office.odt/README.md) | WPS |

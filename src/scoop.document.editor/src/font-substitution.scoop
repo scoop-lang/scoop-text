@@ -1,0 +1,83 @@
+package scoop.document.editor
+
+import scoop.compiler.includeBytes
+import scoop.text.layout.skia.FontEntry
+
+// Register against the requested family for shaping, but identify the actual
+// face in FontKey. Document runs (including saved OOXML) keep their own names.
+private fun variants(
+    family: String,
+    actual: String,
+    regular: Array<Byte>,
+    bold: Array<Byte>,
+    italic: Array<Byte>,
+    boldItalic: Array<Byte>
+): Array<FontEntry> = [
+    FontEntry(family, regular, resolvedFamily = Some(actual)),
+    FontEntry(family, bold, resolvedFamily = Some(actual)),
+    FontEntry(family, italic, resolvedFamily = Some(actual)),
+    FontEntry(family, boldItalic, resolvedFamily = Some(actual))
+]
+
+private val serifFaces = variants(
+    "Times New Roman",
+    "Liberation Serif",
+    includeBytes("fonts/LiberationSerif-Regular.ttf"),
+    includeBytes("fonts/LiberationSerif-Bold.ttf"),
+    includeBytes("fonts/LiberationSerif-Italic.ttf"),
+    includeBytes("fonts/LiberationSerif-BoldItalic.ttf")
+)
+
+private val sansFaces = variants(
+    "Arial",
+    "Liberation Sans",
+    includeBytes("fonts/LiberationSans-Regular.ttf"),
+    includeBytes("fonts/LiberationSans-Bold.ttf"),
+    includeBytes("fonts/LiberationSans-Italic.ttf"),
+    includeBytes("fonts/LiberationSans-BoldItalic.ttf")
+)
+
+private val calibriFaces = variants(
+    "Calibri",
+    "Carlito",
+    includeBytes("fonts/Carlito-Regular.ttf"),
+    includeBytes("fonts/Carlito-Bold.ttf"),
+    includeBytes("fonts/Carlito-Italic.ttf"),
+    includeBytes("fonts/Carlito-BoldItalic.ttf")
+)
+
+private fun primaryFamily(entries: Array<FontEntry>, family: String): String? {
+    for (entry in entries)
+        if (!entry.fallback && entry.family == family) return Some(entry.resolvedFamily ?: family)
+    return None
+}
+
+/** Complete a document font catalog once, before opening layout and drawing
+ * contexts. Keep installed or explicitly provided families ahead of substitutes.
+ * A glyph fallback is insufficient here: the generic family at the end of a
+ * Word run would win before a fallback entry for its requested family. */
+public fun documentFontEntries(entries: Array<FontEntry>): Array<FontEntry> {
+    val result = ArrayList<FontEntry>()
+    // Generic Latin faces with equal advances can still disagree on the
+    // descent below an inline picture. Pin both dimensions for all styles.
+    if (primaryFamily(entries, "sans-serif") != Some("Liberation Sans")) {
+        for (face in sansFaces)
+            result.add(face.{family: "sans-serif"})
+        // A host may already have the same CJK family as the web font pack.
+        // Only use it for missing glyphs, after any named document families.
+        for (entry in entries) {
+            if (entry.family == "Noto Sans CJK SC" && !entry.fallback) {
+                result.add(entry.{family: "sans-serif", resolvedFamily: Some(entry.family)})
+                break
+            }
+        }
+    }
+    for (entry in entries)
+        result.add(entry)
+    for (faces in [serifFaces, sansFaces, calibriFaces]) {
+        if (primaryFamily(entries, faces[0].family) != None) continue
+        for (entry in faces)
+            result.add(entry)
+    }
+    return result.toArray()
+}

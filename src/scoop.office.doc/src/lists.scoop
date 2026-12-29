@@ -1,0 +1,152 @@
+package scoop.office.doc
+
+import scoop.charset.Charset
+import scoop.collections.HashMap
+import scoop.office.docx.*
+
+// [MS-DOC] PlfLst counts the LSTF headers only. Their LVLs immediately
+// follow that record, and PlfLfo maps one-based paragraph IDs to lists.
+private val formats = [
+    "decimal",
+    "upperRoman",
+    "lowerRoman",
+    "upperLetter",
+    "lowerLetter",
+    "decimalFullWidth",
+    "decimalZero",
+    "bullet",
+    "chineseCounting",
+    "chineseLegalSimplified",
+    "chineseCountingThousand",
+    "none"
+]
+
+private val codes = [0L, 1L, 2L, 3L, 4L, 14L, 22L, 23L, 37L, 38L, 39L, 255L]
+
+private fun listFormat(n: Long): String {
+    for (i in 0L..<codes.size)
+        if (codes[i] == n) return formats[i]
+    return "decimal"
+}
+
+internal fun listCode(name: String): Long {
+    for (i in 0L..<formats.size)
+        if (formats[i] == name) return codes[i]
+    return 0L
+}
+
+private class ListLevels(val data: Array<Byte>, var cursor: Long, val limit: Long) {
+    fun read(): DocxLevel {
+        val at = cursor
+        valid(at + 28L <= limit, "LVLF")
+        val p = Properties([])
+        val pap = data.u8(at + 25L)
+        val text = at + 28L + pap + data.u8(at + 24L)
+        valid(text + 2L <= limit, "LVL properties")
+        p.apply(data, at + 28L, pap)
+        val bytes = 2L * data.u16(text)
+        cursor = text + 2L + bytes
+        valid(cursor <= limit && bytes <= 510L, "LVL pattern")
+        val pattern = StringBuilder()
+        for (ch in Charset.Utf16LE.decodeLossy(data.part(text + 2L, bytes))) {
+            if (ch.code < 9)
+                pattern.append("%" + (ch.code + 1).toString())
+            else if (ch.code >= 32) pattern.append(ch)
+        }
+        val flags = data.u8(at + 5L)
+        val format = listFormat(data.u8(at + 4L))
+        return DocxLevel(
+            start = data.u32(at),
+            format = if (pattern.toString() == "" && format != "bullet") "none" else format,
+            pattern = pattern.toString(),
+            restart = if ((flags and 8L) == 0L) -1L else data.u8(at + 26L),
+            suffix = when (data.u8(at + 15L)) {
+                case 1L -> "space"
+                case 2L -> "nothing"
+                else -> "tab"
+            },
+            left = if (p.explicitLeft) Some(p.para.left) else None,
+            hanging = if (p.explicitFirst) Some(-p.para.firstLine) else None,
+            alignment = when (flags and 3L) {
+                case 1L -> "center"
+                case 2L -> "right"
+                else -> "left"
+            }, legal = (flags and 4L) != 0L
+        )
+    }
+}
+
+internal class BinaryLists(private val file: BinaryFile) {
+    private val instances = ArrayList<Array<DocxLevel>>()
+    init {
+        val headers = file.record(73L)
+        val overrides = file.record(74L)
+        if (headers.size >= 2L && overrides.size >= 4L) load(headers, overrides)
+    }
+
+    private fun load(headers: Array<Byte>, overrides: Array<Byte>) {
+        val count = headers.u16(0L)
+        val size = overrides.u32(0L)
+        valid(count <= file.limits.records && count * 28L + 2L <= headers.size, "PlfLst")
+        valid(size <= file.limits.records && size * 16L + 4L <= overrides.size, "PlfLfo")
+        val begin = file.offset(73L) + headers.size
+        val end = file.offset(74L)
+        val reader = ListLevels(file.table, begin, if (end >= begin) end else file.table.size)
+        val defs = HashMap<Long, Array<DocxLevel>>()
+        for (i in 0L..<count) {
+            val at = 2L + 28L * i
+            val n = if ((headers.u8(at + 26L) and 1L) == 0L) 9L else 1L
+            val levels = Array<DocxLevel>(n) { _ -> reader.read() }
+            defs.put(headers.u32(at), levels)
+        }
+        val changes = ListLevels(overrides, 4L + 16L * size, overrides.size)
+        for (i in 0L..<size) {
+            val at = 4L + i * 16L
+            var levels = defs[overrides.u32(at)] ?: []
+            val n = overrides.u8(at + 12L)
+            changes.cursor += 4L
+            valid(n <= 9L && changes.cursor <= overrides.size, "LFOData")
+            for (_ in 0L..<n) {
+                val pos = changes.cursor
+                valid(pos + 8L <= overrides.size, "LFOLVL")
+                val flags = overrides.u8(pos + 4L)
+                val level = flags and 15L
+                changes.cursor += 8L
+                val replacement = if ((flags and 32L) != 0L) Some(changes.read()) else None
+                if (level >= levels.size) continue
+                val old = levels
+                val base = replacement ?: old[level]
+                val item = if ((flags and 16L) != 0L && replacement == None)
+                    base.{start: overrides.u32(pos)}
+                else
+                    base
+                levels = Array<DocxLevel>(old.size) { k -> if (k == level) item else old[k] }
+            }
+            instances.add(levels)
+        }
+    }
+
+    fun apply(p: Properties) {
+        val id = p.listId
+        if (id < 0L) return
+        if (id == 0L) {
+            p.para = p.para.{numbering: None}
+            return
+        }
+        val index = if (id > 0x7ffL) 0x10000L - id else id
+        if (index < 1L || index > instances.size) return
+        val levels = instances[index - 1L]
+        if (p.listLevel >= levels.size) return
+        val level = levels[p.listLevel]
+        val keepIndent = id != index
+        p.para = p
+            .para.{
+                left: if (p.explicitLeft || keepIndent) p.para.left else level.left ?: p.para.left,
+                firstLine: if (p.explicitFirst || keepIndent)
+                    p.para.firstLine
+                else
+                    -(level.hanging ?: -p.para.firstLine),
+                numbering: Some(DocxNumbering(index.toString(), p.listLevel, levels))
+            }
+    }
+}

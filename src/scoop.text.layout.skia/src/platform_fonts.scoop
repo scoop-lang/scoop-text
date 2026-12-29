@@ -46,18 +46,20 @@ public fun openPlatformFonts(
     requests: Array<PlatformFontRequest>,
     missing: MissingGlyphPolicy = MissingGlyphPolicy.Fail,
     /** Optional host-provided faces precede discovery for matching families. */
-    additional: Array<FontEntry> = []
+    additional: Array<FontEntry> = [],
+    /** Apply a host's substitution policy to the complete catalog before decoding it. */
+    resolve: (Array<FontEntry>) -> Array<FontEntry> = { entries -> entries }
 ): SkiaFonts {
     if (requests.size == 0L) throw IllegalArgumentException(Some("no system font requests"))
     val entries = discover(requests, missing)
     try {
-        if (additional.size == 0L) return openEntries(entries, FontMode.Platform)
-        return openEntries(
+        val combined = if (additional.size == 0L)
+            entries
+        else
             Array<FontEntry>(additional.size + entries.size) { i ->
                 if (i < additional.size) additional[i] else entries[i - additional.size]
-            },
-            FontMode.Platform
-        )
+            }
+        return openEntries(resolve(combined), FontMode.Platform)
     } catch (error: IllegalArgumentException) {
         throw LayoutException(LayoutError.Unsupported, error.message ?: "invalid system face")
     }
@@ -140,7 +142,10 @@ private fun collect(catalog: Ptr<Unit>, request: PlatformFontRequest, missing: M
     if (result >= 0L && strict)
         throw LayoutException(
             LayoutError.MissingGlyph,
-            withFaceError(catalog, "no system face covers the grapheme at byte " + result.toString())
+            withFaceError(
+                catalog,
+                "no system face covers the grapheme at byte " + result.toString()
+            )
         )
 }
 

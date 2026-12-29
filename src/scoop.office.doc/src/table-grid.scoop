@@ -1,0 +1,118 @@
+package scoop.office.doc
+
+import scoop.collections.sortedBy
+import scoop.collections.any
+import scoop.office.docx.*
+
+/** CSSA operands use a half-open range of physical cells, before grid
+ * reconstruction. Store row defaults separately so the order of the two
+ * kinds of operand doesn't change explicit overrides, including zero. */
+internal class RowMargins {
+    private val widths = MutableArray<Long>(64L * 4L) { _ -> -1L }
+
+    fun read(data: Array<Byte>, at: Long, defaults: Boolean) {
+        val first = data.u8(at)
+        val end = data.u8(at + 1L)
+        val sides = data.u8(at + 2L)
+        val unit = data.u8(at + 3L)
+        val width = data.u16(at + 4L)
+        if (first >= end || end > 63L || unit != 3L || width > 31680L) return
+        if (defaults && (first != 0L || end != 1L)) return
+        for (i in first..<end) {
+            val base = if (defaults) 0L else (i + 1L) * 4L
+            var mask = 1L
+            for (side in 0L..<4L) {
+                if ((sides and mask) != 0L) widths[base + side] = width
+                mask *= 2L
+            }
+        }
+    }
+
+    fun cell(index: Long, original: DocxCell): DocxCell {
+        if (index >= 63L) return original
+        fun value(side: Long, fallback: Double): Double {
+            val local = widths[(index + 1L) * 4L + side]
+            val actual = if (local < 0L) widths[side] else local
+            return if (actual < 0L) fallback else actual.toDouble() / 20.0
+        }
+        return original.{
+            top: value(0L, original.top),
+            left: value(1L, original.left),
+            bottom: value(2L, original.bottom),
+            right: value(3L, original.right)
+        }
+    }
+}
+
+internal fun Buffer.writeCellMargins(cells: Array<DocxCell>) {
+    fun side(mask: Long, base: Long, get: (DocxCell) -> Double) {
+        var first = 0L
+        while (first < cells.size) {
+            val width = twips(get(cells[first]))
+            var end = first + 1L
+            while (end < cells.size && twips(get(cells[end])) == width)
+                end += 1L
+            if (width != base && width >= 0L && width <= 31680L) {
+                option(0xd632L, 6L)
+                byte(first)
+                byte(end)
+                byte(mask)
+                byte(3L)
+                short(width)
+            }
+            first = end
+        }
+    }
+    side(1L, 0L) { c -> c.top }
+    side(2L, 108L) { c -> c.left }
+    side(4L, 0L) { c -> c.bottom }
+    side(8L, 108L) { c -> c.right }
+}
+
+/** Each TDefTable describes just one row. Reconstruct the common grid from
+ * row boundaries so a merged cell keeps all of its width. Use integer twips
+ * to avoid introducing artificial columns at rounding boundaries. */
+internal fun tableGrid(rows: ArrayList<DocxRow>, fallback: Array<Double>): DocxTable {
+    val cuts = ArrayList<Long>()
+    var width = 0L
+    for (row in rows) {
+        var x = 0L
+        for (cell in row.cells) {
+            if (cell.width <= 0.0) return simpleTable(rows, fallback)
+            x += twips(cell.width)
+            val edge = x
+            if (!cuts.any { v -> v == edge }) {
+                if (cuts.size >= 256L) return simpleTable(rows, fallback)
+                cuts.add(x)
+            }
+        }
+        if (width > 0L && x != width) return simpleTable(rows, fallback)
+        width = x
+    }
+    val edges = cuts.sortedBy<Long, Long> { v -> v }
+    val grid = Array<Double>(edges.size) { i ->
+        (edges[i] - (if (i == 0L) 0L else edges[i - 1L])).toDouble() / 20.0
+    }
+    val result = Array<DocxRow>(rows.size) { r ->
+        val row = rows[r]
+        var col = 0L
+        var x = 0L
+        val cells = ArrayList<DocxCell>()
+        for (cell in row.cells) {
+            x += twips(cell.width)
+            val first = col
+            while (col < edges.size && edges[col] <= x)
+                col += 1L
+            cells.add(cell.{span: col - first})
+        }
+        row.{cells: cells.toArray()}
+    }
+    return DocxTable(result, grid, width.toDouble() / 20.0, 0.0, "start", 0.0, true)
+}
+
+private fun simpleTable(rows: ArrayList<DocxRow>, grid: Array<Double>): DocxTable {
+    var width = 0.0
+    for (v in grid)
+        width += v
+    return DocxTable(rows.toArray(), grid, width, 0.0, "start", 0.0, true)
+}

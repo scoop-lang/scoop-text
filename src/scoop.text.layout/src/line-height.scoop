@@ -45,11 +45,24 @@ internal struct Height(
 
 /** Collect independent constraints above and below the baseline. Top/center/bottom-aligned
  * objects provide only a height constraint, so changing object order cannot move the baseline. */
-internal class Envelope(private val p: PreparedParagraph) {
+internal class Envelope(private val p: PreparedParagraph, offset: Long) {
+    private val part = p.input.style.startAt(offset)
+    private val format = p.input.style.atStart(part)
+    private val space = if (part?.offset == Some(offset)) part!!.spaceBefore else 0.0
     private val base = p.base
     private val line = measure(base.ascent + base.descent)
     private val half = measure(((p.input.base.heightFactor ?: 1.0) - 1.0) * line / 2.0)
     private var hasText = false
+    private var gridBox = 0.0
+    private var nominalBox = 0.0
+    private var sourceMetrics = false
+    private var shifted = false
+    private var raisedBox = 0.0
+    private val automatic = when (format.lineHeight) {
+        case Multiple(_) -> true
+        case AtLeast(_) -> true
+        else -> false
+    }
     private var ascent = base.ascent + half
     private var descent = base.descent + half
     private var before: Double? = None
@@ -79,8 +92,24 @@ internal class Envelope(private val p: PreparedParagraph) {
 
             case None -> {
                 val m = item.metrics
-                val factor = item.style.heightFactor ?: 1.0
-                val extra = measure((factor - 1.0) * (m.ascent + m.descent) / 2.0)
+                val em = item.style.lineBoxEm
+                val metrics = m.ascent + m.descent
+                val grid = format.lineGrid
+                if (grid != None && metrics > 0.0)
+                    gridBox = larger(gridBox, item.style.font.size * (em ?: grid!!.emHeight))
+                val extra = if (em != None && metrics > 0.0 && automatic)
+                    measure((item.style.font.size * em!! - metrics) / 2.0)
+                else
+                    measure(((item.style.heightFactor ?: 1.0) - 1.0) * metrics / 2.0)
+                // Mixing substitute typefaces with different baselines must not
+                // sum the tallest ascent of one and the deepest descent of another
+                // when the source provides a natural line box for both.
+                if (automatic && metrics > 0.0 && grid == None && p.input.style.useRunMetrics) {
+                    sourceMetrics = sourceMetrics || em != None
+                    shifted = shifted || shift != 0.0
+                    if (shift != 0.0) raisedBox = larger(raisedBox, metrics + 2.0 * extra)
+                    nominalBox = larger(nominalBox, metrics + 2.0 * extra)
+                }
                 val top = measure(m.ascent + extra + shift)
                 val bottom = measure(m.descent + extra - shift)
                 if (p.input.style.useRunMetrics &&
@@ -109,28 +138,79 @@ internal class Envelope(private val p: PreparedParagraph) {
         return measure(larger(objectHeight, larger(1.0, (units + 0.5).toLong().toDouble()) * q))
     }
 
+    private fun automaticLeading(scale: Double, basis: Double): Double {
+        val grid = format.lineGrid
+        val mark = p.input.base
+        if (grid != None) {
+            val pitch = grid!!.pitch
+            val box = if (gridBox > 0.0)
+                gridBox
+            else
+                measure(mark.font.size * (mark.lineBoxEm ?: grid!!.emHeight))
+            val rows = gridLine(box - pitch * 0.000000001, pitch, false)
+            return measure((larger(rows, scale * pitch) - basis) / 2.0)
+        }
+        if (sourceMetrics && (!shifted || (raisedBox < nominalBox && scale >= 1.0))) {
+            // A raised run can use the leading already included in a
+            // multiple-spaced line. Only reserve its excess once.
+            val advance = if (shifted) larger(basis, scale * nominalBox) else scale * nominalBox
+            return measure((advance - basis) / 2.0)
+        }
+        // Empty paragraphs have no shaped run. The paragraph mark still
+        // carries the source font and its line box.
+        val empty = !hasText && before == None && after == None && objectHeight == 0.0
+        if (empty && p.input.style.useRunMetrics && mark.lineBoxEm != None) {
+            val box = mark.font.size * mark.lineBoxEm!!
+            return measure((scale * box - basis) / 2.0)
+        }
+        return measure((scale - 1.0) * basis / 2.0)
+    }
+
     fun solve(top: Double, origin: Double): Height {
-        val format = p.input.style
         val reserve = format.emphasisReserve
         val high = larger(ascent, before ?: ascent)
         val low = larger(descent, after ?: descent)
         val natural = measure(larger(high + low + reserve, objectHeight))
         // Multiple scales the base line rather than imposing another minimum. Preserve added
         // space for superscripts and compound runs, then include object constraints once.
-        val basis = if (format.useRunMetrics) ascent + descent else line + 2.0 * half
+        val basis = if (format.useRunMetrics || format.lineGrid != None)
+            ascent + descent
+        else
+            line + 2.0 * half
         val leading = when (format.lineHeight) {
-            case Multiple(val scale) -> measure((scale - 1.0) * basis / 2.0)
+            case Multiple(val scale) -> automaticLeading(scale, basis)
+            // Fit the font to the grid before enforcing the minimum. The
+            // minimum itself can lie between two grid lines.
+            case AtLeast(_) -> automaticLeading(1.0, basis)
             case _ -> 0.0
         }
         val offset = leading * (format.leadingBefore * 2.0 - 1.0)
         val above = ascent + leading + offset
         val below = descent + leading - offset
         val a = measure(larger(above, before ?: above) + reserve)
-        val d = measure(larger(below, after ?: below))
+        var d = measure(larger(below, after ?: below))
+        // On a picture-only line the font's empty descender must not
+        // push the image onto another grid row. Keep the actual depth
+        // of objects that extend below the baseline.
+        if (!hasText &&
+            automatic &&
+            format.lineGrid !=
+            None &&
+            before !=
+            None &&
+            before!! >
+            above &&
+            before!! >
+            basis
+        ) {
+            val pitch = format.lineGrid!!.pitch
+            val extent = a + larger(0.0, after ?: 0.0)
+            d = gridLine(extent - pitch * 0.000000001, pitch, false) - a
+        }
         val nominal = when (format.lineHeight) {
             case Natural -> rounded(natural)
             case Multiple(_) -> rounded(measure(larger(a + d, objectHeight)))
-            case AtLeast(val value) -> larger(value, natural)
+            case AtLeast(val value) -> larger(value, measure(larger(a + d, objectHeight)))
             case Exact(val value) -> value
         }
         if (nominal <= 0.0)
@@ -145,19 +225,19 @@ internal class Envelope(private val p: PreparedParagraph) {
             case None -> 0.0
 
             case Some(val grid) -> {
-                val relative = measure(top + baseline - origin - format.gridPhase)
+                val relative = measure(top + space + baseline - origin - format.gridPhase)
                 when (format.lineHeight) {
                     case Exact(_) -> 0.0
                     case _ -> gridLine(relative, grid, false) - relative
                 }
             }
         }
-        val advance = measure(nominal + fit)
+        val advance = measure(space + nominal + fit)
         val overflow = when (format.lineHeight) {
             case Exact(_) -> nominal < natural
             case _ -> false
         }
-        return Height(measure(baseline + fit), advance, overflow, advance - natural)
+        return Height(measure(space + baseline + fit), advance, overflow, advance - natural)
     }
 }
 
@@ -165,9 +245,10 @@ internal fun height(
     p: PreparedParagraph,
     parts: Array<SegmentPlan>,
     top: Double,
-    origin: Double
+    origin: Double,
+    offset: Long = if (parts.size == 0L) 0L else p.at(parts[0L].first)
 ): Height {
-    val envelope = Envelope(p)
+    val envelope = Envelope(p, offset)
     for (part in parts) {
         for (item in part.content)
             envelope.add(item)

@@ -1,0 +1,219 @@
+package scoop.office.docx
+
+import scoop.collections.*
+import scoop.text.*
+import scoop.xml.*
+
+private val vmlNS = "urn:schemas-microsoft-com:vml"
+
+private fun attr(key: String, value: String): XmlAttribute = XmlAttribute(key, value)
+
+private fun pt(x: Double): String = x.toString() + "pt"
+
+private fun unit(x: Double): String = (x * 1000.0).toLong().toString()
+
+/** Rectangles, text boxes and connectors remain native Word drawing
+ * elements. The normalized coordinates of a group are thousandths of a point. */
+internal fun XmlWriter.vector(pic: DocxPicture, number: Long) {
+    val parts = pic.art!!.parts
+    val group = parts.size > 1L
+    val base = "scoop" + number.toString()
+    var outer = "width:" + pt(pic.width) + ";height:" + pt(pic.height)
+    if (pic.floating)
+        outer += ";position:absolute;margin-left:" +
+            pt(pic.x) +
+            ";margin-top:" +
+            pt(pic.y) +
+            ";mso-position-horizontal-relative:" +
+            pic.horizontal +
+            ";mso-position-vertical-relative:" +
+            pic.vertical +
+            ";z-index:" +
+            (if (pic.behind) "-1" else "1")
+    startElement("w:pict", [attr("xmlns:v", vmlNS)])
+    if (group)
+        startElement(
+            "v:group",
+            [
+                attr("id", base),
+                attr("style", outer),
+                attr("coordorigin", "0,0"),
+                attr("coordsize", unit(pic.width) + "," + unit(pic.height))
+            ]
+        )
+    for (i in 0L..<parts.size) {
+        val p = parts[i]
+        val id = attr("id", base + "_" + i.toString())
+        val style = if (group)
+            "position:absolute;left:" +
+                unit(p.x) +
+                ";top:" +
+                unit(p.y) +
+                ";width:" +
+                unit(p.width) +
+                ";height:" +
+                unit(p.height)
+        else
+            outer
+        if (p.kind == 20L) {
+            val from = if (group) unit(p.x) + "," + unit(p.y) else "0,0"
+            val to = if (group)
+                unit(p.x + p.width) + "," + unit(p.y + p.height)
+            else
+                pt(p.width) + "," + pt(p.height)
+            startElement(
+                "v:line",
+                [
+                    id,
+                    attr("style", if (group) "position:absolute" else style),
+                    attr("from", from),
+                    attr("to", to)
+                ]
+            )
+            if (p.arrows)
+                emptyElement("v:stroke", [attr("startarrow", "block"), attr("endarrow", "block")])
+            else if (p.dash) emptyElement("v:stroke", [attr("dashstyle", "dashDot")])
+        } else {
+            startElement(
+                "v:rect",
+                [
+                    id,
+                    attr("style", style),
+                    attr("stroked", if (p.stroke) "t" else "f"),
+                    attr("filled", if (p.fill) "t" else "f")
+                ]
+            )
+            if (p.text != "") {
+                startElement("v:textbox", [attr("inset", "1pt,1pt,1pt,1pt")])
+                startElement("w:txbxContent")
+                val value = if (p.pageNumber)
+                    p.text.substringAfter('\u{14}').substringBefore('\u{15}')
+                else
+                    p.text.trim()
+                for (line in value.replace("\r\n", "\n").replace("\r", "\n").split('\n')) {
+                    startElement("w:p")
+                    startElement("w:pPr")
+                    emptyElement("w:spacing", [attr("w:after", "0"), attr("w:before", "0")])
+                    emptyElement("w:jc", [attr("w:val", "center")])
+                    endElement()
+                    if (p.pageNumber) startElement("w:fldSimple", [attr("w:instr", "PAGE")])
+                    startElement("w:r")
+                    startElement("w:rPr")
+                    emptyElement("w:sz", [attr("w:val", "21")])
+                    endElement()
+                    startElement("w:t", [attr("xml:space", "preserve")])
+                    text(line)
+                    if (p.pageNumber) endElement()
+                    endElement()
+                    endElement()
+                    endElement()
+                }
+                endElement()
+                endElement()
+            }
+        }
+        endElement()
+    }
+    if (group) endElement()
+    endElement()
+}
+
+private fun XmlElement.styleMap(): HashMap<String, String> {
+    val m = HashMap<String, String>()
+    for (pair in (attribute("style") ?: "").lowercaseAscii().split(';'))
+        m[pair.substringBefore(':').trim()] = pair.substringAfter(':', "").trim()
+    return m
+}
+
+private fun number(s: String): Double {
+    val n = s.toDoubleOrNone() ?: return vmlPoints(s)
+    return if (n.isFinite()) n else 0.0
+}
+
+private fun XmlElement.caption(): String {
+    val s = StringBuilder()
+    val box = first("txbxContent")
+    if (box.name == "_") return ""
+    for (p in box.elements())
+        if (p.localName == "p") {
+            if (p.child("fldSimple").attr("instr").trim().uppercaseAscii() == "PAGE")
+                s.append("\u{13} PAGE \u{14}" + p.textContent + "\u{15}")
+            else
+                s.append(p.textContent)
+            s.append("\r")
+        }
+    s.append("\r")
+    return s.toString()
+}
+
+internal fun readVector(node: XmlElement): DocxPicture? {
+    for (element in node.elements()) {
+        if (element.namespaceUri != Some(vmlNS)) continue
+        val group = element.localName == "group"
+        if (!group && element.localName != "rect" && element.localName != "line") continue
+        val outer = element.styleMap()
+        val width = vmlPoints(outer["width"] ?: "")
+        val height = vmlPoints(outer["height"] ?: "")
+        if (width <= 0.0 || height <= 0.0 || width > 32768.0 || height > 32768.0) return None
+        val parts = ArrayList<DocxShape>()
+        val extent = element.attribute("coordsize") ?: "1000,1000"
+        val dx = number(extent.substringBefore(','))
+        val dy = number(extent.substringAfter(',', ""))
+        if (dx <= 0.0 || dy <= 0.0) return None
+        fun add(shape: XmlElement): Boolean {
+            val line = shape.localName == "line"
+            if (!line && shape.localName != "rect") return false
+            val css = shape.styleMap()
+            val start = shape.attribute("from") ?: "0,0"
+            val end = shape.attribute("to") ?: "0,0"
+            val left = if (line) number(start.substringBefore(',')) else number(css["left"] ?: "0")
+            val top = if (line) number(start.substringAfter(',', "")) else number(css["top"] ?: "0")
+            val w = if (line)
+                number(end.substringBefore(',')) - left
+            else
+                number(css["width"] ?: "0")
+            val h = if (line)
+                number(end.substringAfter(',', "")) - top
+            else
+                number(css["height"] ?: "0")
+            val stroke = shape.first("stroke")
+            val item = DocxShape(
+                if (line) 20L else 1L, if (group) left * width / dx else 0.0,
+                if (group) top * height / dy else 0.0, if (group)
+                    w * width / dx
+                else if (line) w else width,
+                if (group) h * height / dy else if (line) h else height, shape.caption(),
+                shape.attribute("stroked") != Some("f"), shape.attribute("filled") != Some("f"),
+                stroke.attribute("startarrow") != None, stroke.attribute("dashstyle") != None
+            )
+            for (v in [item.x, item.y, item.width, item.height])
+                if (!v.isFinite() || v < -32768.0 || v > 32768.0) return false
+            parts.add(item)
+            return true
+        }
+        if (group) {
+            for (child in element.elements())
+                if (!add(child) || parts.size > 1024L) return None
+        } else if (!add(element)) return None
+        if (parts.size == 0L) return None
+        val floating = outer["position"] == Some("absolute")
+        val behind = (outer["z-index"] ?: "").startsWith("-")
+        val horizontal = outer["mso-position-horizontal-relative"] ?: "column"
+        val vertical = outer["mso-position-vertical-relative"] ?: "paragraph"
+        val flags = 0x60L +
+            (if (behind) 0x4000L else 0L) +
+            (if (floating) 0L else 0x8000L) +
+            (if (horizontal == "page") 2L else 4L) +
+            (if (vertical == "page") 8L else 16L)
+        val art = DocxArt(flags, [], parts.toArray())
+        return Some(
+            DocxPicture(
+                "drawing.vml", [], width, height, "", floating, "wrapNone", behind,
+                horizontal, vertical, vmlPoints(outer["margin-left"] ?: ""), vmlPoints(
+                    outer["margin-top"] ?: ""
+                ), "", "", art = Some(art)
+            )
+        )
+    }
+    return None
+}

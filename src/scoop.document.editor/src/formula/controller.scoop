@@ -51,7 +51,7 @@ public class FormulaPad public constructor(
 public fun formulaAt(doc: Story, range: ByteRange): InlineItem? {
     var prior: InlineItem? = None
     for (item in doc.input.objects) {
-        if (doc.objectKind(item.key) != "math") continue
+        if (doc.embedded(item.key).kind != "math") continue
         if (range == item.range || (range.start == range.end && range.start == item.range.start))
             return Some(item)
         if (range.start == range.end && range.start == item.range.end) prior = Some(item)

@@ -290,6 +290,8 @@ internal fun sameShape(a: RunStyle, b: RunStyle): Boolean {
         b.scaleInline &&
         a.heightFactor ==
         b.heightFactor &&
+        a.lineBoxEm ==
+        b.lineBoxEm &&
         a.orientation ==
         b.orientation &&
         a.transform ==

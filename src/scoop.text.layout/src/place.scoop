@@ -205,7 +205,7 @@ internal fun place(
     part: SegmentPlan,
     segment: Long
 ): LineSegment {
-    val format = p.input.style
+    val format = p.input.style.atStart(p.input.style.startAt(p.at(row.first)))
     val interval = part.interval
     val capacity = interval.end - interval.start
     val slack = larger(0.0, capacity - part.used)

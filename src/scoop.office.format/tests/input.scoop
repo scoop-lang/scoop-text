@@ -1,0 +1,138 @@
+package scoop.office.format
+
+import scoop.archive.*
+import scoop.archive.zip.*
+import scoop.office.cfb.*
+import scoop.platform.io.*
+import scoop.test.*
+
+private fun types(entries: String): Array<Byte> = (
+    "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">" +
+        entries +
+        "</Types>"
+)
+    .toByteArray()
+
+private fun part(path: String, kind: String): String = "<Override PartName=\"/" +
+    path +
+    "\" ContentType=\"application/vnd." +
+    kind +
+    "\"/>"
+
+private fun archive(fill: (ArchiveWriter) -> Unit): Array<Byte> {
+    val sink = ArchiveByteSink()
+    ZipArchive
+        .create(sink, ZipWriteOptions(method = ZipMethod.Stored, comment = "备注"))
+        .use { writer ->
+            fill(writer)
+            writer.finish()
+        }
+    return sink.toByteArray()
+}
+
+@Test
+private class FileFormats {
+    private val doc = part(
+        "word/document.xml",
+        "openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    )
+    private val book = part(
+        "xl/workbook.xml",
+        "openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+    )
+
+    @Test
+    fun metadataPrecedesBulkDataAndMacrosCanFollowIt() {
+        val source = archive { writer ->
+            writer.addFile("[Content_Types].xml", types(doc))
+            writer.addFile("word/vbaProject.bin", Array<Byte>(4096L) { _ -> 42.toByte() })
+        }
+        // Damage only the payload. Identification must not consume it.
+        // A subsequent complete read must still reject its CRC.
+        val bytes = Array<Byte>(source.size) { i ->
+            if (i == source.size / 2L) 0.toByte() else source[i]
+        }
+        val input = inspectOfficeInput(bytes, "wps")
+        assertEquals("docx", input.format)
+        assertEquals("text", input.family)
+        assertTrue(input.macros)
+        assertTrue(input.bytes === bytes)
+        assertFailsWith<ArchiveException> {
+            ZipArchive
+                .open(input.bytes)
+                .use { reader ->
+                    while (reader.next() != None) {
+                        val _ = reader.readAllBytes()
+                    }
+                    Unit
+                }
+        }
+    }
+
+    @Test
+    fun ambiguousOrUnrelatedArchivesAreRejected() {
+        for (mixed in [true, false]) {
+            val data = archive { writer ->
+                writer.addFile("[Content_Types].xml", types(if (mixed) doc + book else ""))
+            }
+            assertFailsWith<IllegalArgumentException> { inspectOfficeInput(data, "docx") }
+        }
+        val both = archive { writer ->
+            writer.addFile("[Content_Types].xml", types(doc))
+            writer.addFile("mimetype", "application/vnd.oasis.opendocument.text".toByteArray())
+        }
+        assertFailsWith<IllegalArgumentException> { inspectOfficeInput(both) }
+    }
+
+    @Test
+    fun metadataNeedNotBeTheFirstEntry() {
+        val sheet = archive { writer ->
+            writer.addFile("xl/workbook.xml", "<workbook/>".toByteArray())
+            writer.addFile("[Content_Types].xml", types(book))
+        }
+        assertEquals("xlsx", inspectOfficeInput(sheet, "ppt").format)
+        val odf = archive { writer ->
+            writer
+                .addFile(
+                    "mimetype",
+                    "application/vnd.oasis.opendocument.presentation".toByteArray()
+                )
+        }
+        assertEquals("odp", inspectOfficeInput(odf, "dps").format)
+    }
+
+    @Test
+    fun workspacesRequireMatchingPayloadAndView() {
+        val view = part("workspace.json", "scoop.office.workspace+json")
+        val sheet = part("document.xlsx", "openxmlformats-officedocument.spreadsheetml.sheet")
+        val slides = part(
+            "document.pptx",
+            "openxmlformats-officedocument.presentationml.presentation"
+        )
+        fun inspect(entries: String): String {
+            val data = archive { w -> w.addFile("[Content_Types].xml", types(entries)) }
+            return inspectOfficeInput(data, "xlsx").format
+        }
+        assertEquals("sheetlite", inspect(view + sheet))
+        assertEquals("slidelite", inspect(view + slides))
+        for (entries in [view, slides, view + sheet + slides, view + sheet + doc])
+            assertFailsWith<IllegalArgumentException> { inspect(entries) }
+        assertEquals(
+            "wordlite",
+            inspectOfficeInput("  {\"wordLite\":1}".toByteArray(), "xls").format
+        )
+        assertFailsWith<IllegalArgumentException> {
+            inspectOfficeInput("{}".toByteArray(), "wordlite")
+        }
+    }
+
+    @Test
+    fun compoundStreamFamiliesOverrideExtensions() {
+        val word = CfbStream("WordDocument", [1.toByte()])
+        val book = CfbStream("Workbook", [2.toByte()])
+        assertEquals("doc", inspectOfficeInput(writeCfb([word]), "et").format)
+        assertEquals("xls", inspectOfficeInput(writeCfb([book]), "doc").format)
+        assertEquals("et", inspectOfficeInput(writeCfb([book]), "ET").format)
+        assertFailsWith<IllegalArgumentException> { inspectOfficeInput(writeCfb([word, book])) }
+    }
+}

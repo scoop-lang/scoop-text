@@ -27,7 +27,12 @@ public struct Piece(
     public fun rect(r: LayoutRect): LayoutRect = r.{x: r.x + x, y: r.y + y}
     public fun caret(p: Position): LayoutRect? {
         if (p.offset < range.start || p.offset > range.end) return None
-        val snap = fragment.snap(local(p)) ?: return None
+        // The caller can be looking for a caret while the previous frame
+        // is still visible. A byte from a newer revision may split a scalar
+        // here. Leave strict UTF-8 validation in TextIndex unchanged.
+        val position = local(p)
+        if (!fragment.input.index.isBoundary(position.offset)) return None
+        val snap = fragment.snap(position) ?: return None
         val inner = fragment.caret(snap) ?: return None
         return Some(rect(inner.primary))
     }
@@ -89,6 +94,40 @@ public class Book public constructor(
         get() = if (waiting)
             "正在排版…"
         else if (preview) "快速预览 · 正在核对页码" else if (complete) "" else f"正在分页 · 已排 ${count} 页"
+    /** The scrolling viewport uses equal slots. Keep the largest sheet fully
+     * visible and paint each physical page at its own dimensions. */
+    public val canvasPaper: Paper
+        get() {
+            val p = story.paper
+            var w = p.width
+            var h = p.height
+            for (section in decorations) {
+                val sheet = section.style.page ?: continue
+                if (sheet.width > w) w = sheet.width
+                if (sheet.height > h) h = sheet.height
+            }
+            return if (w == p.width && h == p.height) p else p.{width: w, height: h}
+        }
+
+    public fun paperAt(page: Long): Paper {
+        val base = story.paper
+        var format: PageFormat? = None
+        for (section in decorations) {
+            if (section.block >= layout.knownBlocks || layout.pageOf(section.block) > page) break
+            format = section.style.page
+        }
+        val f = format ?: return base
+        return base.{
+            width: f.width,
+            height: f.height,
+            margin: f.margin,
+            gap: f.gap,
+            columns: f.columns,
+            marginRight: f.marginRight,
+            marginTop: f.marginTop,
+            marginBottom: f.marginBottom
+        }
+    }
     public fun pageNumber(page: Long): Long {
         var number = page + ((story.paper.decor?.firstNumber ?: None) ?: 1L)
         for (section in decorations) {
@@ -258,6 +297,35 @@ public fun spaced(rules: Array<Format>, i: Long): Format {
     return f.{before: before, after: after}
 }
 
+// Keep a single editable, splittable cell. Its paragraph separators carry
+// their own indentation and line metrics even when the row spans two pages.
+private fun cellFormat(input: ParagraphInput, range: ByteRange, cell: SheetCell): ParagraphFormat {
+    val parts = cell.paragraphs
+    if (parts.size < 2L) return cell.paragraph
+    val lines = input.index.slice(range).split('\u{2028}')
+    if (lines.size != parts.size) return cell.paragraph
+    var offset = 0L
+    val starts = ArrayList<ParagraphStart>()
+    for (k in 0L..<(parts.size - 1L)) {
+        offset += lines[k].byteLength + 3L
+        val previous = parts[k].format
+        val next = parts[k + 1L].format
+        val same = next.sourceStyle == previous.sourceStyle
+        val before = if (same && next.contextual) 0.0 else next.before
+        val after = if (same && previous.contextual) 0.0 else previous.after
+        val p = next.paragraph
+        starts
+            .add(
+                ParagraphStart(
+                    offset, p.startIndent, p.endIndent, p.firstLineDelta,
+                    p.alignment, p.lastAlignment, p.lineHeight, p.lineGrid, p.leadingBefore,
+                    if (before > after) before else after
+                )
+            )
+    }
+    return parts[0L].format.paragraph.{paragraphStarts: starts.toArray()}
+}
+
 private fun blockFormat(f: Format, marker: String): BlockFormat {
     val how = when (f.start) {
         case Flow -> BlockStart.Flow
@@ -273,13 +341,9 @@ private fun blockFormat(f: Format, marker: String): BlockFormat {
         how,
         f.sectionColumns,
         marker,
-        if (marker == "")
-            0.0
-        else if (f.markerWidth == Some(0.0))
-            markerIndent(marker, f.listLevel)
-        else
-            f.markerWidth ?: markerIndent(marker, f.listLevel),
-        f.heading, leftOutset = f.leftOutset, rightOutset = f.rightOutset
+        if (marker == "") 0.0 else f.markerWidth ?: markerIndent(marker, f.listLevel),
+        f.heading, leftOutset = f.leftOutset, rightOutset = f.rightOutset,
+        continuous = f.section?.continuous == Some(true)
     )
 }
 
@@ -374,7 +438,9 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         number: Long,
         progressive: Boolean,
         control: WorkControl?,
-        unchanged: Boolean = false
+        unchanged: Boolean = false,
+        page: PageFormat? = None,
+        rowStart: Start? = None
     ): SourceBlock {
         // The widest tab-separated row defines a fixed grid. Only scan
         // delimiters now. Slice rich text and shape cells on demand.
@@ -395,7 +461,16 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         // The grid's paragraph offsets are cell-local. A verified splice
         // outside the table can shift origins without changing the grid.
         // Always use fresh source ranges for hit testing and selection.
-        if (unchanged && number < previous.size) {
+        val firstFormat = doc.formats[i]
+        val firstBlock = blockFormat(firstFormat.{start: rowStart ?: firstFormat.start}, "")
+        if (unchanged &&
+            number <
+            previous.size &&
+            previous[number].format.page ==
+            page &&
+            previous[number].format.start ==
+            firstBlock.start
+        ) {
             when (previous[number].content) {
                 case Table(val saved) ->
                     if (saved.rows.size == data.size) return SourceBlock(i, data, previous[number])
@@ -444,9 +519,12 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         val gridWidth = total
         val pad = if (w < 24.0) w / 6.0 else 8.0
         var heads = 0L
-        while (heads + 1L < data.size && doc.formats[i + heads].shaded)
+        while (heads < data.size && doc.formats[i + heads].shaded)
             heads += 1L
-        val format = blockFormat(doc.formats[i], "").{after: doc.formats[end - 1L].after}
+        // There is no body to repeat a header over when the entire
+        // table was selected. In particular, never defer all but one row.
+        if (heads == data.size) heads = 0L
+        val format = firstBlock.{page: page, after: doc.formats[end - 1L].after}
         // For other edits verify every cell, including measured objects.
         val old: TableSpec? = when (prior) {
             case Some(val block) ->
@@ -514,7 +592,11 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                         rowspan += 1L
                     }
                 }
-                val input = subInput(doc.input, data[r][c], spec?.paragraph ?: style)
+                val format = when (spec) {
+                    case Some(val cell) -> cellFormat(doc.input, data[r][c], cell)
+                    case None -> style
+                }
+                val input = subInput(doc.input, data[r][c], format)
                 val column = spec?.column ?: c
                 val span = spec?.span ?: (if (c + 1L == data[r].size) columnCount - c else 1L)
                 val saved = if (cached?.cells?.size == Some(data[r].size))
@@ -533,8 +615,10 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 val last = if (before.size == 0L) 0.0 else before[before.size - 1L].format.after
                 TableCell(
                     paragraph, column, span, rowSpan = rowspan, padding = CellInsets(
-                        if (padding.start < edge) edge else padding.start,
-                        if (padding.end < edge) edge else padding.end,
+                        // Horizontal insets are measured from the grid lines.
+                        // A border must not narrow a cell with explicit zero margins.
+                        padding.start,
+                        padding.end,
                         padding.before + edge + first,
                         padding.after + last + (if (r + 1L == data.size) edge else 0.0)
                     ),
@@ -688,6 +772,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
             throw IllegalArgumentException(Some("paragraph count mismatch"))
         val labels = listMarkers(doc)
         val owner = MutableArray<Long>(blocks.size) { _ -> 0L }
+        val pages = MutableArray<PageFormat?>(blocks.size) { _ -> None }
         val columns = MutableArray<Long>(blocks.size) { _ -> 0L }
         val sources = ArrayList<SourceBlock>()
         val firstRows = ArrayList<Long>()
@@ -696,11 +781,31 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         val pieces = ArrayList<ByteRange>()
         val breaks = ArrayList<Start>()
         val forced = doc.input.text.contains('\u{c}') || doc.input.text.contains('\u{b}')
+        // A manual break at the end of a row starts the next row in a
+        // fresh region. Keep the original table and the editable break
+        // intact, even when a user later inserts or removes that break.
+        fun tableStart(row: Long): Start {
+            val rule = doc.formats[row]
+            if (!forced || row == 0L || rule.start != Start.Flow || !doc.formats[row - 1L].table)
+                return rule.start
+            val prior = doc.input.index.slice(blocks[row - 1L])
+            if (prior.endsWith("\u{c}")) return Start.Page
+            if (prior.endsWith("\u{b}")) return Start.Column
+            return rule.start
+        }
         var i = 0L
+        var currentPage: PageFormat? = None
         var cols = p.columns
         while (i < blocks.size) {
             val f = doc.formats[i]
             cols = f.sectionColumns ?: cols
+            if (f.section?.title !=
+                None &&
+                (f.sectionColumns != None || f.section?.continuous == Some(true))
+            ) {
+                val page = f.section!!.page?.withHeader(engine, f.section)
+                currentPage = if (page == Some(sheet)) None else page
+            }
             var end = i + 1L
             if (f.table) {
                 while (
@@ -711,7 +816,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                         Some(true) &&
                         doc.formats[end].sectionColumns ==
                         None &&
-                        doc.formats[end].start ==
+                        tableStart(end) ==
                         Start.Flow
                 )
                     end += 1L
@@ -719,6 +824,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
             for (r in i..<end) {
                 owner[r] = firstRows.size
                 columns[r] = cols
+                pages[r] = currentPage
             }
             if (forced && !f.table) {
                 var at = blocks[i].start
@@ -736,11 +842,94 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
             } else {
                 firstRows.add(i)
                 pieces.add(blocks[i])
-                breaks.add(f.start)
+                breaks.add(if (f.table) tableStart(i) else f.start)
             }
             i = end
         }
         val starts = pieces.toArray()
+        // Word keeps paragraph marks after a final table and before a
+        // section boundary in the current region. A manual page break
+        // followed by just the section mark requests the same transition.
+        // Keep every source range so caret positions and export stay intact.
+        // Word often anchors the rows of one drawing on consecutive
+        // otherwise empty paragraphs. A label far below its anchor (e.g.
+        // a cover caption) is an overlay, not a row in the flow.
+        val rowsWithArt = MutableArray<Boolean>(starts.size) { _ -> false }
+        fun inFlow(box: FloatBox): Boolean = box.foreground &&
+            box.relativeY ==
+            "paragraph" &&
+            box.wrap ==
+            "wrapNone" &&
+            box.bounds.y <=
+            box.bounds.height &&
+            (box.art?.parts?.size ?: 0L) >
+            0L
+        val attached = MutableArray<Boolean>(starts.size) { _ -> false }
+        if (p.decor?.title != None) {
+            val anchored = MutableArray<Boolean>(starts.size) { _ -> false }
+            for (box in p.objects) {
+                val offset = box.anchor ?: continue
+                val index = blockAt(starts, offset)
+                anchored[index] = true
+                if (inFlow(box) &&
+                    !rowsWithArt[index] &&
+                    doc.input.index.slice(starts[index]).trim() ==
+                    ""
+                )
+                    rowsWithArt[index] = true
+            }
+            var boundary = true
+            var leadingPageBreak = false
+            var j = starts.size
+            while (j > 0L) {
+                j -= 1L
+                val row = firstRows[j]
+                val rule = doc.formats[row]
+                val range = starts[j]
+                val initial = range.start == blocks[row].start
+                val blank = range.start ==
+                    range.end &&
+                    !rule.table &&
+                    !anchored[j] &&
+                    labels[row] ==
+                    "" &&
+                    rule.number?.id ==
+                    None
+                val beforeBreak = range.end < blocks[row].end
+                if (blank &&
+                    !initial &&
+                    !beforeBreak &&
+                    breaks[j] ==
+                    Start.Page &&
+                    boundary &&
+                    (
+                        j +
+                            1L <
+                            starts.size ||
+                            starts[j - 1L] ==
+                            ByteRange(blocks[row].start, blocks[row].start)
+                    )
+                ) {
+                    breaks[j] = Start.Flow
+                }
+                // A table's closing paragraph can be the only thing that
+                // overflows before an explicit break on the next paragraph.
+                // Keep its caret on the table page without consuming the break.
+                val tableEnd = leadingPageBreak &&
+                    row >
+                    0L &&
+                    doc.formats[row - 1L].table &&
+                    initial
+                attached[j] = blank &&
+                    breaks[j] ==
+                    Start.Flow &&
+                    (boundary || beforeBreak || tableEnd) &&
+                    (!initial || rule.sectionColumns == None)
+                leadingPageBreak = blank && initial && beforeBreak && breaks[j + 1L] == Start.Page
+                boundary = (initial && rule.sectionColumns != None) ||
+                    (boundary && blank && initial && !beforeBreak && rule.start == Start.Flow)
+            }
+        }
         val load: (Long) -> DocumentBlock = { j ->
             when (control) {
                 case Some(val work) ->
@@ -759,11 +948,12 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                             blocks,
                             row,
                             end,
-                            sheet.columnWidth(columns[row]),
+                            (pages[row] ?: sheet).columnWidth(columns[row]),
                             j,
                             delivery?.firstPages != None,
                             control,
-                            blocks[end - 1L].end < prefix || blocks[row].start > suffix
+                            blocks[end - 1L].end < prefix || blocks[row].start > suffix, pages[row],
+                            Some(breaks[j])
                         )
                     )
             else {
@@ -799,20 +989,50 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                     }
                 }
                 val para = if (p.decor?.title == None) f else spaced(doc.formats, row)
+                // A right tab may intentionally end in the margin (e.g. a TOC
+                // page number). Keep the stop without wrapping the field to a new line.
+                var right = para.rightOutset
+                if (p.decor?.title != None && format.tabs.size > 0L && current.text.contains('\t')
+                ) {
+                    val area = pages[row] ?: sheet
+                    val width = area.columnWidth(columns[row])
+                    for (tab in format.tabs) {
+                        if (tab.alignment != TabAlignment.End) continue
+                        val over = tab.distance + format.endIndent - width
+                        if (over > right && over <= area.right) right = over + fromPoints(0.05)
+                    }
+                }
                 val flow = para.{
+                    rightOutset: right,
                     start: breaks[j],
                     before: if (initial) para.before else 0.0,
                     after: if (finalPiece && !anchor) para.after else 0.0,
-                    keepNext: finalPiece && !anchor && para.keepNext,
+                    keepNext: finalPiece &&
+                        !anchor &&
+                        (
+                            para.keepNext ||
+                                (rowsWithArt[j] && j + 1L < starts.size && rowsWithArt[j + 1L])
+                        ),
                     keepTogether: !anchor && para.keepTogether,
                     sectionColumns: if (initial) para.sectionColumns else None,
                     heading: if (initial) para.heading else 0L
                 }
+                // A bare continuous section mark ends the preceding text. It
+                // has a caret, but does not add a new line before the columns.
+                val sectionMark = attached[j] &&
+                    whole &&
+                    row +
+                    1L <
+                    blocks.size &&
+                    doc.formats[row + 1L].section?.continuous ==
+                    Some(true)
                 val spec = DocumentBlock(
                     BlockContent.Text(current),
                     blockFormat(flow, labels[row]).{
                         marker: if (initial) labels[row] else "",
-                        collapseEmpty: anchor,
+                        page: pages[row],
+                        collapseEmpty: anchor || sectionMark,
+                        keepEmptyOnPage: attached[j],
                         leftOutset: flow.leftOutset + format.startIndent - f.paragraph.startIndent,
                         keepInitialSpacing: p.decor?.title != None
                     }
@@ -828,7 +1048,8 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
 
                 case Some(val offset) -> {
                     val r = blockAt(blocks, offset)
-                    val width = sheet.columnWidth(columns[r])
+                    val region = pages[r] ?: sheet
+                    val width = region.columnWidth(columns[r])
                     if (box.wrap != "") {
                         val side = when (box.wrap) {
                             case "wrapNone" -> WrapSide.Behind
@@ -836,24 +1057,25 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                             else -> WrapSide.Both
                         }
                         val label = box.bounds
-                        val rawX = if (box.relativeX == "page") label.x - sheet.margin else label.x
+                        val rawX = if (box.relativeX == "page") label.x - region.margin else label.x
                         val x = if (side == WrapSide.Behind)
                             rawX
                         else if (rawX < 0.0)
                             0.0
                         else if (rawX + label.width > width) width - label.width else rawX
-                        val y = if (box.relativeY == "margin") label.y + sheet.top else label.y
+                        val y = if (box.relativeY == "margin") label.y + region.top else label.y
                         FloatingObject(
                             FloatAnchor.Block(blockAt(starts, offset)), label.{x: x, y: y}, side =
                                 side,
-                            pageY = box.relativeY == "page" || box.relativeY == "margin"
+                            pageY = box.relativeY == "page" || box.relativeY == "margin",
+                            reserveLine = inFlow(box) && rowsWithArt[blockAt(starts, offset)]
                         )
                     } else {
                         val inline = if (box.bounds.width < width * 0.66)
                             box.bounds.width
                         else
                             width * 0.66
-                        val h = if (box.image == "")
+                        val h = if (!box.hasPicture)
                             box.bounds.height
                         else
                             box.bounds.height * inline / box.bounds.width

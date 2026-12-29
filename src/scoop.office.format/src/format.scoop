@@ -1,0 +1,132 @@
+package scoop.office.format
+
+import scoop.office.cfb.*
+import scoop.json.Json
+import scoop.text.*
+
+/** A parser choice and its input. The bytes are shared unless a recognized
+ * download stamp follows a complete compound file. No model is constructed. */
+public struct OfficeInput(
+    val bytes: Array<Byte>,
+    val format: String,
+    val family: String,
+    val macros: Boolean = false
+)
+
+internal fun unknown(): Nothing = throw IllegalArgumentException(
+    Some("Unsupported or ambiguous Office document")
+)
+
+private fun binary(data: Array<Byte>): OfficeInput {
+    val streams = readCfb(data)
+    var macros = false
+    for (stream in streams) {
+        val name = "/" + stream.name.lowercaseAscii() + "/"
+        if (name.contains("/vba/") ||
+            name.contains("/_vba_project_cur/") ||
+            name.contains("/macros/")
+        )
+            macros = true
+    }
+    val word = cfbStream(streams, "WordDocument")
+    val text = word?.size != None
+    val book = cfbStream(streams, "Workbook")?.size !=
+        None ||
+        cfbStream(streams, "Book")?.size !=
+        None
+    val slides = cfbStream(streams, "PowerPoint Document")?.size != None
+    if (text && !book && !slides)
+        return OfficeInput(
+            data,
+            if (cfbStream(streams, "WpsCustomData")?.size == None)
+                "doc"
+            else if (word!!.size > 10L && (word!![10L].toInt() and 1) != 0) "wpt" else "wps",
+            "text",
+            macros
+        )
+    if (book && !text && !slides)
+        return OfficeInput(
+            data,
+            if (cfbStream(streams, "ETExtData")?.size != None) "et" else "xls",
+            "sheet",
+            macros
+        )
+    if (slides && !text && !book) return OfficeInput(data, "ppt", "slide", macros)
+    return unknown()
+}
+
+/** Templates open as editable documents. This maps only the working
+ * format, never the output file name or the type of a requested write. */
+public fun documentFormat(format: String): String {
+    val ext = format.lowercaseAscii()
+    return when (ext) {
+        case "wpt" -> "wps"
+        case "ett" -> "et"
+        case "dpt" -> "dps"
+        else -> ext
+    }
+}
+
+/** Resolve WPS-compatible variants only after identifying the file family.
+ * The hint is the extension without a dot. A mismatched hint never changes
+ * the family or masks an invalid compound file or ZIP. */
+public fun compatibleVariant(info: OfficeInput, formatHint: String): OfficeInput {
+    val hint = formatHint.lowercaseAscii()
+    val family = when (documentFormat(hint)) {
+        case "wps" -> "text"
+        case "et" -> "sheet"
+        case "dps" -> "slide"
+        else -> return info
+    }
+    if (info.format.endsWith("lite") ||
+        info.family !=
+        family ||
+        info.format ==
+        "wpt" ||
+        info.format ==
+        "odt" ||
+        info.format ==
+        "ods" ||
+        info.format ==
+        "odp"
+    )
+        return info
+    return info.{format: hint}
+}
+
+// Wenku appends an ASCII download stamp after the last complete CFB sector.
+// Never round down a partial sector or relax the compound reader's checks.
+public fun officePayload(bytes: Array<Byte>): Array<Byte> {
+    if (bytes.size < 1576L || bytes.size % 512L != 40L) return bytes
+    val signature = [208, 207, 17, 224, 161, 177, 26, 225]
+    for (i in 0L..<signature.size)
+        if (bytes[i] != signature[i].toByte()) return bytes
+    val at = bytes.size - 40L
+    val shift = bytes[30L].toInt()
+    if (bytes[31L].toInt() != 0 || (shift != 9 && (shift != 12 || at % 4096L != 0L))) return bytes
+    val stamp = "from wenku.baidu.com sign ".toByteArray()
+    for (i in 0L..<stamp.size)
+        if (bytes[at + i] != stamp[i]) return bytes
+    for (i in at + stamp.size..<bytes.size)
+        if (bytes[i].toInt() !in 48..57) return bytes
+    return Array<Byte>(at) { i -> bytes[i] }
+}
+
+/** Detect the actual format from its container. Only ambiguous binary
+ * variants use an extension hint. Programs should read the returned bytes
+ * with the indicated parser, which validates the entire document. */
+public fun inspectOfficeInput(bytes: Array<Byte>, formatHint: String = ""): OfficeInput {
+    if (bytes.size > 134217728L)
+        throw IllegalArgumentException(Some("Office input exceeds 128 MiB"))
+    val data = officePayload(bytes)
+    if (isCfb(data)) return compatibleVariant(binary(data), formatHint)
+    var first = 0L
+    while (first < data.size && (data[first].toInt() == 32 || data[first].toInt() in 9..13))
+        first += 1L
+    if (first < data.size && data[first].toInt() == 123) {
+        if (Json.parse(String.fromUtf8(data))["wordLite"]?.asLong() == Some(1L))
+            return OfficeInput(data, "wordlite", "text")
+        unknown()
+    }
+    return packageInput(data)
+}

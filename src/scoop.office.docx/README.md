@@ -23,8 +23,10 @@ fun reflowSource(bytes: Array<Byte>): DocxDocument = readDocx(bytes)
 - `DocxDocument.blocks` 保留段落与表格的顺序。`sections` 的 `firstBlock` 从零开始。长度统一用磅，自动行距用倍率，百分比表宽用比例。列表层级从零开始，模板里的 `%1` 指第一级。
 - `DocxParagraph.style` 和 `DocxRun.font` 已经合并文档默认值、表格样式、段落与字符样式继承、编号属性以及直接格式。普通文字、链接、内容控件标签、分页符、图片及注释引用由 `DocxRun` 表达。图片保留原始字节、尺寸、浮动方式和定位参照。
 - 新建 `DocxDocument` 默认采用兼容模式 15。读取时若原件缺失模式，`compatibilityMode` 保留为空。`defaultTabStop` 表示文档默认制表距离。`DocxFont.kerningFrom` 保存启用字偶距的字号阈值，零表示关闭。段落标记字号与可见文字各自解析。
+- 分节的 `gridMode`、`linePitch` 和 `gridInTables` 控制行网格与表格适用范围。段落的 `snapToGrid` 可显式覆盖继承值。`characterSpacingControl` 保存东亚标点压缩设置。仅提供 `beforeLines` 或 `afterLines` 时，以 12 磅为参考行高换算，另存时使用换算后的磅值。
+- `DocxPicture.art` 描述来自旧式 OfficeArt 的绘图。矢量部分由 `DocxShape` 表示，支持矩形、文本框、直线、箭头和一级组合。DOCX 中使用 VML 保存这些图元和文字，位图及图元文件保留图像数据。重新导入可恢复本库写出的图形，复杂样式和任意嵌套 VML 仍可能简化。
 - `DocxRun.noteFont` 保存脚注或尾注正文的首个非空文字样式。`DocxDocument.separators` 区分普通分隔线与续页分隔线，写出时同步生成设置引用。复杂的多段注释及自定义分隔图形仍可能简化。
-- `DocxTable` 提供网格、宽度、对齐、缩进、边框颜色以及统一的边框线宽。单元格单独保存段落数组、跨列数、纵向合并标记、填充和内边距。页眉、页脚按节保留默认、首页与偶数页变体。
+- `DocxTable` 提供网格、宽度、对齐、缩进、边框颜色以及统一的边框线宽。单元格单独保存段落数组、跨列数、纵向合并标记、填充和内边距。单元格中块级内容控件内的可见段落按原顺序读取，目录使用已保存的文字和页码。页眉、页脚按节保留默认、首页与偶数页变体。
 - `DocxDocument.styles` 保存段落和字符样式。`DocxStyleSheet.resolve` 逐级合并命名样式，`character` 在段落字体上应用字符样式。`DocxNamedStyle.defined` 和直接格式的 `direct` 位标记区分继承、显式关闭和数值零。制表位按位置合并，可以清除父样式中的单个制表位。
 - `DocxLevel` 记录每级编号的占位符、起始值、重启规则、对齐、缩进、后缀、字符格式和关联段落样式。`DocxPicture.crop` 对应 DrawingML 源矩形，左、上、右、下各用千分之一百分比计量，原图字节保持不变。
 - 简单和复合的 `PAGE`、`NUMPAGES` 域通过 `DocxRun.field` 标识，`text` 保存原显示值。写出时标注域需更新并请求阅读器在打开时刷新。阅读器决定何时重新计算。

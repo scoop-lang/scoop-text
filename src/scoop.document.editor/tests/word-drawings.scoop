@@ -1,0 +1,418 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun wordLine(runs: Array<DocxRun>, height: Double = 18.0): DocxBlock = DocxBlock
+    .Paragraph(DocxParagraph(DocxParagraphStyle(lineRule = "exact", line = height), runs))
+
+@Test
+private class WordBoundaries {
+    @Test fun explicitLeftAlignmentFollowsTheCompatibilityMode() {
+        val style = DocxParagraphStyle(alignment = "left")
+        val line = DocxBlock.Paragraph(DocxParagraph(style, [DocxRun("应急处置，资源分配。")]))
+        val source = DocxDocument([line], characterSpacingControl = "compressPunctuation")
+        val old = importDocument(source.{compatibilityMode: Some(14L)})
+        val current = importDocument(source.{compatibilityMode: Some(15L)})
+        assertEquals(0.5, old.formats[0L].paragraph.eastAsian.compression)
+        assertEquals(0.0, current.formats[0L].paragraph.eastAsian.compression)
+    }
+
+    @Test fun aTableOfOnlyHeaderRowsCanStartOnTheCurrentPage() {
+        val header = DocxParagraph(
+            DocxParagraphStyle(lineRule = "exact", line = 32.0),
+            [DocxRun("行")]
+        )
+        val cell = DocxCell([header], 1L, 180.0, "", "top", "", 0.0, 0.0, 0.0, 0.0)
+        val row = DocxRow([cell], true, false, 0.0, false)
+        val table = DocxTable([row, row, row, row], [180.0], 180.0, 0.0, "start", 0.0, false)
+        val doc = importDocument(
+            DocxDocument(
+                [wordLine([DocxRun("start")], 54.0), DocxBlock.Table(table)],
+                [DocxSection(height = 282.0)]
+            )
+        )
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(doc)
+                assertEquals(2L, book.count)
+                assertEquals(0L, book.pieces[1L].page)
+                assertEquals(5L, book.pieces.size)
+            }
+    }
+
+    @Test fun aContinuousSingleColumnSectionUsesItsOwnNextPageMargin() {
+        val line = wordLine([DocxRun("中文")], 72.0)
+        val first = DocxSection(height = 290.0, top = 66.0)
+        val next = first.{firstBlock: 1L, start: "continuous", top: 24.0}
+        val doc = importDocument(DocxDocument([line, line, line], [first, next]))
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(doc)
+                assertEquals(2L, book.count)
+                assertEquals(0L, book.pieces[1L].page)
+                assertEquals(fromPoints(24.0), book.pieces[2L].y)
+            }
+    }
+
+    @Test fun tableCellRetainsEachParagraphHeightAndSpacing() {
+        val first = DocxParagraphStyle(lineRule = "exact", line = 18.0, after = 3.0)
+        val second = first.{line: 30.0, before: 6.0, after: 0.0, alignment: "right"}
+        val content = [DocxParagraph(first, [DocxRun("甲")]), DocxParagraph(second, [DocxRun("乙")])]
+        val cell = DocxCell(content, 1L, 200.0, "", "top", "", 0.0, 0.0, 0.0, 0.0)
+        val row = DocxRow([cell], false, false, 0.0, false)
+        val table = DocxTable([row], [200.0], 200.0, 0.0, "start", 0.0, false)
+        val doc = importDocument(DocxDocument([DocxBlock.Table(table)]))
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                for (
+                    sample in [
+                        doc,
+                        readStory(saveStory(doc)),
+                        importDocument(readDocx(exportDocument(doc)))
+                    ]
+                ) {
+                    val piece = layout.layout(sample).pieces[0L]
+                    assertEquals(2L, piece.fragment.lines.size)
+                    assertEquals(fromPoints(54.0), piece.fragment.usedBlock)
+                    assertTrue(piece.caret(Position(1L))?.x == None)
+                    assertTrue(piece.caret(Position(6L))?.x != None)
+                }
+            }
+    }
+
+    @Test fun firstAndEvenHeadersUseTheirOwnSpaceWithoutRewritingMargins() {
+        val header = DocxParagraph(
+            DocxParagraphStyle(lineRule = "exact", line = 36.0),
+            [DocxRun("运行页眉")]
+        )
+        val section = DocxSection(
+            top = 24.0, headerDistance = 21.0,
+            titlePage = true, header = DocxBand([header])
+        )
+        val first = wordLine([DocxRun("title")])
+        val next = DocxBlock
+            .Paragraph(DocxParagraph(DocxParagraphStyle(pageBefore = true), [DocxRun("body")]))
+        val doc = importDocument(DocxDocument([first, next, next], [section], evenAndOdd = true))
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(readStory(saveStory(doc)))
+                assertEquals(3L, book.count)
+                assertEquals(fromPoints(24.0), book.pieces[0L].y)
+                assertEquals(fromPoints(24.0), book.pieces[1L].y)
+                assertEquals(fromPoints(57.0), book.pieces[2L].y)
+                assertEquals(24.0, documentModel(doc).sections[0L].top)
+            }
+    }
+
+    @Test fun automaticDigitAndLatinSpacingAreIndependent() {
+        val style = DocxParagraphStyle(autoSpaceDE = false, autoSpaceDN = true)
+        val line = DocxBlock.Paragraph(DocxParagraph(style, [DocxRun("中文A和1")]))
+        val doc = readStory(saveStory(importDocument(readDocx(writeDocx(DocxDocument([line]))))))
+        val p = doc.formats[0L].paragraph
+        assertEquals(0.0, p.hanLatinSpacing)
+        assertTrue(p.hanDigitSpacing!! > 0.0)
+        val copy = importDocument(readDocx(exportDocument(doc))).formats[0L].paragraph
+        assertEquals(0.0, copy.hanLatinSpacing)
+        assertTrue(copy.hanDigitSpacing!! > 0.0)
+    }
+
+    @Test fun closingMarkOfFullTableDoesNotPrecedeABreakOnAnEmptySheet() {
+        val cell = DocxCell(
+            [DocxParagraph(DocxParagraphStyle(), [DocxRun("row")])],
+            1L, 200.0, "", "top", "", 0.0, 0.0, 0.0, 0.0
+        )
+        val row = DocxRow([cell], false, false, 150.0, false)
+        val t = DocxTable([row], [200.0], 200.0, 0.0, "start", 0.0, false)
+        val end = wordLine([DocxRun("\n", breakType = "page"), DocxRun("next")])
+        val blocks = [DocxBlock.Table(t), wordLine([]), end]
+        val story = importDocument(DocxDocument(blocks, [DocxSection(height = 300.0)]))
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val book = layout.layout(story)
+                assertEquals(2L, book.count)
+                assertEquals(0L, book.locate(Position(4L))!!.page)
+                assertEquals(1L, book.locate(Position(story.length))!!.page)
+                val saved = importDocument(readDocx(exportDocument(story)))
+                assertEquals(story.input.text, saved.input.text)
+                assertEquals(2L, layout.layout(saved).count)
+            }
+    }
+
+    @Test fun finalCellBreakMovesTheFollowingRowAndStaysEditable() {
+        fun row(runs: Array<DocxRun>): DocxRow {
+            val p = DocxParagraph(DocxParagraphStyle(), runs)
+            val cell = DocxCell([p], 1L, 300.0, "", "top", "", 0.0, 0.0, 0.0, 0.0)
+            return DocxRow([cell], false, true, 0.0, false)
+        }
+        val rows = [row([DocxRun("A"), DocxRun("\n", breakType = "page")]), row([DocxRun("B")])]
+        val t = DocxTable(rows, [300.0], 300.0, 0.0, "start", 0.0, false)
+        val original = importDocument(DocxDocument([DocxBlock.Table(t)], [DocxSection()]))
+        val saved = readDocx(exportDocument(original))
+        assertEquals(1L, saved.blocks.size)
+        val story = importDocument(saved)
+        assertEquals("A\u{c}\nB", story.input.text)
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val typed = Editor(story)
+                assertEquals(2L, layout.layout(typed.doc).count)
+                typed.move(Position(2L))
+                typed.erase(false)
+                assertEquals(1L, layout.layout(typed.doc).count)
+                typed.undo()
+                assertEquals(2L, layout.layout(typed.doc).count)
+            }
+    }
+
+    @Test fun gridSpacingSurvivesEditingAndBothArchives() {
+        val section = DocxSection(
+            height = 284.0,
+            gridMode = "lines",
+            linePitch = 15.6,
+            gridInTables = true
+        )
+        fun sample(size: Double, snap: Boolean, face: String): Story {
+            val style = DocxParagraphStyle(line = 1.5, snapToGrid = snap)
+            val line = DocxParagraph(style, [DocxRun("示例", DocxFont(eastAsia = face, size = size))])
+            return importDocument(
+                DocxDocument(
+                    Array<DocxBlock>(5L) { _ -> DocxBlock.Paragraph(line) },
+                    [section],
+                    characterSpacingControl = "compressPunctuation"
+                )
+            )
+        }
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                assertEquals(1L, layout.layout(sample(12.0, true, "宋体")).count)
+                assertEquals(2L, layout.layout(sample(12.0, true, "微软雅黑")).count)
+                val tall = readStory(saveStory(sample(14.0, true, "宋体")))
+                assertEquals(2L, layout.layout(tall).count)
+                val source = readDocx(exportDocument(tall))
+                assertEquals(0.5, tall.formats[0L].paragraph.eastAsian.compression)
+                assertEquals("compressPunctuation", source.characterSpacingControl)
+                assertEquals("lines", source.sections[0L].gridMode)
+                assertEquals(15.6, source.sections[0L].linePitch)
+                assertTrue(source.sections[0L].gridInTables)
+                assertEquals(2L, layout.layout(importDocument(source)).count)
+                val off = importDocument(
+                    readDocx(exportDocument(readStory(saveStory(sample(14.0, false, "宋体")))))
+                )
+                assertFalse(off.formats[0L].snapToGrid)
+                assertTrue(off.formats[0L].paragraph.lineGrid == None)
+            }
+    }
+
+    @Test fun marginsAndSheetSizeFollowTheSectionAfterSaving() {
+        val a = DocxSection(width = 400.0, height = 440.0)
+        val b = DocxSection(firstBlock = 1L, width = 460.0, height = 300.0, left = 56.0)
+        val line = wordLine([DocxRun("text")], 90.0)
+        val original = importDocument(DocxDocument([line, line, line], [a, b]))
+        val copy = importDocument(readDocx(exportDocument(readStory(saveStory(original)))))
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(copy)
+                assertEquals(3L, book.count)
+                assertEquals(fromPoints(400.0), book.paperAt(0L).width)
+                assertEquals(fromPoints(460.0), book.canvasPaper.width)
+                assertEquals(fromPoints(56.0), book.paperAt(2L).margin)
+                assertEquals(fromPoints(300.0), book.paperAt(2L).height)
+            }
+    }
+
+    @Test fun rightAlignedTocTabCanReachIntoTheMargin() {
+        val style = DocxParagraphStyle(
+            lineRule = "exact",
+            line = 24.0,
+            tabs = [DocxTab(221.0, "right")]
+        )
+        val row = DocxParagraph(style, [DocxRun("目录\t23")])
+        val section = DocxSection(width = 360.0, height = 206.0)
+        val source = DocxDocument([DocxBlock.Paragraph(row), DocxBlock.Paragraph(row)], [section])
+        Studio()
+            .use { studio ->
+                assertEquals(1L, WordLayout(studio.layout).layout(importDocument(source)).count)
+            }
+    }
+
+    @Test fun pageAndSectionMarksRemainEditableWithoutExtraSheets() {
+        val before = wordLine([DocxRun("front")], 150.0)
+        val cut = DocxRun("\n", breakType = "page")
+        val next = wordLine([cut, DocxRun("sign")], 48.0)
+        val src = DocxDocument(
+            [before, next, wordLine([cut]), wordLine([]), wordLine([DocxRun("body")])],
+            [DocxSection(height = 320.0), DocxSection(firstBlock = 4L, height = 320.0)]
+        )
+        val story = importDocument(src)
+        assertEquals("front\n\u{c}sign\n\u{c}\n\nbody", story.input.text)
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val book = layout.layout(story)
+                assertEquals(3L, book.count)
+                assertEquals(1L, book.locate(Position(8L))!!.page)
+                assertEquals(2L, book.locate(Position(story.length))!!.page)
+                val typed = Editor(story)
+                typed.move(Position(story.length - 5L))
+                typed.type("visible")
+                assertEquals(4L, layout.layout(typed.doc).count)
+                typed.undo()
+                assertEquals(3L, layout.layout(typed.doc).count)
+                assertEquals(
+                    story.input.text,
+                    importDocument(readDocx(exportDocument(story))).input.text
+                )
+            }
+    }
+
+    @Test fun keepExplicitBlankPageBetweenTwoManualBreaks() {
+        val cut = DocxRun("\n", breakType = "page")
+        val source = importDocument(
+            DocxDocument([wordLine([DocxRun("A"), cut, cut, DocxRun("B")])])
+        )
+        Studio().use { studio -> assertEquals(3L, WordLayout(studio.layout).layout(source).count) }
+    }
+
+    @Test fun emptySectionMarkDoesNotInheritAPageOfLineHeight() {
+        val src = DocxDocument(
+            [
+                wordLine([DocxRun("figure")], 140.0),
+                wordLine([], 140.0),
+                wordLine([DocxRun("note")])
+            ],
+            [DocxSection(height = 320.0), DocxSection(firstBlock = 2L, height = 320.0)]
+        )
+        val story = importDocument(src)
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(story)
+                assertEquals(2L, book.count)
+                assertEquals(0L, book.locate(Position(7L))!!.page)
+            }
+    }
+
+    @Test fun groupsAndFloatingTextSurviveEditsAndArchives() {
+        val line = DocxShape(20L, 0.0, 12.0, 100.0, 0.0, arrows = true)
+        val box = DocxShape(1L, 12.0, 20.0, 80.0, 18.0, "标题\r\r")
+        val shape = DocxPicture(
+            "drawing.vml", [], 110.0, 44.0, "", false, "wrapNone", false,
+            "column", "paragraph", 0.0, 0.0, "", "", art = Some(DocxArt(32884L, [], [line, box]))
+        )
+        val floating = shape.{floating: true, art: Some(DocxArt(116L, [], [box]))}
+        val src = DocxDocument(
+            [
+                wordLine(
+                    [
+                        DocxRun("", picture = Some(floating)),
+                        DocxRun("A"),
+                        DocxRun("", picture = Some(shape))
+                    ],
+                    60.0
+                )
+            ]
+        )
+        val e = Editor(importDocument(src))
+        e.type("前")
+        val restored = readStory(saveStory(e.doc))
+        for (copy in [restored, importDocument(readDocx(exportDocument(restored)))]) {
+            assertEquals(1L, copy.paper.objects.size)
+            assertEquals(1L, copy.input.objects.size)
+            assertEquals("标题", copy.paper.objects[0L].art!!.parts[0L].text.trim())
+            val picture = copy.embedded(copy.input.objects[0L].key).picture!!
+            assertEquals(2L, picture.art!!.parts.size)
+            assertTrue(picture.art!!.parts[0L].arrows)
+            assertEquals("标题", picture.art!!.parts[1L].text.trim())
+        }
+    }
+
+    @Test fun coverCaptionBelowTextDoesNotDisplaceTitle() {
+        val caption = DocxShape(202L, 0.0, 0.0, 110.0, 22.0, "caption", false, false)
+        val shape = DocxPicture(
+            "drawing.vml", [], 110.0, 22.0, "", true, "wrapNone", false,
+            "column", "paragraph", 0.0, 144.0, "", "", art = Some(DocxArt(116L, [], [caption]))
+        )
+        val source = importDocument(
+            DocxDocument(
+                [
+                    wordLine([DocxRun("", picture = Some(shape))]),
+                    wordLine([DocxRun("title")], 40.0)
+                ],
+                [DocxSection(height = 320.0)]
+            )
+        )
+        Studio().use { studio -> assertEquals(1L, WordLayout(studio.layout).layout(source).count) }
+    }
+
+    @Test fun pageFrameInFooterStaysDynamicAcrossArchiveAndExport() {
+        val page = DocxShape(
+            202L,
+            0.0,
+            0.0,
+            70.0,
+            22.0,
+            "\u{13} PAGE \u{14}1\u{15}\r\r",
+            false,
+            false
+        )
+        val shape = DocxPicture(
+            "drawing.vml", [], 70.0, 22.0, "", true, "wrapNone", false,
+            "margin", "paragraph", 0.0, 0.0, "", "", art = Some(DocxArt(112L, [], [page]))
+        )
+        val paragraph = DocxParagraph(DocxParagraphStyle(), [DocxRun("", picture = Some(shape))])
+        val doc = DocxDocument(
+            [wordLine([DocxRun("title")])],
+            [DocxSection(footer = DocxBand([paragraph]))]
+        )
+        val edited = Editor(importDocument(doc))
+        edited.type("前")
+        val copy = readDocx(exportDocument(readStory(saveStory(edited.doc))))
+        val picture = copy.sections[0L].footer.normal[0L].runs[0L].picture!!
+        assertTrue(picture.art!!.parts[0L].pageNumber)
+    }
+
+    @Test fun continuousColumnsStartBelowTheSameHeading() {
+        val split = DocxRun("\n", breakType = "column")
+        val blocks = [wordLine([DocxRun("A")], 42.0), wordLine([DocxRun("B"), split, DocxRun("C")])]
+        val s = DocxSection(height = 320.0)
+        val narrow = s.{firstBlock: 1L, start: "continuous", columns: 2L}
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout)
+                    .layout(importDocument(DocxDocument(blocks, [s, narrow])))
+                assertEquals(1L, book.count)
+                val left = book.locate(Position(2L))!!
+                val right = book.locate(Position(4L))!!
+                assertTrue(left.x < right.x)
+                assertEquals(left.y, right.y)
+                assertTrue(left.y >= fromPoints(114.0))
+            }
+    }
+
+    @Test fun fullWidthSectionUsesDeepestColumnOnSamePage() {
+        val split = DocxRun("\n", breakType = "column")
+        val blocks = [
+            wordLine([DocxRun("A")], 70.0),
+            wordLine([split, DocxRun("B")]),
+            wordLine([DocxRun("C")])
+        ]
+        val start = DocxSection(height = 320.0, columns = 2L)
+        val wide = DocxSection(height = 320.0, firstBlock = 2L, start = "continuous")
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val src = DocxDocument(blocks, [start, wide])
+                val doc = importDocument(src)
+                assertEquals(1L, layout.layout(doc).count)
+                val next = src.{sections: [start, wide.{start: "nextPage"}]}
+                assertEquals(2L, layout.layout(importDocument(next)).count)
+                val tall = src.{blocks: [blocks[0L], blocks[1L], wordLine([DocxRun("C")], 123.0)]}
+                assertEquals(2L, layout.layout(importDocument(tall)).count)
+            }
+    }
+}

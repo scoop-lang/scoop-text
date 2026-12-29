@@ -3,7 +3,13 @@ package scoop.document.layout
 import scoop.text.layout.*
 import scoop.text.layout.host.*
 
-internal struct Location(val page: Long, val column: Long, val columns: Long, val top: Double)
+internal struct Location(
+    val page: Long,
+    val column: Long,
+    val columns: Long,
+    val top: Double,
+    val columnTop: Double? = None
+)
 
 internal fun checkPage(spec: DocumentInput, page: Long) {
     if (page < 0L || page >= spec.maxPages)
@@ -42,7 +48,10 @@ internal class Regions(
     private val reserve: Array<Double>,
     blockCount: Long
 ) {
-    val paper = spec.page
+    var paper = spec.page
+    var sectionStart = 0L
+    fun top(page: Long): Double = paper.topAt(page, sectionStart)
+    fun height(page: Long): Double = paper.height - paper.bottom - top(page)
     val objects = ArrayList<FloatPlacement>()
     private val anchored = ArrayList<Long>()
     init {
@@ -100,11 +109,12 @@ internal class Regions(
         val index = pos.column + count
         val page = pos.page + index / pos.columns
         checkPage(spec, page)
-        return Location(page, index % pos.columns, pos.columns, paper.top)
+        val columnTop = if (page == pos.page) pos.columnTop else None
+        return Location(page, index % pos.columns, pos.columns, columnTop ?: top(page), columnTop)
     }
     fun newPage(pos: Location, columns: Long): Location {
         checkPage(spec, pos.page + 1L)
-        return Location(pos.page + 1L, 0L, columns, paper.top)
+        return Location(pos.page + 1L, 0L, columns, top(pos.page + 1L))
     }
     fun obstructed(first: Long, last: Long): Boolean {
         for (obj in objects)
@@ -130,6 +140,15 @@ internal class Regions(
             val r = obj.bounds
             // Non-wrapping overlays may extend into the margins without pushing the anchor.
             if (obj.side == WrapSide.Behind) {
+                if (obj.reserveLine &&
+                    at.top >
+                    top(at.page) &&
+                    at.top +
+                    r.y +
+                    r.height >
+                    bottom(at.page)
+                )
+                    return false
                 objects
                     .add(
                         FloatPlacement(
@@ -140,7 +159,15 @@ internal class Regions(
                     )
                 continue
             }
-            if (r.x < 0.0 || r.x + r.width > width(at) + 0.0001 || r.y + r.height > paper.bodyHeight
+            if (r.x <
+                0.0 ||
+                r.x +
+                r.width >
+                width(at) +
+                0.0001 ||
+                r.y +
+                r.height >
+                (if (obj.pageY) paper.height - paper.bottom else height(at.page))
             )
                 throw LayoutException(LayoutError.Unsupported, "object does not fit anchor column")
             var box = r.{x: left(at) + r.x, y: if (obj.pageY) r.y else at.top + r.y}
@@ -162,6 +189,9 @@ internal class Regions(
                     }
                 }
             }
+            // A page-relative wrapping object cannot cover lines already
+            // composed above its anchor. Retry with the anchor on a fresh page.
+            if (obj.pageY && at.top > top(at.page) && box.y < at.top) return false
             if (box.y + box.height > bottom(at.page) + 0.0001) return false
             objects.add(FloatPlacement(i, at.page, box))
         }
@@ -222,7 +252,7 @@ internal class Regions(
                 exclusions.add(Exclusion(lo, hi, y - pad, y + shape.height + pad))
             }
         }
-        val origin = pos.top - paper.top
+        val origin = pos.top - top(pos.page)
         return if (exclusions.size == 0L)
             rectRegion(extent, Some(remaining(pos)), origin)
         else

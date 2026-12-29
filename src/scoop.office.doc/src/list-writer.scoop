@@ -1,0 +1,112 @@
+package scoop.office.doc
+
+import scoop.collections.HashMap
+import scoop.office.docx.*
+
+// LVL numbers are stored as UTF-16 control characters. rgbxchNums holds
+// their one-based code-unit positions, in order of appearance in Xst.
+private fun Buffer.level(spec: DocxLevel) {
+    val positions = Buffer()
+    val text = Buffer()
+    var percent = false
+    for (ch in spec.pattern) {
+        if (percent) {
+            percent = false
+            if (ch.code in 49..57 && positions.size < 9L) {
+                positions.byte(text.size / 2L + 1L)
+                text.short((ch.code - 49).toLong())
+                continue
+            }
+            text.short(37L)
+        }
+        if (ch == '%') percent = true else text.text(ch.toString())
+    }
+    if (percent) text.short(37L)
+    valid(text.size <= 510L, "list pattern too long")
+    val pap = Buffer()
+    if (spec.left != None) pap.metric(0x845eL, twips(spec.left!!))
+    if (spec.hanging != None) pap.metric(0x8460L, twips(-spec.hanging!!))
+    word(spec.start)
+    byte(listCode(spec.format))
+    val alignment = when (spec.alignment) {
+        case "center" -> 1L
+        case "right" -> 2L
+        else -> 0L
+    }
+    byte(alignment + (if (spec.legal) 4L else 0L) + (if (spec.restart >= 0L) 8L else 0L))
+    add(positions.data())
+    pad(9L - positions.size)
+    byte(
+        when (spec.suffix) {
+            case "space" -> 1L
+            case "nothing" -> 2L
+            else -> 0L
+        }
+    )
+    pad(8L)
+    byte(0L)
+    byte(pap.size)
+    byte(if (spec.restart < 0L) 0L else spec.restart)
+    byte(0L)
+    add(pap.data())
+    short(text.size / 2L)
+    add(text.data())
+}
+
+internal class ListWriter {
+    private val ids = HashMap<String, Long>()
+    private val headers = Buffer()
+    private val levels = Buffer()
+    private val instances = Buffer()
+    private val starts = Buffer()
+    private var count = 0L
+
+    private fun define(n: DocxNumbering, cp: Long): Long {
+        valid(count < 0x7ffL, "too many lists")
+        count += 1L
+        ids[n.id] = count
+        headers.word(count)
+        headers.word(0L)
+        for (_ in 0L..<9L)
+            headers.short(0xfffL)
+        val simple = n.levels.size == 1L
+        headers.byte(if (simple) 1L else 0L)
+        headers.byte(0L)
+        val length = if (simple) 1L else 9L
+        for (i in 0L..<length) {
+            levels
+                .level(
+                    if (i < n.levels.size)
+                        n.levels[i]
+                    else
+                        DocxLevel(pattern = "%" + (i + 1L).toString() + ".")
+                )
+        }
+        // Each instance owns its resolved levels, including any imported overrides.
+        instances.word(count)
+        instances.pad(12L)
+        starts.word(cp)
+        return count
+    }
+
+    fun paragraph(properties: Buffer, n: DocxNumbering, cp: Long) {
+        valid(n.levels.size in 1L..9L && n.level in 0L..<n.levels.size, "list level")
+        val id = ids[n.id] ?: define(n, cp)
+        properties.option(0x260aL, n.level)
+        properties.metric(0x460bL, id)
+    }
+
+    fun write(table: Buffer, record: (Long, Array<Byte>) -> Unit) {
+        if (count == 0L) return
+        val list = Buffer()
+        list.short(count)
+        list.add(headers.data())
+        record(73L, list.data())
+        table.add(levels.data())
+        val lfo = Buffer()
+        lfo.word(count)
+        lfo.add(instances.data())
+        lfo.add(starts.data())
+        record(74L, lfo.data())
+    }
+}

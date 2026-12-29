@@ -1,6 +1,8 @@
 package scoop.document.editor
 
 import scoop.json.*
+import scoop.document.layout.PageFormat
+import scoop.io.encoding.Base64
 import scoop.office.docx.*
 import scoop.text.layout.host.CellInsets
 import scoop.text.*
@@ -70,7 +72,9 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
     add(str(s.language))
     add(real(s.tracking))
     add(real(s.wordSpacing))
-    if (s.features.size !=
+    if (s.lineBoxEm !=
+        None ||
+        s.features.size !=
         0L ||
         s.heightFactor !=
         None ||
@@ -85,8 +89,9 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
                     add(str(name))
             }
         )
-    if (s.heightFactor != None || s.features.size != 0L) add(real(s.heightFactor ?: 0.0))
-    if (s.features.size != 0L)
+    if (s.lineBoxEm != None || s.heightFactor != None || s.features.size != 0L)
+        add(real(s.heightFactor ?: 0.0))
+    if (s.lineBoxEm != None || s.features.size != 0L)
         add(
             jsonArray {
                 for (f in s.features)
@@ -98,6 +103,7 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
                     )
             }
         )
+    if (s.lineBoxEm != None) add(real(s.lineBoxEm!!))
 }
 
 private fun readStyle(a: JsonValue): RunStyle {
@@ -122,6 +128,7 @@ private fun readStyle(a: JsonValue): RunStyle {
         language: a[5L].asString(),
         tracking: a.realAt(6L),
         wordSpacing: a.realAt(7L),
+        lineBoxEm: if (a.size > 11L) Some(a.realAt(11L)) else None,
         heightFactor: if (a.size > 9L && a.realAt(9L) != 0.0) Some(a.realAt(9L)) else None,
         features: if (a.size > 10L)
             Array<Feature>(a[10L].size) { i ->
@@ -156,13 +163,28 @@ private fun storedLines(lines: Array<BandLine>): JsonValue = jsonArray {
                 )
                 add(flag(line.positional))
                 add(flag(line.implicitSpacing))
-                if (line.cachedFields.size > 0L)
+                if (line.cachedFields.size > 0L || line.picture?.part != None)
                     add(
                         jsonArray {
                             for (value in line.cachedFields)
                                 add(str(value))
                         }
                     )
+                if (line.picture?.part != None) {
+                    val pic = line.picture!!
+                    add(
+                        jsonArray {
+                            add(str(pic.part))
+                            add(str(Base64.Default.encode(pic.data)))
+                            add(real(pic.width))
+                            add(real(pic.height))
+                            add(flag(pic.floating))
+                            add(real(pic.x))
+                            add(real(pic.y))
+                            if (pic.art?.flags != None) add(savedArt(pic.art!!))
+                        }
+                    )
+                }
             }
         )
 }
@@ -186,7 +208,30 @@ private fun loadLines(value: JsonValue): Array<BandLine> = Array<BandLine>(value
             cachedFields: if (a.size > 10L)
                 Array<String>(a[10L].size) { j -> a[10L][j].asString() }
             else
-                []
+                [],
+            picture: if (a.size > 11L) {
+                val pic = a[11L]
+                Some(
+                    DocxPicture(
+                        pic[0L].asString(),
+                        Base64.Default.decode(pic[1L].asString()),
+                        pic.realAt(2L),
+                        pic.realAt(3L),
+                        "",
+                        pic[4L].asBoolean(),
+                        "wrapNone",
+                        false,
+                        "margin",
+                        "paragraph",
+                        pic.realAt(5L),
+                        pic.realAt(6L),
+                        "",
+                        "",
+                        art = if (pic.size > 7L) Some(loadedArt(pic[7L])) else None
+                    )
+                )
+            } else
+                None
         }
 }
 
@@ -209,7 +254,36 @@ private fun decoration(d: PageDecor): JsonValue = jsonArray {
     add(flag(d.evenOdd))
     add(real(d.above))
     add(real(d.below))
-    if (d.firstNumber != None) add(num(d.firstNumber!!))
+    val extra = d.headerClearance !=
+        0.0 ||
+        d.page !=
+        None ||
+        d.gridMode !=
+        "" ||
+        d.linePitch >
+        0.0 ||
+        d.gridInTables
+    if (d.continuous || extra) {
+        add(num(d.firstNumber ?: -1L))
+        add(flag(d.continuous))
+        if (extra) {
+            add(str(d.gridMode))
+            add(real(d.linePitch))
+            add(flag(d.gridInTables))
+            if (d.page != None) {
+                val f = d.page!!
+                add(real(f.width))
+                add(real(f.height))
+                add(real(f.margin))
+                add(real(f.gap))
+                add(num(f.columns))
+                add(real(f.right))
+                add(real(f.top))
+                add(real(f.bottom))
+            }
+            if (d.headerClearance != 0.0) add(real(d.headerClearance))
+        }
+    } else if (d.firstNumber != None) add(num(d.firstNumber!!))
 }
 
 private fun loadDecoration(value: JsonValue?): PageDecor? {
@@ -217,7 +291,24 @@ private fun loadDecoration(value: JsonValue?): PageDecor? {
     return Some(
         PageDecor(
             loadBand(a[0L]), loadBand(a[1L]), a[2L].asBoolean(), a[3L].asBoolean(),
-            a.realAt(4L), a.realAt(5L), if (a.size > 6L) Some(a.longAt(6L)) else None
+            a.realAt(4L), a.realAt(5L), if (a.size > 6L && a.longAt(6L) >= 0L)
+                Some(a.longAt(6L))
+            else
+                None,
+            a.size > 7L && a[7L].asBoolean(),
+            if (a.size > 8L) a[8L].asString() else "",
+            if (a.size > 9L) a.realAt(9L) else 0.0,
+            a.size > 10L && a[10L].asBoolean(),
+            if (a.size > 18L)
+                Some(
+                    PageFormat(
+                        a.realAt(11L), a.realAt(12L), a.realAt(13L), a.realAt(14L),
+                        a.longAt(15L), Some(a.realAt(16L)), Some(a.realAt(17L)), Some(a.realAt(18L))
+                    )
+                )
+            else
+                None,
+            if (a.size == 12L) a.realAt(11L) else if (a.size > 19L) a.realAt(19L) else 0.0
         )
     )
 }
@@ -381,6 +472,13 @@ private fun loadTabs(value: JsonValue?): Array<TabStop> {
 
 private fun rule(f: Format): JsonValue = jsonObject {
     val p = f.paragraph
+    if (p.hanLatinSpacing != 0.0) add("hanLatinSpacing", real(p.hanLatinSpacing))
+    if (p.hanDigitSpacing != None) add("hanDigitSpacing", real(p.hanDigitSpacing!!))
+    if (!f.snapToGrid) add("snapToGrid", flag(false))
+    if (p.lineGrid != None) {
+        add("lineGrid", real(p.lineGrid!!.pitch))
+        add("gridEm", real(p.lineGrid!!.emHeight))
+    }
     if (p.useRunMetrics) add("useRunMetrics", flag(true))
     if (p.advanceQuantum != None) add("advanceQuantum", real(p.advanceQuantum!!))
     if (p.leadingBefore != 0.5) add("leadingBefore", real(p.leadingBefore))
@@ -406,6 +504,7 @@ private fun rule(f: Format): JsonValue = jsonObject {
         )
     if (p.defaultTab != None) add("defaultTab", real(p.defaultTab!!))
     if (p.tabOrigin != 0.0) add("tabOrigin", real(p.tabOrigin))
+    if (p.eastAsian.compression != 0.0) add("compression", real(p.eastAsian.compression))
     if (p.eastAsian.hanging > 0.0) add("punctuation", real(p.eastAsian.hanging))
     if (p.eastAsian.extraHanging != "") add("extraHanging", str(p.eastAsian.extraHanging))
     if (f.section?.title != None) add("section", decoration(f.section!!))
@@ -479,6 +578,12 @@ private fun readRule(v: JsonValue): Format {
     val factor = s.realAt(5L)
     check(s.realAt(0L) >= 0.0 && s.realAt(1L) >= 0.0 && factor >= 0.0 && f.longAt(2L) in 1L..64L)
     val p = ParagraphFormat(
+        hanLatinSpacing = v["hanLatinSpacing"]?.asDouble() ?: 0.0,
+        hanDigitSpacing = v["hanDigitSpacing"]?.asDouble(),
+        lineGrid = if (v["lineGrid"]?.asDouble() == None)
+            None
+        else
+            Some(LineGrid(v.field("lineGrid").asDouble(), v.field("gridEm").asDouble())),
         useRunMetrics = v["useRunMetrics"]?.asBoolean() ?: false, advanceQuantum = v[
             "advanceQuantum"
         ]
@@ -491,7 +596,9 @@ private fun readRule(v: JsonValue): Format {
         tabs = loadTabs(v["tabs"]), defaultTab = v["defaultTab"]?.asDouble(),
         tabOrigin = v["tabOrigin"]?.asDouble() ?: 0.0,
         eastAsian = EastAsianRules(
-            hanging = v["punctuation"]?.asDouble() ?: 0.0,
+            compression = v["compression"]?.asDouble() ?: 0.0, hanging = v["punctuation"]
+                ?.asDouble() ?:
+                0.0,
             extraHanging = v["extraHanging"]?.asString() ?: ""
         ),
         alignment = aligns[a.index(0L, aligns.size)], lastAlignment = aligns[
@@ -518,7 +625,9 @@ private fun readRule(v: JsonValue): Format {
         styleName, number = loadNumbering(v["listSource"]), markerWidth = v["markerWidth"]
             ?.asDouble(),
         row = loadRow(v["row"]), section = loadDecoration(v["section"]),
-        sourceStyle = v["sourceStyle"]?.asString() ?: "", direct = v["direct"]?.asLong() ?: 0L,
+        snapToGrid = v["snapToGrid"]?.asBoolean() ?: true, sourceStyle = v["sourceStyle"]
+            ?.asString() ?:
+            "", direct = v["direct"]?.asLong() ?: 0L,
         contextual = v["contextual"]
             ?.asBoolean() ?:
             false, hanging = v["hanging"]?.asDouble(),
@@ -540,6 +649,48 @@ private fun readRule(v: JsonValue): Format {
 
 /** Version one stores the formats produced by the editor, never native resources. */
 public fun saveStory(doc: Story): String = Json.stringify(storyData(doc))
+
+// Keep shape metadata in Word Lite as well as the normal Office save
+// path. The data is passive. Rendering uses only the bounded primitives.
+private fun savedArt(art: DocxArt): JsonValue = jsonArray {
+    add(num(art.flags))
+    add(str(Base64.Default.encode(art.container)))
+    for (part in art.parts)
+        add(
+            jsonArray {
+                add(num(part.kind))
+                add(real(part.x));
+                add(real(part.y));
+                add(real(part.width));
+                add(real(part.height))
+                add(str(part.text))
+                add(flag(part.stroke));
+                add(flag(part.fill));
+                add(flag(part.arrows));
+                add(flag(part.dash))
+            }
+        )
+}
+
+private fun loadedArt(a: JsonValue): DocxArt {
+    check(a.size in 2L..1026L && a.longAt(0L) in 0L..65535L)
+    val parts = Array<DocxShape>(a.size - 2L) { i ->
+        val row = a[i + 2L]
+        check(
+            row.size ==
+                10L &&
+                (row.longAt(0L) == 1L || row.longAt(0L) == 20L || row.longAt(0L) == 202L)
+        )
+        for (k in 1L..4L)
+            check(row.realAt(k).isFinite() && row.realAt(k) >= -32768.0 && row.realAt(k) <= 32768.0)
+        DocxShape(
+            row.longAt(0L), row.realAt(1L), row.realAt(2L), row.realAt(3L), row.realAt(4L), row[5L]
+                .asString(),
+            row[6L].asBoolean(), row[7L].asBoolean(), row[8L].asBoolean(), row[9L].asBoolean()
+        )
+    }
+    return DocxArt(a.longAt(0L), Base64.Default.decode(a[1L].asString()), parts)
+}
 
 private fun storyData(doc: Story): JsonValue {
     val p = doc.paper
@@ -590,6 +741,8 @@ private fun storyData(doc: Story): JsonValue {
                 }
             )
         if (p.defaultTabStop != None) add("defaultTabStop", real(p.defaultTabStop!!))
+        if (p.characterSpacingControl != "")
+            add("characterSpacingControl", str(p.characterSpacingControl))
         if (p.compatibilityMode != None) add("compatibilityMode", num(p.compatibilityMode!!))
         if (p.marginRight != None || p.marginTop != None || p.marginBottom != None)
             add(
@@ -638,6 +791,10 @@ private fun storyData(doc: Story): JsonValue {
                             add(real(o.size.block))
                             val kind = doc.objectKind(o.key)
                             if (kind != "badge") add(str(kind))
+                            val picture = doc.embedded(o.key).picture
+                            if (picture?.part != None && picture!!.art?.flags != None)
+                                add(savedArt(picture!!.art!!))
+                            Unit
                         }
                     )
             }
@@ -681,19 +838,27 @@ private fun storyData(doc: Story): JsonValue {
                                     add(num(offset))
                                 }
 
-                                case None -> check(item.image == "")
+                                case None -> check(!item.hasPicture)
                             }
-                            if (item.image != "") add(str(item.image))
-                            if (item.wrap != "" || item.crop != DocxCrop()) {
+                            if (item.hasPicture) add(str(item.image))
+                            if (item.wrap !=
+                                "" ||
+                                item.crop !=
+                                DocxCrop() ||
+                                item.art?.flags !=
+                                None
+                            ) {
                                 add(str(item.wrap))
                                 add(flag(item.foreground))
                                 add(str(item.relativeX))
                                 add(str(item.relativeY))
-                                if (item.crop != DocxCrop()) {
+                                if (item.crop != DocxCrop() || item.art?.flags != None) {
                                     add(num(item.crop.left))
                                     add(num(item.crop.top))
                                     add(num(item.crop.right))
                                     add(num(item.crop.bottom))
+                                    if (item.art?.flags != None) add(savedArt(item.art!!))
+                                    Unit
                                 }
                             }
                         }
@@ -808,7 +973,19 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             val kind = a[7L].asString()
             val source = a[4L].asString()
             val art = embeddedArt(kind, source, host)
-            embeds.add(Embed(key, kind))
+            if (a.size > 8L && kind.startsWith("image:")) {
+                val shape = loadedArt(a[8L])
+                val parts = kind.split(':')
+                val data = Base64.Default.decode(parts[3L])
+                val image = DocxPicture(
+                    if (shape.parts.size > 0L) "drawing.vml" else picturePart(data),
+                    data, art.width * 0.75, art.height * 0.75, source, false, "wrapNone", false,
+                    "column", "paragraph",
+                    0.0, 0.0, "", "", imageCrop(parts), Some(shape)
+                )
+                embeds.add(Embed(key, "image:", Some(image)))
+            } else
+                embeds.add(Embed(key, kind))
             InlineItem(
                 key,
                 a.range(),
@@ -846,7 +1023,9 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             LayoutRect(a.realAt(1L), a.realAt(2L), a.realAt(3L), a.realAt(4L)),
             a[5L].asString(),
             anchor,
-            if (a.size > 7L) checkedImage(a[7L].asString()) else "",
+            if (a.size > 16L)
+                a[7L].asString()
+            else if (a.size > 7L) checkedImage(a[7L].asString()) else "",
             if (a.size > 8L) a[8L].asString() else "", a.size > 9L && a[9L].asBoolean(),
             if (a.size > 10L) a[10L].asString() else "column", if (a.size > 11L)
                 a[11L].asString()
@@ -855,7 +1034,8 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             if (a.size > 15L)
                 DocxCrop(a.longAt(12L), a.longAt(13L), a.longAt(14L), a.longAt(15L))
             else
-                DocxCrop()
+                DocxCrop(),
+            if (a.size > 16L) Some(loadedArt(a[16L])) else None
         )
     }
     val p = v.field("paper")
@@ -884,7 +1064,7 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         Array<NoteDivider>(v["noteRules"]?.size ?: 0L) { i ->
             val rule = v.field("noteRules")[i]
             NoteDivider(loadLines(rule[0L])[0L], rule[1L].asBoolean(), rule[2L].asBoolean())
-        }
+        }, v["characterSpacingControl"]?.asString() ?: ""
     )
     val authors = v["noteAuthors"]
     val references = v["noteReferences"]

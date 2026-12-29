@@ -58,6 +58,7 @@ private fun bandParagraphs(lines: Array<BandLine>, cached: Boolean = false): Arr
         val line = lines[i]
         val font = docxFont(line.style)
         val items = ArrayList<DocxRun>()
+        if (line.picture?.part != None) items.add(DocxRun("", font, picture = line.picture))
         var index = 0L
         val chunks = if (line.positional) line.text.split('\t') else [line.text]
         for (col in 0L..<chunks.size) {
@@ -96,7 +97,27 @@ private fun exportBand(b: PageBand, cached: Boolean): DocxBand = DocxBand(
     bandParagraphs(b.even, cached)
 )
 
-private fun picturePart(data: Array<Byte>): String {
+internal fun picturePart(data: Array<Byte>): String {
+    if (data.size >= 4L) {
+        val first = data[0L].toInt()
+        if ((first == 73 || first == 77) && data[1L] == data[0L]) return "image.tiff"
+        if (data.size >= 18L && (first == 1 || first == 2) && data[2L].toInt() == 9)
+            return "image.wmf"
+        if (data.size >=
+            88L &&
+            first ==
+            1 &&
+            data[40L].toInt() ==
+            32 &&
+            data[41L].toInt() ==
+            69 &&
+            data[42L].toInt() ==
+            77 &&
+            data[43L].toInt() ==
+            70
+        )
+            return "image.emf"
+    }
     if (data.size >= 3L && data[0L].toInt() == 71 && data[1L].toInt() == 73) return "image.gif"
     if (data.size >= 2L && (data[0L].toInt() and 255) == 255) return "image.jpeg"
     return "image.png"
@@ -106,9 +127,11 @@ private fun toPicture(box: FloatBox): DocxPicture {
     val r = box.bounds
     val data = Base64.Default.decode(box.image)
     return DocxPicture(
-        picturePart(data), data, points(r.width), points(r.height), box.caption, true,
+        if ((box.art?.parts?.size ?: 0L) > 0L) "drawing.vml" else picturePart(data), data, points(
+            r.width
+        ), points(r.height), box.caption, true,
         if (box.wrap == "") "wrapSquare" else box.wrap, box.wrap != "" && !box.foreground,
-        box.relativeX, box.relativeY, points(r.x), points(r.y), "", "", box.crop
+        box.relativeX, box.relativeY, points(r.x), points(r.y), "", "", box.crop, box.art
     )
 }
 
@@ -154,7 +177,10 @@ internal fun paragraphProperties(
         )
     }
     return DocxParagraphStyle(
-        id = id, direct = f.direct, font = font, alignment = alignment, before = points(f.before),
+        autoSpaceDE = p.hanLatinSpacing > 0.0,
+        autoSpaceDN = (p.hanDigitSpacing ?: p.hanLatinSpacing) > 0.0,
+        id = id, direct = f.direct, snapToGrid = f.snapToGrid, font = font, alignment = alignment,
+        before = points(f.before),
         after = points(f.after), line = leading, lineRule = how, left = points(
             p.startIndent - f.leftOutset
         ) +
@@ -195,16 +221,20 @@ private class Exporter(private val doc: Story) {
             exportBand(style!!.footer, cached)
         else
             DocxBand(bandParagraphs([BandLine(paper.footer + "{PAGE}", body, "left")]))
+        val page = (style?.page ?: None) ?: paper.sheet()
         sections
             .add(
                 DocxSection(
-                    first, points(paper.width), points(paper.height), points(paper.margin),
-                    points(paper.right), points(paper.top), points(paper.bottom), columns, points(
-                        paper.gap
+                    first, points(page.width), points(page.height), points(page.margin),
+                    points(page.right), points(page.top), points(page.bottom), columns, points(
+                        page.gap
                     ),
-                    "nextPage", style?.firstNumber ?: None, points(style?.above ?: paper.top / 2.0),
-                    points(style?.below ?: paper.bottom / 2.0), style?.title ?: false, header,
-                    footer
+                    if (style?.continuous == Some(true)) "continuous" else "nextPage", style
+                        ?.firstNumber ?:
+                        None, points(style?.above ?: page.top / 2.0),
+                    points(style?.below ?: page.bottom / 2.0), style?.title ?: false, header,
+                    footer, style?.gridMode ?: "", style?.linePitch ?: 0.0, style?.gridInTables ?:
+                        false
                 )
             )
     }
@@ -337,7 +367,7 @@ private class Exporter(private val doc: Story) {
             }
             for (obj in paper.objects) {
                 val anchor = obj.anchor ?: continue
-                if (obj.image == "") continue
+                if (!obj.hasPicture) continue
                 if (anchor == pos)
                     runs.add(DocxRun("", current, picture = Some(toPicture(obj))))
                 else if (anchor > pos) stop = minSize(stop, anchor)
@@ -411,8 +441,17 @@ private class Exporter(private val doc: Story) {
                     break
                 }
                 if (obj.range.start != pos) continue
-                val kind = doc.objectKind(obj.key)
-                if (kind.startsWith("page:")) {
+                val entry = doc.embedded(obj.key)
+                val kind = entry.kind
+                if (entry.picture?.part != None) {
+                    val source = entry.picture!!
+                    val picture = source.{
+                        width: points(obj.size.inline),
+                        height: points(obj.size.block),
+                        description: obj.alternateText
+                    }
+                    runs.add(DocxRun("", current, url, Some(picture)))
+                } else if (kind.startsWith("page:")) {
                     runs
                         .add(
                             DocxRun(
@@ -473,7 +512,7 @@ private class Exporter(private val doc: Story) {
             boundaries(runs, pos, false)
         }
         for (obj in paper.objects)
-            if (obj.anchor == Some(range.end) && obj.image != "")
+            if (obj.anchor == Some(range.end) && obj.hasPicture)
                 runs.add(DocxRun("", font, picture = Some(toPicture(obj))))
         boundaries(runs, range.end, true)
         for (change in doc.changes)
@@ -509,9 +548,9 @@ private class Exporter(private val doc: Story) {
     private fun table(start: Long): Long {
         val meta = doc.formats[start].row
         val rows = ArrayList<DocxRow>()
-        val width = points(
-            (paper.bodyWidth - (columns - 1L).toDouble() * paper.gap) / columns.toDouble()
-        )
+        val page = sections[sections.size - 1L]
+        val width = (page.width - page.left - page.right - (columns - 1L).toDouble() * page.gap) /
+            columns.toDouble()
         val first = doc.cellsIn(ranges[start])
         val raw = meta?.grid ?: []
         val grid = if (raw.size > 0L)
@@ -643,7 +682,7 @@ private class Exporter(private val doc: Story) {
                     rule.endnote,
                     rule.continuation
                 )
-            }, doc.exportStyleSheet()
+            }, doc.exportStyleSheet(), paper.characterSpacingControl
         )
     }
 }

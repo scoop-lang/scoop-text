@@ -32,22 +32,67 @@ internal fun checkedImage(data: String): String {
     return data
 }
 
-private class Picture(val key: String, val resource: Image)
+private class Picture(val key: String, val bytes: Array<Byte>?, val resource: Image) {
+    val pixels = resource.width.toLong() * resource.height.toLong()
+}
 
+// Several thumbnails and the active page share the same working set.
+// Bound retained pixel memory as well as entry count. A single oversized
+// image lives until the next miss so the caller can always draw it.
 internal class PictureCache : Closeable {
     private val entries = ArrayList<Picture>()
-    fun get(key: String): Image {
-        for (entry in entries)
-            if (entry.key == key) return entry.resource
-        val image = decodePicture(Base64.Default.decode(key))
-        if (entries.size >= 8L) entries.removeAt(0L).resource.close()
-        entries.add(Picture(key, image))
-        return image
+    private var pixels = 0L
+    fun get(
+        key: String,
+        studio: Studio,
+        extra: (Studio, Array<Byte>) -> Image?,
+        bytes: Array<Byte>? = None
+    ): Image {
+        var i = entries.size
+        while (i > 0L) {
+            i -= 1L
+            val entry = entries[i]
+            val hit = when (bytes) {
+                case Some(val source) -> entry.bytes?.size != None && entry.bytes!! === source
+                case None -> entry.bytes?.size == None && entry.key == key
+            }
+            if (hit) {
+                if (i != entries.size - 1L) entries.add(entries.removeAt(i))
+                return entry.resource
+            }
+        }
+        val data = bytes ?: Base64.Default.decode(key)
+        // A later page or thumbnail can encounter an invalid image long
+        // after opening. Cache the failure too, without changing the source.
+        val decoded = try {
+            extra(studio, data) ?: decodePicture(data)
+        } catch (_: GraphicsException) {
+            RasterSurface(200, 64)
+                .use { surface ->
+                    surface
+                        .draw { canvas ->
+                            canvas.clear(wash)
+                            studio.label(canvas, "图片无法显示", 40.0, 18.0, 20.0, faint)
+                        }
+                    surface.snapshot()
+                }
+        }
+        val item = Picture(key, bytes, decoded)
+        while (entries.size > 0L && (entries.size >= 32L || pixels + item.pixels > 25165824L)) {
+            val removed = entries.removeAt(0L)
+            pixels -= removed.pixels
+            removed.resource.close()
+        }
+        entries.add(item)
+        pixels += item.pixels
+        return item.resource
     }
+
     public override fun close() {
         for (entry in entries)
             entry.resource.close()
         entries.clear()
+        pixels = 0L
     }
 }
 
@@ -67,7 +112,7 @@ public fun insertPicture(editor: Editor, bytes: Array<Byte>, at: Long = editor.r
         }
     val next = ArrayList<FloatBox>()
     for (box in paper.objects)
-        if (box.anchor != Some(at) || box.image == "") next.add(box)
+        if (box.anchor != Some(at) || !box.hasPicture) next.add(box)
     next.add(FloatBox(0L, bounds, "图片", Some(at), Base64.Default.encode(bytes)))
     editor.setPaper(paper.{objects: next.toArray()})
 }
@@ -78,7 +123,7 @@ public fun removePicture(editor: Editor) {
     val row = blockAt(blocks, editor.range.start)
     val next = ArrayList<FloatBox>()
     for (box in doc.paper.objects)
-        if (box.image == "" || box.anchor == None || blockAt(blocks, box.anchor!!) != row)
+        if (!box.hasPicture || box.anchor == None || blockAt(blocks, box.anchor!!) != row)
             next.add(box)
     if (next.size != doc.paper.objects.size) editor.setPaper(doc.paper.{objects: next.toArray()})
 }
@@ -141,7 +186,7 @@ internal fun Editor.pictureAtCaret(): SelectedPicture? {
     for (i in 0L..<doc.paper.objects.size) {
         val box = doc.paper.objects[i]
         val at = box.anchor ?: continue
-        if (box.image == "" || at !in row.start..row.end) continue
+        if (!box.hasPicture || at !in row.start..row.end) continue
         val delta = maxSize(at, range.start) - minSize(at, range.start)
         if (delta < distance) {
             selected = Some(SelectedPicture(box.crop, floating = i))
@@ -152,14 +197,17 @@ internal fun Editor.pictureAtCaret(): SelectedPicture? {
         val item = doc.input.objects[i]
         val at = item.range.start
         if (at !in row.start..row.end) continue
-        val kind = doc.objectKind(item.key)
+        val entry = doc.embedded(item.key)
+        val kind = entry.kind
         if (!kind.startsWith("image:")) continue
         val delta = if (range.start > item.range.end)
             range.start - item.range.end
         else
             maxSize(0L, at - range.start)
         if (delta <= distance) {
-            selected = Some(SelectedPicture(imageCrop(kind.split(':')), inlineIndex = i))
+            selected = Some(
+                SelectedPicture(entry.picture?.crop ?: imageCrop(kind.split(':')), inlineIndex = i)
+            )
             distance = delta
         }
     }

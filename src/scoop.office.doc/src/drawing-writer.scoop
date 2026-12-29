@@ -1,0 +1,326 @@
+package scoop.office.doc
+
+import scoop.office.docx.*
+import scoop.text.*
+
+// Regenerate indexes, never reuse source stream offsets. Every emitted
+// anchor owns one OfficeArt shape or a whole group, including its children.
+internal class DrawingWriter {
+    private var base = 1024L
+    private var imageBase = 0L
+    private val clusters: Long get() = (shapeCount + 1023L) / 1024L
+    val hasText: Boolean get() = owners.size != 0L
+    private val textPositions = Buffer()
+    private val textCodes = Buffer()
+    val hasTextFields: Boolean get() = textCodes.size > 0L
+
+    fun after(body: DrawingWriter) {
+        base = body.base + body.clusters * 1024L
+        imageBase = body.pictures.size
+    }
+
+    fun textFields(end: Long): Array<Byte> {
+        textPositions.word(end)
+        textPositions.add(textCodes.data())
+        return textPositions.data()
+    }
+
+    private val positions = Buffer()
+    private val spas = Buffer()
+    private val shapes = Buffer()
+    private val pictures = ArrayList<DocxPicture>()
+    private val textboxes = ArrayList<DocxShape>()
+    private val owners = ArrayList<Long>()
+    private val starts = Buffer()
+    private val fieldPositions = Buffer()
+    val fields = Buffer()
+    private var shapeCount = 1L
+    val count: Long get() = positions.size / 4L
+
+    fun field(cp: Long, kind: Long) {
+        fieldPositions.word(cp)
+        fields.short(kind)
+    }
+    fun fieldTable(end: Long): Array<Byte> {
+        fieldPositions.word(end)
+        fieldPositions.add(fields.data())
+        return fieldPositions.data()
+    }
+
+    fun anchor(cp: Long, pic: DocxPicture): Long {
+        val art = pic.art!!
+        val src = if (art.container.size == 0L) fromVector(pic) else art.container
+        val top = src.artRecord(0L, src.size)
+        valid(
+            top.end == src.size && (top.type == 0xf004L || top.type == 0xf003L),
+            "shape container"
+        )
+        val copy = MutableArray<Byte>(src.size) { i -> src[i] }
+        val first = base + shapeCount
+        var part = 0L
+        for (node in if (top.type == 0xf004L) [top] else src.children(top)) {
+            valid(node.type == 0xf004L, "nested drawing group")
+            val sp = src.child(node, 0xf00aL, 8L) ?:
+                throw IllegalArgumentException(Some("Missing FSP"))
+            val id = base + shapeCount
+            shapeCount += 1L
+            copy.put(sp.body, id, 4L)
+            val blip = src.property(node, 260L)
+            if (blip != None) {
+                valid(art.parts.size == 0L && pic.data.size >= 8L, "image reference")
+                pictures.add(pic)
+                copy.put(blip!!, imageBase + pictures.size, 4L)
+            }
+            if (sp.instance != 1L && sp.instance != 20L && sp.instance != 202L) continue
+            valid(part < art.parts.size, "drawing part")
+            val shape = art.parts[part]
+            part += 1L
+            val tx = src.child(node, 0xf00dL, 4L) ?: continue
+            valid(textboxes.size < 65534L, "textbox count")
+            textboxes.add(shape)
+            owners.add(id)
+            val index = textboxes.size shl 16L
+            copy.put(tx.body, index, 4L)
+            val prop = src.property(node, 128L)
+            if (prop != None) copy.put(prop!!, index, 4L)
+        }
+        shapes.add(copy.toArray())
+        positions.word(cp)
+        spas.word(first)
+        spas.word(twips(pic.x))
+        spas.word(twips(pic.y))
+        val line = art.parts.size == 1L && art.parts[0L].kind == 20L
+        spas.word(twips(pic.x + if (line && art.parts[0L].width == 0.0) 0.0 else pic.width))
+        spas.word(twips(pic.y + if (line && art.parts[0L].height == 0.0) 0.0 else pic.height))
+        spas.short(art.flags)
+        spas.word(0L)
+        return first
+    }
+    fun anchors(end: Long): Array<Byte> {
+        positions.word(end)
+        positions.add(spas.data())
+        return positions.data()
+    }
+
+    /** A SHAPE field has a compatibility PICF pointing at the same shape.
+     * It is not a second copy of the image. */
+    fun reference(out: Buffer, id: Long, pic: DocxPicture) {
+        val head = MutableArray<Byte>(68L) { _ -> 0.toByte() }
+        head.put(0L, 132L, 4L)
+        head.put(4L, 68L)
+        head.put(6L, 100L)
+        head.put(14L, 2L)
+        head.put(28L, twips(pic.width))
+        head.put(30L, twips(pic.height))
+        head.put(32L, 1000L)
+        head.put(34L, 1000L)
+        out.add(head.toArray())
+        val sp = Buffer()
+        sp.word(id)
+        sp.word(0xa00L)
+        val node = Buffer()
+        node.record(0xf00aL, 0x4b2L, sp.data())
+        val lock = Buffer()
+        lock.number(127L, 0x01400140L)
+        node.record(0xf00bL, 0x13L, lock.data())
+        val flags = Buffer()
+        flags.number(0x53fL, 0x10001L)
+        node.record(0xf122L, 0x13L, flags.data())
+        val anchor = Buffer()
+        anchor.word(0x80000000L)
+        node.record(0xf010L, 0L, anchor.data())
+        out.record(0xf004L, 15L, node.data())
+    }
+
+    fun text(append: (String) -> Long) {
+        if (textboxes.size == 0L) return
+        var cp = 0L
+        for (shape in textboxes) {
+            val value = if (shape.text.endsWith("\r\r")) shape.text else shape.text + "\r\r"
+            starts.word(cp)
+            // Field CPs use the textbox subdocument, not the main story.
+            if (shape.pageNumber) {
+                val separator = value.substringBefore('\u{14}')
+                val result = value.substringAfter('\u{14}').substringBefore('\u{15}')
+                textPositions.word(cp)
+                textCodes.short(0x2113L)
+                cp += append("\u{13}")
+                cp += append(separator.substringAfter('\u{13}'))
+                textPositions.word(cp)
+                textCodes.short(0xff14L)
+                cp += append("\u{14}")
+                cp += append(result)
+                textPositions.word(cp)
+                textCodes.short(0x8015L)
+                cp += append("\u{15}")
+                cp += append(value.substringAfter('\u{15}'))
+            } else
+                cp += append(value)
+        }
+        starts.word(cp)
+        val _ = append("\r")
+    }
+    fun textTable(end: Long): Array<Byte> {
+        val table = Buffer()
+        table.add(starts.data())
+        table.word(end)
+        for (id in owners) {
+            table.word(1L)
+            table.pad(6L)
+            table.word(-1L)
+            table.word(id)
+            table.word(0L)
+        }
+        table.word(-1L)
+        table.pad(18L)
+        return table.data()
+    }
+    fun breakTable(end: Long): Array<Byte> {
+        val table = Buffer()
+        table.add(starts.data())
+        table.word(end + 1L)
+        for (i in 0L..<owners.size) {
+            table.short(i)
+            table.word(0L)
+        }
+        table.short(-1L)
+        table.word(0L)
+        return table.data()
+    }
+
+    private fun index(dgg: Buffer, id: Long) {
+        for (i in 0L..<clusters) {
+            dgg.word(id)
+            dgg.word(least(1024L, shapeCount - i * 1024L))
+        }
+    }
+
+    private fun images(refs: Buffer, word: Buffer) {
+        for (i in 0L..<pictures.size)
+            writeBlip(refs, pictures[i], imageBase + i + 1L, word.size, Some(word))
+    }
+
+    fun build(word: Buffer, header: DrawingWriter): Array<Byte> {
+        if (count == 0L && header.count == 0L) return []
+        val info = Buffer()
+        val global = Buffer()
+        val dgg = Buffer()
+        val extra = header.count > 0L
+        dgg.word(if (extra) header.base + header.shapeCount else base + shapeCount)
+        dgg.word(1L + clusters + (if (extra) header.clusters else 0L))
+        dgg.word(shapeCount + (if (extra) header.shapeCount else 0L))
+        dgg.word(if (extra) 2L else 1L)
+        index(dgg, 1L)
+        if (extra) header.index(dgg, 2L)
+        global.record(0xf006L, 0L, dgg.data())
+        val total = pictures.size + header.pictures.size
+        if (total > 0L) {
+            valid(total <= 4095L, "drawing image count")
+            val refs = Buffer()
+            images(refs, word)
+            header.images(refs, word)
+            global.record(0xf001L, total * 16L + 15L, refs.data())
+        }
+        info.record(0xf000L, 15L, global.data())
+        drawing(info, 0L)
+        if (extra) header.drawing(info, 1L)
+        return info.data()
+    }
+
+    private fun drawing(info: Buffer, label: Long) {
+        info.byte(label)
+        val dg = Buffer()
+        val fdg = Buffer()
+        fdg.word(shapeCount)
+        fdg.word(base + shapeCount - 1L)
+        dg.record(0xf008L, (label + 1L) * 16L, fdg.data())
+        val group = Buffer()
+        val root = Buffer()
+        val bounds = Buffer()
+        bounds.pad(16L)
+        root.record(0xf009L, 1L, bounds.data())
+        val sp = Buffer()
+        sp.word(base)
+        sp.word(5L)
+        root.record(0xf00aL, 2L, sp.data())
+        group.record(0xf004L, 15L, root.data())
+        group.add(shapes.data())
+        dg.record(0xf003L, 15L, group.data())
+        info.record(0xf002L, 15L, dg.data())
+    }
+}
+
+// VML text boxes and connectors loaded from DOCX have no binary container.
+// Build the same shape tree used above so CP, SPID and textbox allocation
+// follow one code path for both imported and newly created diagrams.
+private fun fromVector(pic: DocxPicture): Array<Byte> {
+    val parts = pic.art!!.parts
+    valid(parts.size in 1L..1024L, "vector parts")
+    val group = parts.size > 1L
+    val shapes = Buffer()
+    fun coordinate(value: Double): Long {
+        valid(value.isFinite() && value >= -65535.0 && value <= 65535.0, "shape bounds")
+        return (value * 12700.0).toLong()
+    }
+    fun header(node: Buffer, kind: Long, flags: Long) {
+        val sp = Buffer()
+        sp.word(0L)
+        sp.word(flags)
+        node.record(0xf00aL, kind * 16L + 2L, sp.data())
+    }
+    fun client(node: Buffer, top: Boolean) {
+        if (top) {
+            val anchor = Buffer()
+            anchor.word(0L)
+            node.record(0xf010L, 0L, anchor.data())
+        }
+        val data = Buffer()
+        data.word(1L)
+        node.record(0xf011L, 0L, data.data())
+    }
+    if (group) {
+        val root = Buffer()
+        val bounds = Buffer()
+        bounds.pad(8L)
+        bounds.word(coordinate(pic.width))
+        bounds.word(coordinate(pic.height))
+        root.record(0xf009L, 1L, bounds.data())
+        header(root, 0L, 0x201L)
+        client(root, true)
+        shapes.record(0xf004L, 15L, root.data())
+    }
+    for (part in parts) {
+        val node = Buffer()
+        val line = part.kind == 20L
+        header(node, part.kind, 0xa00L + (if (group) 2L else 0L) + (if (line) 256L else 0L))
+        val props = Buffer()
+        if (part.text != "") props.number(128L, 0L)
+        props.number(447L, if (part.fill && !line) 0x100010L else 0x100000L)
+        if (part.dash) props.number(462L, 8L)
+        if (part.arrows) {
+            props.number(464L, 1L)
+            props.number(465L, 1L)
+        }
+        props.number(511L, if (part.stroke) 0x80008L else 0x80000L)
+        node.record(0xf00bL, props.size / 6L * 16L + 3L, props.data())
+        if (group) {
+            val box = Buffer()
+            box.word(coordinate(part.x))
+            box.word(coordinate(part.y))
+            box.word(coordinate(part.x + part.width))
+            box.word(coordinate(part.y + part.height))
+            node.record(0xf00fL, 0L, box.data())
+        }
+        client(node, !group)
+        if (part.text != "") {
+            val textbox = Buffer()
+            textbox.word(0L)
+            node.record(0xf00dL, 0L, textbox.data())
+        }
+        shapes.record(0xf004L, 15L, node.data())
+    }
+    if (!group) return shapes.data()
+    val result = Buffer()
+    result.record(0xf003L, 15L, shapes.data())
+    return result.data()
+}

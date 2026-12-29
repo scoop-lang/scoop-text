@@ -70,7 +70,9 @@ public struct RunStyle(
     val paintId: Long = 0L,
     val orientation: Orientation = Orientation.Mixed,
     val transform: TextTransform = TextTransform.Original,
-    val noBreak: Boolean = false
+    val noBreak: Boolean = false,
+    /** Natural line box in em when the source specifies metrics independent of font substitution. */
+    val lineBoxEm: Double? = None
 ) {
     public fun copy(configure: RunStyleBuilder.() -> Unit): RunStyle {
         val builder = RunStyleBuilder(this)
@@ -92,9 +94,11 @@ public class RunStyleBuilder internal constructor(style: RunStyle) {
     public var orientation = style.orientation
     public var transform = style.transform
     public var noBreak = style.noBreak
+    public var lineBoxEm = style.lineBoxEm
     internal fun snapshot(): RunStyle = RunStyle(
         font, language, features, tracking, wordSpacing,
-        baselineShift, scaleInline, heightFactor, paintId, orientation, transform, noBreak
+        baselineShift, scaleInline, heightFactor, paintId, orientation, transform, noBreak,
+        lineBoxEm
     )
 }
 
@@ -136,6 +140,25 @@ public struct TabStop(
     val leader: String = ""
 )
 
+/** Per-line type grid. The em box is expressed as a multiple of the point size.
+ * Unlike a baseline grid it permits fractional line spacing, independent of the page origin. */
+public struct LineGrid(val pitch: Double, val emHeight: Double)
+
+/** A paragraph embedded in a shared text buffer, starting after a hard
+ * break. Offsets are local UTF-8 positions. Soft wraps retain these metrics. */
+public struct ParagraphStart(
+    val offset: Long,
+    val startIndent: Double,
+    val endIndent: Double,
+    val firstLineDelta: Double,
+    val alignment: Alignment,
+    val lastAlignment: Alignment,
+    val lineHeight: LineHeight,
+    val lineGrid: LineGrid?,
+    val leadingBefore: Double,
+    val spaceBefore: Double
+)
+
 public struct ParagraphFormat(
     val writingMode: WritingMode = WritingMode.HorizontalTb,
     val baseDirection: Direction = Direction.Auto,
@@ -169,8 +192,34 @@ public struct ParagraphFormat(
     /** Optional rounding unit for automatically measured line advances, in layout units. */
     val advanceQuantum: Double? = None,
     /** Tab coordinate zero relative to the start of the usable region. */
-    val tabOrigin: Double = 0.0
+    val tabOrigin: Double = 0.0,
+    val lineGrid: LineGrid? = None,
+    val paragraphStarts: Array<ParagraphStart> = []
 )
+
+internal fun ParagraphFormat.startAt(offset: Long): ParagraphStart? {
+    var left = 0L
+    var right = paragraphStarts.size
+    while (left < right) {
+        val m = (left + right) / 2L
+        if (paragraphStarts[m].offset <= offset) left = m + 1L else right = m
+    }
+    return if (left == 0L) None else Some(paragraphStarts[left - 1L])
+}
+
+internal fun ParagraphFormat.atStart(overrideStyle: ParagraphStart?): ParagraphFormat {
+    val part = overrideStyle ?: return this
+    return this.{
+        startIndent: part.startIndent,
+        endIndent: part.endIndent,
+        firstLineDelta: part.firstLineDelta,
+        alignment: part.alignment,
+        lastAlignment: part.lastAlignment,
+        lineHeight: part.lineHeight,
+        lineGrid: part.lineGrid,
+        leadingBefore: part.leadingBefore
+    }
+}
 
 public class ParagraphFormatBuilder internal constructor() {
     public var writingMode = WritingMode.HorizontalTb
@@ -202,12 +251,15 @@ public class ParagraphFormatBuilder internal constructor() {
     public var useRunMetrics = false
     public var advanceQuantum: Double? = None
     public var tabOrigin = 0.0
+    public var lineGrid: LineGrid? = None
+    public var paragraphStarts: Array<ParagraphStart> = []
     internal fun snapshot(): ParagraphFormat = ParagraphFormat(
         writingMode, baseDirection, alignment, lastAlignment,
         startIndent, endIndent, firstLineDelta, lineHeight, tabs, defaultTab, wrap,
         breakPolicy, baselineGrid, hanLatinSpacing, hanDigitSpacing, whitespace,
         hyphenation, hyphens, eastAsian, justification, algorithm, optimal, emphasisReserve,
-        gridPhase, characterGrid, leadingBefore, useRunMetrics, advanceQuantum, tabOrigin
+        gridPhase, characterGrid, leadingBefore, useRunMetrics, advanceQuantum, tabOrigin, lineGrid,
+        paragraphStarts
     )
 }
 

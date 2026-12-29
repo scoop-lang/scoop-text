@@ -178,6 +178,28 @@ private class SegmentMeasure(
             if (item.kind == Kind.Tab) break
             val atom = p.breaks.atoms[item.first]
             if (atom.group) continue
+            // A justified CJK line can give back automatic inter-script
+            // spacing. Keep the glyph origin and the advance in sync.
+            if (!punctuation &&
+                f.alignment ==
+                Alignment.Justify &&
+                i >
+                0L &&
+                shifts[i] >
+                0.0 &&
+                f.characterGrid ==
+                None &&
+                item.level %
+                2 ==
+                0
+            ) {
+                val gap = spacing(p, item, Some(items[i - 1L]))
+                val delta = smaller(remaining, smaller(gap, shifts[i]))
+                widths[i] -= delta
+                shifts[i] -= delta
+                remaining -= delta
+                compressed += delta
+            }
             val amount = if (punctuation && item.kind == Kind.Text && compressible(atom.ch))
                 f.eastAsian.adjustment(atom.locale).compression ?: f.eastAsian.compression
             else if (!punctuation && item.kind == Kind.Space) f.justification.shrinkSpace else 0.0

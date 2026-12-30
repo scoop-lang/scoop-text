@@ -44,29 +44,35 @@ internal class RowMargins {
     }
 }
 
-internal fun Buffer.writeCellMargins(cells: Array<DocxCell>) {
-    fun side(mask: Long, base: Long, get: (DocxCell) -> Double) {
-        var first = 0L
-        while (first < cells.size) {
-            val width = twips(get(cells[first]))
-            var end = first + 1L
-            while (end < cells.size && twips(get(cells[end])) == width)
-                end += 1L
-            if (width != base && width >= 0L && width <= 31680L) {
-                option(0xd632L, 6L)
-                byte(first)
-                byte(end)
-                byte(mask)
-                byte(3L)
-                short(width)
-            }
-            first = end
+private fun Buffer.writeCellSide(
+    cells: Array<DocxCell>,
+    mask: Long,
+    base: Long,
+    get: (DocxCell) -> Double
+) {
+    var first = 0L
+    while (first < cells.size) {
+        val width = twips(get(cells[first]))
+        var end = first + 1L
+        while (end < cells.size && twips(get(cells[end])) == width)
+            end += 1L
+        if (width != base && width >= 0L && width <= 31680L) {
+            option(0xd632L, 6L)
+            byte(first)
+            byte(end)
+            byte(mask)
+            byte(3L)
+            short(width)
         }
+        first = end
     }
-    side(1L, 0L) { c -> c.top }
-    side(2L, 108L) { c -> c.left }
-    side(4L, 0L) { c -> c.bottom }
-    side(8L, 108L) { c -> c.right }
+}
+
+internal fun Buffer.writeCellMargins(cells: Array<DocxCell>) {
+    writeCellSide(cells, 1L, 0L) { c -> c.top }
+    writeCellSide(cells, 2L, 108L) { c -> c.left }
+    writeCellSide(cells, 4L, 0L) { c -> c.bottom }
+    writeCellSide(cells, 8L, 108L) { c -> c.right }
 }
 
 /** Each TDefTable describes just one row. Reconstruct the common grid from

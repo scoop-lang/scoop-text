@@ -22,7 +22,10 @@ private class MultiSourceLayer {
             target
                 .draw { canvas ->
                     val offset = ArrayList<Long>()
-                    val paint: (EditSource, EditSelection) -> PeerMark? = { _, at ->
+                    val paint: (EditSource, EditSelection) -> PeerMark? !{Throw<Throwable>} = {
+                        _,
+                        at
+                        ->
                         offset.add(at.head)
                         Some(
                             PeerMark(

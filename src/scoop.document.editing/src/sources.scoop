@@ -34,13 +34,13 @@ public class EditResult<M, O> public constructor(
 
 /** Pure functions. None rejects the entire operation without consuming a sequence. */
 public interface EditModel<M, O> {
-    public fun apply(document: M, operation: O): EditResult<M, O>?
-    public fun rebase(operation: O, over: O): O?
+    public fun apply(document: M, operation: O): EditResult<M, O>? !{Throw<Throwable>}
+    public fun rebase(operation: O, over: O): O? !{Throw<Throwable>}
     /** Project the inspection range only. Never apply this approximation. */
-    public fun mapFocus(operation: O, over: O): O
-    public fun same(first: O, second: O): Boolean
-    public fun inspect(document: M, operation: O): EditExcerpt?
-    public fun validate(document: M, operation: O): EditCode?
+    public fun mapFocus(operation: O, over: O): O !{Throw<Throwable>}
+    public fun same(first: O, second: O): Boolean !{Throw<Throwable>}
+    public fun inspect(document: M, operation: O): EditExcerpt? !{Throw<Throwable>}
+    public fun validate(document: M, operation: O): EditCode? !{Throw<Throwable>}
 }
 
 public class EditEvent<O> internal constructor(
@@ -191,7 +191,7 @@ public class EditSession<M, O> public constructor(
     // Only stable field addresses remain valid when an intervening edit
     // and its inverse are skipped across unrelated commits.
     private val stableTargets: Boolean = false,
-    private val allow: (EditSource, M, O) -> Boolean = { _, _, _ -> true }
+    private val allow: (EditSource, M, O) -> Boolean !{Throw<Throwable>} = { _, _, _ -> true }
 ) {
     /** Retain the original five positional arguments, including a policy value. */
     public constructor(
@@ -199,7 +199,7 @@ public class EditSession<M, O> public constructor(
         initial: M,
         model: EditModel<M, O>,
         capacity: Long,
-        policy: (EditSource, M, O) -> Boolean
+        policy: (EditSource, M, O) -> Boolean !{Throw<Throwable>}
     ) : this(documentId, initial, model, capacity, Long.MAX_VALUE, false, policy) {}
     private var value = initial
     private var version = 0L

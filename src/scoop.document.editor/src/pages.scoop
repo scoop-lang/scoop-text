@@ -236,7 +236,7 @@ private struct SourceBlock(
     val cells: Array<Array<ByteRange>>,
     val block: DocumentBlock,
     val loaded: ArrayList<TableRow>? = None,
-    val readRow: ((Long) -> TableRow)? = None
+    val readRow: ((Long) -> TableRow !{Throw<Throwable>})? = None
 ) {
     // Only the immutable prepared rows survive the solve. Discard the
     // callback, which can reference the owner and the previous revision.
@@ -402,7 +402,7 @@ public fun sameStory(doc: Story, prior: Story): Boolean = (
 public class Delivery public constructor(
     public val firstPages: Long,
     public val control: WorkControl,
-    public val publish: (Book) -> Unit
+    public val publish: (Book) -> Unit !{Throw<Throwable>}
 )
 
 public fun canStream(doc: Story): Boolean {
@@ -559,7 +559,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 w
             ColumnConstraint(size, Some(size))
         }
-        val prepare: (Long) -> TableRow = { r ->
+        val prepare: (Long) -> TableRow !{Throw<Throwable>} = { r ->
             val f = doc.formats[i + r]
             val style = f.paragraph.{writingMode: WritingMode.HorizontalTb}
             val cached = when (old) {
@@ -930,7 +930,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                     (boundary && blank && initial && !beforeBreak && rule.start == Start.Flow)
             }
         }
-        val load: (Long) -> DocumentBlock = { j ->
+        val load: (Long) -> DocumentBlock !{Throw<Throwable>} = { j ->
             when (control) {
                 case Some(val work) ->
                     if (work.isCancelled())

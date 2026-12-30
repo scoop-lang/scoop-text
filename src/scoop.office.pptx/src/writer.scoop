@@ -30,9 +30,11 @@ private fun units(n: Double, scale: Double = 12700.0): String = (
     .toLong()
     .toString()
 
-private fun xml(root: String, attributes: Array<XmlAttribute>, body: (XmlWriter) -> Unit): Array<
-    Byte
-> {
+private fun xml(
+    root: String,
+    attributes: Array<XmlAttribute>,
+    body: (XmlWriter) -> Unit !{Throw<Throwable>}
+): Array<Byte> {
     val buf = StringBuilder()
     val out = XmlWriter { s -> buf.append(s) }
     val attrs = ArrayList<XmlAttribute>()

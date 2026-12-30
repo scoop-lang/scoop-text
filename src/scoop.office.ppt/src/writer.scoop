@@ -33,7 +33,7 @@ private fun ByteArrayBuilder.record(
     type: Long,
     version: Long = 0L,
     instance: Long = 0L,
-    body: (ByteArrayBuilder) -> Unit
+    body: (ByteArrayBuilder) -> Unit !{Throw<Throwable>}
 ) {
     val value = ByteArrayBuilder()
     body(value)

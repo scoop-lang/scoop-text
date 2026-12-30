@@ -63,7 +63,7 @@ internal fun a(key: String, value: String): XmlAttribute = XmlAttribute(key, val
 internal fun xmlPart(
     name: String,
     attributes: Array<XmlAttribute>,
-    write: (XmlWriter) -> Unit
+    write: (XmlWriter) -> Unit !{Throw<Throwable>}
 ): Array<Byte> {
     val buffer = StringBuilder()
     val xml = XmlWriter { part -> buffer.append(part) }

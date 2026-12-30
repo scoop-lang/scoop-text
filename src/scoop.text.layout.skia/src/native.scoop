@@ -31,28 +31,28 @@ private struct Measure(
 )
 
 @Extern(name = "scoop_tl_new")
-private fun open(): Ptr<Unit>?
+private fun open(): Ptr<Unit>? !{}
 
 @Extern(name = "scoop_tl_fork")
-private fun forkContext(source: Ptr<Unit>): Ptr<Unit>?
+private fun forkContext(source: Ptr<Unit>): Ptr<Unit>? !{}
 
 @Extern(name = "scoop_tl_drop")
-private fun drop(handle: Ptr<Unit>)
+private fun drop(handle: Ptr<Unit>) !{}
 
 @Extern(name = "scoop_tl_add")
-private fun addFont(handle: Ptr<Unit>, bytes: Ptr<Byte>, size: Long, index: Int): Int
+private fun addFont(handle: Ptr<Unit>, bytes: Ptr<Byte>, size: Long, index: Int): Int !{}
 
 @Extern(name = "scoop_tl_info")
-private fun style(handle: Ptr<Unit>, face: Long): FaceInfo
+private fun style(handle: Ptr<Unit>, face: Long): FaceInfo !{}
 
 @Extern(name = "scoop_tl_covers")
-private fun covers(handle: Ptr<Unit>, face: Long, text: Ptr<UInt8>, length: Long): Int
+private fun covers(handle: Ptr<Unit>, face: Long, text: Ptr<UInt8>, length: Long): Int !{}
 
 @Extern(name = "scoop_tl_begin")
-private fun begin(handle: Ptr<Unit>)
+private fun begin(handle: Ptr<Unit>) !{}
 
 @Extern(name = "scoop_tl_option")
-private fun setOption(handle: Ptr<Unit>, tag: Ptr<UInt8>, value: Double, axis: Boolean): Int
+private fun setOption(handle: Ptr<Unit>, tag: Ptr<UInt8>, value: Double, axis: Boolean): Int !{}
 
 @Extern(name = "scoop_tl_select")
 private fun select(
@@ -61,10 +61,10 @@ private fun select(
     size: Double,
     bold: Boolean,
     oblique: Boolean
-): Int
+): Int !{}
 
 @Extern(name = "scoop_tl_metrics")
-private fun metrics(handle: Ptr<Unit>, vertical: Boolean): Measure
+private fun metrics(handle: Ptr<Unit>, vertical: Boolean): Measure !{}
 
 @Extern(name = "scoop_tl_shape")
 private fun shape(
@@ -77,16 +77,16 @@ private fun shape(
     languageBytes: Long,
     script: Int,
     mode: Int
-): Long
+): Long !{}
 
 @Extern(name = "scoop_tl_caret")
-private fun glyphCaret(handle: Ptr<Unit>, id: Int, mode: Int, at: Long, expected: Long): Double
+private fun glyphCaret(handle: Ptr<Unit>, id: Int, mode: Int, at: Long, expected: Long): Double !{}
 
 @Extern(name = "scoop_tl_glyph")
-private fun glyph(handle: Ptr<Unit>, index: Long): NativeGlyph
+private fun glyph(handle: Ptr<Unit>, index: Long): NativeGlyph !{}
 
 @Extern(name = "scoop_tl_point")
-private fun point(handle: Ptr<Unit>, id: Int, x: Double, y: Double): Int
+private fun point(handle: Ptr<Unit>, id: Int, x: Double, y: Double): Int !{}
 
 @Extern(name = "scoop_tl_draw")
 private fun paint(
@@ -100,7 +100,7 @@ private fun paint(
     stroke: Double,
     blur: Double,
     paths: Boolean
-): Int
+): Int !{}
 
 internal fun checkNative(status: Int, message: String) {
     if (status < 0) throw IllegalArgumentException(Some(message))

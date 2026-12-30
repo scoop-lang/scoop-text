@@ -79,10 +79,11 @@ public struct LineBox(
 )
 
 public interface PaintVisitor {
-    public fun background(range: ByteRange, rect: LayoutRect, paintId: Long)
-    public fun glyphs(run: GlyphRun, paintId: Long, clip: LayoutRect?)
-    public fun objectItem(placement: ObjectPlacement)
+    public fun background(range: ByteRange, rect: LayoutRect, paintId: Long) !{Throw<Throwable>}
+    public fun glyphs(run: GlyphRun, paintId: Long, clip: LayoutRect?) !{Throw<Throwable>}
+    public fun objectItem(placement: ObjectPlacement) !{Throw<Throwable>}
     public fun decoration(range: ByteRange, baseline: Double, bounds: LayoutRect, paintId: Long)
+        !{Throw<Throwable>}
 }
 
 internal struct Cell(

@@ -57,7 +57,7 @@ internal class OpenProbe(
     private var expected = ""
     private var changed = begin
     var finished = false
-    var wake: () -> Unit = {}
+    var wake: () -> Unit !{Throw<Throwable>} = {}
     fun mark(step: String) {
         if (frames == 0L && navigation?.finished == None && continuity?.finished == None)
             println(f"startup ${step} ${(MonotonicTimeSource.now() - begin).inWholeNanoseconds}")
@@ -65,7 +65,11 @@ internal class OpenProbe(
     fun loaded() {
         decoded = (MonotonicTimeSource.now() - begin).inWholeNanoseconds
     }
-    fun drive(scroll: ScrollPosition, mutate: () -> String, repaint: () -> Unit) {
+    fun drive(
+        scroll: ScrollPosition,
+        mutate: () -> String !{Throw<Throwable>},
+        repaint: () -> Unit !{Throw<Throwable>}
+    ) {
         continuity?.drive(scroll, repaint)
         navigation?.drive(scroll, repaint)
         if ((!interact && !stalled) || finished) return
@@ -87,7 +91,7 @@ internal class OpenProbe(
         }
     }
 
-    private fun verifyInput(view: Frame, selected: () -> String) {
+    private fun verifyInput(view: Frame, selected: () -> String !{Throw<Throwable>}) {
         val book = view.book
         if (state == 0) {
             state = 1
@@ -110,7 +114,11 @@ internal class OpenProbe(
             throw IllegalStateException(Some("interactive opening incomplete"))
     }
 
-    fun accepted(view: Frame, redraw: () -> Unit, selected: () -> String = { "" }) {
+    fun accepted(
+        view: Frame,
+        redraw: () -> Unit !{Throw<Throwable>},
+        selected: () -> String !{Throw<Throwable>} = { "" }
+    ) {
         when (continuity) {
             case Some(val test) -> {
                 test.accepted(view, wake)

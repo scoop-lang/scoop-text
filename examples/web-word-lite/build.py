@@ -3,13 +3,13 @@
 import argparse
 import hashlib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import tomllib
-from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+import tomllib
 from release_tree import release_id
 
 HERE = Path(__file__).resolve().parent
@@ -58,7 +58,7 @@ def fonts(work, local):
             raise ValueError(f"Unexpected font or license: {name}")
 
 
-def packages(project, cache):
+def packages(project, cache, candidates):
     lock = tomllib.loads((project / "Cone.lock").read_text())
     (resolution,) = lock["resolutions"]
     if resolution["target"] != TARGET or resolution["purpose"] != "production":
@@ -70,7 +70,11 @@ def packages(project, cache):
         if coordinate == resolution["root-coordinate"] or source["kind"] == "sysroot":
             continue
         group, name, version = coordinate.split(":")
-        if source["kind"] == "path" and group == "scoop" and name in office_members():
+        if (
+            source["kind"] == "path"
+            and group == "scoop"
+            and (name in office_members() or name in candidates)
+        ):
             path = (project / source["path"]).resolve()
             if path != project.parent.resolve() / name:
                 raise ValueError(f"Unexpected Office dependency: {path}")
@@ -113,12 +117,25 @@ def notices(work, bundle, sdk, dependencies):
                     name == "scoop"
                     or rel.parts[0].lower() == "licenses"
                     or path.name.lower().startswith(
-                        ("license", "licence", "notice", "copying", "copyright")
+                        (
+                            "license",
+                            "licence",
+                            "notice",
+                            "copying",
+                            "copyright",
+                            "unicode-license",
+                        )
                     )
                 ):
                     add(f"{name}/{rel.as_posix()}", path)
         included = archive.namelist()
-        for prefix in ("scoop.office.docx/", "scoop.office.xlsx/", "scoop.office.pptx/", "scoop.text.layout.skia/", "scoop/"):
+        for prefix in (
+            "scoop.office.docx/",
+            "scoop.office.xlsx/",
+            "scoop.office.pptx/",
+            "scoop.text.layout.skia/",
+            "scoop/",
+        ):
             if not any(
                 name.startswith(prefix) and name != "scoop/VERSION" for name in included
             ):
@@ -128,8 +145,10 @@ def notices(work, bundle, sdk, dependencies):
 def office_members():
     workspace = tomllib.loads((ROOT / "Cone.toml").read_text())["workspace"]
     return [
-        Path(d).name for d in workspace["members"]
-        if d in (
+        Path(d).name
+        for d in workspace["members"]
+        if d
+        in (
             "src/scoop.office",
             "src/scoop.document.editing",
             "src/scoop.document.view",
@@ -157,24 +176,76 @@ def prepare_project(project):
         manifest = project.parent / member / "Cone.toml"
         source = manifest.read_text().partition("[test-dependencies]")[0]
         for dep in tomllib.loads(source)["dependencies"].values():
-            if isinstance(dep, dict) and "path" in dep and Path(dep["path"]).name not in members:
+            if (
+                isinstance(dep, dict)
+                and "path" in dep
+                and Path(dep["path"]).name not in members
+            ):
                 source = source.replace(
-                    '{ path = "' + dep["path"] + '", version = "' + dep["version"] + '" }',
+                    '{ path = "'
+                    + dep["path"]
+                    + '", version = "'
+                    + dep["version"]
+                    + '" }',
                     '"' + dep["version"] + '"',
                 )
         manifest.write_text(source)
     for subdir in ("src", "native"):
         shutil.copytree(HERE / subdir, project / subdir)
     # The opening example is an application asset shared by the two demos.
-    shutil.copyfile(HERE.parent / "word-lite/src/sample.scoop", project / "src/sample.scoop")
+    shutil.copyfile(
+        HERE.parent / "word-lite/src/sample.scoop", project / "src/sample.scoop"
+    )
     manifest = (HERE / "Cone.toml").read_text().replace('"../../src/', '"../')
     (project / "Cone.toml").write_text(manifest)
 
 
-def compile_word_lite(work, bundle, offline):
+def stage_candidates(project, pdf):
+    # PRs can precede both the text and PDF releases. Keep native inputs and
+    # platform-specific sources in the standalone copies used by the editor.
+    candidates = {
+        "scoop.text": ROOT,
+        "scoop.text.layout.skia": ROOT,
+        "scoop.text.layout.ui": ROOT,
+        "scoop.text.layout.compat": ROOT,
+        "scoop.pdf.writer": pdf,
+    }
+    with (project / "Cone.toml").open("a") as manifest:
+        # The example already has an [overrides] table for scoop.text.layout.
+        for name, root in candidates.items():
+            dest = project.parent / name
+            shutil.copytree(
+                root / "src" / name,
+                dest,
+                ignore=shutil.ignore_patterns("tests", "target", "Cone.lock"),
+            )
+            for license_file in root.glob("LICENSE-*"):
+                shutil.copyfile(license_file, dest / license_file.name)
+            print(f'"scoop:{name}" = {{ path = "../{name}" }}', file=manifest)
+    return candidates
+
+
+def stage_sdk(work, sdk, graphics):
+    # Local Skia adapters use the same headers as the resolved graphics archive.
+    includes = tomllib.loads((graphics / "Cone.toml").read_text())["native"]["include"]
+    (headers,) = (
+        entry["path"]
+        for entry in includes
+        if isinstance(entry, dict)
+        and entry.get("when", {}).get("env") == "wasmgc"
+        and Path(entry["path"]).parent == Path("native/headers/skia")
+    )
+    staged = work / "sdk"
+    shutil.copytree(sdk, staged)
+    shutil.copytree(graphics / headers, staged / "lib" / TARGET / "include/skia")
+    return staged
+
+
+def compile_word_lite(work, bundle, offline, pdf):
     sdk = toolchain()
     project = work / "project"
     prepare_project(project)
+    candidates = stage_candidates(project, pdf) if pdf else {}
     cache = Path(os.environ.get("SCOOP_PACKAGE_CACHE_DIR", work / "packages")).resolve()
     flags = ["--target", TARGET, "--sysroot", sdk]
     # Both source packages and target-specific static libraries must be cached.
@@ -183,7 +254,10 @@ def compile_word_lite(work, bundle, offline):
         pm_flags.append("--offline")
     for command in ("resolve", "fetch"):
         subprocess.run(["scoop", "pm", command, project, *pm_flags], check=True)
-    dependencies = packages(project, cache)
+    dependencies = packages(project, cache, candidates)
+    if candidates:
+        sdk = stage_sdk(work, sdk, dependencies["scoop.graphics"])
+        flags = ["--target", TARGET, "--sysroot", sdk]
     subprocess.run(
         [
             "scoop",
@@ -228,6 +302,11 @@ def main():
     parser.add_argument(
         "--offline", action="store_true", help="use the local package and font caches"
     )
+    parser.add_argument(
+        "--pdf-checkout",
+        type=Path,
+        help="preview the text workspace with this checkout of scoop-pdf",
+    )
     args = parser.parse_args()
     if args.offline and not args.fonts_dir:
         parser.error("--offline requires --fonts-dir")
@@ -238,7 +317,7 @@ def main():
         bundle = work / "bundle"
         bundle.mkdir()
         fonts(work, args.fonts_dir)
-        compile_word_lite(work, bundle, args.offline)
+        compile_word_lite(work, bundle, args.offline, args.pdf_checkout)
         stage(args.site, bundle)
 
 

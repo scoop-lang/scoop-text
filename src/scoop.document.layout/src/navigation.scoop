@@ -66,8 +66,8 @@ public class TablePageIndex public constructor(
     private val columns: Array<ColumnConstraint>,
     private val count: Long,
     private val headerRows: Long,
-    private val shape: (Long) -> Long,
-    private val rowAt: (Long) -> TableRow,
+    private val shape: (Long) -> Long !{Throw<Throwable>},
+    private val rowAt: (Long) -> TableRow !{Throw<Throwable>},
     private val offset: Double
 ) {
     public constructor(
@@ -75,8 +75,8 @@ public class TablePageIndex public constructor(
         columns: Array<ColumnConstraint>,
         count: Long,
         headerRows: Long,
-        shape: (Long) -> Long,
-        rowAt: (Long) -> TableRow
+        shape: (Long) -> Long !{Throw<Throwable>},
+        rowAt: (Long) -> TableRow !{Throw<Throwable>}
     ) : this(paper, columns, count, headerRows, shape, rowAt, 0.0) {}
     private val pages = ArrayList<Boundary>()
     private val samples = HashMap<Long, RowSample>()

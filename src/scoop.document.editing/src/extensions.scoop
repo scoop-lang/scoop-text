@@ -9,7 +9,7 @@ import scoop.collections.sortedBy
 public class EditCommand<C> public constructor(
     public val id: String,
     public val title: String,
-    public val execute: (C, String) -> String
+    public val execute: (C, String) -> String !{Throw<Throwable>}
 )
 
 public struct SourceMark(val range: ByteRange, val role: String, val hint: String = "")
@@ -18,7 +18,7 @@ public class EditExtension<C> public constructor(
     public val id: String,
     public val title: String,
     public val commands: Array<EditCommand<C>>,
-    public val marks: (C) -> Array<SourceMark> = { _ -> [] }
+    public val marks: (C) -> Array<SourceMark> !{Throw<Throwable>} = { _ -> [] }
 )
 
 public class EditorKit<C> public constructor(public val extensions: Array<EditExtension<C>>) {
@@ -69,7 +69,7 @@ public struct Finding(
 )
 
 public interface TextInspector {
-    public fun inspect(source: TextIndex): Array<Finding>
+    public fun inspect(source: TextIndex): Array<Finding> !{Throw<Throwable>}
 }
 
 public class Inspection public constructor(

@@ -132,7 +132,7 @@ internal class DrawingWriter {
         out.record(0xf004L, 15L, node.data())
     }
 
-    fun text(append: (String) -> Long) {
+    fun text(append: (String) -> Long !{Throw<Throwable>}) {
         if (textboxes.size == 0L) return
         var cp = 0L
         for (shape in textboxes) {

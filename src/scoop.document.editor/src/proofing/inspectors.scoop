@@ -14,7 +14,7 @@ private fun latin(token: String): Boolean {
 /** Read a local word list once on demand. Common errors remain available on
  * systems without a word list. No document content leaves this process. */
 public class Vocabulary public constructor(
-    private val loadDictionary: (Vocabulary) -> Unit = { _ -> Unit }
+    private val loadDictionary: (Vocabulary) -> Unit !{Throw<Throwable>} = { _ -> Unit }
 ) {
     private val words = HashSet<String>()
     private val custom = HashSet<String>()

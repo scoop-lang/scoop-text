@@ -29,71 +29,79 @@ internal fun Story.characterSlice(range: ByteRange): Array<CharacterRange> {
     return buffer.characters()
 }
 
-private val defaultStyles = DocxStyleSheet(
-    [
-        DocxNamedStyle("Normal", "正文", standard = true),
-        DocxNamedStyle(
-            "Heading1", "标题 1", basedOn = "Normal", next = "Normal",
-            properties = DocxParagraphStyle(
-                font = docxFont(title),
-                before = 9.0,
-                after = 7.5,
-                heading = 1L,
-                keepNext = true
+private val defaultStylesEntry = EditorDefault<DocxStyleSheet> {
+    DocxStyleSheet(
+        [
+            DocxNamedStyle("Normal", "正文", standard = true),
+            DocxNamedStyle(
+                "Heading1", "标题 1", basedOn = "Normal", next = "Normal",
+                properties = DocxParagraphStyle(
+                    font = docxFont(title),
+                    before = 9.0,
+                    after = 7.5,
+                    heading = 1L,
+                    keepNext = true
+                ),
+                defined = styleSize or
+                    styleBold or
+                    styleColor or
+                    styleBefore or
+                    styleAfter or
+                    styleHeading or
+                    styleKeepNext
             ),
-            defined = styleSize or
-                styleBold or
-                styleColor or
-                styleBefore or
-                styleAfter or
-                styleHeading or
-                styleKeepNext
-        ),
-        DocxNamedStyle(
-            "Heading2", "标题 2", basedOn = "Heading1", next = "Normal",
-            properties = DocxParagraphStyle(font = docxFont(subhead), before = 6.75, heading = 2L),
-            defined = styleSize or styleBefore or styleHeading
-        ),
-        DocxNamedStyle(
-            "Quote", "引用", basedOn = "Normal",
-            properties = DocxParagraphStyle(
-                font = DocxFont(italic = true, color = "5E6E82"),
-                left = 13.5,
-                before = 4.5
+            DocxNamedStyle(
+                "Heading2", "标题 2", basedOn = "Heading1", next = "Normal",
+                properties = DocxParagraphStyle(
+                    font = docxFont(subhead),
+                    before = 6.75,
+                    heading = 2L
+                ),
+                defined = styleSize or styleBefore or styleHeading
             ),
-            defined = styleItalic or styleColor or styleLeft or styleBefore
-        ),
-        DocxNamedStyle(
-            "Caption", "题注", basedOn = "Normal", next = "Normal",
-            properties = DocxParagraphStyle(
-                font = DocxFont(size = 10.0, italic = true, color = "5E6E82"),
-                alignment = "center"
+            DocxNamedStyle(
+                "Quote", "引用", basedOn = "Normal",
+                properties = DocxParagraphStyle(
+                    font = DocxFont(italic = true, color = "5E6E82"),
+                    left = 13.5,
+                    before = 4.5
+                ),
+                defined = styleItalic or styleColor or styleLeft or styleBefore
             ),
-            defined = styleSize or styleItalic or styleColor or styleAlignment
-        ),
-        DocxNamedStyle(
-            "Emphasis",
-            "强调",
-            "character",
-            properties = DocxParagraphStyle(font = DocxFont(italic = true)),
-            defined = styleItalic
-        ),
-        DocxNamedStyle(
-            "Strong",
-            "强烈强调",
-            "character",
-            properties = DocxParagraphStyle(font = DocxFont(bold = true)),
-            defined = styleBold
+            DocxNamedStyle(
+                "Caption", "题注", basedOn = "Normal", next = "Normal",
+                properties = DocxParagraphStyle(
+                    font = DocxFont(size = 10.0, italic = true, color = "5E6E82"),
+                    alignment = "center"
+                ),
+                defined = styleSize or styleItalic or styleColor or styleAlignment
+            ),
+            DocxNamedStyle(
+                "Emphasis",
+                "强调",
+                "character",
+                properties = DocxParagraphStyle(font = DocxFont(italic = true)),
+                defined = styleItalic
+            ),
+            DocxNamedStyle(
+                "Strong",
+                "强烈强调",
+                "character",
+                properties = DocxParagraphStyle(font = DocxFont(bold = true)),
+                defined = styleBold
+            )
+        ],
+        DocxParagraphStyle(
+            font = docxFont(body),
+            line = 1.28,
+            after = 6.0,
+            alignment = "left",
+            overflowPunctuation = false
         )
-    ],
-    DocxParagraphStyle(
-        font = docxFont(body),
-        line = 1.28,
-        after = 6.0,
-        alignment = "left",
-        overflowPunctuation = false
     )
-)
+}
+
+private val defaultStyles: DocxStyleSheet get() = defaultStylesEntry.value
 
 /** Imported names and stable Word style identifiers are separate. Editing
  * a display name does not break style references in the document. */

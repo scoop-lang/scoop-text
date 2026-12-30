@@ -17,7 +17,7 @@ public enum BandAnswer {
 }
 
 public interface BandSource {
-    public fun available(query: BandQuery): BandAnswer
+    public fun available(query: BandQuery): BandAnswer !{Throw<Throwable>}
 }
 
 public class Region internal constructor(

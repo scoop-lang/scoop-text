@@ -21,10 +21,12 @@ public class SaveTicket internal constructor(
 
 public interface SaveHistory {
     public val currentPoint: HistoryPoint
+        get() !{Throw<Throwable>}
     public val isDirty: Boolean
-    public fun markSaved()
-    public fun beginSave(): SaveTicket
-    public fun finishSave(ticket: SaveTicket, success: Boolean): Boolean
+        get() !{Throw<Throwable>}
+    public fun markSaved() !{Throw<Throwable>}
+    public fun beginSave(): SaveTicket !{Throw<Throwable>}
+    public fun finishSave(ticket: SaveTicket, success: Boolean): Boolean !{Throw<Throwable>}
 }
 
 private class Entry<T>(val value: T, val point: HistoryPoint)
@@ -92,7 +94,7 @@ public class EditHistory<T> public constructor(initial: T, private val limit: Lo
     /** Atomically integrate a change by another source. Rebase both local
      * branches from the current entry outwards. None is a conflict barrier.
      * No local undo step is created, and in-flight saves keep their old point. */
-    public fun integrate(next: T, project: (T, T, T) -> T?) {
+    public fun integrate(next: T, project: (T, T, T) -> T? !{Throw<Throwable>}) {
         stable()
         var serial = revision
         fun branch(source: ArrayList<Step<T>>): ArrayList<Step<T>> {
@@ -169,7 +171,7 @@ public class EditHistory<T> public constructor(initial: T, private val limit: Lo
 
     /** Nested edits become one outer step. Throwing rolls back the scope,
      * without touching redo or consuming undo capacity. */
-    public fun group(label: String = "", edit: () -> Unit) {
+    public fun group(label: String = "", edit: () -> Unit !{Throw<Throwable>}) {
         val token = beginGroup(label)
         val depth = groups.size
         var ok = false

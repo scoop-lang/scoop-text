@@ -152,7 +152,7 @@ internal fun lookupIndex(
     mode: Long,
     search: Long,
     legacy: Boolean,
-    read: (Long) -> SheetValue
+    read: (Long) -> SheetValue !{Throw<Throwable>}
 ): Long {
     if (needle.kind == "error") formulaError(needle.text)
     if (search !in [-2L, -1L, 1L, 2L] || mode !in [-1L, 0L, 1L, 2L, 3L]) formulaError("#VALUE!")

@@ -303,7 +303,11 @@ internal class RichBuffer {
         if (range.end > range.start) spans.add(StyleRun(range, style))
     }
 
-    fun add(input: ParagraphInput, part: ByteRange, change: (RunStyle) -> RunStyle = { s -> s }) {
+    fun add(
+        input: ParagraphInput,
+        part: ByteRange,
+        change: (RunStyle) -> RunStyle !{Throw<Throwable>} = { s -> s }
+    ) {
         input.index.check(part)
         if (part.end == part.start) return
         val delta = at - part.start

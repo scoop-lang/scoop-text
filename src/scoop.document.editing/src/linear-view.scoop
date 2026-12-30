@@ -16,8 +16,8 @@ public class LinearView internal constructor(
     private val owner: LinearHistory,
     public val actor: String,
     public val name: String,
-    internal val changed: (LinearEdit) -> Unit,
-    internal val advanced: (Array<LinearCommit>) -> Unit
+    internal val changed: (LinearEdit) -> Unit !{Throw<Throwable>},
+    internal val advanced: (Array<LinearCommit>) -> Unit !{Throw<Throwable>}
 ) {
     private var active = true
     private val cache = ArrayList<LinearReceipt>()
@@ -84,14 +84,14 @@ public class LinearView internal constructor(
  * publish from a callback must not overtake the event still being delivered. */
 internal class LinearListeners {
     private val views = ArrayList<LinearView>()
-    private val queue = ArrayList<() -> Unit>()
+    private val queue = ArrayList<() -> Unit !{Throw<Throwable>}>()
     private var busy = false
     fun attach(
         owner: LinearHistory,
         actor: String,
         name: String,
-        change: (LinearEdit) -> Unit,
-        history: (Array<LinearCommit>) -> Unit
+        change: (LinearEdit) -> Unit !{Throw<Throwable>},
+        history: (Array<LinearCommit>) -> Unit !{Throw<Throwable>}
     ): LinearView {
         if (actor == "") throw IllegalArgumentException(Some("编辑来源为空"))
         val view = LinearView(owner, actor, name, change, history)

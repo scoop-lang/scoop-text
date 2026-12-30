@@ -49,7 +49,7 @@ def test_packages(projects, suite):
     for data in projects.values():
         cone = data["cone"]
         if cone["name"].startswith("scoop.office") == (suite == "formats"):
-            selected.extend(["-p", f'{cone["group"]}:{cone["name"]}'])
+            selected.extend(["-p", f"{cone['group']}:{cone['name']}"])
     if not selected:
         raise ValueError(f"No packages in suite {suite}")
     return selected
@@ -62,8 +62,7 @@ def test(projects, args, work):
         data["dependencies"]["scoop:scoop.graphics"]
         for data in projects.values()
         if any(
-            isinstance(item, dict)
-            and item.get("sysroot", "").startswith("include/skia")
+            isinstance(item, dict) and item.get("sysroot", "").startswith("include/skia")
             for item in data.get("native", {}).get("include", [])
         )
     }
@@ -77,14 +76,30 @@ def test(projects, args, work):
         prepare_graphics(args.ui, args.target, sdk, work, version.pop())
         sdk_args = ["--sysroot", str(sdk)]
 
+    if args.writer:
+        # Resolve the candidate outside the partially checked out PDF workspace.
+        writer = work / "scoop.pdf.writer"
+        shutil.copytree(args.writer, writer)
     workspace = Path("Cone.toml")
-    original = workspace.read_bytes()
+    manifests = [workspace]
+    if args.suite in ("all", "word-lite"):
+        manifests.append(Path("examples/word-lite/Cone.toml"))
+    originals = {p: p.read_bytes() for p in manifests}
     try:
-        with workspace.open("a", encoding="utf-8") as out:
-            print("\n[overrides]", file=out)
-            for path, data in projects.items():
-                c = data["cone"]
-                print(f'"{c["group"]}:{c["name"]}" = {{ path = "{path}" }}', file=out)
+        # The PDF writer needs graphics, while the reader and layout need this workspace.
+        for manifest in manifests:
+            with manifest.open("a", encoding="utf-8") as out:
+                print("\n[overrides]", file=out)
+                for path, data in projects.items():
+                    c = data["cone"]
+                    location = json.dumps(Path(path).resolve().as_posix())
+                    print(
+                        f'"{c["group"]}:{c["name"]}" = {{ path = {location} }}',
+                        file=out,
+                    )
+                if args.writer:
+                    location = json.dumps(writer.resolve().as_posix())
+                    print(f'"scoop:scoop.pdf.writer" = {{ path = {location} }}', file=out)
         if args.target in ("aarch64-linux-android", "aarch64-unknown-linux-ohos"):
             # This adapter has no dependency on the desktop editors or UI packages.
             flags = [
@@ -106,15 +121,15 @@ def test(projects, args, work):
         if args.suite != "word-lite":
             packages = test_packages(projects, args.suite)
             for command in ("check", "test"):
-                subprocess.run(
-                    [driver, command, *packages, "--release", *sdk_args], check=True
-                )
+                subprocess.run([driver, command, *packages, "--release", *sdk_args], check=True)
         if args.suite in ("all", "word-lite"):
             subprocess.run(
-                [driver, "test", "examples/word-lite", "--release", *sdk_args], check=True
+                [driver, "test", "examples/word-lite", "--release", *sdk_args],
+                check=True,
             )
     finally:
-        workspace.write_bytes(original)
+        for path, original in originals.items():
+            path.write_bytes(original)
 
 
 def main():
@@ -124,6 +139,7 @@ def main():
     run = commands.add_parser("test")
     run.add_argument("--target", required=True)
     run.add_argument("--suite", choices=("all", "formats", "editors", "word-lite"), default="all")
+    run.add_argument("--writer", type=Path)
     run.add_argument("--ui", type=Path, required=True)
     args = parser.parse_args()
     projects = members()

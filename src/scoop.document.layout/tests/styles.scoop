@@ -3,14 +3,17 @@ package scoop.document.layout
 import scoop.test.*
 import scoop.text.layout.*
 
-private val defaults = DocumentStyle(RunStyle(FontRequest(["Example"], 14.0)), after = 8.0)
+private fun defaults(): DocumentStyle = DocumentStyle(
+    RunStyle(FontRequest(["Example"], 14.0)),
+    after = 8.0
+)
 
 @Test
 private class DocumentStyles {
     @Test
     fun inheritanceAndDirectOverrides() {
         val sheet = StyleSheet(
-            defaults,
+            defaults(),
             [
                 NamedStyle("caption", Some("heading")) { s ->
                     s.{run: s.run.{font: s.run.font.{size: 11.0}}, keepNext: false, heading: 0L}
@@ -43,23 +46,23 @@ private class DocumentStyles {
 
     @Test
     fun rejectsBadDefinitionsAndReferences() {
-        assertFailsWith<IllegalArgumentException> { StyleSheet(defaults, [NamedStyle("")]) }
+        assertFailsWith<IllegalArgumentException> { StyleSheet(defaults(), [NamedStyle("")]) }
         assertFailsWith<IllegalArgumentException> {
-            StyleSheet(defaults, [NamedStyle("a"), NamedStyle("a")])
+            StyleSheet(defaults(), [NamedStyle("a"), NamedStyle("a")])
         }
         assertFailsWith<IllegalArgumentException> {
-            StyleSheet(defaults, [NamedStyle("a", Some("missing"))])
+            StyleSheet(defaults(), [NamedStyle("a", Some("missing"))])
         }
         assertFailsWith<IllegalArgumentException> {
             StyleSheet(
-                defaults,
+                defaults(),
                 [NamedStyle("first"), NamedStyle("a", Some("b")), NamedStyle("b", Some("a"))]
             )
         }
         assertFailsWith<IllegalArgumentException> {
-            StyleSheet(defaults, [NamedStyle("a", Some("a"))])
+            StyleSheet(defaults(), [NamedStyle("a", Some("a"))])
         }
-        val sheet = StyleSheet(defaults, [NamedStyle("a")])
+        val sheet = StyleSheet(defaults(), [NamedStyle("a")])
         assertFailsWith<IllegalArgumentException> { sheet.resolve("missing") }
         assertFailsWith<IllegalArgumentException> { sheet.resolve("a") { s -> s.{widows: 0L} } }
     }
@@ -67,7 +70,7 @@ private class DocumentStyles {
     @Test
     fun deepInheritanceResolvesEachBranch() {
         val sheet = StyleSheet(
-            defaults,
+            defaults(),
             Array<NamedStyle>(512L) { i ->
                 NamedStyle(i.toString(), if (i == 511L) None else Some((i + 1L).toString())) { s ->
                     s.{before: s.before + 1.0}

@@ -14,7 +14,7 @@
 
 ## 实现边界
 
-- Web 与桌面示例直接依赖 [scoop.document.editor](../../src/scoop.document.editor/README.md) 的 Story、Editor、Actions、WordLayout、Studio、编辑扩展和 DOCX 映射。`build.py` 只从桌面示例复制[演示文档和页眉标签](../word-lite/src/sample.scoop)。格式库来自同一提交下的 `src/scoop.office*`，其余依赖从 registry 解析并校验来源。浏览器入口不需要桌面的文件系统、词典文件或窗口事件循环。
+- Web 与桌面示例直接依赖 [scoop.document.editor](../../src/scoop.document.editor/README.md) 的 Story、Editor、Actions、WordLayout、Studio、编辑扩展和 DOCX 映射。`build.py` 只从桌面示例复制[演示文档和页眉标签](../word-lite/src/sample.scoop)。格式库来自同一提交下的 `src/scoop.office*`，其余依赖默认从 registry 解析。浏览器入口不需要桌面的文件系统、词典文件或窗口事件循环。
 - [格式 API](../../src/scoop.office/README.md) 负责容器、模型与生成。[表格和演示适配器](src/panels.scoop)把原模型留在编辑 Worker，界面只接收编辑数据和预览。应用提供[表格](web/sheet.mjs)、[公式重算](web/calculate.mjs)与[演示画布](web/slides.mjs)。表格支持 A1 引用、基础算术、SUM、AVERAGE、MIN、MAX、COUNT 等，超出范围的公式可能只显示原缓存。
 - 限制单个文件 128 MiB。WPT、ETT、DPT 模板按 WPS、ET、DPS 副本打开。复杂母版、图表、动画、旧二进制格式的版式和未建模的私有属性可能简化或丢失。[WPS 兼容格式](../../src/scoop.office.wps/README.md)仅覆盖已支持的 OOXML 和二进制变体。嵌入控件使用[静态展示接口](../../src/scoop.office.objects/README.md)，不执行[宏](../office-lite/MACROS.md)。
 - [浏览器会话](web/session.mjs)分配三个独立的 Wasm Worker。编辑线程持有文档和历史，另外两个线程按顺序重放已接受的命令，并核对版本与选区。输入、撤销、保存都无需等待整篇分页。连续输入合并后台排版请求，迟到的旧版本结果会被丢弃。每个线程各自保留引擎和文档副本，会增加内存占用。
@@ -33,6 +33,8 @@ python3.13 publish.py /tmp/word-lite-site
 node check.mjs /tmp/word-lite-site
 python3.13 -m http.server --bind 127.0.0.1 --directory /tmp/word-lite-site
 ```
+
+在同一批文本库和 PDF 写入库发布前，可以给构建命令追加 `--pdf-checkout /path/to/scoop-pdf`。PR 使用此模式从当前工作区构建文本和布局库，从指定检出目录构建 `scoop.pdf.writer`，并从解析到的 `scoop.graphics` 包提取 WebAssembly 使用的 Skia 头文件。手动发布站点使用默认模式。
 
 访问 `http://127.0.0.1:8000/index.html`。有本地 Scoop UI 字体副本时可给构建命令加 `--fonts-dir ../../../scoop-ui/src/scoop.ui.component/examples/shadcn/web/fonts`。离线构建另需设置 `SCOOP_PACKAGE_CACHE_DIR` 并加 `--offline`。
 

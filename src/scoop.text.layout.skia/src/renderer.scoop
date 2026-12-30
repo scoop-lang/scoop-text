@@ -17,11 +17,11 @@ public struct PaintStyle(
 )
 
 public interface Palette {
-    public fun resolve(paintId: Long): PaintStyle
+    public fun resolve(paintId: Long): PaintStyle !{Throw<Throwable>}
 }
 
 public interface ObjectPainter {
-    public fun draw(canvas: Canvas, placement: ObjectPlacement)
+    public fun draw(canvas: Canvas, placement: ObjectPlacement) !{Throw<Throwable>}
 }
 
 private class Uniform(private val style: PaintStyle) : Palette {

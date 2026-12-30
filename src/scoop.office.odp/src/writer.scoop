@@ -9,7 +9,7 @@ private fun a(key: String, value: String): XmlAttribute = XmlAttribute(key, valu
 
 private fun pt(v: Double): String = v.toString() + "pt"
 
-private fun document(name: String, body: (XmlWriter) -> Unit): String {
+private fun document(name: String, body: (XmlWriter) -> Unit !{Throw<Throwable>}): String {
     val buffer = StringBuilder()
     val w = XmlWriter { text -> buffer.append(text) }
     w.declaration()

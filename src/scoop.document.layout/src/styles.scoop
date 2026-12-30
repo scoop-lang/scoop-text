@@ -24,7 +24,7 @@ public struct DocumentStyle(
 public struct NamedStyle(
     val name: String,
     val basedOn: String? = None,
-    val define: (DocumentStyle) -> DocumentStyle = { parent -> parent }
+    val define: (DocumentStyle) -> DocumentStyle !{Throw<Throwable>} = { parent -> parent }
 )
 
 private fun checkedStyle(value: DocumentStyle): DocumentStyle {
@@ -93,7 +93,7 @@ public class StyleSheet public constructor(
     /** A direct override applies only to the returned value. Unknown names are errors. */
     public fun resolve(
         name: String,
-        direct: (DocumentStyle) -> DocumentStyle = { inherited -> inherited }
+        direct: (DocumentStyle) -> DocumentStyle !{Throw<Throwable>} = { inherited -> inherited }
     ): DocumentStyle {
         val value = values[name] ?: throw IllegalArgumentException(Some("unknown style: " + name))
         return checkedStyle(direct(value))
@@ -199,7 +199,11 @@ private fun label(value: Long, format: NumberFormat): String = when (format) {
     case LowerRoman -> roman(value).lowercaseAscii()
 }
 
-private fun markerText(pattern: String, level: Long, number: (Long) -> String): String {
+private fun markerText(
+    pattern: String,
+    level: Long,
+    number: (Long) -> String !{Throw<Throwable>}
+): String {
     val result = StringBuilder()
     if (pattern == "") {
         for (i in 0L..level) {

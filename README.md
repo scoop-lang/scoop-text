@@ -63,10 +63,10 @@ python3.13 examples/word-lite/run.py --convert report.doc report.odt
 ```toml
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
-"scoop:scoop.std" = "0.1.0"
-"scoop:scoop.graphics" = "0.1.12"
-"scoop:scoop.text.layout" = "0.1.3"
-"scoop:scoop.text.layout.skia" = "0.1.4"
+"scoop:scoop.std" = "0.2.0"
+"scoop:scoop.graphics" = "0.2.0"
+"scoop:scoop.text.layout" = "0.2.0"
+"scoop:scoop.text.layout.skia" = "0.2.0"
 ```
 
 ```scoop

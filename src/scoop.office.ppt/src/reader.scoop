@@ -51,7 +51,7 @@ private class Record(val data: Array<Byte>, val at: Long, limit: Long) {
             Charset.Utf16LE.decodeLossy(bytes())
         return raw.replace("\r", "\n").replace("\u{b}", "\n").replace("\u{0}", "")
     }
-    fun each(callback: (Record) -> Unit) {
+    fun each(callback: (Record) -> Unit !{Throw<Throwable>}) {
         var p = start
         while (p < end) {
             val item = Record(data, p, end)

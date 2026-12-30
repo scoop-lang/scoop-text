@@ -209,7 +209,7 @@ public fun pptxStyleCell(
     shape: PptxShape,
     row: Long,
     column: Long,
-    modify: (PptxCell) -> PptxCell
+    modify: (PptxCell) -> PptxCell !{Throw<Throwable>}
 ): PptxShape {
     val grid = pptxTable(shape)
     if (shape.kind !=

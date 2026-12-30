@@ -39,8 +39,8 @@ private class ViewJob(
 internal class BackgroundPages(
     private val faces: SkiaFonts,
     private val forceFull: Boolean = false,
-    private val afterDelivery: (Book, WorkControl) -> Unit = { _, _ -> Unit },
-    private val beforeLayout: (WorkControl) -> Unit = { _ -> Unit }
+    private val afterDelivery: (Book, WorkControl) -> Unit !{Throw<Throwable>} = { _, _ -> Unit },
+    private val beforeLayout: (WorkControl) -> Unit !{Throw<Throwable>} = { _ -> Unit }
 ) : Closeable {
     private val blank = emptyDocumentLayout()
     private val lock = Mutex()
@@ -52,7 +52,7 @@ internal class BackgroundPages(
     private var readyView: Book? = None
     private val bands = ArrayList<Book>()
     // The scroll position and the presentation state belong to the UI.
-    var canAdopt: (Book) -> Boolean? = { _ -> None }
+    var canAdopt: (Book) -> Boolean? !{Throw<Throwable>} = { _ -> None }
     private var prefix: Book? = None
     private var destination = -1L
     private var throughPage = -1L
@@ -61,10 +61,10 @@ internal class BackgroundPages(
     private var pending = false
     private var latest: Book? = None
     private var failure: Throwable? = None
-    private var wake: () -> Unit = {}
+    private var wake: () -> Unit !{Throw<Throwable>} = {}
     private var shown: Book? = None
 
-    fun notifyWith(post: () -> Unit) {
+    fun notifyWith(post: () -> Unit !{Throw<Throwable>}) {
         lock.withLock { wake = post }
     }
 
@@ -77,7 +77,7 @@ internal class BackgroundPages(
         }
 
     private fun deliver(job: PageJob, result: Book) {
-        val post: () -> Unit = lock
+        val post: () -> Unit !{Throw<Throwable>} = lock
             .withLock {
                 if (stopping || job.cancelled.load()) return@withLock { -> Unit }
                 val notify = latest?.count == None
@@ -296,7 +296,7 @@ internal class BackgroundPages(
     }
 
     private fun completed(job: ViewJob, result: Book?) {
-        val post: () -> Unit = lock
+        val post: () -> Unit !{Throw<Throwable>} = lock
             .withLock {
                 if (stopping || job.cancelled.load() || job.owner.cancelled.load())
                     return@withLock { -> Unit }

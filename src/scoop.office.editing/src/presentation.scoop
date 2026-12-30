@@ -5,7 +5,11 @@ import scoop.office.pptx.*
 import scoop.collections.HashMap
 import scoop.text.*
 
-private fun <T> equivalent(x: Array<T>, y: Array<T>, same: (T, T) -> Boolean): Boolean {
+private fun <T> equivalent(
+    x: Array<T>,
+    y: Array<T>,
+    same: (T, T) -> Boolean !{Throw<Throwable>}
+): Boolean {
     if (x === y) return true
     if (x.size != y.size) return false
     for (i in 0L..<x.size)

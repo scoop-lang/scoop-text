@@ -99,7 +99,7 @@ internal class BlockComposer(
         i: Long,
         at: Location,
         prepared: PreparedParagraph?,
-        publish: (BlockOutput) -> Unit
+        publish: (BlockOutput) -> Unit !{Throw<Throwable>}
     ): BlockOutput {
         var pos = at
         val rows: TableRows? = when (blocks[i].content) {
@@ -152,10 +152,10 @@ internal class BlockComposer(
         pos: Location,
         rows: TableRows,
         anchored: Boolean,
-        publish: (BlockOutput) -> Unit
+        publish: (BlockOutput) -> Unit !{Throw<Throwable>}
     ): BlockOutput {
         val target = TablePlacements(space, i, pos, rows.table.offset)
-        val sink: ((Long, Array<TableCellFragment>) -> Unit)? = when (stream) {
+        val sink: ((Long, Array<TableCellFragment>) -> Unit !{Throw<Throwable>})? = when (stream) {
             case Some(val feed) ->
                 Some(
                     { next, cells ->

@@ -66,7 +66,7 @@ public fun xlsxHighlights(sheet: XlsxSheet): HashMap<Long, XlsxHighlight> {
     if (sheet.rules.size == 0L) return result
     val stopped = HashMap<Long, Boolean>()
     val cells = xlsxCells(sheet)
-    var evaluator: ((String, Long) -> Boolean)? = None
+    var evaluator: ((String, Long) -> Boolean !{Throw<Throwable>})? = None
     for (rule in sheet.rules)
         if (rule.kind == "expression") {
             evaluator = Some(conditionEvaluator(sheet));

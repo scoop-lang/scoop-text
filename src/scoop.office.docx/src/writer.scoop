@@ -37,7 +37,7 @@ private fun XmlWriter.width(key: String, size: Double) {
     emptyElement("w:" + key, [w("w", units(size)), w("type", "dxa")])
 }
 
-private fun xmlPart(root: String, contents: (XmlWriter) -> Unit): Array<Byte> {
+private fun xmlPart(root: String, contents: (XmlWriter) -> Unit !{Throw<Throwable>}): Array<Byte> {
     val buffer = StringBuilder()
     val x = XmlWriter { s -> buffer.append(s) }
     x.declaration()

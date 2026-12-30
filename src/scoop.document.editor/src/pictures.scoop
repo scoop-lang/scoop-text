@@ -45,7 +45,7 @@ internal class PictureCache : Closeable {
     fun get(
         key: String,
         studio: Studio,
-        extra: (Studio, Array<Byte>) -> Image?,
+        extra: (Studio, Array<Byte>) -> Image? !{Throw<Throwable>},
         bytes: Array<Byte>? = None
     ): Image {
         var i = entries.size

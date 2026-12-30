@@ -40,7 +40,11 @@ private fun <T> updated(items: Array<T>, index: Long, next: T): Array<T> = Array
     if (i == index) next else items[i]
 }
 
-private class Field(val value: String, val writable: Boolean, val change: (String) -> OfficeFile)
+private class Field(
+    val value: String,
+    val writable: Boolean,
+    val change: (String) -> OfficeFile !{Throw<Throwable>}
+)
 
 private fun invalid(index: Long, count: Long): Boolean = index < 0L || index >= count
 

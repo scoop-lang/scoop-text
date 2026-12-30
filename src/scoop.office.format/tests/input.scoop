@@ -19,7 +19,7 @@ private fun part(path: String, kind: String): String = "<Override PartName=\"/" 
     kind +
     "\"/>"
 
-private fun archive(fill: (ArchiveWriter) -> Unit): Array<Byte> {
+private fun archive(fill: (ArchiveWriter) -> Unit !{Throw<Throwable>}): Array<Byte> {
     val sink = ArchiveByteSink()
     ZipArchive
         .create(sink, ZipWriteOptions(method = ZipMethod.Stored, comment = "备注"))

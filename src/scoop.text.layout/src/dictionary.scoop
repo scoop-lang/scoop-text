@@ -19,9 +19,12 @@ public struct DictionaryIdentity(
  */
 public interface WordBreaker {
     public val language: String
+        get() !{Throw<Throwable>}
     public val version: String
+        get() !{Throw<Throwable>}
     public val source: String
-    public fun positions(run: TextIndex): Array<Long>
+        get() !{Throw<Throwable>}
+    public fun positions(run: TextIndex): Array<Long> !{Throw<Throwable>}
 }
 
 private class Node {

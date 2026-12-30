@@ -9,7 +9,7 @@ internal class MathLayout(
     val width: Double,
     val height: Double,
     val baseline: Double,
-    private val paint: (Studio, Canvas, Double, Double) -> Unit
+    private val paint: (Studio, Canvas, Double, Double) -> Unit !{Throw<Throwable>}
 ) {
     fun draw(studio: Studio, c: Canvas, x: Double, y: Double) {
         paint(studio, c, x, y)

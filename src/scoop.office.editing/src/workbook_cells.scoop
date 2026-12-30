@@ -138,7 +138,7 @@ private struct RowKey(val index: Long, val number: Double?, val text: String) {
 /** Build sparse, reversible batches against one stable read view. No cell is
  * changed until the owner installs the returned batch and recalculates once. */
 public class WorkbookCells public constructor(
-    private val cell: (Long, Long) -> XlsxCell?,
+    private val cell: (Long, Long) -> XlsxCell? !{Throw<Throwable>},
     private val styles: Array<XlsxStyle>,
     private val date1904: Boolean = false,
     private val merges: Array<XlsxMerge> = []

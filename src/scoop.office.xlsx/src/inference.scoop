@@ -5,7 +5,7 @@ import scoop.math.*
 import scoop.text.*
 
 /** Dense operations are bounded independently of sparse range evaluation. */
-internal class SheetElimination(n: Long, element: (Long, Long) -> SheetValue) {
+internal class SheetElimination(n: Long, element: (Long, Long) -> SheetValue !{Throw<Throwable>}) {
     private val stride = n * 2L
     private val block = MutableArray<Double>(n * stride) { i ->
         val r = i / stride

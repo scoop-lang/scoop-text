@@ -4,25 +4,33 @@ import scoop.document.layout.*
 import scoop.text.*
 import scoop.text.layout.*
 
-internal val wordStyles = StyleSheet(
-    DocumentStyle(body, Format().paragraph, after = 8.0),
-    [
-        NamedStyle("正文"),
-        NamedStyle("标题 1", Some("正文")) { s ->
-            s.{run: title, before: 12.0, after: 10.0, keepNext: true, heading: 1L}
-        },
-        NamedStyle("标题 2", Some("标题 1")) { s ->
-            s.{run: s.run.{font: s.run.font.{size: subhead.font.size}}, before: 9.0, heading: 2L}
-        },
-        NamedStyle("引用", Some("正文")) { s ->
-            s.{
-                run: s.run.{font: s.run.font.{slant: Slant.Italic}, paintId: 3L},
-                paragraph: s.paragraph.{startIndent: 18.0},
-                before: 6.0
+private val wordStylesEntry = EditorDefault<StyleSheet> {
+    StyleSheet(
+        DocumentStyle(body, Format().paragraph, after = 8.0),
+        [
+            NamedStyle("正文"),
+            NamedStyle("标题 1", Some("正文")) { s ->
+                s.{run: title, before: 12.0, after: 10.0, keepNext: true, heading: 1L}
+            },
+            NamedStyle("标题 2", Some("标题 1")) { s ->
+                s.{
+                    run: s.run.{font: s.run.font.{size: subhead.font.size}},
+                    before: 9.0,
+                    heading: 2L
+                }
+            },
+            NamedStyle("引用", Some("正文")) { s ->
+                s.{
+                    run: s.run.{font: s.run.font.{slant: Slant.Italic}, paintId: 3L},
+                    paragraph: s.paragraph.{startIndent: 18.0},
+                    before: 6.0
+                }
             }
-        }
-    ]
-)
+        ]
+    )
+}
+
+internal val wordStyles: StyleSheet get() = wordStylesEntry.value
 
 private fun inherited(f: Format): DocumentStyle {
     if (f.styleName != "" && f.sourceStyle == "") return wordStyles.resolve(f.styleName)

@@ -57,7 +57,7 @@ private val kinds = [
 
 private val modes = [WritingMode.HorizontalTb, WritingMode.VerticalRl, WritingMode.VerticalLr]
 
-private fun <T> tag(values: Array<T>, matches: (T) -> Boolean): JsonValue {
+private fun <T> tag(values: Array<T>, matches: (T) -> Boolean !{Throw<Throwable>}): JsonValue {
     for (i in 0L..<values.size)
         if (matches(values[i])) return num(i)
     throw IllegalArgumentException(Some("unexpected tag"))

@@ -26,7 +26,7 @@ public struct TableRow(
  * for the solve. A repeated solve may request the rows again. */
 public class TableRowSource public constructor(
     public val size: Long,
-    internal val load: (Long) -> TableRow
+    internal val load: (Long) -> TableRow !{Throw<Throwable>}
 )
 
 /** Leading header rows form a closed grid: a merge cannot cross into the body. */
@@ -343,8 +343,8 @@ private struct RowFit(val height: Double, val complete: Boolean)
  * order without reflowing a long merge for each intervening row. */
 private class TablePager(
     private val grid: TableGrid,
-    private val regionHeight: (Long) -> Double,
-    private val onRegion: ((Long, Array<TableCellFragment>) -> Unit)?,
+    private val regionHeight: (Long) -> Double !{Throw<Throwable>},
+    private val onRegion: ((Long, Array<TableCellFragment>) -> Unit !{Throw<Throwable>})?,
     private val headerHeight: Double = grid.extent(0L, grid.table.headerRows)
 ) {
     private var output = ArrayList<TableCellFragment?>()
@@ -598,7 +598,7 @@ private class TablePager(
 public fun layoutTable(
     table: TableSpec,
     width: Double,
-    regionHeight: (Long) -> Double,
+    regionHeight: (Long) -> Double !{Throw<Throwable>},
     control: WorkControl? = None
 ): TableLayout {
     pollTable(control)
@@ -610,8 +610,8 @@ public fun layoutTable(
 internal fun composeTable(
     rows: TableRows,
     width: Double,
-    height: (Long) -> Double,
-    onRegion: ((Long, Array<TableCellFragment>) -> Unit)?
+    height: (Long) -> Double !{Throw<Throwable>},
+    onRegion: ((Long, Array<TableCellFragment>) -> Unit !{Throw<Throwable>})?
 ): TableLayout {
     val streaming = when (onRegion) {
         case Some(_) -> true

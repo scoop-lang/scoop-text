@@ -60,8 +60,8 @@ public class LinearHistory public constructor(initial: String, repo: String = "d
     public fun open(
         actor: String,
         name: String,
-        onChanged: (LinearEdit) -> Unit = { _ -> Unit },
-        onHistoryAdvanced: (Array<LinearCommit>) -> Unit = { _ -> Unit }
+        onChanged: (LinearEdit) -> Unit !{Throw<Throwable>} = { _ -> Unit },
+        onHistoryAdvanced: (Array<LinearCommit>) -> Unit !{Throw<Throwable>} = { _ -> Unit }
     ): LinearView = listeners.attach(this, actor, name, onChanged, onHistoryAdvanced)
 
     public fun materialize(id: Long): String? {

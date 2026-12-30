@@ -15,15 +15,15 @@ internal fun formulaError(code: String): Nothing = throw IllegalArgumentExceptio
  * coordinates without changing the formula set. Sorted snapshots must stay stable. */
 public class XlsxGrid public constructor(
     public val name: String,
-    public val keys: () -> Array<Long>,
-    public val formulas: () -> Set<Long>,
-    public val get: (Long) -> XlsxCell?,
-    public val calculated: (Long, XlsxCell) -> Unit,
-    public val spill: ((Long, XlsxCell?) -> Unit)? = None,
+    public val keys: () -> Array<Long> !{Throw<Throwable>},
+    public val formulas: () -> Set<Long> !{Throw<Throwable>},
+    public val get: (Long) -> XlsxCell? !{Throw<Throwable>},
+    public val calculated: (Long, XlsxCell) -> Unit !{Throw<Throwable>},
+    public val spill: ((Long, XlsxCell?) -> Unit !{Throw<Throwable>})? = None,
     public val merges: Array<XlsxMerge> = [],
-    public val hidden: (Long) -> Boolean = { _ -> false },
+    public val hidden: (Long) -> Boolean !{Throw<Throwable>} = { _ -> false },
     public val pivots: Array<XlsxPivot> = [],
-    public val filtered: (Long) -> Boolean = { _ -> false }
+    public val filtered: (Long) -> Boolean !{Throw<Throwable>} = { _ -> false }
 )
 
 public fun recalculateXlsx(
@@ -1962,7 +1962,11 @@ private class SheetCalculation(
             if (v.span == None) return v
             return atOffset(v, if (height(v) == 1L) 0L else r, if (width(v) == 1L) 0L else c)
         }
-        private fun matrix(h: Long, w: Long, f: (Long, Long) -> SheetValue): SheetValue {
+        private fun matrix(
+            h: Long,
+            w: Long,
+            f: (Long, Long) -> SheetValue !{Throw<Throwable>}
+        ): SheetValue {
             if (h <= 0L || w <= 0L) formulaError("#CALC!")
             if (h > 1048576L || w > 16384L || h * w > 1000000L) formulaError("#NUM!")
             val out = ArrayList<XlsxCell>()
@@ -2002,7 +2006,9 @@ private class SheetCalculation(
                 }
             )
         }
-        private fun orderedIndices(n: Long, cmp: (Long, Long) -> Int): Array<Long> {
+        private fun orderedIndices(n: Long, cmp: (Long, Long) -> Int !{Throw<Throwable>}): Array<
+            Long
+        > {
             var keys = Array<Long>(n) { i -> i }
             var step = 1L
             while (step < n) {

@@ -16,7 +16,7 @@ public class PeerMark public constructor(
  * on its UI thread and may defer adoption while composing or repaginating. */
 public class CollaborationLayer<M, O> public constructor(
     private val view: EditView<M, O>,
-    private val transform: (EditSelection, O) -> EditSelection?
+    private val transform: (EditSelection, O) -> EditSelection? !{Throw<Throwable>}
 ) {
     private var shown = -1L
     private var peers: Array<EditPresence> = []
@@ -24,7 +24,7 @@ public class CollaborationLayer<M, O> public constructor(
 
     /** Call once per update, including presence-only updates. A refused frame
      * is retried without losing operations. Do not move a local caret on a remote edit. */
-    public fun refresh(adopt: (EditUpdate<M, O>) -> Boolean): Boolean {
+    public fun refresh(adopt: (EditUpdate<M, O>) -> Boolean !{Throw<Throwable>}): Boolean {
         val frame = view.read()
         if (!adopt(frame) || !view.acknowledge(frame.revision)) return false
         shown = frame.revision
@@ -34,7 +34,7 @@ public class CollaborationLayer<M, O> public constructor(
     public fun draw(
         canvas: Canvas,
         layoutRevision: Long,
-        project: (EditSource, EditSelection) -> PeerMark?
+        project: (EditSource, EditSelection) -> PeerMark? !{Throw<Throwable>}
     ): Long {
         if (layoutRevision != shown || !view.isCurrent(shown)) return 0L
         var count = 0L

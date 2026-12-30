@@ -12,10 +12,10 @@ internal class WindowProbe(private val reading: Boolean) {
     private var start = MonotonicTimeSource.now()
     private var lastPage = -1L
     private var stride = 0.0
-    private var request: () -> Unit = {}
-    var wake: () -> Unit = {}
+    private var request: () -> Unit !{Throw<Throwable>} = {}
+    var wake: () -> Unit !{Throw<Throwable>} = {}
     private val label: String get() = if (step >= 48L) "type" else if (reading) "read" else "wheel"
-    fun accepted(frame: Frame, refresh: () -> Unit) {
+    fun accepted(frame: Frame, refresh: () -> Unit !{Throw<Throwable>}) {
         if (!awaiting || frame.book.waiting || (step < 0L && !frame.book.complete)) return
         val elapsed = (MonotonicTimeSource.now() - start).inWholeNanoseconds
         if (frame.book.unavailable) throw IllegalStateException(Some("probe layout failed"))
@@ -31,7 +31,11 @@ internal class WindowProbe(private val reading: Boolean) {
         request = refresh
         wake()
     }
-    fun next(scroll: ScrollPosition, editor: Editor? = None, updated: () -> Unit = {}): Boolean {
+    fun next(
+        scroll: ScrollPosition,
+        editor: Editor? = None,
+        updated: () -> Unit !{Throw<Throwable>} = {}
+    ): Boolean {
         if (awaiting) return false
         step += 1L
         if (step == (if (reading) 48L else 80L)) return true

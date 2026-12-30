@@ -32,6 +32,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          repository: scoop-lang/scoop-pdf
+          ref: a78f3ee214f958e3d5d9550f4fa43bb58a0e01be
+          path: .pdf
+          sparse-checkout: src/scoop.pdf.writer
+          persist-credentials: false
       - id: toolchain
         run: echo "version=$(cat .github/scoop-version)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v7
@@ -53,7 +61,11 @@ jobs:
         run: |
           scoop fmt --check src/*.scoop
           for file in web/*.mjs; do node --check "$file"; done
-          python build.py "$RUNNER_TEMP/site"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            python build.py "$RUNNER_TEMP/site" --pdf-checkout "$GITHUB_WORKSPACE/.pdf"
+          else
+            python build.py "$RUNNER_TEMP/site"
+          fi
           python publish.py "$RUNNER_TEMP/site"
           node check.mjs "$RUNNER_TEMP/site"
           python -m unittest discover -s ../office-lite -p 'test_*.py'

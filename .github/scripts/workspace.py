@@ -48,8 +48,12 @@ def test_packages(projects, suite):
     selected = []
     for data in projects.values():
         cone = data["cone"]
-        if cone["name"].startswith("scoop.office") == (suite == "formats"):
-            selected.extend(["-p", f"{cone['group']}:{cone['name']}"])
+        if suite == "desktop":
+            if "scoop:scoop.graphics" not in data.get("dependencies", {}):
+                continue
+        elif cone["name"].startswith("scoop.office") != (suite == "formats"):
+            continue
+        selected.extend(["-p", f"{cone['group']}:{cone['name']}"])
     if not selected:
         raise ValueError(f"No packages in suite {suite}")
     return selected
@@ -82,7 +86,8 @@ def test(projects, args, work):
         shutil.copytree(args.writer, writer)
     workspace = Path("Cone.toml")
     manifests = [workspace]
-    if args.suite in ("all", "word-lite"):
+    test_word_lite = args.suite in ("all", "word-lite", "desktop")
+    if test_word_lite:
         manifests.append(Path("examples/word-lite/Cone.toml"))
     originals = {p: p.read_bytes() for p in manifests}
     try:
@@ -122,7 +127,7 @@ def test(projects, args, work):
             packages = test_packages(projects, args.suite)
             for command in ("check", "test"):
                 subprocess.run([driver, command, *packages, "--release", *sdk_args], check=True)
-        if args.suite in ("all", "word-lite"):
+        if test_word_lite:
             subprocess.run(
                 [driver, "test", "examples/word-lite", "--release", *sdk_args],
                 check=True,
@@ -138,7 +143,9 @@ def main():
     commands.add_parser("tags")
     run = commands.add_parser("test")
     run.add_argument("--target", required=True)
-    run.add_argument("--suite", choices=("all", "formats", "editors", "word-lite"), default="all")
+    run.add_argument(
+        "--suite", choices=("all", "formats", "editors", "word-lite", "desktop"), default="all"
+    )
     run.add_argument("--writer", type=Path)
     run.add_argument("--ui", type=Path, required=True)
     args = parser.parse_args()

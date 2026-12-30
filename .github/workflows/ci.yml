@@ -46,6 +46,7 @@ jobs:
           - runner: ubuntu-26.04
             target: aarch64-linux-android
           - runner: windows-2025
+            suite: desktop
             target: x86_64-pc-windows-msvc-ucrt
     runs-on: ${{ matrix.runner }}
     steps:

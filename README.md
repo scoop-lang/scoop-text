@@ -103,6 +103,8 @@ scoop test src/scoop.text --release
 scoop test src/scoop.text.layout --release
 ```
 
+Linux x86-64 作业覆盖全部工作区成员和 Word Lite。Windows 只单独测试依赖原生图形栈的排版适配器、文档视图、编辑器和 Word Lite。Android 作业从 Linux 交叉编译并链接 Skia 适配器测试。Office 文件格式等纯 Scoop 库的独立测试只在 Linux 运行。
+
 源码开发原生适配器需要匹配已发布 Skia 的头文件。可并列检出 `scoop-ui` 后按 [CI 脚本](.github/scripts/workspace.py)准备临时 sysroot 并运行全部测试。工作目录为本仓库根目录。以下命令适用于 Apple ARM64，GNU/Linux x64 用 `x86_64-unknown-linux-gnu`，Windows x64 用 `x86_64-pc-windows-msvc-ucrt`。
 
 ```sh

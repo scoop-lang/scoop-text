@@ -62,6 +62,35 @@ import scoop.text.*
         assertEquals("", pptxSmartArtLayoutFile("../../tmp/untrusted"))
     }
 
+    private fun storedLayout(item: PptxShape): String {
+        val pkg = readOpc(writePptx(PptxPresentation([PptxSlide([item])])))
+        for (edge in pkg.relationships("ppt/slides/slide1.xml"))
+            if (edge.type.endsWith("/diagramLayout"))
+                return String.fromUtf8(pkg.requireBytes(edge.target))
+        return ""
+    }
+
+    @Test fun overCapacityLayoutDoesNotDiscardSiblingsOnSave() {
+        val spec = """<layoutDef uniqueId="urn:custom:two">
+          <layoutNode name="pair"><varLst><chMax val="2"/></varLst>
+          <alg type="lin"/><forEach axis="ch"><layoutNode><alg type="tx"/>
+          <shape type="rect"/><presOf axis="self"/></layoutNode></forEach></layoutNode>
+          </layoutDef>"""
+        val pair = pptxWithSmartArtLayout(pptxNewSmartArt("甲\n乙"), spec.toByteArray())
+        assertEquals(spec, storedLayout(pair))
+        val overflow = pptxEditSmartArt(reload(pair), "after", "丙", 1L)
+        val recovered = reload(overflow)
+        assertEquals("甲\n乙\n丙", recovered.text)
+        assertTrue(storedLayout(recovered).contains("scoop_auto_capacity"))
+        val more = reload(pptxEditSmartArt(recovered, "after", "丁", 2L))
+        assertEquals("甲\n乙\n丙\n丁", more.text)
+        assertEquals(2L, storedLayout(more).split("scoop_auto_capacity").size)
+        val smaller = pptxEditSmartArt(more, "outline", "甲\n乙")
+        val xml = storedLayout(smaller)
+        assertTrue(!xml.contains("scoop_auto_capacity") && xml.contains("chMax"))
+        assertEquals("urn:custom:two", pptxSmartArtLayout(reload(smaller)))
+    }
+
     @Test fun numericPathsIncludeTheSmartArtPresets() {
         for (
             key in [

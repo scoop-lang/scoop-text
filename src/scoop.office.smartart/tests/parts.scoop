@@ -107,6 +107,46 @@ import scoop.xml.*
             root.child("choose").child("else").child("layoutNode").child("forEach") !== absent
         )
     }
+    @Test fun capacityDependsOnRootChildrenAndRestoresTheOriginalLayout() {
+        val layout = readSmartLayout(
+            """<layoutDef uniqueId="urn:local:hub">
+               <layoutNode name="hub"><varLst><chMax val="1"/></varLst>
+               <alg type="cycle"/><shape type="ellipse"/>
+               <layoutNode name="scoop_fallback_label"><alg type="tx"/></layoutNode>
+               </layoutNode></layoutDef>"""
+                .toByteArray()
+        )
+        val small = smartArtDesign(newSmartArt("中心\n\t部门\n\t支持"), layout)
+        assertFalse(capacityExceeded(small, layout.root))
+        val large = smartArtEdit(small, 0L, "after", "分部")
+        assertTrue(capacityExceeded(large, layout.root))
+        val boxes = layoutSmartArt(large, 420.0, 280.0)
+        val sized = Xml.parse(fitDiagramLayout(large, layout.root, true, boxes, 420.0, 280.0)).root
+        assertTrue(sized.adaptiveLayout())
+        val expanded = sized.child("layoutNode").child("choose").child("else").child("layoutNode")
+        val fallback = expanded.child("choose").child("else").child("layoutNode")
+        assertEquals(
+            "scoop_fallback_label_1",
+            fallback.child("forEach").child("layoutNode").attr("name")
+        )
+        assertEquals("hub", sized.originalDiagramNode().attr("name"))
+        assertEquals("1", sized.child("layoutNode").child("choose").child("if").attr("val"))
+        assertEquals(
+            "4",
+            sized
+                .child("layoutNode")
+                .child("choose")
+                .child("else")
+                .child("layoutNode")
+                .child("choose")
+                .child("if")
+                .attr("val")
+        )
+        val restored = Xml.parse(fitDiagramLayout(small, sized, false, [], 420.0, 280.0)).root
+        assertFalse(restored.adaptiveLayout())
+        assertEquals("hub", restored.child("layoutNode").attr("name"))
+        assertEquals("cycle", restored.child("layoutNode").child("alg").attr("type"))
+    }
     @Test fun reflowKeepsUneditedRichRunsAndImageProperties() {
         val art = smartArtEdit(read()!!, 0L, "child", "B2")
         val bytes = dataModel(art, "drawing")

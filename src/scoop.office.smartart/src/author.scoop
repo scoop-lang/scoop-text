@@ -14,7 +14,33 @@ internal fun labelBoxes(boxes: Array<SmartBox>): HashMap<String, Long> {
     return labels
 }
 
-private fun XmlWriter.dynamicLayout(art: SmartArt) {
+// Layout node names share a namespace across choose branches in Office.
+// A duplicate name can invalidate the entire layout, even in a branch
+// that is inactive for the current outline.
+internal class DiagramNames(original: XmlElement = absent) {
+    private val reserved = HashMap<String, Boolean>()
+    private fun collect(e: XmlElement, depth: Long) {
+        if (depth > 128L) return
+        val name = e.attr("name")
+        if (name != "") reserved[name] = true
+        for (child in e.elements())
+            collect(child, depth + 1L)
+    }
+    init {
+        collect(original, 0L)
+    }
+    fun free(seed: String): String {
+        var name = seed
+        var serial = 0L
+        while (reserved[name].isSome) {
+            serial += 1L
+            name = seed + "_" + serial.toString()
+        }
+        return name
+    }
+}
+
+private fun XmlWriter.dynamicLayout(art: SmartArt, names: DiagramNames, expanded: Boolean) {
     val design = family(art.layout)
     val alg = when (design) {
         case "treeH" -> "hierRoot"
@@ -53,7 +79,13 @@ private fun XmlWriter.dynamicLayout(art: SmartArt) {
     emptyElement("dgm:shape", [a("type", "none")])
     emptyElement("dgm:presOf", [a("axis", "self")])
     startElement("dgm:forEach", [a("axis", "ch"), a("ptType", "node")])
-    startElement("dgm:layoutNode", [a("name", "node"), a("styleLbl", "node1")])
+    startElement(
+        "dgm:layoutNode",
+        [
+            a("name", names.free(if (expanded) "scoop_fallback_label" else "node")),
+            a("styleLbl", "node1")
+        ]
+    )
     emptyElement("dgm:alg", [a("type", "tx")])
     emptyElement(
         "dgm:shape",
@@ -113,10 +145,12 @@ internal fun XmlWriter.authorLayout(
     art: SmartArt,
     boxes: Array<SmartBox>,
     width: Double,
-    height: Double
+    height: Double,
+    names: DiagramNames = DiagramNames(),
+    expanded: Boolean = false
 ) {
     if (boxes.size == 0L || width <= 0.0 || height <= 0.0) {
-        dynamicLayout(art)
+        dynamicLayout(art, names, expanded)
         return
     }
     val labels = labelBoxes(boxes)
@@ -140,7 +174,7 @@ internal fun XmlWriter.authorLayout(
     startElement("dgm:constrLst")
     for (i in 0L..<boxes.size) {
         val b = boxes[i]
-        val name = "face" + i.toString()
+        val name = names.free("face" + i.toString())
         faceRule(name, "w", "w", b.width / width)
         faceRule(name, "h", "h", b.height / height)
         faceRule(name, "l", "w", b.x / width)
@@ -163,7 +197,7 @@ internal fun XmlWriter.authorLayout(
         val text = index.isSome && labels[b.nodeId] == Some(i)
         startElement(
             "dgm:layoutNode",
-            [a("name", "face" + i.toString()), a("styleLbl", faceStyle(b, text))]
+            [a("name", names.free("face" + i.toString())), a("styleLbl", faceStyle(b, text))]
         )
         emptyElement("dgm:alg", [a("type", if (text) "tx" else "sp")])
         faceGeometry(b)
@@ -180,8 +214,8 @@ internal fun XmlWriter.authorLayout(
     }
     endElement()
     startElement("dgm:else")
-    startElement("dgm:layoutNode", [a("name", "auto")])
-    dynamicLayout(art)
+    startElement("dgm:layoutNode", [a("name", names.free("auto"))])
+    dynamicLayout(art, names, expanded)
     endElement()
     endElement()
     endElement()
@@ -221,4 +255,102 @@ internal fun XmlWriter.faceFill(tag: String, color: String, style: String) {
     startElement(tag, [a("val", color)])
     emptyElement("a:alpha", [a("val", alpha)])
     endElement()
+}
+
+// An imported layout can cap the root at one (e.g. radial) or two
+// (opposing arrows) child points. PowerPoint silently omits the other
+// siblings when rebuilding a diagram with a larger outline. Keep the
+// original node for its supported cardinalities and use the current
+// expanded drawing for overflow. Never change the user's semantic tree.
+private val adaptiveName = "scoop_auto_capacity"
+
+internal fun XmlElement.originalDiagramNode(): XmlElement {
+    val node = child("layoutNode")
+    if (!adaptiveLayout()) return node
+    val saved = node.child("choose").child("if").child("layoutNode")
+    return if (saved === absent) node else saved
+}
+
+internal fun XmlElement.adaptiveLayout(): Boolean {
+    val node = child("layoutNode")
+    val name = node.attr("name")
+    if (name != adaptiveName && !name.startsWith(adaptiveName + "_")) return false
+    val choice = node.child("choose")
+    return choice.child("if").child("layoutNode") !==
+        absent &&
+        choice.child("else").child("layoutNode") !==
+        absent
+}
+
+internal fun capacityExceeded(art: SmartArt, spec: XmlElement): Boolean {
+    val max = spec
+        .originalDiagramNode()
+        .child("varLst")
+        .child("chMax")
+        .attr("val")
+        .toLongOrNone() ?:
+        return false
+    if (max < 1L) return false
+    var roots = 0L
+    for (node in art.nodes)
+        if (node.level == 0L) roots += 1L
+    return roots > max
+}
+
+internal fun fitDiagramLayout(
+    art: SmartArt,
+    spec: XmlElement,
+    overflow: Boolean,
+    boxes: Array<SmartBox>,
+    width: Double,
+    height: Double
+): Array<Byte> = xml { w ->
+    val original = spec.originalDiagramNode()
+    w.startElement(spec.name, spec.attributes)
+    for (child in spec.elements()) {
+        if (child.localName != "layoutNode") {
+            w.writeElement(child)
+            continue
+        }
+        if (!overflow) {
+            w.writeElement(original)
+            continue
+        }
+        val names = DiagramNames(original)
+        val limit = original.child("varLst").child("chMax").attr("val")
+        w
+            .startElement(
+                "dgm:layoutNode",
+                [a("xmlns:dgm", dgm), a("name", names.free(adaptiveName)), a("styleLbl", "node0")]
+            )
+        w.emptyElement("dgm:alg", [a("type", "composite")])
+        w.emptyElement("dgm:shape")
+        w.emptyElement("dgm:presOf", [a("axis", "self")])
+        w.startElement("dgm:choose")
+        w
+            .startElement(
+                "dgm:if",
+                [
+                    a("axis", "ch"),
+                    a("ptType", "node"),
+                    a("func", "cnt"),
+                    a("op", "lte"),
+                    a("val", limit)
+                ]
+            )
+        w.writeElement(original)
+        w.endElement()
+        w.startElement("dgm:else")
+        w
+            .startElement(
+                "dgm:layoutNode",
+                [a("name", names.free("expanded")), a("styleLbl", "node0")]
+            )
+        w.authorLayout(art, boxes, width, height, names, true)
+        w.endElement()
+        w.endElement()
+        w.endElement()
+        w.endElement()
+    }
+    w.endElement()
 }

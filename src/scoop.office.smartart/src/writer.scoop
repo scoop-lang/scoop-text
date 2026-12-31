@@ -174,6 +174,46 @@ private fun place(
     }
 }
 
+// Keep quick styles, effect lists and image relationships when adapting
+// a user-supplied layout. Add only treatments missing from the original.
+private fun stylePart(
+    art: SmartArt,
+    kind: String,
+    prior: Part?,
+    boxes: Array<SmartBox>
+): Part {
+    if ((prior?.bytes?.size ?: 0L) == 0L) return Part(definition(art, kind, boxes))
+    val saved = prior!!
+    if (boxes.size == 0L) return saved
+    val root = Xml.parse(saved.bytes).root
+    val names = HashMap<String, Boolean>()
+    for (e in root.elements())
+        if (e.localName == "styleLbl") names[e.attr("name")] = true
+    val missing = ArrayList<XmlElement>()
+    for (e in Xml.parse(definition(art, kind, boxes)).root.elements())
+        if (e.localName == "styleLbl" && names[e.attr("name")].isNone) missing.add(e)
+    if (missing.size == 0L) return saved
+    val extended = xml { w ->
+        w.startElement(root.name, root.attributes)
+        for (e in root.elements())
+            if (e.localName != "extLst") w.writeElement(e)
+        for (e in missing) {
+            w
+                .startElement(
+                    "dgm:styleLbl",
+                    [a("xmlns:dgm", dgm), a("xmlns:a", drawing), a("name", e.attr("name"))]
+                )
+            for (entry in e.elements())
+                w.writeElement(entry)
+            w.endElement()
+        }
+        for (e in root.elements())
+            if (e.localName == "extLst") w.writeElement(e)
+        w.endElement()
+    }
+    return saved.{bytes: extended}
+}
+
 /** Each diagram gets private parts even after duplication. The host supplies
  * a unique nonnegative number in its own package, not a file path. */
 public fun writeSmartArt(
@@ -208,26 +248,29 @@ public fun writeSmartArt(
         source!!.layout.bytes.size >
         0L &&
         (cached || source!!.definition.child("layoutNode").attr("name") != "scoop_" + art.layout)
-    val authored = art.selected.isNone && !keepLayout
-    val layout = if (art.selected.isSome)
+    val spec = art.selected?.root ?: if (keepLayout) source!!.definition else absent
+    val overflow = !cached && capacityExceeded(art, spec)
+    val authored = overflow || (art.selected.isNone && !keepLayout)
+    val layout = if (overflow || (!cached && spec.adaptiveLayout()))
+        Part(
+            fitDiagramLayout(art, spec, overflow, boxes, width, height),
+            if (art.selected.isSome) [] else source!!.layout.media
+        )
+    else if (art.selected.isSome)
         Part(art.selected!!.bytes)
     else if (keepLayout)
         source!!.layout
     else
         Part(definition(art, "layoutDef", boxes, width, height))
     val treatments = if (authored) boxes else []
-    val style = if (!authored && (source?.style?.bytes?.size ?: 0L) > 0L)
-        source!!.style
-    else
-        Part(definition(art, "styleDef", treatments))
-    val colors = if (!authored &&
-        (source?.colors?.bytes?.size ?: 0L) >
-        0L &&
-        (cached || (art.palette.size == 0L && source!!.palette.size == 0L))
+    val style = stylePart(art, "styleDef", source?.style, treatments)
+    val preservePalette = cached || (art.palette.size == 0L && (source?.palette?.size ?: 0L) == 0L)
+    val colors = stylePart(
+        art,
+        "colorsDef",
+        if (preservePalette) source?.colors else None,
+        treatments
     )
-        source!!.colors
-    else
-        Part(definition(art, "colorsDef", treatments))
     place(
         pkg,
         host,

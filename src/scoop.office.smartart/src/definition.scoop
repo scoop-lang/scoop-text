@@ -20,9 +20,9 @@ internal class DiagramDefinition(private val art: SmartArt) {
     private val nodes = art.nodes
     private val source = art.source
     private val root = if (art.selected.isSome)
-        art.selected!!.root.child("layoutNode")
+        art.selected!!.root.originalDiagramNode()
     else if (source?.layoutKey == Some(art.layout) && source?.layoutId == Some(art.layoutId))
-        source!!.definition.child("layoutNode")
+        source!!.definition.originalDiagramNode()
     else
         absent
     private val parents = MutableArray<Long>(nodes.size) { _ -> -1L }

@@ -187,17 +187,21 @@ private fun fullWidth(n: Long): String {
     return out.toString()
 }
 
-private fun label(value: Long, format: NumberFormat): String = when (format) {
-    case DecimalZero -> if (value < 10L) "0" + value.toString() else value.toString()
-    case Chinese -> chineseNumber(value, false)
-    case ChineseLegal -> chineseNumber(value, true)
-    case FullWidth -> fullWidth(value)
-    case Decimal -> value.toString()
-    case UpperLetter -> letters(value)
-    case LowerLetter -> letters(value).lowercaseAscii()
-    case UpperRoman -> roman(value)
-    case LowerRoman -> roman(value).lowercaseAscii()
-}
+/** Format a list ordinal or page number without punctuation or a marker suffix. */
+public fun numberLabel(value: Long, format: NumberFormat): String = if (value < 0L)
+    value.toString()
+else
+    when (format) {
+        case DecimalZero -> if (value < 10L) "0" + value.toString() else value.toString()
+        case Chinese -> chineseNumber(value, false)
+        case ChineseLegal -> chineseNumber(value, true)
+        case FullWidth -> fullWidth(value)
+        case Decimal -> value.toString()
+        case UpperLetter -> letters(value)
+        case LowerLetter -> letters(value).lowercaseAscii()
+        case UpperRoman -> roman(value)
+        case LowerRoman -> roman(value).lowercaseAscii()
+    }
 
 private fun markerText(
     pattern: String,
@@ -271,7 +275,7 @@ public class ListNumbering public constructor(public val levels: Array<ListLevel
             val n = if (i == level)
                 value
             else if (counters[i] < 0L) levels[i].start else counters[i]
-            label(n, if (rule.legal) NumberFormat.Decimal else levels[i].format)
+            numberLabel(n, if (rule.legal) NumberFormat.Decimal else levels[i].format)
         }
         for (i in 0L..<level)
             if (counters[i] < 0L) counters[i] = levels[i].start

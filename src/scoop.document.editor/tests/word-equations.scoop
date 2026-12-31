@@ -1,0 +1,73 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+@Test
+private class WordMathPagination {
+    private val math = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+    @Test
+    fun westernRunsAndEmptyMarksUseWesternMetrics() {
+        val font = DocxFont("Cambria", "宋体", 12.0)
+        val style = DocxParagraphStyle(font = font, line = 1.5)
+        fun block(text: String): DocxBlock = DocxBlock
+            .Paragraph(DocxParagraph(style, [DocxRun(text, font)]))
+        // Three 21.1pt lines fit in 64pt. SimSun fallback metrics would
+        // introduce a spurious additional page before the CJK paragraph.
+        val doc = importDocument(
+            DocxDocument(
+                [block("One"), block(""), block("Two"), block("汉字")],
+                [DocxSection(height = 208.0)]
+            )
+        )
+        Studio()
+            .use { studio ->
+                val book = Typesetter(studio.layout, doc).layout()
+                assertEquals(0L, book.pieces[2L].page)
+                assertEquals(1L, book.pieces[3L].page)
+                assertTrue(book.pieces[0L].box.height < book.pieces[3L].box.height)
+                assertEquals(book.pieces[0L].box.height, book.pieces[1L].box.height)
+            }
+    }
+
+    @Test
+    fun equationsAreMeasuredDrawnAndRoundTripped() {
+        val fraction =
+            "<m:f><m:num><m:r><m:t>x</m:t></m:r></m:num><m:den><m:r><m:t>y</m:t></m:r></m:den></m:f>"
+        val inline = "<m:oMath xmlns:m=\"" +
+            math +
+            "\"><m:sSub><m:e><m:r><m:t>a</m:t></m:r></m:e><m:sub><m:r><m:t>1</m:t></m:r></m:sub></m:sSub></m:oMath>"
+        val display = "<m:oMathPara xmlns:m=\"" +
+            math +
+            "\"><m:oMathParaPr><m:jc m:val=\"center\"/></m:oMathParaPr><m:oMath>" +
+            fraction +
+            "</m:oMath></m:oMathPara>"
+        fun para(runs: Array<DocxRun>): DocxBlock = DocxBlock
+            .Paragraph(DocxParagraph(DocxParagraphStyle(), runs))
+        val source = DocxDocument(
+            [
+                para([DocxRun("A"), DocxRun("", equation = inline), DocxRun("B")]),
+                para([DocxRun("", equation = display)])
+            ]
+        )
+        val story = importDocument(readDocx(writeDocx(source)))
+        assertEquals("A\u{fffc}B\n\u{fffc}", story.input.text)
+        assertEquals(2L, story.input.objects.size)
+        assertTrue(story.input.objects[0L].size.inline > 0.0)
+        assertTrue(story.input.objects[1L].size.block > story.input.objects[0L].size.block)
+        assertEquals(Alignment.Center, story.formats[1L].paragraph.alignment)
+        val restored = importDocument(readDocx(exportDocument(readStory(saveStory(story)))))
+        assertEquals(story.input.text, restored.input.text)
+        assertEquals(2L, restored.embeds.size)
+        assertTrue(restored.embeds[0L].kind.contains("<m:sSub>"))
+        assertTrue(restored.embeds[1L].kind.contains("<m:f>"))
+        Studio()
+            .use { studio ->
+                val book = Typesetter(studio.layout, restored).layout()
+                assertTrue(studio.png(book, 0L).size > 100L)
+            }
+    }
+}

@@ -1,0 +1,224 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.text.*
+import scoop.xml.*
+
+/** The cache and the layout definition must agree about which face holds a label. */
+internal fun labelBoxes(boxes: Array<SmartBox>): HashMap<String, Long> {
+    val labels = HashMap<String, Long>()
+    for (i in 0L..<boxes.size) {
+        val b = boxes[i]
+        if (b.nodeId != "" && (b.text != "" || labels[b.nodeId].isNone)) labels[b.nodeId] = i
+    }
+    return labels
+}
+
+private fun XmlWriter.dynamicLayout(art: SmartArt) {
+    val design = family(art.layout)
+    val alg = when (design) {
+        case "treeH" -> "hierRoot"
+        case "time" -> "lin"
+        case "inverted" -> "pyra"
+        case "funnel" -> "pyra"
+        case "cards" -> "snake"
+        case "pictures" -> "snake"
+        case "bending" -> "snake"
+        case "hierarchy" -> "hierRoot"
+        case "pyramid" -> "pyra"
+        case "cycle" -> "cycle"
+        case "relationship" -> "cycle"
+        case "radial" -> "cycle"
+        case "matrix" -> "snake"
+        case "list" -> "snake"
+        else -> "lin"
+    }
+    startElement("dgm:alg", [a("type", alg)])
+    if (alg == "lin")
+        emptyElement(
+            "dgm:param",
+            [
+                a("type", "linDir"),
+                a(
+                    "val",
+                    if (design == "inverted")
+                        "fromB"
+                    else if (design == "vertical" || design == "timeV" || design == "rows")
+                        "fromT"
+                    else if (art.reversed) "fromR" else "fromL"
+                )
+            ]
+        )
+    endElement()
+    emptyElement("dgm:shape", [a("type", "none")])
+    emptyElement("dgm:presOf", [a("axis", "self")])
+    startElement("dgm:forEach", [a("axis", "ch"), a("ptType", "node")])
+    startElement("dgm:layoutNode", [a("name", "node"), a("styleLbl", "node1")])
+    emptyElement("dgm:alg", [a("type", "tx")])
+    emptyElement(
+        "dgm:shape",
+        [
+            a(
+                "type",
+                smartArtLayoutInfo(art.layout)?.geometry ?: "roundRect"
+            )
+        ]
+    )
+    emptyElement("dgm:presOf", [a("axis", "self")])
+    endElement()
+    endElement()
+}
+
+// A composite owns the frame. Constrain each face in relative coordinates
+// so scaling a SmartArt in PowerPoint also scales its connectors and captions.
+private fun XmlWriter.faceRule(name: String, prop: String, ref: String, scale: Double) {
+    emptyElement(
+        "dgm:constr",
+        [
+            a("type", prop),
+            a("for", "ch"),
+            a("forName", name),
+            a("refType", ref),
+            a("fact", ((scale * 100000000.0).toLong().toDouble() / 100000000.0).toString())
+        ]
+    )
+}
+
+private fun XmlWriter.faceGeometry(b: SmartBox) {
+    val attrs = ArrayList<XmlAttribute>()
+    attrs.add(a("type", b.kind))
+    if (b.rotation != 0.0) attrs.add(a("rot", b.rotation.toString()))
+    if (b.flipY) attrs.add(a("flipV", "1"))
+    if (b.opacity == 0.0) attrs.add(a("hideGeom", "1"))
+    if (b.picture) attrs.add(a("blipPhldr", "1"))
+    if (b.adjustment.isNone) {
+        emptyElement("dgm:shape", attrs.toArray())
+        return
+    }
+    startElement("dgm:shape", attrs.toArray())
+    startElement("dgm:adjLst")
+    val unit = if (b.kind == "pie" || b.kind == "blockArc" || b.kind == "arc") 60000.0 else 100000.0
+    emptyElement("dgm:adj", [a("idx", "1"), a("val", (b.adjustment!! / unit).toString())])
+    if (b.adjustment2.isSome)
+        emptyElement("dgm:adj", [a("idx", "2"), a("val", (b.adjustment2!! / unit).toString())])
+    endElement()
+    endElement()
+}
+
+/** Export the standalone design as an editable layout, even in a reader
+ * that ignores the drawing cache. Imported layout parts bypass this method.
+ * The fallback branch keeps additional points visible if a different editor
+ * changes the number of nodes. A local structural edit recompiles the layout. */
+internal fun XmlWriter.authorLayout(
+    art: SmartArt,
+    boxes: Array<SmartBox>,
+    width: Double,
+    height: Double
+) {
+    if (boxes.size == 0L || width <= 0.0 || height <= 0.0) {
+        dynamicLayout(art)
+        return
+    }
+    val labels = labelBoxes(boxes)
+    val positions = HashMap<String, Long>()
+    for (i in 0L..<art.nodes.size)
+        positions[art.nodes[i].id] = i + 1L
+    emptyElement("dgm:alg", [a("type", "composite")])
+    emptyElement("dgm:shape")
+    emptyElement("dgm:presOf", [a("axis", "self")])
+    startElement("dgm:choose")
+    startElement(
+        "dgm:if",
+        [
+            a("axis", "des"),
+            a("ptType", "node"),
+            a("func", "cnt"),
+            a("op", "equ"),
+            a("val", art.nodes.size.toString())
+        ]
+    )
+    startElement("dgm:constrLst")
+    for (i in 0L..<boxes.size) {
+        val b = boxes[i]
+        val name = "face" + i.toString()
+        faceRule(name, "w", "w", b.width / width)
+        faceRule(name, "h", "h", b.height / height)
+        faceRule(name, "l", "w", b.x / width)
+        faceRule(name, "t", "h", b.y / height)
+        if (labels[b.nodeId] == Some(i))
+            emptyElement(
+                "dgm:constr",
+                [
+                    a("type", "primFontSz"),
+                    a("for", "ch"),
+                    a("forName", name),
+                    a("val", b.size.toString())
+                ]
+            )
+    }
+    endElement()
+    for (i in 0L..<boxes.size) {
+        val b = boxes[i]
+        val index = positions[b.nodeId]
+        val text = index.isSome && labels[b.nodeId] == Some(i)
+        startElement(
+            "dgm:layoutNode",
+            [a("name", "face" + i.toString()), a("styleLbl", faceStyle(b, text))]
+        )
+        emptyElement("dgm:alg", [a("type", if (text) "tx" else "sp")])
+        faceGeometry(b)
+        // A decoration bound to self is a presentation of the entire root
+        // in PowerPoint. It must have an explicit empty selection.
+        if (text)
+            emptyElement(
+                "dgm:presOf",
+                [a("axis", "des"), a("ptType", "node"), a("st", index!!.toString()), a("cnt", "1")]
+            )
+        else
+            emptyElement("dgm:presOf")
+        endElement()
+    }
+    endElement()
+    startElement("dgm:else")
+    startElement("dgm:layoutNode", [a("name", "auto")])
+    dynamicLayout(art)
+    endElement()
+    endElement()
+    endElement()
+}
+
+// Style references survive recalculation by Office. Use one label per
+// opacity, shared by all faces with that treatment, rather than hardcoded
+// RGB values for each node. A connector uses the accent on its stroke.
+internal fun faceStyle(b: SmartBox, text: Boolean): String {
+    if (b.kind == "line") return "line1"
+    if (b.opacity < 1.0)
+        return (if (b.textColor == "FFFFFF") "shade" else "caption") +
+            (b.opacity * 100000.0).toLong().toString()
+    return if (text) "node1" else "conn1"
+}
+
+internal fun faceStyles(boxes: Array<SmartBox>): Array<String> {
+    val result = ArrayList<String>()
+    result.add("node0")
+    result.add("node1")
+    result.add("conn1")
+    for (b in boxes) {
+        val style = faceStyle(b, false)
+        if (!result.contains(style)) result.add(style)
+    }
+    return result.toArray()
+}
+
+internal fun XmlWriter.faceFill(tag: String, color: String, style: String) {
+    val alpha = if (style.startsWith("shade"))
+        style.substringAfter("shade")
+    else if (style.startsWith("caption")) style.substringAfter("caption") else ""
+    if (alpha == "") {
+        emptyElement(tag, [a("val", color)])
+        return
+    }
+    startElement(tag, [a("val", color)])
+    emptyElement("a:alpha", [a("val", alpha)])
+    endElement()
+}

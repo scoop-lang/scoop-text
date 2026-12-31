@@ -134,7 +134,8 @@ public struct DocxMarker(
     val replies: String = "",
     val resolved: Boolean = false,
     val initials: String = "",
-    val replyDetails: Array<DocxReply> = []
+    val replyDetails: Array<DocxReply> = [],
+    val field: DocxField? = None
 )
 
 public struct DocxRun(
@@ -150,7 +151,9 @@ public struct DocxRun(
     val noteFont: DocxFont? = None,
     /** Passive payload. text is the visible fallback. */
     val embedded: OfficeObject? = None,
-    val marker: DocxMarker? = None
+    val marker: DocxMarker? = None,
+    /** Self-contained Office Math XML, preserved when the equation is unchanged. */
+    val equation: String = ""
 )
 
 public struct DocxLevel(
@@ -170,7 +173,7 @@ public struct DocxLevel(
 
 public struct DocxNumbering(val id: String, val level: Long, val levels: Array<DocxLevel>)
 
-public struct DocxTab(val distance: Double, val alignment: String)
+public struct DocxTab(val distance: Double, val alignment: String, val leader: String = "")
 
 public struct DocxParagraphStyle(
     val id: String = "",
@@ -265,7 +268,8 @@ public struct DocxSection(
     val footer: DocxBand = DocxBand(),
     val gridMode: String = "",
     val linePitch: Double = 0.0,
-    val gridInTables: Boolean = false
+    val gridInTables: Boolean = false,
+    val numberFormat: String = ""
 )
 
 /** Formatting of a built-in footnote or endnote rule, separate from numbered notes. */

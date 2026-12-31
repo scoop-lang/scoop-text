@@ -74,6 +74,7 @@ private fun validGrid(grid: PptxTable): Boolean {
 }
 
 private fun validRichShape(s: PptxShape): Boolean {
+    if ((s.kind == "smartArt") != s.diagram.isSome) return false
     if (s.kind == "chart") {
         val chart = s.chart ?: return false
         if (chart.series.size == 0L || chart.series.size > 255L) return false
@@ -166,6 +167,7 @@ private fun sameShape(a: PptxShape, b: PptxShape): Boolean {
         b.fill ||
         a.stroke !=
         b.stroke ||
+        !pptxSameLineEdit(a, b) ||
         a.rotation !=
         b.rotation ||
         a.align !=
@@ -192,6 +194,7 @@ private fun sameShape(a: PptxShape, b: PptxShape): Boolean {
         b.viewport ||
         !pptxSameTable(a.table, b.table) ||
         !pptxSameChart(a.chart, b.chart) ||
+        !pptxSameDiagram(a, b) ||
         !equivalent(a.children, b.children) { x, y -> sameShape(x, y) }
     )
         return false
@@ -240,6 +243,7 @@ private fun plain(a: PptxShape, b: PptxShape): PptxShape = a.{
     flipY: b.flipY,
     fill: b.fill,
     stroke: b.stroke,
+    lineStyle: b.lineStyle,
     text: b.text,
     align: b.align,
     placeholder: b.placeholder,
@@ -341,7 +345,8 @@ private fun changes(a: PptxPresentation, b: PptxPresentation): Array<String> {
             if (prior.flipX != item.flipX) paths.add(key + "/flipX")
             if (prior.flipY != item.flipY) paths.add(key + "/flipY")
             if (prior.fill != item.fill) paths.add(key + "/fill")
-            if (prior.stroke != item.stroke) paths.add(key + "/stroke")
+            if (prior.stroke != item.stroke || !pptxSameLineEdit(prior, item))
+                paths.add(key + "/stroke")
             if (prior.text != item.text) paths.add(key + "/text")
             if (prior.align != item.align) paths.add(key + "/align")
             if (prior.placeholder != item.placeholder) paths.add(key + "/placeholder")
@@ -428,6 +433,7 @@ public class PresentationPatch public constructor(
                 flipY: if (has(key + "/flipY")) shape.flipY else prior.flipY,
                 fill: if (has(key + "/fill")) shape.fill else prior.fill,
                 stroke: if (has(key + "/stroke")) shape.stroke else prior.stroke,
+                lineStyle: if (has(key + "/stroke")) shape.lineStyle else prior.lineStyle,
                 text: if (has(key + "/text")) shape.text else prior.text,
                 align: if (has(key + "/align")) shape.align else prior.align,
                 placeholder: if (has(key + "/placeholder"))

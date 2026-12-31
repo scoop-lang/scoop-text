@@ -1,0 +1,117 @@
+package scoop.document.editor
+
+import scoop.graphics.*
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+@Test
+private class BookmarkDrawing {
+    @Test
+    fun rangesEndingAtParagraphStartsSurviveExport() {
+        val raw = story(plainParagraph(SourceStamp(1L, 1L), "甲\n\n乙", body))
+        val notes = [
+            Note(ByteRange(0L, 4L), NoteKind.Bookmark, "Across"),
+            Note(ByteRange(0L, 5L), NoteKind.Bookmark, "_Toc109"),
+            Note(ByteRange(4L, 4L), NoteKind.Bookmark, "Point"),
+            Note(ByteRange(4L, 5L), NoteKind.Comment, "空段落"),
+            Note(ByteRange(5L, 8L), NoteKind.Bookmark, "Last")
+        ]
+        val doc = raw.{notes: notes}
+        val back = importDocument(readDocx(exportDocument(doc)))
+        assertEquals(doc.text(), back.text())
+        assertEquals(notes.size, back.notes.size)
+        for (note in notes) {
+            var seen = 0L
+            for (other in back.notes)
+                if (other.text == note.text) {
+                    assertEquals(note.kind, other.kind)
+                    assertEquals(note.range, other.range)
+                    seen += 1L
+                }
+            assertEquals(1L, seen)
+        }
+    }
+
+    @Test
+    fun tocAnchorsAndNamedRangesDoNotPaintOverTheDocument() {
+        fun mark(kind: String, id: String, name: String = ""): DocxRun = DocxRun(
+            "",
+            marker = Some(DocxMarker(kind, id, name))
+        )
+        val runs = [
+            mark("bookmarkStart", "0", "_Toc42"),
+            mark("bookmarkStart", "1", "Chapter"),
+            DocxRun("Chapter"),
+            mark("bookmarkEnd", "0"),
+            mark("bookmarkEnd", "1")
+        ]
+        val p = DocxParagraph(DocxParagraphStyle(), runs)
+        val doc = DocxDocument([DocxBlock.Paragraph(p)])
+        val original = importDocument(readDocx(writeDocx(doc)))
+        val story = importDocument(readDocx(exportDocument(original)))
+        assertEquals(2L, story.notes.size)
+        for (note in story.notes) {
+            assertEquals(NoteKind.Bookmark, note.kind)
+            assertEquals("Chapter", story.text(note.range))
+        }
+        Studio()
+            .use { studio ->
+                // Compare the actual editing surface, which unlike PDF printing
+                // enables inline annotations by default.
+                fun render(page: Story, annotations: Boolean = true): Array<Byte> {
+                    val book = WordLayout(studio.layout).layout(page)
+                    return RasterSurface(256, 192)
+                        .use { surface ->
+                            surface
+                                .draw { canvas ->
+                                    studio
+                                        .sheet(
+                                            canvas,
+                                            book,
+                                            0L,
+                                            None,
+                                            None,
+                                            true,
+                                            showAnnotations = annotations
+                                        )
+                                }
+                            surface.readPixels()
+                        }
+                }
+                val plain = render(story.{notes: []})
+                fun same(pixels: Array<Byte>): Boolean {
+                    for (i in 0L..<plain.size)
+                        if (plain[i] != pixels[i]) return false
+                    return true
+                }
+                assertTrue(same(render(story)))
+                val note = story.notes[0L]
+                val book = WordLayout(studio.layout).layout(story)
+                val piece = book.pieces[0L]
+                val bounds = piece.rect(piece.boxes(note.range)[0L].rect)
+                val click = LayoutPoint(
+                    bounds.x + bounds.width * 0.4,
+                    bounds.y + bounds.height * 0.5
+                )
+                val offset = book.hit(0L, click)!!.offset
+                assertTrue(offset >= note.range.start && offset < note.range.end)
+                val editor = Editor(story)
+                editor.select(note.range)
+                Actions(editor).run("高亮", 0L)
+                assertFalse(same(render(editor.doc, false)))
+                editor.undo()
+                assertTrue(same(render(editor.doc)))
+                val comment = story.{notes: [note.{kind: NoteKind.Comment}]}
+                assertFalse(same(render(comment)))
+                assertTrue(same(render(comment, false)))
+                assertTrue(
+                    same(render(story.{notes: [note.{kind: NoteKind.Comment, resolved: true}]}))
+                )
+                val link = story.{notes: [note.{kind: NoteKind.Link}]}
+                assertFalse(same(render(link)))
+                assertFalse(same(render(link, false)))
+            }
+    }
+}

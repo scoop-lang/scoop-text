@@ -1,5 +1,6 @@
 package scoop.office.pptx
 
+import scoop.math.*
 import scoop.text.*
 import scoop.xml.*
 
@@ -30,8 +31,49 @@ public struct PptxPath(
 
 private fun pathData(path: XmlElement): String {
     val data = StringBuilder()
+    var x = 0.0
+    var y = 0.0
+    var x0 = 0.0
+    var y0 = 0.0
     var started = false
     for (part in path.elements()) {
+        // DML gives the start ray and sweep in 1/60000 degree, with the
+        // ellipse centre implied by the current point. Split into <= 90° cubics.
+        if (part.localName == "arcTo" && started) {
+            val w = part.number("wR").toDouble()
+            val h = part.number("hR").toDouble()
+            if (w <= 0.0 || h <= 0.0) return ""
+            val start = part.number("stAng").toDouble() / 3437746.770784939
+            val sweep = part.number("swAng").toDouble() / 3437746.770784939
+            fun theta(a: Double): Double = atan2(w * sin(a), h * cos(a))
+            val tau = 6.283185307179586
+            val first = theta(start)
+            val angle = theta(start + sweep) - first
+            val delta = if (sweep == 0.0)
+                0.0
+            else if (sweep > 0.0 && angle < 1e-9)
+                angle + tau
+            else if (sweep < 0.0 && angle > -1e-9) angle - tau else angle
+            val n = max(1L, ceil(abs(delta) * 4.0 / tau).toLong())
+            val step = delta / n.toDouble()
+            val factor = 4.0 / 3.0 * tan(step / 4.0)
+            val cx = x - w * cos(first)
+            val cy = y - h * sin(first)
+            fun point(a: Double, b: Double) {
+                data.append(" " + a.toString() + " " + b.toString())
+            }
+            for (i in 0L..<n) {
+                val u = first + step * i.toDouble()
+                val v = u + step
+                data.append(" C")
+                point(x - factor * w * sin(u), y + factor * h * cos(u))
+                x = cx + w * cos(v)
+                y = cy + h * sin(v)
+                point(x + factor * w * sin(v), y - factor * h * cos(v))
+                point(x, y)
+            }
+            continue
+        }
         val op = when (part.localName) {
             case "moveTo" -> "M"
             case "lnTo" -> "L"
@@ -50,6 +92,7 @@ private fun pathData(path: XmlElement): String {
                 val n = point.str(key).toLongOrNone() ?: return ""
                 data.append(" ")
                 data.append(n.toString())
+                if (key == "x") x = n.toDouble() else y = n.toDouble()
             }
             count += 1L
         }
@@ -60,17 +103,69 @@ private fun pathData(path: XmlElement): String {
             else -> 1L
         }
         if (count != expected) return ""
+        if (op == "M") {
+            x0 = x;
+            y0 = y
+        }
+        if (op == "Z") {
+            x = x0;
+            y = y0
+        }
     }
     return data.toString()
 }
 
-/** Project the retained source without changing it. Leave unsupported guides
- * and arc commands to the normal shape fallback, never draw a partial path. */
+/** Project preset elbows and curved connectors for both display targets. */
+private fun connector(shape: PptxShape): Array<PptxPath> {
+    val k = shape.kind
+    val curve = k.startsWith("curvedConnector")
+    if (!curve && !k.startsWith("bentConnector")) return []
+    val count = k.removePrefix(if (curve) "curvedConnector" else "bentConnector").toLongOrNone() ?:
+        return []
+    if (count < 2L || count > 5L) return []
+    val guides = shape.source?.element?.child("spPr")?.child("prstGeom")?.child("avLst") ?: blank
+    fun adj(name: String): Double {
+        for (gd in guides.elements())
+            if (gd.str("name") == name)
+                return (gd.str("fmla").removePrefix("val ").toLongOrNone() ?: 50000L).toDouble() *
+                    0.00001
+        return 0.5
+    }
+    val x = if (count == 2L) 1.0 else adj("adj1")
+    val y = if (count <= 3L) 1.0 else adj("adj2")
+    val z = if (count <= 4L) 1.0 else adj("adj3")
+    val xs = [0.0, x, x, z, z, 1.0]
+    val ys = [0.0, 0.0, y, y, 1.0, 1.0]
+    val data = StringBuilder()
+    data.append("M 0 0")
+    fun at(a: Double, b: Double) {
+        data.append(" " + a.toString() + " " + b.toString())
+    }
+    for (i in 1L..count) {
+        if (!curve) {
+            data.append(" L")
+            at(xs[i], ys[i])
+        } else if (i < count) {
+            val begin = if (i == 1L) 0.0 else 0.5
+            val end = if (i == count - 1L) 1.0 else 0.5
+            fun part(j: Long, ratio: Double) {
+                at(xs[i] + (xs[j] - xs[i]) * ratio, ys[i] + (ys[j] - ys[i]) * ratio)
+            }
+            data.append(" C")
+            part(i - 1L, (1.0 - begin) * 0.5)
+            part(i + 1L, end * 0.5)
+            part(i + 1L, end)
+        }
+    }
+    return [PptxPath(1.0, 1.0, data.toString(), false, true, 1.0)]
+}
+
+/** Project the retained source without changing it. Never render an incomplete contour. */
 public fun pptxShapePaths(shape: PptxShape): Array<PptxPath> {
-    val source = shape.source ?: return []
+    val source = shape.source ?: return fallbackPaths(shape)
     val props = source.element.child("spPr")
     val paths = props.child("custGeom").child("pathLst")
-    if (paths === blank) return []
+    if (paths === blank) return fallbackPaths(shape)
     val ext = props.child("xfrm").child("ext")
     val alpha = props.child("solidFill").first("alpha").number("val", 100000L)
     val opacity = if (alpha in 0L..100000L) alpha.toDouble() / 100000.0 else 1.0
@@ -91,4 +186,10 @@ public fun pptxShapePaths(shape: PptxShape): Array<PptxPath> {
             )
     }
     return result.toArray()
+}
+
+private fun fallbackPaths(shape: PptxShape): Array<PptxPath> {
+    val route = connector(shape)
+    if (route.size > 0L) return route
+    return presetPaths(shape)
 }

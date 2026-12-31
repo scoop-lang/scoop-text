@@ -17,6 +17,7 @@
 | [scoop.office.cfb](src/scoop.office.cfb/README.md) | 二进制复合文件容器，供 DOC、XLS、PPT 和 [WPS 兼容文件](src/scoop.office.wps/README.md)使用。 |
 | [scoop.office.odf](src/scoop.office.odf/README.md) | ODT、ODS、ODP 共享的 OpenDocument 包。 |
 | [scoop.office.xlsx](src/scoop.office.xlsx/README.md) | 工作簿、工作表、单元格、样式与公式模型。 |
+| [scoop.office.smartart](src/scoop.office.smartart/README.md) | 图示数据、层级编辑、布局与绘图缓存。 |
 | [scoop.office.pptx](src/scoop.office.pptx/README.md) | 演示页、形状、文字、图片与备注模型。 |
 | [scoop.office.opc](src/scoop.office.opc/README.md) | 基于 Scoop ZIP 和 XML 读写 OPC 包、部件、内容类型和关系。 |
 | [scoop.office.docx](src/scoop.office.docx/README.md) | 独立解析和生成 DOCX，提供不依赖排版引擎或应用的文档模型。 |

@@ -1,0 +1,76 @@
+package scoop.office.pptx
+
+import scoop.text.*
+import scoop.math.*
+
+/** One repeating 16×16 tile in row-major order. 1 pixel = 3/4 pt at 96 dpi.
+ * Native shaders and SVG consume the same masks. */
+public fun pptxPatternTile(name: String): Array<Boolean> {
+    val density = name.removePrefix("pct").toLongOrNone() ?: 0L
+    fun pixel(x: Long, y: Long): Boolean {
+        if (density > 0L) {
+            // Ordered halftone, distribute foreground pixels over the whole tile.
+            var k = 0L
+            var d = 1L
+            while (d <= 8L) {
+                val a = (x / d) % 2L
+                val b = (y / d) % 2L
+                k = k * 4L + 2L * ((a + b) % 2L) + b
+                d *= 2L
+            }
+            return k * 100L < density * 256L
+        }
+        val u = (x + y) % 16L
+        val v = (x + 16L - y) % 16L
+        val i = x % 8L
+        val j = y % 8L
+        val r = abs(i - 4L)
+        val t = abs(j - 4L)
+        return when (name) {
+            case "horz" -> j == 0L
+            case "vert" -> i == 0L
+            case "ltHorz" -> j % 4L == 0L
+            case "ltVert" -> i % 4L == 0L
+            case "dkHorz" -> j % 4L < 2L
+            case "dkVert" -> i % 4L < 2L
+            case "narHorz" -> j % 2L == 0L
+            case "narVert" -> i % 2L == 0L
+            case "dashHorz" -> j % 4L == 0L && u % 8L < 4L
+            case "dashVert" -> i % 4L == 0L && u % 8L < 4L
+            case "cross" -> i == 0L || j == 0L
+            case "dnDiag" -> v % 8L == 0L
+            case "upDiag" -> u % 8L == 0L
+            case "ltDnDiag" -> v % 4L == 0L
+            case "ltUpDiag" -> u % 4L == 0L
+            case "dkDnDiag" -> v % 4L < 2L
+            case "dkUpDiag" -> u % 4L < 2L
+            case "wdDnDiag" -> v % 8L < 3L
+            case "wdUpDiag" -> u % 8L < 3L
+            case "dashDnDiag" -> v % 4L == 0L && j < 4L
+            case "dashUpDiag" -> u % 4L == 0L && j < 4L
+            case "diagCross" -> u % 8L == 0L || v % 8L == 0L
+            case "smCheck" -> (i / 2L + j / 2L) % 2L == 0L
+            case "lgCheck" -> (i / 4L + j / 4L) % 2L == 0L
+            case "smGrid" -> i % 4L == 0L || j % 4L == 0L
+            case "lgGrid" -> x == 0L || y == 0L
+            case "dotGrid" -> i % 4L == 0L && j % 4L == 0L
+            case "smConfetti" -> (x * 31L + y * 19L + x * y * 3L) % 23L < 3L
+            case "lgConfetti" -> (x / 2L * 7L + y / 2L * 13L + (y / 4L) * (x / 4L)) % 11L < 3L
+            case "horzBrick" -> j % 4L == 0L || i == j / 4L * 4L
+            case "diagBrick" -> v % 8L == 0L || u == v / 8L * 8L
+            case "solidDmnd" -> r + t <= 3L
+            case "openDmnd" -> r + t == 4L
+            case "dotDmnd" -> r + t == 4L && i % 2L == 0L
+            case "plaid" -> (i < 4L && j < 4L) || ((i < 4L || j < 4L) && u % 2L == 0L)
+            case "sphere" -> r * r + t * t in 9L..16L || (i + j > 8L && r * r + t * t < 9L)
+            case "weave" -> (u % 4L == 0L && v % 8L < 5L) || (v % 4L == 0L && u % 8L >= 4L)
+            case "divot" -> r <= 1L && j == r + 1L || abs(i - 1L) <= 1L && j == 6L - abs(i - 1L)
+            case "shingle" -> j == (r * r / 4L) || (j > 4L && i == 0L)
+            case "wave" -> j % 4L == r / 2L
+            case "trellis" -> u % 8L < 2L || v % 8L < 2L
+            case "zigZag" -> j == r
+            else -> false
+        }
+    }
+    return Array<Boolean>(256L) { n -> pixel(n % 16L, n / 16L) }
+}

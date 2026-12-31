@@ -1,0 +1,72 @@
+package scoop.office.pptx
+
+import scoop.test.*
+import scoop.text.*
+import scoop.xml.*
+
+@Test private class DrawingInkTests {
+    private fun style(xml: String): PptxAppearance = Theme(blank, blank)
+        .appearance(Xml.parse(xml.toByteArray()).root, [])
+
+    @Test fun textFillAndLineInheritSeparately() {
+        val a = style(
+            """<sp><txBody>
+            <lstStyle><lvl1pPr><defRPr cap="all">
+              <ln w="9525"><solidFill><srgbClr val="123456"/></solidFill></ln>
+              <solidFill><srgbClr val="FFFFFF"/></solidFill>
+            </defRPr></lvl1pPr></lstStyle>
+            <p><r><rPr><noFill/></rPr><t>Test</t></r></p></txBody></sp>"""
+        )
+        assertTrue(a.caps && a.textNoFill)
+        assertEquals("123456", a.textOutline.color)
+        assertEquals(0.75, a.textWidth)
+    }
+
+    @Test fun pictureRetainsBothToneColorsAndLuminance() {
+        val a = style(
+            """<pic><blipFill><blip>
+            <lum bright="-50000" contrast="25000"/>
+            <duotone><srgbClr val="872123"/><prstClr val="white"/></duotone>
+            </blip></blipFill></pic>"""
+        )
+            .imageEffect!!
+        assertEquals(-0.5, a.brightness)
+        assertEquals(0.25, a.contrast)
+        assertEquals("872123", a.dark)
+        assertEquals("FFFFFF", a.light)
+    }
+}
+
+@Test private class StrokeInheritance {
+    @Test fun localAndThemePenAreMergedByProperty() {
+        val xml = """<theme><lnStyleLst><ln w="25400" cap="rnd" cmpd="dbl" algn="in">
+            <solidFill><schemeClr val="phClr"><alpha val="60000"/></schemeClr></solidFill>
+            <prstDash val="sysDot"/><miter lim="600000"/><headEnd type="oval"/>
+            <tailEnd type="stealth" w="lg" len="sm"/></ln></lnStyleLst></theme>"""
+        val theme = Theme(blank, Xml.parse(xml.toByteArray()).root)
+        val shape =
+            """<cxnSp><spPr><ln cap="flat"><prstDash val="lgDash"/><headEnd type="none"/></ln></spPr>
+            <style><lnRef idx="1"><prstClr val="dkRed"/></lnRef></style></cxnSp>"""
+        val a = theme.appearance(Xml.parse(shape.toByteArray()).root, [])
+        assertEquals("8B0000", a.line.color)
+        assertEquals(0.6, a.line.opacity)
+        assertEquals(2.0, a.lineWidth)
+        assertEquals("flat", a.pen.cap)
+        assertEquals("in", a.pen.alignment)
+        assertEquals("dbl", a.pen.compound)
+        assertEquals(6.0, a.pen.miter)
+        assertEquals(8.0, a.pen.pattern[0L])
+        assertEquals("none", a.pen.start.kind)
+        assertEquals("stealth", a.pen.end.kind)
+        assertEquals(10.0, a.pen.end.width)
+        assertEquals(4.0, a.pen.end.length)
+    }
+    @Test fun colorSpaces() {
+        val hsl = """<solidFill><hslClr hue="7200000" sat="100000" lum="50000"/></solidFill>"""
+        val rgb =
+            """<solidFill><scrgbClr r="100000" g="0" b="0"><blueOff val="100000"/></scrgbClr></solidFill>"""
+        val theme = Theme(blank, blank)
+        assertEquals("00FF00", theme.color(Xml.parse(hsl.toByteArray()).root, ""))
+        assertEquals("FF00FF", theme.color(Xml.parse(rgb.toByteArray()).root, ""))
+    }
+}

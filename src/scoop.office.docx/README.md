@@ -26,10 +26,11 @@ fun reflowSource(bytes: Array<Byte>): DocxDocument = readDocx(bytes)
 - 分节的 `gridMode`、`linePitch` 和 `gridInTables` 控制行网格与表格适用范围。段落的 `snapToGrid` 可显式覆盖继承值。`characterSpacingControl` 保存东亚标点压缩设置。仅提供 `beforeLines` 或 `afterLines` 时，以 12 磅为参考行高换算，另存时使用换算后的磅值。
 - `DocxPicture.art` 描述来自旧式 OfficeArt 的绘图。矢量部分由 `DocxShape` 表示，支持矩形、文本框、直线、箭头和一级组合。DOCX 中使用 VML 保存这些图元和文字，位图及图元文件保留图像数据。重新导入可恢复本库写出的图形，复杂样式和任意嵌套 VML 仍可能简化。
 - `DocxRun.noteFont` 保存脚注或尾注正文的首个非空文字样式。`DocxDocument.separators` 区分普通分隔线与续页分隔线，写出时同步生成设置引用。复杂的多段注释及自定义分隔图形仍可能简化。
-- `DocxTable` 提供网格、宽度、对齐、缩进、边框颜色以及统一的边框线宽。单元格单独保存段落数组、跨列数、纵向合并标记、填充和内边距。单元格中块级内容控件内的可见段落按原顺序读取，目录使用已保存的文字和页码。页眉、页脚按节保留默认、首页与偶数页变体。
+- `DocxTable` 提供网格、宽度、对齐、缩进、边框颜色以及统一的边框线宽。单元格单独保存段落数组、跨列数、纵向合并标记、填充和内边距。单元格中块级内容控件内的可见段落按原顺序读取。页眉、页脚按节保留默认、首页与偶数页变体。
 - `DocxDocument.styles` 保存段落和字符样式。`DocxStyleSheet.resolve` 逐级合并命名样式，`character` 在段落字体上应用字符样式。`DocxNamedStyle.defined` 和直接格式的 `direct` 位标记区分继承、显式关闭和数值零。制表位按位置合并，可以清除父样式中的单个制表位。
 - `DocxLevel` 记录每级编号的占位符、起始值、重启规则、对齐、缩进、后缀、字符格式和关联段落样式。`DocxPicture.crop` 对应 DrawingML 源矩形，左、上、右、下各用千分之一百分比计量，原图字节保持不变。
-- 简单和复合的 `PAGE`、`NUMPAGES` 域通过 `DocxRun.field` 标识，`text` 保存原显示值。写出时标注域需更新并请求阅读器在打开时刷新。阅读器决定何时重新计算。
+- `DocxMarker` 的 `fieldStart` 和 `fieldEnd` 保留跨段 `TOC` 及嵌套 `PAGEREF` 域。域代码、更新标志和锁定状态由 `DocxField` 保存，区间中的普通文字表示可编辑的显示结果。另存时写成 Word 复合域。
+- 简单和复合的 `PAGE`、`NUMPAGES` 域通过 `DocxRun.field` 标识，`text` 保存原显示值。文档包含目录时保留动态页码和已有显示结果，避免给页码额外标记更新或请求打开时全局刷新。其他文档继续给页码域标注更新标志。
 - `writeDocx(document)` 生成新的 Transitional DOCX，包括正文、段落及字符样式定义、使用到的编号、设置、页眉页脚、图片、脚注尾注、关系和内容类型。编辑后重新生成可能简化主题和未知扩展。
 
 ## 自定义对象

@@ -1,0 +1,247 @@
+package scoop.document.editor
+
+import scoop.graphics.*
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun contentsStory(text: String, rules: Array<Format>): Story = Story(
+    plainParagraph(SourceStamp(7L, 1L), text, body),
+    rules
+)
+
+@Test
+private class EditableContentsTests {
+    @Test
+    fun internalContentsLinksUseParagraphFontAndKeepDirectOverrides() {
+        val entry = DocxNamedStyle(
+            "index", "toc 2",
+            properties = DocxParagraphStyle(font = DocxFont(size = 11.0, color = "242424")),
+            defined = styleSize or styleColor
+        )
+        val face = DocxFont(size = 12.0, color = "4F81BD", characterStyle = "jump")
+        val link = DocxNamedStyle(
+            "jump", "Hyperlink", "character",
+            properties = DocxParagraphStyle(font = face), defined = styleSize or styleColor
+        )
+        val sheet = DocxStyleSheet([entry, link])
+        val red = face.{color: "990000", direct: styleColor}
+        val paragraph = DocxParagraph(
+            sheet.resolve("index"),
+            [
+                DocxRun("甲", face, "#Chapter"),
+                DocxRun("乙", red, "#Chapter"),
+                DocxRun("丙", face, "https://example.org/")
+            ]
+        )
+        val source = DocxDocument([DocxBlock.Paragraph(paragraph)], styles = Some(sheet))
+        val imported = importDocument(readDocx(writeDocx(source)))
+        val copy = importDocument(readDocx(exportDocument(readStory(saveStory(imported)))))
+        for (doc in [imported, copy]) {
+            assertEquals("#Chapter", doc.notes[0L].text)
+            assertEquals("jump", doc.characters[0L].id)
+            assertEquals(11.0, wordPointSize(doc.input.styleAt(0L)))
+            assertEquals(0x242424L, (doc.input.styleAt(0L).paintId / 64L) and 0xffffffL)
+            assertEquals(0x990000L, (doc.input.styleAt(3L).paintId / 64L) and 0xffffffL)
+            assertEquals(12.0, wordPointSize(doc.input.styleAt(6L)))
+            assertEquals(0x4f81bdL, (doc.input.styleAt(6L).paintId / 64L) and 0xffffffL)
+        }
+        Studio()
+            .use { studio ->
+                fun pixels(doc: Story): Array<Byte> {
+                    val book = WordLayout(studio.layout).layout(doc)
+                    return RasterSurface(320, 192)
+                        .use { surface ->
+                            surface
+                                .draw { canvas -> studio.sheet(canvas, book, 0L, None, None, true) }
+                            surface.readPixels()
+                        }
+                }
+                val linked = pixels(imported)
+                val plain = pixels(imported.{notes: [imported.notes[2L]]})
+                for (i in 0L..<linked.size)
+                    if (plain[i] != linked[i]) assertEquals(plain[i], linked[i])
+            }
+    }
+
+    @Test
+    fun insertInParagraphUsesUtf8SelectionAndOneHistoryStep() {
+        val initial = contentsStory(
+            "封面\n甲🙂乙\n第一章\n第二节",
+            [Format(), Format(after = 17.0), Format(heading = 1L), Format(heading = 2L)]
+        )
+        val rows = paragraphs(initial.input)
+        val editor = Editor(
+            initial.{
+                notes: [
+                    Note(rows[2L], NoteKind.Bookmark, "_Toc44"),
+                    Note(rows[3L], NoteKind.Link, "https://example.org/")
+                ]
+            }
+        )
+        val at = "封面\n甲🙂".byteLength
+        editor.move(Position(at))
+        Actions(editor).run("目录", 0L)
+        val next = editor.doc
+        assertEquals("封面\n甲🙂\n目录\n第一章\t1\n第二节\t1\n乙\n第一章\n第二节", next.text())
+        assertFalse(next.paper.contents)
+        assertEquals(2L, wordHeadings(next).size)
+        assertEquals(17.0, next.formats[1L].after)
+        assertEquals(17.0, next.formats[5L].after)
+        assertEquals("TOCHeading", next.formats[2L].sourceStyle)
+        assertEquals("TOC1", next.formats[3L].sourceStyle)
+        assertEquals("TOC2", next.formats[4L].sourceStyle)
+        assertEquals("第一章", next.text(next.notes[0L].range))
+        assertEquals("第二节", next.text(next.notes[1L].range))
+        assertEquals(paragraphs(next.input)[4L].end, editor.range.start)
+        editor.undo()
+        assertEquals(initial.text(), editor.doc.text())
+        assertEquals(at, editor.range.start)
+        assertEquals(2L, editor.doc.notes.size)
+        assertFalse(editor.canUndo)
+        editor.redo()
+        assertEquals(next.text(), editor.doc.text())
+    }
+
+    @Test
+    fun replaceSelectionAndRefreshOnlyTheChosenDirectory() {
+        val editor = Editor(contentsStory("前待替换后\n甲", [Format(), Format(heading = 1L)]))
+        editor.select(ByteRange("前".byteLength, "前待替换".byteLength))
+        assertEquals("", editor.insertContents())
+        assertEquals("前\n目录\n甲\t1\n后\n甲", editor.doc.text())
+        editor.move(Position(editor.doc.length))
+        assertEquals("", editor.insertContents())
+        assertEquals("前\n目录\n甲\t1\n后\n甲\n目录\n甲\t1", editor.doc.text())
+        editor.select(paragraphs(editor.doc.input)[4L])
+        editor.type("乙")
+        assertTrue(editor.updateContents() != "")
+        editor.move(Position(paragraphs(editor.doc.input)[2L].start))
+        assertEquals("", editor.updateContents())
+        assertEquals("前\n目录\n乙\t1\n后\n乙\n目录\n甲\t1", editor.doc.text())
+        editor.undo()
+        assertEquals("前\n目录\n甲\t1\n后\n乙\n目录\n甲\t1", editor.doc.text())
+    }
+
+    @Test
+    fun emptyOutlineStillCreatesAnEditableTitleAndCanBeUpdatedLater() {
+        val editor = Editor(contentsStory("", [Format()]))
+        editor.insertContents()
+        assertEquals("目录\n", editor.doc.text())
+        assertEquals(1L, editor.doc.wordFields.size)
+        editor.select(paragraphs(editor.doc.input)[0L])
+        editor.type("目次")
+        editor.move(Position(editor.doc.length))
+        editor.type("\n第一章")
+        editor.applyStyle("标题 1")
+        editor.updateContents()
+        assertEquals("目次\n第一章\t1\n第一章", editor.doc.text())
+        assertEquals(2L, editor.doc.wordFields.size)
+        assertEquals(1L, wordHeadings(editor.doc).size)
+    }
+
+    @Test
+    fun replacingCompleteParagraphsDoesNotTurnTheDirectoryIntoAnOutlineEntry() {
+        val editor = Editor(contentsStory("旧标题\n正文", [Format(heading = 1L), Format()]))
+        editor.select(ByteRange(0L, editor.doc.length))
+        assertEquals("", editor.insertContents())
+        assertEquals("目录\n", editor.doc.text())
+        assertEquals("TOCHeading", editor.doc.formats[0L].sourceStyle)
+        assertEquals(0L, wordHeadings(editor.doc).size)
+        editor.undo()
+        assertEquals("旧标题\n正文", editor.doc.text())
+        assertEquals(1L, wordHeadings(editor.doc).size)
+    }
+
+    @Test
+    fun docxTabLeadersDoNotAddCharactersOrWrapPageNumbers() {
+        val style = DocxParagraphStyle(
+            lineRule = "exact", line = 24.0,
+            tabs = [DocxTab(221.0, "right", "dot")]
+        )
+        val row = DocxParagraph(style, [DocxRun("目录\t23")])
+        val section = DocxSection(width = 360.0, height = 206.0)
+        val source = DocxDocument([DocxBlock.Paragraph(row), DocxBlock.Paragraph(row)], [section])
+        val imported = importDocument(readDocx(writeDocx(source)))
+        assertEquals(".", imported.formats[0L].paragraph.tabs[0L].leader)
+        val copy = importDocument(readDocx(exportDocument(readStory(saveStory(imported)))))
+        assertEquals("目录\t23\n目录\t23", copy.text())
+        assertEquals(".", copy.formats[0L].paragraph.tabs[0L].leader)
+        Studio().use { studio -> assertEquals(1L, WordLayout(studio.layout).layout(copy).count) }
+    }
+
+    @Test
+    fun referencesUseTheSectionPageLabel() {
+        val front = DocxParagraph(DocxParagraphStyle(), [])
+        val heading = DocxParagraph(DocxParagraphStyle(heading = 1L), [DocxRun("前言")])
+        val section = DocxSection(firstNumber = Some(4L), numberFormat = "upperRoman")
+        val source = DocxDocument(
+            [DocxBlock.Paragraph(front), DocxBlock.Paragraph(heading)],
+            [section]
+        )
+        Studio()
+            .use { studio ->
+                val editor = Editor(importDocument(source))
+                editor.insertContents(Some(studio.layout))
+                assertEquals("目录\n前言\tIV\n前言", editor.doc.text())
+            }
+    }
+
+    @Test
+    fun hitEditFormatAndReopenRealBodyEntriesWithPageNumbers() {
+        Studio()
+            .use { studio ->
+                val editor = Editor(
+                    contentsStory(
+                        "封面\n\n第一章\n第二节",
+                        [
+                            Format(),
+                            Format(),
+                            Format(heading = 1L, start = Start.Page),
+                            Format(heading = 2L)
+                        ]
+                    )
+                )
+                editor.move(Position("封面\n".byteLength))
+                val actions = Actions(editor, Some(studio.layout))
+                actions.run("目录", 0L)
+                assertEquals("封面\n目录\n第一章\t2\n第二节\t2\n第一章\n第二节", editor.doc.text())
+                val book = WordLayout(studio.layout).layout(editor.doc)
+                assertEquals(0L, book.layout.contentsPages)
+                val row = paragraphs(editor.doc.input)[2L]
+                val label = ByteRange(row.start, row.start + "第一章".byteLength)
+                val piece = book.locate(Position(label.start))!!
+                val box = piece.rect(piece.boxes(label)[0L].rect)
+                val at = book
+                    .hit(
+                        piece.page,
+                        LayoutPoint(box.x + box.width * 0.4, box.y + box.height * 0.5)
+                    )!!
+                assertTrue(at.offset >= label.start && at.offset < label.end)
+                editor.select(label)
+                actions.run("加粗", 0L)
+                actions.run("居中", 0L)
+                actions.run("更新目录", 0L)
+                assertTrue(editor.doc.input.styleAt(label.start).font.weight >= 600)
+                assertEquals(Alignment.Center, editor.doc.formats[2L].paragraph.alignment)
+                val stored = readStory(saveStory(editor.doc))
+                assertEquals(".", stored.formats[2L].paragraph.tabs[0L].leader)
+                val copy = Editor(importDocument(readDocx(exportDocument(stored))))
+                assertEquals(stored.text(), copy.doc.text())
+                assertEquals("TOC1", copy.doc.formats[2L].sourceStyle)
+                assertEquals(".", copy.doc.formats[2L].paragraph.tabs[0L].leader)
+                assertTrue(copy.doc.input.styleAt(label.start).font.weight >= 600)
+                assertEquals(Alignment.Center, copy.doc.formats[2L].paragraph.alignment)
+                copy.select(label)
+                copy.type("手动编辑")
+                assertTrue(copy.doc.text().contains("手动编辑\t2"))
+                val edited = importDocument(readDocx(exportDocument(copy.doc)))
+                assertEquals(copy.doc.text(), edited.text())
+                copy.select(paragraphs(copy.doc.input)[4L])
+                copy.type("新标题")
+                assertEquals("", copy.updateContents(Some(studio.layout)))
+                assertTrue(copy.doc.text().contains("目录\n新标题\t2\n第二节\t2"))
+                assertEquals(2L, wordHeadings(copy.doc).size)
+            }
+    }
+}

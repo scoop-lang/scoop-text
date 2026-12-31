@@ -17,7 +17,7 @@ readme = "README.md"
 
 [dependencies]
 "scoop:scoop.compression" = "0.2.0"
-"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.0" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.1" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.2.0" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"

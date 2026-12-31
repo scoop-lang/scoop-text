@@ -1,0 +1,124 @@
+package scoop.office.smartart
+
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.text.*
+import scoop.xml.*
+
+@Test private class DiagramPackageTests {
+    private val host = "ppt/slides/slide1.xml"
+    private fun read(loop: Boolean = false, external: Boolean = false): SmartArt? {
+        val pkg = OpcBuilder()
+        pkg.add(host, "application/xml", "<s/>".toByteArray())
+        val data = "ppt/diagrams/data.xml"
+        val extra = if (loop) """<cxn srcId="A" destId="A"/>""" else ""
+        val body = """<dataModel xmlns:t="urn:test">
+            <ptLst><pt type="doc" modelId="D"/>
+              <pt modelId="A"><spPr><blipFill><blip/></blipFill></spPr>
+                <t><p><r><rPr b="1"/><t>A</t></r><r><rPr i="1"/><t>2</t></r></p></t>
+                <extLst><t:extra/></extLst></pt>
+              <pt modelId="B"><t><p><r><t>B</t></r></p></t></pt>
+            </ptLst><cxnLst>
+              <cxn srcId="D" destId="A" srcOrd="1"/>
+              <cxn srcId="D" destId="B" srcOrd="0"/>""" +
+            extra +
+            "</cxnLst></dataModel>"
+        pkg.add(data, "application/xml", body.toByteArray())
+        pkg.relate(host, OpcRelationship("dm", rel + "/diagramData", data, external))
+        val colors = "ppt/diagrams/colors.xml"
+        pkg
+            .add(
+                colors, "application/xml",
+                """<colorsDef><styleLbl name="node1"><fillClrLst>
+                <schemeClr val="accent3"/>
+            </fillClrLst></styleLbl></colorsDef>"""
+                    .toByteArray()
+            )
+        pkg.relate(host, OpcRelationship("cs", rel + "/diagramColors", colors))
+        val ids = Xml
+            .parse(("<relIds xmlns:r=\"" + rel + "\" r:dm=\"dm\" r:cs=\"cs\"/>").toByteArray())
+            .root
+        return readSmartArt(readOpc(pkg.build()), host, ids) { fill ->
+            if (fill.child("schemeClr").attr("val") == "accent3") "1A8765" else ""
+        }
+    }
+    @Test fun fallbackUsesRelationshipOrder() {
+        val art = read()!!
+        assertEquals("B\nA2", art.outline())
+        assertEquals("", art.drawingPath)
+        val boxes = layoutSmartArt(art, 320.0, 180.0)
+        assertTrue(boxes.size >= 2L)
+        assertEquals("1A8765", boxes[0L].fill)
+        assertEquals(0L, art.palette.size)
+        val colored = smartArtDesign(art, palette = ["E67E22"])
+        assertEquals("E67E22", layoutSmartArt(colored, 320.0, 180.0)[0L].fill)
+        assertTrue(read(external = true).isNone)
+        assertFailsWith<IllegalArgumentException> { read(loop = true) }
+    }
+    @Test fun regeneratedModelContainsNoSyntheticPresentationTree() {
+        val art = newSmartArt("准备\n提交\n完成", "process")
+        val data = Xml.parse(dataModel(art, "drawing")).root
+        for (point in data.child("ptLst").elements())
+            assertTrue(point.attr("type") != "pres")
+        val edges = data.child("cxnLst").elements()
+        assertEquals(3L, edges.size)
+        for (edge in edges) {
+            assertTrue(edge.attr("type", "parOf") == "parOf")
+            assertTrue(edge.attr("sibTransId") != "" && edge.attr("parTransId") != "")
+        }
+        val boxes = layoutSmartArt(art, 360.0, 200.0)
+        val shapes = Xml.parse(drawingCache(boxes)).root.child("spTree").elements()
+        var labels = 0L
+        for (shape in shapes)
+            if (shape.child("txBody") !== absent) {
+                assertEquals(art.nodes[labels].id, shape.attr("modelId"))
+                labels += 1L
+            }
+        assertEquals(3L, labels)
+    }
+    @Test fun generatedLayoutSeparatesDecorationsAndText() {
+        val art = newSmartArt("开始\n确认\n完成", "process")
+        val boxes = layoutSmartArt(art, 360.0, 200.0)
+        val bytes = definition(art, "layoutDef", boxes, 360.0, 200.0)
+        val root = Xml.parse(bytes).root.child("layoutNode")
+        assertEquals("composite", root.child("alg").attr("type"))
+        val fit = root.child("choose").child("if")
+        assertEquals("3", fit.attr("val"))
+        assertEquals(4L * boxes.size + 3L, fit.child("constrLst").elements().size)
+        var text = 0L
+        var ornaments = 0L
+        for (face in fit.elements()) {
+            if (face.localName != "layoutNode") continue
+            val selection = face.child("presOf")
+            assertTrue(selection !== absent)
+            if (face.child("alg").attr("type") == "tx") {
+                text += 1L
+                assertEquals("des", selection.attr("axis"))
+                assertEquals(text.toString(), selection.attr("st"))
+                assertEquals("1", selection.attr("cnt"))
+            } else {
+                ornaments += 1L
+                assertEquals(0L, selection.attributes.size)
+            }
+        }
+        assertEquals(3L, text)
+        assertEquals(2L, ornaments)
+        assertTrue(
+            root.child("choose").child("else").child("layoutNode").child("forEach") !== absent
+        )
+    }
+    @Test fun reflowKeepsUneditedRichRunsAndImageProperties() {
+        val art = smartArtEdit(read()!!, 0L, "child", "B2")
+        val bytes = dataModel(art, "drawing")
+        val list = Xml.parse(bytes).root.child("ptLst")
+        var count = 0L
+        for (point in list.elements()) {
+            if (point.attr("modelId") != "A") continue
+            count += 1L
+            assertEquals(2L, point.child("t").child("p").elements().size)
+            assertTrue(point.child("spPr").child("blipFill") !== absent)
+            assertEquals(Some("urn:test"), point.child("extLst").child("extra").namespaceUri)
+        }
+        assertEquals(1L, count)
+    }
+}

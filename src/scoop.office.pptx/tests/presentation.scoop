@@ -284,6 +284,17 @@ private class PresentationML {
         assertEquals("right", again.align)
     }
 
+    @Test fun preserveHangingPunctuationAndExplicitOptOut() {
+        for (value in [true, false]) {
+            val layout = PptxParagraphLayout(hangingPunct = Some(value))
+            val p = PptxParagraph([PptxRun("摘要。")], layout = layout)
+            val shape = PptxShape("摘要。", paragraphs = [p])
+            val back = readPptx(writePptx(PptxPresentation([PptxSlide([shape])])))
+            val after = back.slides[0L].shapes[0L].paragraphs[0L]
+            assertEquals(Some(value), after.layout.hangingPunct)
+        }
+    }
+
     @Test fun extensionStoresBytesWithoutActivation() {
         val o = OfficeObject(
             "ole",

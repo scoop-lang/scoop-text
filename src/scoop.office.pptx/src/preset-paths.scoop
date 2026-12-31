@@ -1,0 +1,224 @@
+package scoop.office.pptx
+
+import scoop.math.*
+import scoop.text.*
+
+/** Project the non-rectangular DrawingML presets through the same numeric
+ * paths as custom geometry. Both the native and SVG backends consume these
+ * paths, including opposite-winding holes. Coordinates are in a unit square. */
+private class Outline {
+    val data = StringBuilder()
+    fun cmd(op: String) {
+        if (data.toString() != "") data.append(" ")
+        data.append(op)
+    }
+    fun point(x: Double, y: Double) {
+        data.append(" ")
+        data.append((x * 100000.0).toLong().toString())
+        data.append(" ")
+        data.append((y * 100000.0).toLong().toString())
+    }
+    fun move(x: Double, y: Double) {
+        cmd("M");
+        point(x, y)
+    }
+    fun line(x: Double, y: Double) {
+        cmd("L");
+        point(x, y)
+    }
+    fun polar(r: Double, angle: Double, start: Boolean = false) {
+        val x = 0.5 + r * cos(angle)
+        val y = 0.5 + r * sin(angle)
+        if (start) move(x, y) else line(x, y)
+    }
+    fun close() {
+        cmd("Z")
+    }
+    fun poly(points: Array<Double>) {
+        move(points[0L], points[1L])
+        var i = 2L
+        while (i < points.size) {
+            line(points[i], points[i + 1L])
+            i += 2L
+        }
+        close()
+    }
+    fun arc(r: Double, from: Double, sweep: Double, first: Boolean = false) {
+        polar(r, from, first)
+        val steps = max(1L, ceil(abs(sweep) * 0.6366197723675814).toLong())
+        val delta = sweep / steps.toDouble()
+        val k = r * 4.0 / 3.0 * tan(delta * 0.25)
+        for (i in 0L..<steps) {
+            val a = from + i.toDouble() * delta
+            val b = a + delta
+            cmd("C")
+            point(0.5 + r * cos(a) - k * sin(a), 0.5 + r * sin(a) + k * cos(a))
+            point(0.5 + r * cos(b) + k * sin(b), 0.5 + r * sin(b) - k * cos(b))
+            point(0.5 + r * cos(b), 0.5 + r * sin(b))
+        }
+    }
+    fun gear(n: Long) {
+        val step = 6.283185307179586 / n.toDouble()
+        for (i in 0L..<n) {
+            val a = step * i.toDouble() - 1.5707963267948966
+            polar(0.388, a - step * 0.30, i == 0L)
+            polar(0.5, a - step * 0.16)
+            polar(0.5, a + step * 0.16)
+            polar(0.388, a + step * 0.30)
+            polar(0.388, a + step * 0.50)
+        }
+        close()
+    }
+    fun sector(a: PptxAppearance, key: String) {
+        val from = if (key == "pieWedge")
+            180.0
+        else if (a.adjustment.isSome) a.start else if (key == "blockArc") 180.0 else 0.0
+        var sweep = if (a.adjustment2.isSome)
+            a.end - from
+        else if (key == "chord") 135.0 else if (key == "blockArc") 180.0 else 90.0
+        sweep -= floor(sweep / 360.0) * 360.0
+        if (sweep == 0.0) sweep = 360.0
+        val rad = 0.017453292519943295
+        arc(0.5, from * rad, sweep * rad, true)
+        if (key == "blockArc")
+            arc(0.25, (from + sweep) * rad, -sweep * rad)
+        else if (key != "chord") line(0.5, 0.5)
+        close()
+    }
+    fun cycle(reverse: Boolean) {
+        val dir = if (reverse) -1.0 else 1.0
+        val a = 1.5707963267948966
+        val end = a + dir * 5.13
+        arc(0.435, a, dir * 5.13, true)
+        polar(0.5, end)
+        polar(0.36, end + dir * 0.58)
+        polar(0.18, end)
+        arc(0.26, end, -dir * 5.13)
+        close()
+    }
+}
+
+internal fun presetPaths(shape: PptxShape): Array<PptxPath> {
+    val a = pptxAppearance(shape)
+    val out = Outline()
+    val kind = a.geometry
+    when (kind) {
+        case "gear6" -> out.gear(6L)
+        case "gear9" -> out.gear(9L)
+        case "pie" -> out.sector(a, kind)
+        case "pieWedge" -> out.sector(a, kind)
+        case "chord" -> out.sector(a, kind)
+        case "blockArc" -> out.sector(a, kind)
+        case "circularArrow" -> out.cycle(false)
+        case "leftCircularArrow" -> out.cycle(true)
+
+        case "teardrop" -> {
+            out.move(1.0, 0.0)
+            out
+                .cmd(
+                    "C 100000 44000 100000 100000 50000 100000 C 22386 100000 0 77614 0 50000 C 0 0 56000 0 100000 0 Z"
+                )
+        }
+
+        case "funnel" -> {
+            out
+                .cmd(
+                    "M 0 12000 C 0 -4000 100000 -4000 100000 12000 L 62000 82000 L 62000 96000 Q 50000 104000 38000 96000 L 38000 82000 Z M 12000 12000 C 12000 20500 88000 20500 88000 12000 C 88000 3500 12000 3500 12000 12000 Z"
+                )
+        }
+
+        case "mathEqual" ->
+            out
+                .cmd(
+                    "M 8000 22000 L 92000 22000 L 92000 39000 L 8000 39000 Z M 8000 61000 L 92000 61000 L 92000 78000 L 8000 78000 Z"
+                )
+        case "mathMinus" -> out.cmd("M 8000 41000 L 92000 41000 L 92000 59000 L 8000 59000 Z")
+        case "mathPlus" ->
+            out
+                .cmd(
+                    "M 8000 41000 L 41000 41000 L 41000 8000 L 59000 8000 L 59000 41000 L 92000 41000 L 92000 59000 L 59000 59000 L 59000 92000 L 41000 92000 L 41000 59000 L 8000 59000 Z"
+                )
+        case "plus" ->
+            out
+                .cmd(
+                    "M 0 25000 L 25000 25000 L 25000 0 L 75000 0 L 75000 25000 L 100000 25000 L 100000 75000 L 75000 75000 L 75000 100000 L 25000 100000 L 25000 75000 L 0 75000 Z"
+                )
+        case "frame" ->
+            out
+                .cmd(
+                    "M 0 0 L 100000 0 L 100000 100000 L 0 100000 Z M 12500 12500 L 12500 87500 L 87500 87500 L 87500 12500 Z"
+                )
+        case "halfFrame" ->
+            out.cmd("M 0 0 L 100000 0 L 86000 14000 L 14000 14000 L 14000 86000 L 0 100000 Z")
+        case "corner" ->
+            out.cmd("M 0 0 L 25000 0 L 25000 75000 L 100000 75000 L 100000 100000 L 0 100000 Z")
+
+        case "leftArrow" -> {
+            val tip = min(0.5, shape.height * 0.5 / max(0.01, shape.width))
+            out.poly([0.0, 0.5, tip, 0.0, tip, 0.25, 1.0, 0.25, 1.0, 0.75, tip, 0.75, tip, 1.0])
+        }
+
+        case "leftRightArrow" ->
+            out
+                .cmd(
+                    "M 0 50000 L 25000 0 L 25000 25000 L 75000 25000 L 75000 0 L 100000 50000 L 75000 100000 L 75000 75000 L 25000 75000 L 25000 100000 Z"
+                )
+        case "notchedRightArrow" ->
+            out
+                .cmd(
+                    "M 0 25000 L 75000 25000 L 75000 0 L 100000 50000 L 75000 100000 L 75000 75000 L 0 75000 L 12500 50000 Z"
+                )
+        case "quadArrow" ->
+            out
+                .cmd(
+                    "M 50000 0 L 75000 25000 L 62500 25000 L 62500 37500 L 75000 37500 L 75000 25000 L 100000 50000 L 75000 75000 L 75000 62500 L 62500 62500 L 62500 75000 L 75000 75000 L 50000 100000 L 25000 75000 L 37500 75000 L 37500 62500 L 25000 62500 L 25000 75000 L 0 50000 L 25000 25000 L 25000 37500 L 37500 37500 L 37500 25000 L 25000 25000 Z"
+                )
+        case "bentUpArrow" ->
+            out
+                .cmd(
+                    "M 0 75000 L 62500 75000 L 62500 25000 L 50000 25000 L 75000 0 L 100000 25000 L 87500 25000 L 87500 100000 L 0 100000 Z"
+                )
+        case "bentArrow" ->
+            out
+                .cmd(
+                    "M 0 100000 L 0 44000 Q 0 12000 32000 12000 L 75000 12000 L 75000 0 L 100000 25000 L 75000 50000 L 75000 37500 L 37000 37500 Q 25000 37500 25000 50000 L 25000 100000 Z"
+                )
+        case "swooshArrow" ->
+            out
+                .cmd(
+                    "M 0 100000 Q 15000 26000 72000 16000 L 70000 0 L 100000 20000 L 79000 53000 L 77000 36000 Q 30000 43000 0 100000 Z"
+                )
+        case "upArrowCallout" ->
+            out
+                .cmd(
+                    "M 0 42000 L 42000 42000 L 42000 21000 L 25000 21000 L 50000 0 L 75000 21000 L 58000 21000 L 58000 42000 L 100000 42000 L 100000 100000 L 0 100000 Z"
+                )
+        case "wedgeRectCallout" ->
+            out
+                .cmd(
+                    "M 0 0 L 100000 0 L 100000 100000 L 50000 100000 L 30000 122000 L 34000 100000 L 0 100000 Z"
+                )
+        case "leftRightRibbon" ->
+            out
+                .cmd(
+                    "M 0 58000 L 19000 18000 L 19000 32000 L 40000 32000 L 60000 0 L 81000 0 L 81000 -12000 L 100000 32000 L 81000 74000 L 81000 60000 L 60000 60000 L 40000 92000 L 19000 92000 L 19000 100000 Z"
+                )
+        case "round2DiagRect" ->
+            out
+                .cmd(
+                    "M 16000 0 L 100000 0 L 100000 84000 Q 100000 100000 84000 100000 L 0 100000 L 0 16000 Q 0 0 16000 0 Z"
+                )
+        case "nonIsoscelesTrapezoid" -> out.cmd("M 25000 0 L 90000 0 L 100000 100000 L 0 100000 Z")
+        case "flowChartManualOperation" ->
+            out.cmd("M 0 0 L 100000 0 L 80000 100000 L 20000 100000 Z")
+        case "flowChartExtract" -> out.cmd("M 50000 0 L 100000 100000 L 0 100000 Z")
+
+        case "flowChartConnector" -> {
+            out.arc(0.5, 0.0, 6.283185307179586, true);
+            out.close()
+        }
+
+        else -> return []
+    }
+    return [PptxPath(100000.0, 100000.0, out.data.toString(), true, true, a.fill.opacity)]
+}

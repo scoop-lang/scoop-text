@@ -1,0 +1,188 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun fieldDocument(text: String, formats: Array<Format>): Story = Story(
+    plainParagraph(SourceStamp(42L, 1L), text, body),
+    formats
+)
+
+private fun reopenedFields(doc: Story): Story = importDocument(
+    readDocx(exportDocument(readStory(saveStory(doc))))
+)
+
+private fun countNotes(doc: Story, kind: NoteKind, name: String): Long {
+    var count = 0L
+    for (n in doc.notes)
+        if (n.kind == kind && n.text == name) count += 1L
+    return count
+}
+
+@Test
+private class NativeContentsFields {
+    @Test
+    fun insertPageReferencesAndPreserveCrossReferencesAndFormatting() {
+        Studio()
+            .use { studio ->
+                val doc = fieldDocument(
+                    "封面\n\n第一章\n第二章",
+                    [
+                        Format(),
+                        Format(),
+                        Format(heading = 1L),
+                        Format(heading = 2L, start = Start.Page)
+                    ]
+                )
+                val rows = paragraphs(doc.input)
+                val editor = Editor(
+                    doc.{
+                        notes: [
+                            Note(rows[0L], NoteKind.Bookmark, "_Toc1"),
+                            Note(rows[2L], NoteKind.Bookmark, "_Toc401"),
+                            Note(rows[3L], NoteKind.Link, "https://example.org")
+                        ]
+                    }
+                )
+                editor.move(Position(rows[1L].start))
+                assertEquals("", editor.insertContents(Some(studio.layout)))
+                val original = editor.doc
+                val back = reopenedFields(original)
+                for (copy in [original, back]) {
+                    assertEquals(3L, copy.wordFields.size)
+                    assertFalse(copy.wordFields[0L].value.dirty)
+                    assertEquals(
+                        " TOC \\o \"1-3\" \\h \\z \\u ",
+                        copy.wordFields[0L].value.instruction
+                    )
+                    assertEquals("第一章\t1\n第二章\t2", copy.text(copy.wordFields[0L].range))
+                    assertEquals(" PAGEREF _Toc401 \\h ", copy.wordFields[1L].value.instruction)
+                    assertEquals(" PAGEREF _Toc2 \\h ", copy.wordFields[2L].value.instruction)
+                    assertEquals("2", copy.text(copy.wordFields[2L].range))
+                    assertEquals(1L, countNotes(copy, NoteKind.Bookmark, "_Toc1"))
+                    assertEquals(1L, countNotes(copy, NoteKind.Bookmark, "_Toc401"))
+                    assertEquals(1L, countNotes(copy, NoteKind.Bookmark, "_Toc2"))
+                    assertTrue(countNotes(copy, NoteKind.Link, "#_Toc401") >= 1L)
+                    assertEquals(1L, countNotes(copy, NoteKind.Link, "https://example.org"))
+                    for (n in copy.notes)
+                        if (n.kind == NoteKind.Bookmark && n.text == "_Toc2")
+                            assertEquals("第二章", copy.text(n.range))
+                }
+                val edited = Editor(back)
+                val start = back.wordFields[0L].range.start
+                edited.select(ByteRange(start, start + "第一章".byteLength))
+                Actions(edited).run("加粗", 0L)
+                edited.type("甲")
+                val saved = reopenedFields(edited.doc)
+                assertEquals("甲\t1\n第二章\t2", saved.text(saved.wordFields[0L].range))
+                assertTrue(saved.input.styleAt(start).font.weight >= 600)
+                val live = Editor(saved)
+                assertEquals("", live.updateContents(Some(studio.layout)))
+                assertEquals("第一章\t1\n第二章\t2", live.doc.text(live.doc.wordFields[0L].range))
+                assertTrue(live.doc.input.styleAt(start).font.weight >= 600)
+                assertEquals(1L, countNotes(live.doc, NoteKind.Bookmark, "_Toc401"))
+                live.undo()
+                assertEquals(saved.text(), live.doc.text())
+                live.redo()
+                assertEquals(3L, reopenedFields(live.doc).wordFields.size)
+            }
+    }
+
+    @Test
+    fun importedFieldHasNoPrivateMarkerAndItsEndIsInTheNextParagraph() {
+        Studio()
+            .use { studio ->
+                val code = DocxField(" TOC \\o \"2-4\" \\h \\n \"4-4\" \\p \" / \" ")
+                val doc = fieldDocument(
+                    "章目\n旧\n\n前言\n正文\n末节",
+                    [
+                        Format(),
+                        Format(),
+                        Format(after = 13.0),
+                        Format(heading = 1L),
+                        Format(heading = 2L),
+                        Format(heading = 4L)
+                    ]
+                )
+                val rows = paragraphs(doc.input)
+                val range = ByteRange(rows[1L].start, rows[2L].start)
+                val editor = Editor(reopenedFields(doc.{wordFields: [WordField(range, code)]}))
+                assertEquals("旧\n", editor.doc.text(editor.doc.wordFields[0L].range))
+                assertEquals("", editor.updateContents(Some(studio.layout)))
+                val restored = reopenedFields(editor.doc)
+                assertEquals("章目\n正文 / 1\n末节\n\n前言\n正文\n末节", restored.text())
+                assertEquals(2L, restored.wordFields.size)
+                assertEquals(code.instruction, restored.wordFields[0L].value.instruction)
+                assertEquals("正文 / 1\n末节\n", restored.text(restored.wordFields[0L].range))
+                assertEquals("1", restored.text(restored.wordFields[1L].range))
+                assertEquals("TOC4", restored.formats[2L].sourceStyle)
+            }
+    }
+
+    @Test
+    fun westernEntriesInAnEastAsianStyleKeepTheirLineBoxAfterReopening() {
+        val font = DocxFont(latin = "Cambria", eastAsia = "宋体", size = 11.0, language = "zh-CN")
+        val style = DocxNamedStyle(
+            "TOC2", "toc 2", properties = DocxParagraphStyle(font = font),
+            defined = styleSize or styleLatin or styleEastAsia
+        )
+        val raw = fieldDocument(
+            "\n摘要\nAbstract",
+            [Format(), Format(heading = 2L), Format(heading = 2L)]
+        )
+        val editor = Editor(raw.{styleSheet: Some(DocxStyleSheet([style]))})
+        assertEquals("", editor.insertContents())
+        val rows = paragraphs(editor.doc.input)
+        for (copy in [editor.doc, reopenedFields(editor.doc)]) {
+            assertEquals(Some(1.30), copy.input.styleAt(rows[1L].start).lineBoxEm)
+            assertEquals(Some(2401.0 / 2048.0), copy.input.styleAt(rows[2L].start).lineBoxEm)
+            assertEquals(Some(2401.0 / 2048.0), copy.input.styleAt(rows[2L].end - 1L).lineBoxEm)
+        }
+    }
+
+    @Test
+    fun manualBreakAtTheStartOfAHeadingUsesThePageOfTheText() {
+        val doc = fieldDocument("\n正文\n\u{c}附录", [Format(), Format(), Format(heading = 1L)])
+        val editor = Editor(doc)
+        assertEquals("", editor.insertContents())
+        assertEquals("附录\t2", editor.doc.text(editor.doc.wordFields[0L].range))
+        for (note in editor.doc.notes)
+            if (note.kind == NoteKind.Bookmark && note.text.startsWith("_Toc"))
+                assertEquals("附录", editor.doc.text(note.range))
+    }
+
+    @Test
+    fun lockedAndEmptyFieldsSurviveStorageAndExport() {
+        val doc = fieldDocument("目录\n\n正文", [Format(), Format(), Format(heading = 1L)])
+        val row = paragraphs(doc.input)[1L]
+        val field = DocxField(" TOC \\u ", locked = true)
+        val editor = Editor(reopenedFields(doc.{wordFields: [WordField(row, field)]}))
+        assertEquals(row, editor.doc.wordFields[0L].range)
+        assertEquals("目录域已锁定", editor.updateContents())
+        assertFalse(editor.canUndo)
+        assertEquals(doc.text(), editor.doc.text())
+        val active = Editor(
+            reopenedFields(doc.{wordFields: [WordField(row, field.{locked: false})]})
+        )
+        assertEquals("", active.updateContents())
+        assertEquals("目录\n正文\t1\n正文", active.doc.text())
+        assertEquals(2L, active.doc.wordFields.size)
+    }
+
+    @Test
+    fun migrateLegacyHiddenBookmarkButDoNotGuessFromParagraphStyles() {
+        val doc = fieldDocument(
+            "目录\n条目\n标题",
+            [Format(), Format(sourceStyle = "TOC1"), Format(heading = 1L)]
+        )
+        val rows = paragraphs(doc.input)
+        val name = Note(ByteRange(0L, rows[1L].end), NoteKind.Bookmark, "_ScoopTOC3")
+        assertEquals(0L, reopenedFields(doc).wordFields.size)
+        val editor = Editor(reopenedFields(doc.{notes: [name]}))
+        assertEquals("条目", editor.doc.text(editor.doc.wordFields[0L].range))
+        assertEquals("", editor.updateContents())
+        assertEquals("目录\n标题\t1\n标题", editor.doc.text())
+    }
+}

@@ -1,0 +1,99 @@
+package scoop.office.pptx
+
+import scoop.test.*
+import scoop.text.*
+
+private fun reopenPen(shape: PptxShape): PptxShape = readPptx(
+    writePptx(PptxPresentation([PptxSlide([shape])]))
+)
+    .slides[0L]
+    .shapes[0L]
+
+@Test
+private class DrawingPens {
+    @Test fun everyDashAndMarker() {
+        var shape = PptxShape(kind = "arc", stroke = "F09102", flipX = true, rotation = 65.0)
+        for (
+            dash in "solid sysDash sysDot sysDashDot sysDashDotDot dot dash lgDash dashDot lgDashDot lgDashDotDot"
+                .split(' ')
+        ) {
+            shape = reopenPen(pptxShapeProperty(shape, "lineDash", dash))
+            val s = pptxLineStyle(shape)
+            assertEquals(dash, s.dash)
+            assertEquals(dash == "solid", s.pen.pattern.size == 0L)
+            assertTrue(shape.flipX)
+            assertEquals(65.0, shape.rotation)
+        }
+        for (kind in "triangle stealth arrow diamond oval none".split(' ')) {
+            val a = pptxShapeProperty(shape, "lineStart", kind + " sm lg")
+            val b = pptxShapeProperty(a, "lineEnd", kind + " lg med")
+            shape = reopenPen(pptxShapeProperty(b, "lineWidth", "5"))
+            val p = pptxLineStyle(shape).pen
+            assertEquals(kind, p.start.kind)
+            assertEquals(kind, p.end.kind)
+            if (kind != "none") {
+                assertEquals(10.0, p.start.width)
+                assertEquals(25.0, p.start.length)
+                assertEquals(25.0, p.end.width)
+                assertEquals(15.0, p.end.length)
+            }
+        }
+    }
+    @Test fun mixedEdits() {
+        var s = PptxShape(kind = "roundRect")
+        for (
+            entry in [
+                "stroke=aacc03",
+                "lineCap=sq",
+                "lineJoin=miter",
+                "lineMiter=6",
+                "lineAlignment=in",
+                "lineDash=custom:4 1 0.5 1.25",
+                "lineOpacity=0.75",
+                "lineWidth=3.5"
+            ]
+        ) {
+            val pair = entry.split('=')
+            s = pptxShapeProperty(s, pair[0L], pair[1L])
+        }
+        for (name in "sng dbl thickThin thinThick tri".split(' ')) {
+            val next = pptxShapeProperty(s, "lineCompound", name)
+            assertTrue(pptxSameLineEdit(next, pptxWithLineStyle(next, pptxLineStyle(next))))
+            s = reopenPen(next.{fill: "F0F0F0", x: 20.0})
+            val style = pptxLineStyle(s)
+            assertEquals(name, style.pen.compound)
+            assertEquals("sq", style.pen.cap)
+            assertEquals("in", style.pen.alignment)
+            assertEquals(6.0, style.pen.miter)
+            assertEquals(3.5, style.weight)
+            assertEquals(1.25, style.pen.pattern[3L])
+            assertEquals(0.75, style.ink.opacity)
+            assertEquals("AACC03", s.stroke)
+        }
+        assertEquals("", reopenPen(pptxShapeProperty(s, "stroke", "")).stroke)
+    }
+    @Test fun fillsAndBadInput() {
+        val a = PptxShape(kind = "line")
+        val grad = PptxBrush(
+            "ABCDEF",
+            stops = [PptxStop(0.0, "ABCDEF", 0.2), PptxStop(1.0, "333333", 0.9)],
+            angle = 30.0,
+            scaled = true
+        )
+        val b = reopenPen(pptxWithLineStyle(a, PptxLineStyle(grad)))
+        val result = pptxLineStyle(reopenPen(pptxShapeProperty(b, "lineDash", "lgDash")))
+        assertEquals(grad.stops[1L], result.ink.stops[1L])
+        assertEquals(30.0, result.ink.angle)
+        val ink = PptxBrush("ABCDEF", 0.65, hatch = Some(PptxHatch("pct50", "123456", 0.75)))
+        assertEquals(
+            ink.hatch,
+            pptxLineStyle(reopenPen(pptxWithLineStyle(b, PptxLineStyle(ink)))).ink.hatch
+        )
+        for (bad in ["custom:0 0", "custom:1 2 3", "custom:3 -1", "nonsense"])
+            assertFailsWith<IllegalArgumentException> { pptxShapeProperty(a, "lineDash", bad) }
+        assertFailsWith<IllegalArgumentException> {
+            pptxShapeProperty(a, "lineStart", "arrow sm xx")
+        }
+        assertFailsWith<IllegalArgumentException> { pptxShapeProperty(a, "lineWidth", "-1") }
+    }
+}

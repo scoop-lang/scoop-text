@@ -41,7 +41,8 @@ public struct PptxParagraphLayout(
     val firstTab: Double? = None,
     val line: PptxSpacing = PptxSpacing(),
     val before: PptxSpacing = PptxSpacing(),
-    val after: PptxSpacing = PptxSpacing()
+    val after: PptxSpacing = PptxSpacing(),
+    val hangingPunct: Boolean? = None
 )
 
 public struct PptxParagraph(
@@ -84,7 +85,9 @@ public struct PptxShape(
     val chart: XlsxChart? = None,
     val children: Array<PptxShape> = [],
     val viewport: PptxViewport = PptxViewport(),
-    val source: PptxShapeSource? = None
+    val source: PptxShapeSource? = None,
+    val diagram: PptxDiagram? = None,
+    val lineStyle: PptxLineStyle? = None
 )
 
 /** A group's children stay in local drawing coordinates, including nested groups. */
@@ -101,7 +104,8 @@ public class PptxShapeSource internal constructor(
     internal val element: XmlElement,
     internal val original: PptxShape,
     internal val links: Array<PptxResource>,
-    internal val namespaces: Array<scoop.xml.XmlAttribute>
+    internal val namespaces: Array<scoop.xml.XmlAttribute>,
+    internal val appearance: PptxAppearance = PptxAppearance()
 )
 
 internal struct PptxResource(
@@ -120,7 +124,12 @@ public class PptxPartSource internal constructor(
     internal val background: String = ""
 )
 
-public struct PptxBackground(val bytes: Array<Byte> = [], val mime: String = "")
+public struct PptxBackground(
+    val bytes: Array<Byte> = [],
+    val mime: String = "",
+    val opacity: Double = 1.0,
+    val effect: PptxPictureEffect? = None
+)
 
 /** One master, layout, notes master or notes page. Layouts refer to master IDs.
  * IDs belong to the presentation, whereas each shape tree has its own ID space. */
@@ -158,6 +167,17 @@ public struct PptxSlide(
     val source: PptxPartSource? = None
 )
 
+/** Original embedded font resources. They are scoped to this document. */
+public struct PptxFontFile(val style: String, val bytes: Array<Byte>)
+
+public struct PptxEmbeddedFont(
+    val family: String,
+    val files: Array<PptxFontFile>,
+    val panose: String = "",
+    val pitchFamily: String = "",
+    val charset: String = ""
+)
+
 public struct PptxPresentation(
     val slides: Array<PptxSlide>,
     val width: Double = 960.0,
@@ -167,7 +187,8 @@ public struct PptxPresentation(
     val notesWidth: Double = 540.0,
     val notesHeight: Double = 720.0,
     val tableStyles: Array<Byte> = [],
-    val firstNumber: Long = 1L
+    val firstNumber: Long = 1L,
+    val fonts: Array<PptxEmbeddedFont> = []
 )
 
 public fun pptxText(paragraphs: Array<PptxParagraph>): String {

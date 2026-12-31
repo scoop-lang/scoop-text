@@ -30,6 +30,8 @@ editor.undo()
 ## 章节、样式、表格和插图
 
 - `wordHeadings` 提供当前章节和位置。`Editor.moveChapter` 以两个标题段落的起始字节和 `ChapterPosition.Before`、`After` 或 `Inside` 为参数，整章连同子标题、批注和对象锚点一起移动。选区随原文移动，一步即可撤销。移入本章子树、超过九级或拆分未处理的文字修订时返回 `false`。
+- `Editor.insertContents` 在正文光标处插入目录，已有选区时替换选区。新目录取一至三级标题，按实际分页和节页码格式填写页码。标题和条目都可以选中、编辑、改格式。调用 `Editor.updateContents` 按当前标题更新光标所在的目录，若全文只有一份，光标可以在其他段落。
+- `Story.wordFields` 以 UTF-8 字节范围关联字段指令和正文中的可编辑结果。DOCX 导出使用 Word 的 `TOC` 与嵌套 `PAGEREF` 域，标题书签与目录内链一同保存。已有 Word 目录无需私有标记即可更新。手工改写条目会在下一次重新生成目录时被标题文本覆盖。
 - `Story.styles()` 和 `Editor.activeStyle` 返回有效定义和当前位置的样式 ID。`defineStyle` 可新增、重命名或修改定义，`applyNamedStyle` 将段落样式应用到所选段落，将字符样式应用到所选文字或随后输入的文字。更改父样式后，后代保留直接格式。`deleteStyle` 将引用回退到父样式或默认样式。
 - `numberingAtCursor` 返回可编辑的九级编号模板。`applyNumbering` 默认同步同一编号实例和关联段落样式。传入 `linked = false` 可为所选段落建立独立列表。
 - 文本中的 `U+000C` 和 `U+000B` 分别表示硬分页符和分栏符。它们各占一个字节，写出时保持段落内位置。版面修改会使导入的页码显示缓存失效，撤销回到原稿可恢复该缓存。

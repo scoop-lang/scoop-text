@@ -16,6 +16,7 @@ members = [
     "src/scoop.office.ods",
     "src/scoop.office.odt",
     "src/scoop.office.ppt",
+    "src/scoop.office.smartart",
     "src/scoop.office.pptx",
     "src/scoop.office.wps",
     "src/scoop.office.xls",

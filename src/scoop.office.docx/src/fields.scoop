@@ -1,0 +1,112 @@
+package scoop.office.docx
+
+import scoop.text.*
+import scoop.xml.*
+
+/** A Word field's instruction is separate from its editable, cached result.
+ * Preserve switches, quoting, whitespace, and the two independent state bits. */
+public struct DocxField(
+    val instruction: String,
+    val dirty: Boolean = false,
+    val locked: Boolean = false
+) {
+    public val kind: String
+        get() = instruction
+            .trim()
+            .replace("\t", " ")
+            .replace("\n", " ")
+            .substringBefore(' ')
+            .substringBefore('\\')
+            .uppercaseAscii()
+    public val supported: Boolean get() = kind == "TOC" || kind == "PAGEREF"
+}
+
+internal fun fieldBegin(e: XmlElement, font: DocxFont, url: String): DocxRun {
+    fun flag(key: String): Boolean {
+        val value = e.attr(key)
+        return value == "1" || value == "true" || value == "on"
+    }
+    val props = DocxField("", flag("dirty"), flag("fldLock"))
+    return DocxRun(
+        "", font, url, field = "begin",
+        marker = Some(DocxMarker("fieldStart", "", field = Some(props)))
+    )
+}
+
+private class OpenField(val run: DocxRun, val id: String) {
+    val code = StringBuilder()
+    var separated = false
+    var active = false
+
+    fun separate(out: ArrayList<DocxRun>): String {
+        if (separated) return ""
+        separated = true
+        val props = run.marker!!.field!!
+        val field = props.{instruction: code.toString()}
+        if (field.supported) {
+            active = true
+            val marker = DocxMarker("fieldStart", id, field = Some(field))
+            out.add(DocxRun("", run.font, run.hyperlink, marker = Some(marker)))
+        }
+        return field.kind
+    }
+}
+
+/** One stack per text flow. TOC commonly starts in the first entry and
+ * ends in another paragraph, with a nested PAGEREF in each hyperlink.
+ * Code text never enters the cached display or the user's selection. */
+internal class WordFields {
+    private val stack = ArrayList<OpenField>()
+    private var serial = 0L
+
+    fun visible(runs: ArrayList<DocxRun>): Array<DocxRun> {
+        val result = ArrayList<DocxRun>()
+        var i = 0L
+        while (i < runs.size) {
+            val r = runs[i]
+            i += 1L
+            if (r.field == "begin") {
+                serial += 1L
+                stack.add(OpenField(r, serial.toString()))
+                continue
+            }
+            if (r.field != "code" && r.field != "separate" && r.field != "end") {
+                result.add(r)
+                continue
+            }
+            if (stack.size == 0L) continue
+            val current = stack[stack.size - 1L]
+            if (r.field == "code") {
+                if (!current.separated) current.code.append(r.text)
+                continue
+            }
+            val kind = current.separate(result)
+            if (kind == "PAGE" || kind == "NUMPAGES") {
+                // Running page fields are individual layout objects. Do not
+                // consume bookmarks or adjacent fields with the cached text.
+                val display = StringBuilder()
+                var font = current.run.font
+                if (r.field == "separate") {
+                    if (i < runs.size) font = runs[i].font
+                    while (i < runs.size && runs[i].field == "" && runs[i].marker.isNone) {
+                        display.append(runs[i].text)
+                        i += 1L
+                    }
+                }
+                result.add(DocxRun(display.toString(), font, field = kind))
+            }
+            if (r.field == "end") {
+                if (current.active)
+                    result
+                        .add(
+                            DocxRun(
+                                "", r.font, r.hyperlink,
+                                marker = Some(DocxMarker("fieldEnd", current.id))
+                            )
+                        )
+                stack.removeAt(stack.size - 1L)
+            }
+        }
+        return result.toArray()
+    }
+}

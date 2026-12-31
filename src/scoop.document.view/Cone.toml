@@ -32,7 +32,7 @@ supported-targets = [
 "scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.2.0" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"
-"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.2.0" }
+"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.2.1" }
 "scoop:scoop.graphics" = "0.2.0"
 "scoop:scoop.pdf" = "0.1.1"
 "scoop:scoop.pdf.writer" = "0.2.0"

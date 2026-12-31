@@ -1,0 +1,345 @@
+package scoop.office.pptx
+
+import scoop.xml.*
+import scoop.text.*
+
+/** DrawingML headEnd is the beginning of the path, tailEnd its end.
+ * Width is perpendicular to the shaft and length is along its tangent. */
+public struct PptxLineEnd(
+    val kind: String = "none",
+    val width: Double = 0.0,
+    val length: Double = 0.0,
+    val w: String = "med",
+    val len: String = "med"
+)
+
+/** Dash pairs are expressed in multiples of the pen width. */
+public struct PptxStroke(
+    val pattern: Array<Double> = [],
+    val cap: String = "flat",
+    val join: String = "round",
+    val miter: Double = 4.0,
+    val start: PptxLineEnd = PptxLineEnd(),
+    val end: PptxLineEnd = PptxLineEnd(),
+    val compound: String = "sng",
+    val alignment: String = "ctr"
+)
+
+public fun pptxDashPattern(name: String): Array<Double> = when (name) {
+    case "sysDash" -> [3.0, 1.0]
+    case "sysDot" -> [1.0, 1.0]
+    case "sysDashDot" -> [3.0, 1.0, 1.0, 1.0]
+    case "sysDashDotDot" -> [3.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    case "dot" -> [1.0, 3.0]
+    case "dash" -> [4.0, 3.0]
+    case "lgDash" -> [8.0, 3.0]
+    case "dashDot" -> [4.0, 3.0, 1.0, 3.0]
+    case "lgDashDot" -> [8.0, 3.0, 1.0, 3.0]
+    case "lgDashDotDot" -> [8.0, 3.0, 1.0, 3.0, 1.0, 3.0]
+    else -> []
+}
+
+private fun endMarker(node: XmlElement, width: Double): PptxLineEnd {
+    val kind = node.str("type", "none")
+    if (kind !=
+        "triangle" &&
+        kind !=
+        "arrow" &&
+        kind !=
+        "stealth" &&
+        kind !=
+        "diamond" &&
+        kind !=
+        "oval"
+    )
+        return PptxLineEnd()
+    return PptxLineEnd(kind, w = node.str("w", "med"), len = node.str("len", "med")).scaled(width)
+}
+
+private fun PptxLineEnd.scaled(weight: Double): PptxLineEnd {
+    val unit = if (weight < 2.0) 2.0 else weight
+    fun measure(key: String): Double = unit *
+        when (key) {
+            case "sm" -> 2.0
+            case "lg" -> 5.0
+            else -> 3.0
+        }
+    return if (kind == "none") PptxLineEnd() else this.{width: measure(w), length: measure(len)}
+}
+
+internal fun XmlElement.dashStyle(): String = if (child("custDash") !== blank)
+    "custom"
+else
+    child("prstDash").str("val")
+
+private fun XmlElement.joinStyle(): String {
+    for (x in elements())
+        if (x.localName == "round" || x.localName == "miter" || x.localName == "bevel")
+            return x.localName
+    return ""
+}
+
+internal fun XmlElement.pen(theme: XmlElement, width: Double): PptxStroke {
+    fun option(tag: String): XmlElement = if (child(tag) !== blank) child(tag) else theme.child(tag)
+    val dash = if (dashStyle() != "") this else theme
+    val pattern = ArrayList<Double>()
+    for (pair in dash.child("custDash").elements()) {
+        if (pattern.size >= 256L) break
+        val d = pair.number("d")
+        val space = pair.number("sp")
+        if (d < 0L || space < 0L || (d == 0L && space == 0L)) continue
+        pattern.add(d.toDouble() / 100000.0)
+        pattern.add(space.toDouble() / 100000.0)
+    }
+    return PptxStroke(
+        if (pattern.size > 0L) pattern.toArray() else pptxDashPattern(dash.dashStyle()),
+        str("cap", theme.str("cap", "flat")),
+        if (joinStyle() != "")
+            joinStyle()
+        else if (theme.joinStyle() != "") theme.joinStyle() else "round",
+        option("miter").number("lim", 400000L).toDouble() / 100000.0,
+        endMarker(option("headEnd"), width), endMarker(option("tailEnd"), width),
+        str("cmpd", theme.str("cmpd", "sng")), str("algn", theme.str("algn", "ctr"))
+    )
+}
+
+public struct PptxHatch(val preset: String, val background: String, val opacity: Double = 1.0)
+
+/** Resolved pen. When there is no explicit edit the original theme and local overrides stay intact. */
+public struct PptxLineStyle(
+    val ink: PptxBrush,
+    val weight: Double = 1.0,
+    val dash: String = "solid",
+    val pen: PptxStroke = PptxStroke()
+)
+
+public fun pptxLineStyle(shape: PptxShape): PptxLineStyle {
+    val style = pptxAppearance(shape)
+    return PptxLineStyle(
+        style.line,
+        style.lineWidth,
+        if (style.dash == "") "solid" else style.dash,
+        style.pen
+    )
+}
+
+public fun pptxSameLineEdit(a: PptxShape, b: PptxShape): Boolean {
+    val x = a.lineStyle ?: return b.lineStyle.isNone
+    val y = b.lineStyle ?: return false
+    val p = x.pen
+    val q = y.pen
+    val r = x.ink
+    val s = y.ink
+    if (x.weight !=
+        y.weight ||
+        x.dash !=
+        y.dash ||
+        p.compound !=
+        q.compound ||
+        p.cap !=
+        q.cap ||
+        p.join !=
+        q.join ||
+        p.miter !=
+        q.miter ||
+        p.alignment !=
+        q.alignment ||
+        p.start !=
+        q.start ||
+        p.end !=
+        q.end ||
+        r.color !=
+        s.color ||
+        r.hatch !=
+        s.hatch ||
+        r.angle !=
+        s.angle ||
+        r.radial !=
+        s.radial ||
+        r.scaled !=
+        s.scaled ||
+        r.opacity !=
+        s.opacity ||
+        r.stops.size !=
+        s.stops.size ||
+        p.pattern.size !=
+        q.pattern.size
+    )
+        return false
+    for (i in 0L..<p.pattern.size)
+        if (p.pattern[i] != q.pattern[i]) return false
+    for (i in 0L..<r.stops.size)
+        if (r.stops[i] != s.stops[i]) return false
+    return true
+}
+
+private fun optionValue(v: String, allowed: String) {
+    if (v == "" || v.contains(" ") || !(" " + allowed + " ").contains(" " + v + " "))
+        throw IllegalArgumentException(Some("无效的线条选项 " + v))
+}
+
+private fun validMeasure(v: Double, limit: Double = 1.0) {
+    if (!v.isFinite() || v < 0.0 || v > limit) throw IllegalArgumentException(Some("线条参数超出范围"))
+}
+
+private fun checkEnd(e: PptxLineEnd) {
+    optionValue(e.kind, "none triangle stealth arrow diamond oval")
+    optionValue(e.w, "sm med lg")
+    optionValue(e.len, "sm med lg")
+}
+
+public fun pptxWithLineStyle(shape: PptxShape, style: PptxLineStyle): PptxShape {
+    val p = style.pen
+    val b = style.ink
+    validMeasure(style.weight, 1584.0)
+    validMeasure(p.miter, 21474.83647)
+    validMeasure(b.opacity)
+    if (b.color != "") colorValue(b.color)
+    when (b.hatch) {
+        case Some(val h) -> {
+            optionValue(h.preset, pptxPatternNames)
+            colorValue(h.background)
+            validMeasure(h.opacity)
+        }
+
+        case None -> Unit
+    }
+    if (!b.angle.isFinite() ||
+        b.stops.size ==
+        1L ||
+        b.stops.size >
+        256L ||
+        (b.stops.size > 0L && b.hatch.isSome)
+    )
+        throw IllegalArgumentException(Some("无效的线条填充"))
+    var last = -1.0
+    for (s in b.stops) {
+        validMeasure(s.offset)
+        validMeasure(s.opacity)
+        colorValue(s.color)
+        if (s.offset < last) throw IllegalArgumentException(Some("渐变光圈位置必须递增"))
+        last = s.offset
+    }
+    checkEnd(p.start)
+    checkEnd(p.end)
+    optionValue(p.cap, "rnd flat sq")
+    optionValue(p.join, "round miter bevel")
+    optionValue(p.alignment, "ctr in")
+    optionValue(p.compound, "sng dbl thickThin thinThick tri")
+    val pattern = if (style.dash == "custom") p.pattern else pptxDashPattern(style.dash)
+    if (pattern.size >
+        256L ||
+        pattern.size %
+        2L !=
+        0L ||
+        (style.dash != "solid" && pattern.size == 0L)
+    )
+        throw IllegalArgumentException(Some("虚线须指定线段与间隔"))
+    for (i in 0L..<pattern.size) {
+        validMeasure(pattern[i], 21474.83647)
+        if (i % 2L == 1L && pattern[i] + pattern[i - 1L] < 0.00001)
+            throw IllegalArgumentException(Some("虚线长度和间隔不能同时为零"))
+    }
+    val pen = p.{
+        pattern: pattern,
+        start: p.start.scaled(style.weight),
+        end: p.end.scaled(style.weight)
+    }
+    return shape.{stroke: b.color, lineStyle: Some(style.{pen: pen})}
+}
+
+private fun parseEnd(v: String, before: PptxLineEnd): PptxLineEnd {
+    val items = v.split(' ')
+    if (items.size == 1L) return before.{kind: v}
+    if (items.size != 3L) throw IllegalArgumentException(Some("请指定箭头类型、宽度和长度"))
+    return PptxLineEnd(items[0L], w = items[1L], len = items[2L])
+}
+
+public fun pptxLineProperty(shape: PptxShape, key: String, value: String): PptxShape {
+    val before = pptxLineStyle(shape)
+    val x = if (before.ink.color == "" && before.ink.stops.size == 0L && key != "stroke")
+        before.{ink: PptxBrush("000000")}
+    else
+        before
+    val p = x.pen
+    fun number(text: String): Double = text.toDoubleOrNone() ?:
+        throw IllegalArgumentException(Some("请输入数字"))
+    val changed = when (key) {
+        case "stroke" ->
+            x.{ink: PptxBrush(if (value == "") "" else colorValue(value), x.ink.opacity)}
+        case "lineWidth" -> x.{weight: number(value)}
+        case "lineCap" -> x.{pen: p.{cap: value}}
+        case "lineJoin" -> x.{pen: p.{join: value}}
+        case "lineCompound" -> x.{pen: p.{compound: value}}
+        case "lineAlignment" -> x.{pen: p.{alignment: value}}
+        case "lineMiter" -> x.{pen: p.{miter: number(value)}}
+        case "lineStart" -> x.{pen: p.{start: parseEnd(value, p.start)}}
+        case "lineEnd" -> x.{pen: p.{end: parseEnd(value, p.end)}}
+
+        case "lineDash" -> {
+            if (!value.startsWith("custom:"))
+                x.{dash: value}
+            else {
+                val pairs = ArrayList<Double>()
+                for (part in value.removePrefix("custom:").split(' '))
+                    if (part != "") pairs.add(number(part))
+                x.{dash: "custom", pen: p.{pattern: pairs.toArray()}}
+            }
+        }
+
+        case "lineGradient" -> {
+            val parts = value.split(' ')
+            if (parts.size < 3L || parts.size > 257L)
+                throw IllegalArgumentException(Some("请指定角度和至少两个渐变颜色"))
+            val stops = Array<PptxStop>(parts.size - 1L) { i ->
+                val fields = parts[i + 1L].split('/')
+                val pos = if (fields.size >= 2L)
+                    number(fields[1L])
+                else
+                    i.toDouble() / (parts.size - 2L).toDouble()
+                val alpha = if (fields.size >= 3L) number(fields[2L]) else x.ink.opacity
+                PptxStop(pos, colorValue(fields[0L]), alpha)
+            }
+            val radial = parts[0L] == "radial"
+            x.{
+                ink: PptxBrush(
+                    stops[0L].color,
+                    stops[0L].opacity,
+                    stops,
+                    if (radial) 0.0 else number(parts[0L]),
+                    true,
+                    radial
+                )
+            }
+        }
+
+        case "linePattern" -> {
+            val parts = value.split(' ')
+            if (parts.size != 3L) throw IllegalArgumentException(Some("请指定图案、前景色和背景色"))
+            x.{
+                ink: PptxBrush(
+                    colorValue(parts[1L]),
+                    x.ink.opacity,
+                    hatch = Some(PptxHatch(parts[0L], colorValue(parts[2L])))
+                )
+            }
+        }
+
+        case "lineOpacity" -> {
+            val alpha = number(value)
+            val fill = x.ink
+            val stops = Array<PptxStop>(fill.stops.size) { i -> fill.stops[i].{opacity: alpha} }
+            val hatch = when (fill.hatch) {
+                case Some(val h) -> Some(h.{opacity: alpha})
+                case None -> None
+            }
+            x.{ink: fill.{opacity: alpha, stops: stops, hatch: hatch}}
+        }
+
+        else -> throw IllegalArgumentException(Some("未知线条属性"))
+    }
+    return pptxWithLineStyle(shape, changed)
+}
+
+public val pptxPatternNames =
+    "pct5 pct10 pct20 pct25 pct30 pct40 pct50 pct60 pct70 pct75 pct80 pct90 horz vert ltHorz ltVert dkHorz dkVert narHorz narVert dashHorz dashVert cross dnDiag upDiag ltDnDiag ltUpDiag dkDnDiag dkUpDiag wdDnDiag wdUpDiag dashDnDiag dashUpDiag diagCross smCheck lgCheck smGrid lgGrid dotGrid smConfetti lgConfetti horzBrick diagBrick solidDmnd openDmnd dotDmnd plaid sphere weave divot shingle wave trellis zigZag"

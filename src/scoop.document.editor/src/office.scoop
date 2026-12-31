@@ -140,7 +140,8 @@ public class PageDecor internal constructor(
     public val linePitch: Double = 0.0,
     public val gridInTables: Boolean = false,
     public val page: PageFormat? = None,
-    public val headerClearance: Double = 0.0
+    public val headerClearance: Double = 0.0,
+    public val numberFormat: String = ""
 )
 
 public struct SheetCell(
@@ -181,6 +182,19 @@ public class SheetRow internal constructor(
     }
 }
 
+internal fun officeNumberFormat(code: String): NumberFormat = when (code) {
+    case "lowerLetter" -> NumberFormat.LowerLetter
+    case "upperLetter" -> NumberFormat.UpperLetter
+    case "lowerRoman" -> NumberFormat.LowerRoman
+    case "upperRoman" -> NumberFormat.UpperRoman
+    case "decimalZero" -> NumberFormat.DecimalZero
+    case "decimalFullWidth" -> NumberFormat.FullWidth
+    case "chineseCounting" -> NumberFormat.Chinese
+    case "chineseCountingThousand" -> NumberFormat.Chinese
+    case "chineseLegalSimplified" -> NumberFormat.ChineseLegal
+    else -> NumberFormat.Decimal
+}
+
 internal class ImportedNumbers {
     private val cursors = HashMap<String, ListNumbering>()
     fun label(n: DocxNumbering): String {
@@ -189,18 +203,7 @@ internal class ImportedNumbers {
             ListNumbering(
                 Array<ListLevel>(n.levels.size) { i ->
                     val l = n.levels[i]
-                    val kind = when (l.format) {
-                        case "lowerLetter" -> NumberFormat.LowerLetter
-                        case "upperLetter" -> NumberFormat.UpperLetter
-                        case "lowerRoman" -> NumberFormat.LowerRoman
-                        case "upperRoman" -> NumberFormat.UpperRoman
-                        case "decimalZero" -> NumberFormat.DecimalZero
-                        case "decimalFullWidth" -> NumberFormat.FullWidth
-                        case "chineseCounting" -> NumberFormat.Chinese
-                        case "chineseCountingThousand" -> NumberFormat.Chinese
-                        case "chineseLegalSimplified" -> NumberFormat.ChineseLegal
-                        else -> NumberFormat.Decimal
-                    }
+                    val kind = officeNumberFormat(l.format)
                     val token = if (l.format == "bullet" || l.format == "none") "•" else l.pattern
                     ListLevel(
                         kind,
@@ -224,6 +227,34 @@ internal class ImportedNumbers {
 }
 
 internal fun fromPoints(pts: Double): Double = pts * 4.0 / 3.0
+
+internal fun westernLineBox(family: String, text: String): Double? {
+    // A western run (including an empty paragraph mark) uses the western
+    // font's own ascent and descent, even with an East Asian fallback.
+    // Use the winAscent + winDescent in the source font's design units.
+    val latin = when (family.lowercaseAscii()) {
+        case "cambria" -> 2401.0 / 2048.0
+        case "calibri" -> 2500.0 / 2048.0
+        else -> 0.0
+    }
+    if (latin != 0.0) {
+        var western = true
+        for (c in text) {
+            val n = c.code
+            if ((n >= 0x2e80 && n <= 0x9fff) ||
+                (n >= 0xac00 && n <= 0xd7ff) ||
+                (n >= 0xf900 && n <= 0xfaff) ||
+                (n >= 0xff00 && n <= 0xffef) ||
+                (n >= 0x20000 && n <= 0x323af)
+            ) {
+                western = false
+                break
+            }
+        }
+        if (western) return Some(latin)
+    }
+    return None
+}
 
 // Nominal automatic line boxes observed in Word for these East Asian
 // families. The platform fallback can have quite different ascent/descent.
@@ -359,7 +390,7 @@ private fun decor(s: DocxSection, doc: DocxDocument): PageDecor = PageDecor(
                     fromPoints(s.bottom)
                 )
             )
-        ), headerClearance(doc, s)
+        ), headerClearance(doc, s), s.numberFormat
 )
 
 private fun leftOutset(p: DocxParagraphStyle): Double {
@@ -402,6 +433,14 @@ private fun paraFormat(
                         case "right" -> TabAlignment.End
                         case "decimal" -> TabAlignment.Decimal
                         else -> TabAlignment.Start
+                    },
+                    leader = when (tab.leader) {
+                        case "dot" -> "."
+                        case "middleDot" -> "·"
+                        case "hyphen" -> "-"
+                        case "underscore" -> "_"
+                        case "heavy" -> "━"
+                        else -> ""
                     }
                 )
             )
@@ -477,8 +516,10 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             if (name.lowercaseAscii() == family) return true
         return false
     }
-    private fun importedFace(font: DocxFont): RunStyle {
+    private fun importedFace(font: DocxFont, text: String = ""): RunStyle {
         val face = fontStyle(font)
+        val latin = westernLineBox(font.latin, text)
+        if (latin != None) return face.{lineBoxEm: latin}
         if (font.eastAsia.lowercaseAscii() != "方正仿宋_gbk") return face
         return face.{lineBoxEm: Some(if (embeddedFangSong) 1.30 else 1.715)}
     }
@@ -494,6 +535,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     val formats = ArrayList<Format>()
     val floats = ArrayList<FloatBox>()
     val notes = ArrayList<Note>()
+    private val fields = ArrayList<WordField>()
     val embeds = ArrayList<Embed>()
     private val openMarks = HashMap<String, DocxMarker>()
     private val positions = HashMap<String, Long>()
@@ -575,6 +617,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                         )
                     )
             if (m.kind == "bookmarkEnd") notes.add(Note(range, NoteKind.Bookmark, previous.text))
+            if (m.kind == "fieldEnd" && previous.field?.supported == Some(true))
+                fields.add(WordField(range, previous.field!!))
             val _ = openMarks.remove(k);
             val _ = positions.remove(k)
         }
@@ -594,7 +638,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     private fun begin(b: ParagraphBuilder, f: Format, p: DocxParagraphStyle) {
         var rule = f
         if (formats.size != 0L) {
-            append(b, "\n", fontStyle(previous.font))
+            append(b, "\n", importedFace(previous.font))
         }
         if (newSection) {
             val s = doc.sections[section]
@@ -617,7 +661,21 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
 
     private fun objectRun(b: ParagraphBuilder, r: DocxRun, image: DocxPicture?) {
         val key = ObjectKey.Text("import-" + offset.toString())
-        if (r.embedded?.kind != None) {
+        if (r.equation != "") {
+            val em = fromPoints(r.font.size)
+            val name = "omml:" + em.toString() + ":" + r.equation
+            val art = embeddedArt(name, r.text, host)
+            embeds.add(Embed(key, name))
+            b
+                .span(fontStyle(r.font)) {
+                    objectItem(
+                        key,
+                        r.text,
+                        LogicalSize(art.width, art.height),
+                        ObjectAlignment.Baseline(art.baseline)
+                    )
+                }
+        } else if (r.embedded?.kind != None) {
             val name = officeKind(r.embedded!!)
             val art = passiveArt(name)
             embeds.add(Embed(key, name))
@@ -685,6 +743,16 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
         return distance
     }
 
+    // Word uses the TOC paragraph face for internal navigation. Keep direct
+    // run overrides and the hyperlink's character style ID for round trips.
+    private fun entryFont(p: DocxParagraphStyle, r: DocxRun): DocxFont {
+        if (!r.hyperlink.startsWith('#') || !isContentsEntry(p.name)) return r.font
+        val style = doc.styles?.lookup(r.font.characterStyle) ?: None
+        val name = style?.name?.lowercaseAscii() ?: ""
+        if (name != "hyperlink" && name != "followedhyperlink" && name != "超链接") return r.font
+        return mergeDocxFont(p.font, r.font, r.font.direct)
+    }
+
     private fun content(b: ParagraphBuilder, p: DocxParagraph, table: Boolean) {
         var blank = true
         for (r in p.runs)
@@ -717,7 +785,9 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 continue
             }
             val start = offset
-            if (r.embedded?.kind !=
+            if (r.equation !=
+                "" ||
+                r.embedded?.kind !=
                 None ||
                 r.picture?.part !=
                 None ||
@@ -736,7 +806,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                         pos += chunk.byteLength + 1L
                     }
                 }
-                var style = importedFace(if (blank) p.style.font else r.font)
+                var style = importedFace(if (blank) p.style.font else entryFont(p.style, r), raw)
                 if (r.note != "" && style.baselineShift == 0.0)
                     style = scriptStyle(style, "上标", style.font.size)
                 append(b, raw, style)
@@ -945,18 +1015,33 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             paper,
             notes.toArray(),
             embeds.toArray(), changes.toArray(),
-            cellTabs = cellTabs.toArray(), styleSheet = doc.styles, characters = characters
+            cellTabs = cellTabs.toArray(), styleSheet = doc.styles, wordFields = fields
+                .orderedFields(), characters = characters
                 .toArray()
         )
             .withFieldCache()
     }
 }
 
-public fun importDocument(document: DocxDocument, host: LayoutEngine? = None): Story = Importer(
-    document,
-    host
-)
-    .build()
+public fun importDocument(document: DocxDocument, host: LayoutEngine? = None): Story {
+    // Imported equations share a single measurement context, also on the
+    // native file-open path before the window owns a layout engine.
+    if (host.isNone) {
+        for (block in document.blocks) {
+            when (block) {
+                case Paragraph(val paragraph) -> {
+                    for (run in paragraph.runs)
+                        if (run.equation != "")
+                            return engine(fonts())
+                                .use { layout -> Importer(document, Some(layout)).build() }
+                }
+
+                else -> Unit
+            }
+        }
+    }
+    return Importer(document, host).build()
+}
 
 // An imported content control has a text presentation in the file. Static views and the
 // inactive child use the same glyphs, advance and baseline. Its source remains one object.

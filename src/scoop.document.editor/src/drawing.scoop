@@ -162,7 +162,7 @@ public class Studio public constructor(
         lines: Array<BandLine>,
         distance: Double,
         footer: Boolean,
-        number: Long,
+        number: String,
         count: String
     ) {
         var y = if (footer) p.height - distance else distance
@@ -172,11 +172,11 @@ public class Studio public constructor(
                     fromPoints(line.before + line.after)
         for (line in lines) {
             y += fromPoints(line.before)
-            var text = line.text.replace("{PAGE}", number.toString()).replace("{NUMPAGES}", count)
+            var text = line.text.replace("{PAGE}", number).replace("{NUMPAGES}", count)
             if (line.picture?.part != None) {
                 val image = line.picture!!
                 if (image.art?.parts?.size == Some(1L) && image.art!!.parts[0L].pageNumber)
-                    text = number.toString()
+                    text = number
                 else {
                     val w = fromPoints(image.width)
                     val dx = if (line.align == "center") (p.bodyWidth - w) / 2.0 else 0.0
@@ -244,13 +244,14 @@ public class Studio public constructor(
         val even = current.evenOdd && number % 2L == 0L
         val h = current.header
         val f = current.footer
+        val label = numberLabel(number, officeNumberFormat(current.numberFormat))
         drawBand(
             c,
             p,
             if (title) h.first else if (even) h.even else header,
             current.above,
             false,
-            number,
+            label,
             book.pageTotal
         )
         drawBand(
@@ -259,7 +260,7 @@ public class Studio public constructor(
             if (title) f.first else if (even) f.even else footer,
             current.below,
             true,
-            number,
+            label,
             book.pageTotal
         )
     }
@@ -455,8 +456,24 @@ public class Studio public constructor(
                     label(c, item.marker, markerX, box.y + 1.5, 15.0, teal, true)
             }
             for (note in book.story.notes) {
-                if (!showAnnotations && note.kind != NoteKind.Link) continue
-                if (note.resolved || note.kind == NoteKind.Footnote || note.kind == NoteKind.Endnote
+                // Bookmarks, including Word's automatic TOC anchors, are navigation
+                // metadata. Only unresolved comments get an annotation background.
+                if (note.resolved ||
+                    note.range.end <=
+                    item.range.start ||
+                    note.range.start >=
+                    item.range.end
+                )
+                    continue
+                if (note.kind ==
+                    NoteKind.Link &&
+                    note.text.startsWith('#') &&
+                    book.story.contentsEntry(item.paragraphIndex)
+                )
+                    continue
+                if (note.kind !=
+                    NoteKind.Link &&
+                    !(showAnnotations && note.kind == NoteKind.Comment)
                 )
                     continue
                 for (b in item.boxes(note.range)) {
@@ -487,7 +504,7 @@ public class Studio public constructor(
                     val obj = book.story.input.objectItem(o.key)!!
                     val style = book.story.input.styleAt(obj.range.start)
                     val text = if (kind.startsWith("page:PAGE:"))
-                        book.pageNumber(page).toString()
+                        book.pageLabel(page)
                     else
                         book.pageTotal
                     val label = layout

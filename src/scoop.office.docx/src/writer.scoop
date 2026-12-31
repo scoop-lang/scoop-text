@@ -194,9 +194,35 @@ private struct CommentThread(val root: DocxMarker, val first: Long, val replies:
     fun id(index: Long): String = (first + index).toString()
 }
 
+// An earlier section's header or footer may be serialized before the TOC.
+// Determine the refresh policy before writing any part, including tables.
+private fun DocxDocument.containsContents(): Boolean {
+    fun hasField(p: DocxParagraph): Boolean {
+        for (r in p.runs) {
+            val marker = r.marker ?: continue
+            if (marker.field?.kind == Some("TOC")) return true
+        }
+        return false
+    }
+    for (block in blocks) {
+        when (block) {
+            case Paragraph(val p) -> if (hasField(p)) return true
+
+            case Table(val t) -> {
+                for (row in t.rows)
+                    for (cell in row.cells)
+                        for (p in cell.paragraphs)
+                            if (hasField(p)) return true
+            }
+        }
+    }
+    return false
+}
+
 private class Writer(val doc: DocxDocument) {
     private val pkg = OpcBuilder()
     private var hasPageFields = false
+    private val hasContents = doc.containsContents()
     private val numbers = ArrayList<DocxNumbering>()
     private val ids = HashMap<String, String>()
     private val comments = ArrayList<CommentThread>()
@@ -324,10 +350,42 @@ private class Writer(val doc: DocxDocument) {
     }
 
     private fun run(x: XmlWriter, source: String, r: DocxRun, mask: Long = -1L) {
+        if (r.equation != "") {
+            x.writeElement(equationRoot(r.equation))
+            return
+        }
         if (r.marker?.kind != None) {
             val m = r.marker!!
             val id = [w("id", m.id)]
             when (m.kind) {
+                case "fieldStart" -> {
+                    val field = m.field ?:
+                        throw IllegalArgumentException(Some("missing field instruction"))
+                    if (!field.supported)
+                        throw IllegalArgumentException(Some("unsupported field instruction"))
+                    val props = ArrayList<XmlAttribute>()
+                    props.add(w("fldCharType", "begin"))
+                    if (field.dirty) props.add(w("dirty", "true"))
+                    if (field.locked) props.add(w("fldLock", "true"))
+                    x.begin("r")
+                    x.emptyElement("w:fldChar", props.toArray())
+                    x.endElement()
+                    x.begin("r")
+                    x.startElement("w:instrText", [a("xml:space", "preserve")])
+                    x.text(field.instruction)
+                    x.endElement()
+                    x.endElement()
+                    x.begin("r")
+                    x.emptyElement("w:fldChar", [w("fldCharType", "separate")])
+                    x.endElement()
+                }
+
+                case "fieldEnd" -> {
+                    x.begin("r")
+                    x.emptyElement("w:fldChar", [w("fldCharType", "end")])
+                    x.endElement()
+                }
+
                 case "commentStart" -> {
                     val replies = docxReplies(m.replies, m.author, m.replyDetails)
                     val thread = CommentThread(m, nextComment, replies)
@@ -396,7 +454,11 @@ private class Writer(val doc: DocxDocument) {
         }
         if (r.field == "PAGE" || r.field == "NUMPAGES") {
             hasPageFields = true
-            x.startElement("w:fldSimple", [w("instr", " " + r.field + " "), w("dirty", "true")])
+            // Even one dirty footer PAGE makes Word request a document-wide
+            // field update when a TOC is present. PAGE remains a live field.
+            val instruction = w("instr", " " + r.field + " ")
+            val attrs = if (hasContents) [instruction] else [instruction, w("dirty", "true")]
+            x.startElement("w:fldSimple", attrs)
             if (r.text != "") {
                 x.begin("r")
                 x.font(r.font)
@@ -464,8 +526,18 @@ private class Writer(val doc: DocxDocument) {
         }
         if ((mask and styleTabs) != 0L && p.tabs.size > 0L) {
             x.begin("tabs")
-            for (tab in p.tabs)
-                x.emptyElement("w:tab", [w("val", tab.alignment), w("pos", units(tab.distance))])
+            for (tab in p.tabs) {
+                val align = w("val", tab.alignment)
+                val pos = w("pos", units(tab.distance))
+                x
+                    .emptyElement(
+                        "w:tab",
+                        if (tab.leader == "")
+                            [align, pos]
+                        else
+                            [align, pos, w("leader", tab.leader)]
+                    )
+            }
             x.endElement()
         }
         if ((mask and styleAutoSpaceDE) != 0L && (mask >= 0L || !p.autoSpaceDE))
@@ -577,11 +649,25 @@ private class Writer(val doc: DocxDocument) {
             x.emptyElement("w:" + separator)
             x.endElement()
         }
-        for (r in para.runs)
+        // Keep all runs of an internal link together, including the field
+        // delimiters around its cached page reference.
+        var anchor = ""
+        for (r in para.runs) {
+            val target = if (r.hyperlink.startsWith('#')) r.hyperlink else ""
+            if (target != anchor) {
+                if (anchor != "") x.endElement()
+                if (target != "")
+                    x
+                        .startElement(
+                            "w:hyperlink",
+                            [w("anchor", target.substring(1L)), w("history", "1")]
+                        )
+                anchor = target
+            }
             run(
                 x,
                 source,
-                r,
+                if (anchor == "") r else r.{hyperlink: ""},
                 if (sheet?.definitions?.size == None)
                     -1L
                 else
@@ -591,6 +677,8 @@ private class Writer(val doc: DocxDocument) {
                             sheet!!.character(inherited.font, r.font.characterStyle)
                         )
             )
+        }
+        if (anchor != "") x.endElement()
         x.endElement()
     }
 
@@ -711,8 +799,12 @@ private class Writer(val doc: DocxDocument) {
                     w("gutter", "0")
                 ]
             )
-        if (s.firstNumber != None)
-            x.emptyElement("w:pgNumType", [w("start", s.firstNumber!!.toString())])
+        if (s.firstNumber != None || s.numberFormat != "") {
+            val numbering = ArrayList<XmlAttribute>()
+            if (s.numberFormat != "") numbering.add(w("fmt", s.numberFormat))
+            if (s.firstNumber != None) numbering.add(w("start", s.firstNumber!!.toString()))
+            x.emptyElement("w:pgNumType", numbering.toArray())
+        }
         x.emptyElement("w:cols", [w("num", s.columns.toString()), w("space", units(s.gap))])
         if (s.titlePage) x.emptyElement("w:titlePg")
         if (s.linePitch > 0.0) {
@@ -858,10 +950,13 @@ private class Writer(val doc: DocxDocument) {
         }
         pkg.add(mainPath, contentPrefix + "document.main+xml", data)
         val gridInTables = doc.sections.size > 0L && doc.sections[0L].gridInTables
+        // A global refresh also rewrites editable TOC results and can
+        // prompt on open. Retain the page-only refresh policy elsewhere.
+        val refresh = hasPageFields && !hasContents
         if (doc.characterSpacingControl !=
             "" ||
             gridInTables ||
-            hasPageFields ||
+            refresh ||
             doc.evenAndOdd ||
             doc.compatibilityMode !=
             None ||
@@ -876,7 +971,7 @@ private class Writer(val doc: DocxDocument) {
                 if (doc.evenAndOdd) x.emptyElement("w:evenAndOddHeaders")
                 if (doc.characterSpacingControl != "")
                     x.prop("characterSpacingControl", doc.characterSpacingControl)
-                if (hasPageFields) x.prop("updateFields", "true")
+                if (refresh) x.prop("updateFields", "true")
                 if (foot.size > 0L) noteRules(x, "footnote", true)
                 if (end.size > 0L) noteRules(x, "endnote", true)
                 if (doc.compatibilityMode != None || gridInTables) {

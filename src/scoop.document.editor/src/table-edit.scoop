@@ -324,9 +324,13 @@ internal class TableEdit(private val doc: Story, at: Long) {
                 span = step.untouched(span) ?: return None
             records.add(item.{range: span})
         }
+        var fields = doc.wordFields
+        for (step in steps)
+            fields = fields.afterFieldEdit(step, true, true)
         val result = doc.{
             input: input,
             formats: rules,
+            wordFields: fields,
             notes: notes.toArray(),
             paper: doc.paper.{objects: floats.toArray()},
             characters: buffer.characters(),

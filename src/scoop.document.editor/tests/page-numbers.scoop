@@ -1,0 +1,38 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.test.*
+
+@Test
+private class SectionPageFields {
+    @Test
+    fun romanFrontMatterAndRestartedBodyKeepIndependentPageLabels() {
+        val page = DocxParagraph(
+            DocxParagraphStyle(alignment = "center"),
+            [DocxRun("5", field = "PAGE")]
+        )
+        val foot = DocxBand([page])
+        val sections = [
+            DocxSection(firstNumber = Some(4L), numberFormat = "upperRoman", footer = foot),
+            DocxSection(firstBlock = 1L, firstNumber = Some(1L), footer = foot),
+            DocxSection(firstBlock = 2L, numberFormat = "lowerRoman", footer = foot)
+        ]
+        fun block(text: String): DocxBlock = DocxBlock
+            .Paragraph(DocxParagraph(DocxParagraphStyle(), [DocxRun(text)]))
+        val src = DocxDocument([block("Preface"), block("Body"), block("Appendix")], sections)
+        val copy = readStory(saveStory(importDocument(readDocx(writeDocx(src)))))
+        val back = importDocument(readDocx(exportDocument(copy)))
+        Studio()
+            .use { studio ->
+                for (doc in [copy, back]) {
+                    val book = Typesetter(studio.layout, doc).layout()
+                    assertEquals(3L, book.count)
+                    assertEquals("IV", book.pageLabel(0L))
+                    assertEquals("1", book.pageLabel(1L))
+                    assertEquals("ii", book.pageLabel(2L))
+                    assertEquals(2L, book.pageNumber(2L))
+                    assertEquals("{PAGE}", doc.paper.footer)
+                }
+            }
+    }
+}

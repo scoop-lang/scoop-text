@@ -20,7 +20,7 @@ readme = "README.md"
 "scoop:scoop.std" = "0.2.0"
 "scoop:scoop.charset" = "0.2.0"
 "scoop:scoop.office.cfb" = { path = "../scoop.office.cfb", version = "0.2.0" }
-"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.0" }
+"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.1" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.2.0" }
 
 [test-dependencies]

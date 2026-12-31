@@ -16,6 +16,24 @@ private class PresentationCollaboration {
         start,
         start.{slides: [page, b]}
     )
+    @Test fun paragraphLayoutAloneCanBeEditedAndUndone() {
+        val paragraph = PptxParagraph([PptxRun("A")])
+        val shape = a.shapes[0L].{paragraphs: [paragraph]}
+        val before = start.{slides: [a.{shapes: [shape]}, b]}
+        val layout = PptxParagraphLayout(left = Some(18.0), indent = -12.0)
+        val moved = shape.{paragraphs: [paragraph.{layout: layout}]}
+        val after = before.{slides: [a.{shapes: [moved]}, b]}
+        val session = EditSession<PptxPresentation, PresentationPatch>(
+            "deck", before, PresentationEdits()
+        )
+        val author = session
+            .connect(EditSource("author", "1", ActorKind.Human, "app"), EditAccess(write = true))
+        assertTrue(author.submit(1L, 0L, PresentationPatch(before, after)).applied)
+        assertEquals(layout, session.current.slides[0L].shapes[0L].paragraphs[0L].layout)
+        assertTrue(author.undo(2L).applied)
+        assertEquals(paragraph.layout, session.current.slides[0L].shapes[0L].paragraphs[0L].layout)
+    }
+
     @Test fun independentAxesAndExplicitReads() {
         val session = EditSession<PptxPresentation, PresentationPatch>(
             "deck",

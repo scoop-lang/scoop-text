@@ -23,7 +23,7 @@ readme = "README.md"
 "scoop:scoop.office.xls" = { path = "../scoop.office.xls", version = "0.2.0" }
 "scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.2.0" }
 "scoop:scoop.office.ppt" = { path = "../scoop.office.ppt", version = "0.2.0" }
-"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.0" }
+"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.1" }
 "scoop:scoop.office.cfb" = { path = "../scoop.office.cfb", version = "0.2.0" }
 
 [test-dependencies]

@@ -14,6 +14,8 @@ fun example(): Array<Byte> {
 
 - `readPptx(bytes, limits)` 按根关系、幻灯片列表和各部件的独立关系读取，支持 Transitional 与 Strict 主命名空间。可传 `OpcLimits` 限制包大小。超链接只返回字符串，不访问外部文件。
 - 幻灯片画布与形状的坐标、尺寸、字号以磅为单位，旋转使用角度。颜色为不含井号的六位 RGB，空填充表示透明。数组顺序决定页序和叠放顺序。
+- `PptxParagraph.layout` 保存左右边距、首行缩进、首个左对齐制表位、行距和段前段后间距。缩进相对于左边距，负值表示悬挂缩进。`PptxSpacing.points(single)` 可将比例间距按单倍行高换算为磅。`PptxFont.spacing` 是以磅为单位的附加字距，`baseline` 是相对于原字号的偏移比例。
+- `pptxTextInsets(shape)` 按左、上、右、下返回导入文本框的内边距，缺少文本框属性时返回空数组。`pptxShapePaths(shape)` 读取自定义形状中的数值路径，支持移动、直线、二次和三次贝塞尔曲线及闭合命令。遇到未支持的公式或弧线时返回空数组，调用方可回退到常规形状绘制。
 - 改写 `shape.text` 时，`pptxRewriteRuns` 按字素边界重新映射文字范围。未变的开头和结尾保留原样式，中间被替换的内容按原范围的比例分配。段落、链接和字段保存在 `paragraphs`。可用 `pptxShapeProperty` 对整个对象设置字号、字色或字体。
 - `PptxPresentation.templates` 保存母版、版式和备注母版，包括未使用的版式及其形状。页面通过 `layoutId` 引用版式，版式通过 `parent` 引用母版。`pptxManageTemplate` 可新建、复制、重命名、删除或应用版式。`pptxTemplateProperty` 修改模板对象，`pptxResolveTemplates` 重新计算仍在继承的占位符位置。页面直接移动过的对象保留本地坐标。
 - 通过 `pptxDecorations` 和 `pptxBackgroundImage` 获取适用于本页的背景图形和图片。图片保留字节和 MIME 类型。组合的 `children` 保留局部坐标，`viewport` 对应子坐标系原点和范围。逐层应用缩放、翻转和旋转。可通过 `pptxGroupMember` 按 ID 编辑任意层成员。`pptxDuplicateShape` 给所有后代分配新 ID。

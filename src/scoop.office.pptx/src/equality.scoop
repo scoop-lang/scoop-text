@@ -32,6 +32,8 @@ internal fun sameRuns(a: Array<PptxParagraph>, b: Array<PptxParagraph>): Boolean
         y.level &&
         x.bullet ==
         y.bullet &&
+        x.layout ==
+        y.layout &&
         sameItems(x.runs, y.runs) { r, s -> r == s }
 }
 

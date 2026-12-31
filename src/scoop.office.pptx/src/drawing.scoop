@@ -1,0 +1,94 @@
+package scoop.office.pptx
+
+import scoop.text.*
+import scoop.xml.*
+
+/** Body margins in points, in the same order as PptxCell.margins.
+ * A shape with no imported text body uses the host's own text box defaults. */
+public fun pptxTextInsets(shape: PptxShape): Array<Double> {
+    val source = shape.source ?: return []
+    val body = source.element.child("txBody").child("bodyPr")
+    if (body === blank) return []
+    return [
+        body.emu("lIns", 7.2),
+        body.emu("tIns", 3.6),
+        body.emu("rIns", 7.2),
+        body.emu("bIns", 3.6)
+    ]
+}
+
+/** A numeric DrawingML path in its own coordinate system. Commands are
+ * absolute M/L/Q/C/Z, separated from their arguments by a single space. */
+public struct PptxPath(
+    val width: Double,
+    val height: Double,
+    val data: String,
+    val fill: Boolean,
+    val stroke: Boolean,
+    val opacity: Double
+)
+
+private fun pathData(path: XmlElement): String {
+    val data = StringBuilder()
+    var started = false
+    for (part in path.elements()) {
+        val op = when (part.localName) {
+            case "moveTo" -> "M"
+            case "lnTo" -> "L"
+            case "quadBezTo" -> "Q"
+            case "cubicBezTo" -> "C"
+            case "close" -> "Z"
+            else -> return ""
+        }
+        if (started) data.append(" ") else if (op != "M") return ""
+        started = true
+        data.append(op)
+        var count = 0L
+        for (point in part.elements()) {
+            if (point.localName != "pt") return ""
+            for (key in ["x", "y"]) {
+                val n = point.str(key).toLongOrNone() ?: return ""
+                data.append(" ")
+                data.append(n.toString())
+            }
+            count += 1L
+        }
+        val expected = when (op) {
+            case "C" -> 3L
+            case "Q" -> 2L
+            case "Z" -> 0L
+            else -> 1L
+        }
+        if (count != expected) return ""
+    }
+    return data.toString()
+}
+
+/** Project the retained source without changing it. Leave unsupported guides
+ * and arc commands to the normal shape fallback, never draw a partial path. */
+public fun pptxShapePaths(shape: PptxShape): Array<PptxPath> {
+    val source = shape.source ?: return []
+    val props = source.element.child("spPr")
+    val paths = props.child("custGeom").child("pathLst")
+    if (paths === blank) return []
+    val ext = props.child("xfrm").child("ext")
+    val alpha = props.child("solidFill").first("alpha").number("val", 100000L)
+    val opacity = if (alpha in 0L..100000L) alpha.toDouble() / 100000.0 else 1.0
+    val result = ArrayList<PptxPath>()
+    for (path in paths.elements()) {
+        if (path.localName != "path") continue
+        val w = path.number("w", ext.number("cx"))
+        val h = path.number("h", ext.number("cy"))
+        if (w <= 0L || h <= 0L) return []
+        val data = pathData(path)
+        if (data == "") return []
+        result
+            .add(
+                PptxPath(
+                    w.toDouble(), h.toDouble(), data, path.str("fill") != "none",
+                    path.flag("stroke", true), opacity
+                )
+            )
+    }
+    return result.toArray()
+}

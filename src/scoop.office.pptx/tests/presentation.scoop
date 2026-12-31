@@ -209,6 +209,81 @@ private class PresentationML {
         }
     }
 
+    @Test fun drawingGeometryAndTextMetricsSurviveEditing() {
+        val pkg = OpcBuilder()
+        val ns = " xmlns='" +
+            presentationNS +
+            "' xmlns:a='" +
+            drawingNS +
+            "' xmlns:r='" +
+            relNS +
+            "'"
+        pkg
+            .add(
+                "deck.xml", "application/xml",
+                (
+                    "<presentation" +
+                        ns +
+                        "><sldIdLst><sldId id='256' r:id='s'/></sldIdLst></presentation>"
+                )
+                    .toByteArray()
+            )
+        pkg.relate("", OpcRelationship("d", relNS + "/officeDocument", "deck.xml"))
+        pkg.relate("deck.xml", OpcRelationship("s", relNS + "/slide", "s.xml"))
+        val xml = "<sld" +
+            ns +
+            "><cSld><spTree><sp><spPr>" +
+            "<a:custGeom><a:pathLst><a:path w='40' h='20' stroke='0'>" +
+            "<a:moveTo><a:pt x='0' y='2'/></a:moveTo><a:lnTo><a:pt x='-1' y='3'/></a:lnTo>" +
+            "<a:cubicBezTo><a:pt x='4' y='5'/><a:pt x='6' y='7'/><a:pt x='8' y='9'/></a:cubicBezTo>" +
+            "<a:close/></a:path></a:pathLst></a:custGeom>" +
+            "<a:solidFill><a:srgbClr val='FFFFFF'><a:alpha val='50000'/></a:srgbClr></a:solidFill>" +
+            "</spPr><txBody><a:bodyPr lIns='0' tIns='12700' bIns='0'/>" +
+            "<a:lstStyle><a:lvl1pPr marL='254000' marR='12700'/></a:lstStyle>" +
+            "<a:p><a:endParaRPr sz='100'/></a:p>" +
+            "<a:p><a:pPr indent='-228600'><a:lnSpc><a:spcPct val='145000'/></a:lnSpc>" +
+            "<a:spcBef><a:spcPts val='1435'/></a:spcBef><a:spcAft><a:spcPct val='25000'/></a:spcAft>" +
+            "<a:tabLst><a:tab pos='152400'/></a:tabLst></a:pPr>" +
+            "<a:r><a:rPr sz='1400' spc='90'/><a:t>\t  甲</a:t></a:r>" +
+            "<a:r><a:rPr sz='1200' spc='-120' baseline='-14000'/><a:t>  乙</a:t></a:r></a:p>" +
+            "</txBody></sp><sp><spPr><a:custGeom><a:pathLst><a:path w='30' h='30'>" +
+            "<a:moveTo><a:pt x='guide' y='0'/></a:moveTo></a:path></a:pathLst></a:custGeom></spPr></sp>" +
+            "</spTree></cSld></sld>"
+        pkg.add("s.xml", "application/xml", xml.toByteArray())
+        val deck = readPptx(pkg.build())
+        val shape = deck.slides[0L].shapes[0L]
+        val margins = pptxTextInsets(shape)
+        assertEquals(0.0, margins[0L])
+        assertEquals(1.0, margins[1L])
+        assertEquals(7.2, margins[2L])
+        assertEquals(0.0, margins[3L])
+        assertEquals(1.0, shape.paragraphs[0L].runs[0L].font.size)
+        assertEquals("\n\t  甲  乙", shape.text)
+        val path = pptxShapePaths(shape)[0L]
+        assertEquals("M 0 2 L -1 3 C 4 5 6 7 8 9 Z", path.data)
+        assertEquals(0.5, path.opacity)
+        assertFalse(path.stroke)
+        assertEquals(0L, pptxShapePaths(deck.slides[0L].shapes[1L]).size)
+        val p = shape.paragraphs[1L]
+        assertEquals(
+            PptxParagraphLayout(
+                Some(20.0), 1.0, -18.0, Some(12.0),
+                PptxSpacing(1.45, true), PptxSpacing(14.35), PptxSpacing(0.25, true)
+            ),
+            p.layout
+        )
+        assertEquals(0.9, p.runs[0L].font.spacing)
+        assertEquals(-1.2, p.runs[1L].font.spacing)
+        assertEquals(-0.14, p.runs[1L].font.baseline)
+        // Force new XML rather than copying the imported part unchanged.
+        val edited = PptxShape("\t  甲  乙", paragraphs = [p.{align: "right"}])
+        val saved = readPptx(writePptx(PptxPresentation([PptxSlide([edited])])))
+        val again = saved.slides[0L].shapes[0L].paragraphs[0L]
+        assertEquals(p.layout, again.layout)
+        assertEquals(p.runs[1L].font, again.runs[1L].font)
+        assertEquals("right", again.align)
+    }
+
     @Test fun extensionStoresBytesWithoutActivation() {
         val o = OfficeObject(
             "ole",

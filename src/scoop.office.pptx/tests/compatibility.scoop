@@ -42,7 +42,7 @@ private class PresentationCompatibility {
         val unused = layout.{id: 2147483650L, name: "保留未使用的版式"}
         val p = PptxSlide(
             [slot.{text: "标题", inherited: true}], layoutId = layout.id, notes = "备注",
-            picture = PptxBackground("image".toByteArray(), "image/png")
+            picture = PptxBackground("image".toByteArray(), "image/png", opacity = 0.7)
         )
         val deck = PptxPresentation([p], templates = [master, layout, unused])
         val data = writePptx(deck)
@@ -58,6 +58,7 @@ private class PresentationCompatibility {
         assertEquals(27L, pptxTemplate(read, master.id)!!.shapes[0L].id)
         assertEquals("保留未使用的版式", pptxTemplate(read, unused.id)!!.name)
         assertEquals("image", String.fromUtf8(read.slides[0L].picture.bytes))
+        assertEquals(0.7, pptxBackgroundImage(read, read.slides[0L]).opacity)
         val edited = pptxUpdateTemplate(read, layout.{shapes: [slot.{x: 80.0}]})
         assertEquals(80.0, edited.slides[0L].shapes[0L].x)
         val hidden = pptxNotesNumber(edited, 0L, false, false) { s ->

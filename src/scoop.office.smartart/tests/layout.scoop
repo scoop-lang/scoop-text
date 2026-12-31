@@ -1,0 +1,128 @@
+package scoop.office.smartart
+
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.text.*
+import scoop.xml.*
+
+@Test
+private class DiagramDefinitionTests {
+    private fun diagram(body: String): SmartArt {
+        val host = "ppt/slides/slide1.xml"
+        val pkg = OpcBuilder()
+        pkg.add(host, "application/xml", "<s/>".toByteArray())
+        val data = "ppt/diagrams/data1.xml"
+        val layout = "ppt/diagrams/layout1.xml"
+        pkg
+            .add(
+                data,
+                "application/xml",
+                """<dataModel><ptLst><pt type="doc" modelId="root"/>
+            <pt modelId="one"><t><p><r><t>甲</t></r></p></t></pt>
+            <pt modelId="two"><t><p><r><t>乙</t></r></p></t></pt></ptLst>
+            <cxnLst><cxn srcId="root" destId="one" srcOrd="0"/>
+            <cxn srcId="root" destId="two" srcOrd="1"/></cxnLst></dataModel>"""
+                    .toByteArray()
+            )
+        pkg
+            .add(
+                layout,
+                "application/xml",
+                (
+                    """<layoutDef uniqueId="urn:local"><layoutNode name="canvas">""" +
+                        body +
+                        "</layoutNode></layoutDef>"
+                )
+                    .toByteArray()
+            )
+        pkg.relate(host, OpcRelationship("data", rel + "/diagramData", data))
+        pkg.relate(host, OpcRelationship("layout", rel + "/diagramLayout", layout))
+        val ids = Xml
+            .parse(
+                ("<relIds xmlns:r=\"" + rel + "\" r:dm=\"data\" r:lo=\"layout\"/>").toByteArray()
+            )
+            .root
+        return readSmartArt(readOpc(pkg.build()), host, ids)!!
+    }
+
+    @Test fun chooseBySizeAndPosition() {
+        val art = diagram(
+            """<alg type="composite"><param type="ar" val="1"/></alg>
+            <choose><if axis="ch" ptType="node" func="cnt" op="equ" val="2">
+            <constrLst>
+            <constr type="w" forName="b" refForName="a" refType="w" fact="2"/>
+            <constr type="h" forName="b" refType="h" fact="0.3"/>
+            <constr type="r" forName="b" refType="w" fact="1"/>
+            <constr type="w" forName="a" refType="w" fact="0.25"/>
+            <constr type="h" forName="a" refType="h" fact="0.5"/>
+            <constr type="l" forName="a" val="0"/>
+            </constrLst></if></choose>
+            <forEach axis="ch" ptType="node"><choose>
+            <if func="pos" op="equ" val="1">
+            <layoutNode name="a"><alg type="tx"/><shape type="ellipse"/><presOf axis="self"/></layoutNode>
+            </if><else>
+            <layoutNode name="b"><alg type="tx"/><shape type="diamond"/><presOf axis="self"/></layoutNode>
+            </else></choose></forEach>"""
+        )
+        val boxes = layoutSmartArt(art, 400.0, 200.0)
+        assertEquals(2L, boxes.size)
+        assertEquals("甲", boxes[0L].text)
+        assertEquals(100.0, boxes[0L].x)
+        assertEquals(50.0, boxes[0L].width)
+        assertEquals("diamond", boxes[1L].kind)
+        assertEquals("乙", boxes[1L].text)
+        assertEquals(200.0, boxes[1L].x)
+        assertEquals(100.0, boxes[1L].width)
+        val more = smartArtEdit(art, 1L, "after", "丙")
+        assertTrue(layoutSmartArt(more, 400.0, 200.0).size >= 3L)
+    }
+    @Test fun alignCompositeOverflowWithItsText() {
+        val art = diagram(
+            """<alg type="composite"><param type="ar" val="1"/></alg>
+            <constrLst>
+            <constr type="w" forName="a" refType="w" fact="0.6"/>
+            <constr type="h" forName="a" refType="h" fact="0.6"/>
+            <constr type="ctrY" forName="a" refType="h" fact="0.25"/>
+            <constr type="w" forName="b" refForName="a" refType="w"/>
+            <constr type="h" forName="b" refForName="a" refType="h"/>
+            <constr type="ctrY" forName="b" refType="h" fact="0.625"/>
+            <constr type="w" forName="label" refType="w" fact="0.4"/>
+            <constr type="h" forName="label" refType="h" fact="0.2"/>
+            <constr type="t" forName="label" refType="h" fact="0.05"/>
+            </constrLst>
+            <forEach axis="ch" ptType="node" cnt="1">
+            <layoutNode name="a"><alg type="sp"/><shape type="ellipse"/></layoutNode>
+            <layoutNode name="label"><alg type="tx"/><shape type="rect" hideGeom="1"/></layoutNode>
+            </forEach>
+            <forEach axis="ch" ptType="node" st="2" cnt="1">
+            <layoutNode name="b"><alg type="tx"/><shape type="ellipse"/></layoutNode>
+            </forEach>"""
+        )
+        val boxes = layoutSmartArt(art, 400.0, 200.0)
+        assertEquals(3L, boxes.size)
+        assertEquals(2.5, boxes[0L].y)
+        assertEquals(22.5, boxes[1L].y)
+        assertEquals("甲", boxes[1L].text)
+        assertEquals(77.5, boxes[2L].y)
+        assertEquals(140.0, boxes[2L].x)
+    }
+
+    @Test fun directionAndSpacing() {
+        val art = diagram(
+            """<choose><if func="var" arg="dir" op="equ" val="norm">
+            <alg type="lin"><param type="linDir" val="fromL"/></alg></if>
+            <else><alg type="lin"><param type="linDir" val="fromR"/></alg></else></choose>
+            <constrLst><constr type="w" ptType="sibTrans" refType="w" fact="0.5"/></constrLst>
+            <forEach axis="ch" ptType="node"><layoutNode name="box">
+            <alg type="tx"/><shape type="rect"/><presOf axis="self"/>
+            <constrLst><constr type="h" refType="w" fact="0.5"/></constrLst>
+            </layoutNode></forEach>"""
+        )
+        val forward = layoutSmartArt(art, 250.0, 100.0)
+        val reverse = layoutSmartArt(smartArtDesign(art, art.layout, true), 250.0, 100.0)
+        assertEquals(100.0, forward[forward.size - 2L].width)
+        assertEquals(50.0, forward[forward.size - 2L].height)
+        assertEquals(0.0, forward[forward.size - 2L].x)
+        assertEquals(150.0, reverse[reverse.size - 2L].x)
+    }
+}

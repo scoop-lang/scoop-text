@@ -1,0 +1,313 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.text.*
+import scoop.xml.*
+
+// The data model owns the original rich runs and in-node images. Keep them
+// by semantic id even when a change has invalidated the presentation graph.
+private class SavedPoints(art: SmartArt) {
+    val entries = HashMap<String, XmlElement>()
+    val namespaces = ArrayList<XmlAttribute>()
+    init {
+        namespaces.add(a("xmlns:dgm", dgm))
+        namespaces.add(a("xmlns:a", drawing))
+        namespaces.add(a("xmlns:r", rel))
+        val root = art.source?.root ?: absent
+        for (item in root.attributes) {
+            if ((item.name == "xmlns" || item.name.startsWith("xmlns:")) &&
+                item.name !=
+                "xmlns:a" &&
+                item.name !=
+                "xmlns:dgm" &&
+                item.name !=
+                "xmlns:r"
+            )
+                namespaces.add(item)
+        }
+        for (point in root.child("ptLst").elements())
+            if (point.localName == "pt") entries[point.attr("modelId")] = point
+    }
+}
+
+// The host resolves its own presentation tree from the actual layout.
+// A flat presParOf for each painted shape is invalid for a composite
+// or a connector. Only the document points and their transitions belong
+// to the regenerated data graph. Imported graphs are copied by Rewrite.
+internal fun dataModel(art: SmartArt, rid: String): Array<Byte> = xml { w ->
+    val saved = SavedPoints(art)
+    w.startElement("dgm:dataModel", saved.namespaces.toArray())
+    w.startElement("dgm:ptLst")
+    w.startElement("dgm:pt", [a("modelId", identifier(0L)), a("type", "doc")])
+    w
+        .startElement(
+            "dgm:prSet",
+            [
+                a("loTypeId", art.layoutId),
+                a("qsTypeId", art.styleId),
+                a("csTypeId", art.colorId),
+                a("phldr", "0")
+            ]
+        )
+    w.startElement("dgm:presLayoutVars")
+    w.emptyElement("dgm:dir", [a("val", if (art.reversed) "rev" else "norm")])
+    w.endElement()
+    w.endElement()
+    w.emptyElement("dgm:spPr")
+    w.endElement()
+    for (i in 0L..<art.nodes.size) {
+        val node = art.nodes[i]
+        val prior = saved.entries[node.id] ?: absent
+        val props = prior.child("spPr")
+        val text = prior.child("t")
+        w
+            .startElement(
+                "dgm:pt",
+                [a("modelId", node.id), a("type", if (node.assistant) "asst" else "node")]
+            )
+        w
+            .emptyElement(
+                "dgm:prSet",
+                [
+                    a("phldr", if (node.placeholder == "") "0" else "1"),
+                    a("phldrT", node.placeholder)
+                ]
+            )
+        if (props !== absent && (art.palette.size == 0L || props.child("blipFill") !== absent)) {
+            w.writeElement(props)
+        } else {
+            w.startElement("dgm:spPr")
+            if (node.color != "" || art.palette.size > 0L) {
+                val color = if (art.palette.size > 0L)
+                    art.palette[i % art.palette.size]
+                else
+                    node.color
+                w.startElement("a:solidFill")
+                w.emptyElement("a:srgbClr", [a("val", color)])
+                w.endElement()
+            }
+            w.endElement()
+        }
+        if (text !== absent && label(text) == node.label)
+            w.writeElement(text)
+        else
+            w.body("dgm:t", node.label, text)
+        if (prior.child("extLst") !== absent) w.writeElement(prior.child("extLst"))
+        w.endElement()
+        for (k in 2L..3L)
+            w
+                .emptyElement(
+                    "dgm:pt",
+                    [
+                        a("modelId", identifier(i + 1L, k)),
+                        a("type", if (k == 2L) "parTrans" else "sibTrans"),
+                        a("cxnId", identifier(i + 1L, 1L))
+                    ]
+                )
+    }
+    w.endElement()
+    w.startElement("dgm:cxnLst")
+    for (i in 0L..<art.connections.size) {
+        val c = art.connections[i]
+        if (c.kind != "parOf") continue
+        w
+            .emptyElement(
+                "dgm:cxn",
+                [
+                    a("modelId", c.id),
+                    a("srcId", c.from),
+                    a("destId", c.to),
+                    a("srcOrd", c.sourceOrder.toString()),
+                    a("destOrd", "0"),
+                    a("parTransId", identifier(i + 1L, 2L)),
+                    a("sibTransId", identifier(i + 1L, 3L))
+                ]
+            )
+    }
+    w.endElement()
+    w.emptyElement("dgm:bg")
+    w.emptyElement("dgm:whole")
+    w.startElement("dgm:extLst")
+    w.startElement("a:ext", [a("uri", dsp)])
+    w.emptyElement("dsp:dataModelExt", [a("xmlns:dsp", dsp), a("relId", rid), a("minVer", dgm)])
+    w.endElement()
+    w.endElement()
+    w.endElement()
+}
+
+internal fun definition(
+    art: SmartArt,
+    kind: String,
+    boxes: Array<SmartBox> = [],
+    width: Double = 0.0,
+    height: Double = 0.0
+): Array<Byte> = xml { w ->
+    val layout = kind == "layoutDef"
+    val color = kind == "colorsDef"
+    val id = if (layout) art.layoutId else if (color) art.colorId else art.styleId
+    w.startElement("dgm:" + kind, [a("xmlns:dgm", dgm), a("xmlns:a", drawing), a("uniqueId", id)])
+    w.emptyElement("dgm:title", [a("val", art.layout)])
+    w.emptyElement("dgm:desc", [a("val", "")])
+    w.startElement("dgm:catLst")
+    w
+        .emptyElement(
+            "dgm:cat",
+            [
+                a("type", if (layout) art.layout else if (color) "accent1" else "simple"),
+                a("pri", "1000")
+            ]
+        )
+    w.endElement()
+    if (layout) {
+        w.startElement("dgm:layoutNode", [a("name", "scoop_" + art.layout), a("styleLbl", "node0")])
+        w.authorLayout(art, boxes, width, height)
+        w.endElement()
+    } else
+        for (name in faceStyles(boxes)) {
+            w.startElement("dgm:styleLbl", [a("name", name)])
+            if (color) {
+                w.startElement("dgm:fillClrLst", [a("meth", "repeat")])
+                if (art.palette.size == 0L) w.faceFill("a:schemeClr", "accent1", name)
+                for (rgb in art.palette)
+                    w.faceFill("a:srgbClr", rgb, name)
+                w.endElement()
+                w.startElement("dgm:linClrLst")
+                if (name == "line1" && art.palette.size > 0L)
+                    w.emptyElement("a:srgbClr", [a("val", art.palette[0L])])
+                else
+                    w
+                        .emptyElement(
+                            "a:schemeClr",
+                            [a("val", if (name == "line1") "accent1" else "lt1")]
+                        )
+                w.endElement()
+                if (name.startsWith("caption")) {
+                    w.startElement("dgm:txFillClrLst")
+                    w.emptyElement("a:srgbClr", [a("val", "27394A")])
+                    w.endElement()
+                }
+            } else {
+                w.startElement("dgm:style")
+                for (ref in ["lnRef", "fillRef", "effectRef", "fontRef"]) {
+                    w
+                        .startElement(
+                            "a:" + ref,
+                            [
+                                a(
+                                    "idx",
+                                    if (ref == "fontRef")
+                                        "minor"
+                                    else if (ref == "effectRef") "0" else "1"
+                                )
+                            ]
+                        )
+                    w
+                        .emptyElement(
+                            "a:schemeClr",
+                            [
+                                a(
+                                    "val",
+                                    if (ref == "fillRef" || (ref == "lnRef" && name == "line1"))
+                                        "accent1"
+                                    else
+                                        "lt1"
+                                )
+                            ]
+                        )
+                    w.endElement()
+                }
+                w.endElement()
+            }
+            w.endElement()
+        }
+    w.endElement()
+}
+
+private fun emu(n: Double): String = (n * 12700.0).toLong().toString()
+
+internal fun drawingCache(boxes: Array<SmartBox>): Array<Byte> = xml { w ->
+    w.startElement("dsp:drawing", [a("xmlns:dsp", dsp), a("xmlns:a", drawing), a("xmlns:r", rel)])
+    w.startElement("dsp:spTree")
+    w.startElement("dsp:nvGrpSpPr")
+    w.emptyElement("dsp:cNvPr", [a("id", "0"), a("name", "")])
+    w.emptyElement("dsp:cNvGrpSpPr")
+    w.endElement()
+    w.emptyElement("dsp:grpSpPr")
+    // Bind the text-bearing cache entry directly to its model point so
+    // node editing still works before Office builds a presentation tree.
+    // A background, a portrait and a caption may share one semantic node.
+    val labels = labelBoxes(boxes)
+    for (i in 0L..<boxes.size) {
+        val b = boxes[i]
+        val line = b.kind == "line"
+        val id = if (labels[b.nodeId] == Some(i)) b.nodeId else identifier(i + 1L, 4L)
+        w.startElement("dsp:sp", [a("modelId", id)])
+        w.startElement("dsp:nvSpPr")
+        w.emptyElement("dsp:cNvPr", [a("id", (i + 1L).toString()), a("name", b.kind)])
+        w.emptyElement("dsp:cNvSpPr")
+        w.endElement()
+        w.startElement("dsp:spPr")
+        w
+            .startElement(
+                "a:xfrm",
+                [
+                    a("rot", (b.rotation * 60000.0).toLong().toString()),
+                    a("flipV", if (b.flipY) "1" else "0")
+                ]
+            )
+        w.emptyElement("a:off", [a("x", emu(b.x)), a("y", emu(b.y))])
+        w.emptyElement("a:ext", [a("cx", emu(b.width)), a("cy", emu(b.height))])
+        w.endElement()
+        w.startElement("a:prstGeom", [a("prst", b.kind)])
+        if (b.adjustment.isSome) {
+            w.startElement("a:avLst")
+            w
+                .emptyElement(
+                    "a:gd",
+                    [
+                        a("name", if (b.adjustment2.isSome) "adj1" else "adj"),
+                        a("fmla", "val " + b.adjustment!!.toLong().toString())
+                    ]
+                )
+            if (b.adjustment2.isSome)
+                w
+                    .emptyElement(
+                        "a:gd",
+                        [a("name", "adj2"), a("fmla", "val " + b.adjustment2!!.toLong().toString())]
+                    )
+            w.endElement()
+        } else
+            w.emptyElement("a:avLst")
+        w.endElement()
+        if (b.imageId != "") {
+            w.startElement("a:blipFill")
+            w.emptyElement("a:blip", [a("r:embed", b.imageId)])
+            w.startElement("a:stretch")
+            w.emptyElement("a:fillRect")
+            w.endElement()
+            w.endElement()
+        } else {
+            if (line) w.startElement("a:ln", [a("w", "19050")])
+            w.startElement("a:solidFill")
+            w.startElement("a:srgbClr", [a("val", b.fill)])
+            if (b.opacity < 1.0)
+                w.emptyElement("a:alpha", [a("val", (b.opacity * 100000.0).toLong().toString())])
+            w.endElement()
+            w.endElement()
+            if (line) w.endElement()
+        }
+        if (!line && b.stroke != "") {
+            w.startElement("a:ln", [a("w", "19050")])
+            w.startElement("a:solidFill")
+            w.emptyElement("a:srgbClr", [a("val", b.stroke)])
+            w.endElement()
+            w.endElement()
+        }
+        w.endElement()
+        if (b.nodeId != "" || b.text != "")
+            w.body("dsp:txBody", b.text, size = b.size, textColor = b.textColor)
+        w.endElement()
+    }
+    w.endElement()
+    w.endElement()
+}

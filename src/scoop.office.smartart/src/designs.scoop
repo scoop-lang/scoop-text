@@ -1,0 +1,553 @@
+package scoop.office.smartart
+
+import scoop.math.*
+import scoop.text.*
+
+/** The built-in designs also work in a WebAssembly host with no system
+ * diagram gallery. Sizes are in the local (unrotated) frame. */
+internal class DiagramSurface(
+    val art: SmartArt,
+    val width: Double,
+    val height: Double,
+    val palette: Array<String>
+) {
+    val links = ArrayList<SmartBox>()
+    val faces = ArrayList<SmartBox>()
+    val text = ArrayList<SmartBox>()
+    val count = art.nodes.size
+    val n = count.toDouble()
+    val side = min(width, height)
+    val cx = width * 0.5
+    val cy = height * 0.5
+    val ink = if (art.palette.size == 0L && (art.source?.connector ?: "") != "")
+        art.source!!.connector
+    else
+        palette[0L]
+
+    fun color(i: Long): String {
+        val own = if (i >= 0L && i < count) art.nodes[i].color else ""
+        if (own != "" && art.palette.size == 0L) return own
+        return palette[max(0L, i) % palette.size]
+    }
+
+    fun line(x: Double, y: Double, u: Double, v: Double) {
+        links
+            .add(
+                SmartBox(
+                    "", "line", min(x, u), min(y, v), abs(u - x), abs(v - y), ink,
+                    flipY = (x > u) != (y > v)
+                )
+            )
+    }
+
+    fun mark(
+        i: Long,
+        kind: String,
+        x: Double,
+        y: Double,
+        w: Double,
+        h: Double,
+        opacity: Double = 1.0,
+        label: String = "",
+        rotation: Double = 0.0
+    ) {
+        if (w <= 0.0 || h <= 0.0) return
+        links
+            .add(
+                SmartBox(
+                    "", kind, x - w * 0.5, y - h * 0.5, w, h, color(i), label,
+                    min(24.0, min(w, h) * 0.42), rotation, opacity = opacity
+                )
+            )
+    }
+
+    fun node(
+        i: Long,
+        kind: String,
+        x: Double,
+        y: Double,
+        w: Double,
+        h: Double,
+        opacity: Double = 1.0,
+        flip: Boolean = false,
+        adjustment: Double? = None
+    ) {
+        val a = art.nodes[i]
+        val size = smartFont(w, h, a.label, kind)
+        faces
+            .add(
+                SmartBox(
+                    a.id, kind, x - w * 0.5, y - h * 0.5, w, h, color(i), a.label, size,
+                    flipY = flip, opacity = opacity, adjustment = adjustment
+                )
+            )
+    }
+
+    fun boxes(): Array<SmartBox> {
+        for (f in faces)
+            links.add(f)
+        for (b in text)
+            links.add(b)
+        return links.toArray()
+    }
+
+    private fun timeline(vertical: Boolean, key: String) {
+        val numbered = key.startsWith("Numbered")
+        val alternating = key.startsWith("Alternating") || key == "VerticalBubblesTimeline"
+        val extent = if (vertical) height else width
+        val cross = if (vertical) width else height
+        val pitch = extent / n
+        val radius = min(cross * 0.08, pitch * 0.19)
+        val middle = if (alternating)
+            cross * 0.5
+        else if (key.endsWith("Inverted")) cross * 0.8 else cross * 0.2
+        if (vertical) line(middle, 0.0, middle, height) else line(0.0, middle, width, middle)
+        for (i in 0L..<count) {
+            val p = pitch * (i.toDouble() + 0.5)
+            val sign = if ((alternating && i % 2L != 0L) || key.endsWith("Inverted")) -1.0 else 1.0
+            val d = min(cross * (if (alternating) 0.36 else 0.56), pitch * 0.88)
+            val q = middle + sign * (radius + d * 0.62)
+            val dot = if (numbered) (i + 1L).toString() else ""
+            val kind = if (key.contains("Circle") || key.contains("Bubbles"))
+                "ellipse"
+            else
+                "roundRect"
+            val span = if (kind == "ellipse") d else pitch * 0.9
+            if (vertical) {
+                line(middle, p, q, p)
+                mark(i, "ellipse", middle, p, radius * 2.0, radius * 2.0, label = dot)
+                node(i, kind, q, p, d, span)
+            } else {
+                line(p, middle, p, q)
+                mark(i, "ellipse", p, middle, radius * 2.0, radius * 2.0, label = dot)
+                node(i, kind, p, q, span, d)
+            }
+        }
+    }
+
+    private fun target(key: String) {
+        val labels = key != "stack"
+        val d = min(height, if (labels) width * 0.6 else width)
+        val x = if (labels) width * 0.32 else cx
+        for (j in 0L..<count) {
+            val i = count - 1L - j
+            val r = d * 0.5 * (i + 1L).toDouble() / n
+            val y = if (labels) cy else cy + d * 0.5 - r
+            mark(i, "ellipse", x, y, 2.0 * r, 2.0 * r)
+        }
+        for (i in 0L..<count) {
+            val r = d * 0.5 * (i.toDouble() + 0.5) / n
+            if (labels) {
+                val y = height * (i.toDouble() + 0.5) / n
+                val x0 = x + r * 0.85
+                val y0 = cy - r * 0.48
+                mark(
+                    i,
+                    "line",
+                    (x0 + width * 0.64) * 0.5,
+                    (y + y0) * 0.5,
+                    width * 0.64 - x0,
+                    max(0.1, abs(y - y0))
+                )
+                if (y < y0) links[links.size - 1L] = links[links.size - 1L].{flipY: true}
+                node(i, "roundRect", width * 0.82, y, width * 0.36, height / n * 0.84)
+            } else
+                node(i, "rect", x, cy + d * 0.5 - r * 2.0, r * 1.2, d / n * 0.9, opacity = 0.0)
+        }
+    }
+
+    private fun rings(key: String) {
+        val angle = 6.283185307179586 / n
+        val inner = art.layout == "cycle4" || art.layout == "cycle8"
+        for (i in 0L..<count) {
+            val a = angle * i.toDouble() - 1.5707963267948966
+            val mid = a + angle * 0.5
+            val kind = if (count == 1L) "ellipse" else if (inner) "blockArc" else "pie"
+            links
+                .add(
+                    SmartBox(
+                        "", kind, cx - side * 0.5, cy - side * 0.5, side, side, color(i),
+                        adjustment = Some((a + 6.283185307179586) * 3437746.770784939),
+                        adjustment2 = Some((a + angle + 6.283185307179586) * 3437746.770784939)
+                    )
+                )
+            val radius = if (count == 1L) 0.0 else if (inner) side * 0.375 else side * 0.305
+            val size = side * min(if (inner) 0.18 else 0.27, 1.3 / n)
+            node(
+                i,
+                "rect",
+                cx + radius * cos(mid),
+                cy + radius * sin(mid),
+                size,
+                size,
+                opacity = 0.0
+            )
+        }
+    }
+
+    private fun grid(info: SmartLayout) {
+        val pics = info.family == "pictures"
+        val rows = info.family == "rows" && !info.key.startsWith("Horizontal")
+        val path = info.family == "bending" || info.key.startsWith("Bending")
+        var columns = 1L
+        if (!rows) {
+            while (
+                columns <
+                    count &&
+                    columns.toDouble() *
+                    columns.toDouble() <
+                    n *
+                    width /
+                    height *
+                    0.87
+            )
+                columns += 1L
+            if (info.key.endsWith("Lineup") || info.key.startsWith("hList"))
+                columns = count
+            else if (columns >
+                1L &&
+                count %
+                columns ==
+                1L &&
+                (count + columns - 2L) /
+                (columns - 1L) ==
+                (count + columns - 1L) /
+                columns
+            )
+                columns -= 1L
+        }
+        val lines = (count + columns - 1L) / columns
+        val u = width / columns.toDouble()
+        val v = height / lines.toDouble()
+        var prevX = 0.0
+        var prevY = 0.0
+        for (i in 0L..<count) {
+            val r = i / columns
+            val c = if (path && r % 2L != 0L) columns - 1L - i % columns else i % columns
+            val x = (c.toDouble() + 0.5) * u
+            val y = (r.toDouble() + 0.5) * v
+            if (path && i > 0L) {
+                line(prevX, prevY, x, y)
+                val len = if (y == prevY) u else v
+                mark(
+                    i, "rightArrow", (x + prevX) * 0.5, (y + prevY) * 0.5, len * 0.17, min(u, v) *
+                        0.15,
+                    rotation = if (y != prevY) 90.0 else if (x < prevX) 180.0 else 0.0
+                )
+            }
+            prevX = x
+            prevY = y
+            if (rows) {
+                val d = min(v * 0.75, u * 0.16)
+                val numbered = info.key.contains("Number") || info.key.startsWith("vList")
+                val label = if (numbered)
+                    (i + 1L).toString()
+                else if (info.key.contains("Quote")) "“" else ""
+                mark(
+                    i,
+                    if (info.key.contains("Card")) "rect" else "ellipse",
+                    u * 0.105,
+                    y,
+                    d,
+                    d,
+                    label = label
+                )
+                node(
+                    i,
+                    if (info.geometry == "ellipse") "roundRect" else info.geometry,
+                    u * 0.6,
+                    y,
+                    u * 0.79,
+                    v * 0.83
+                )
+            } else if (pics || info.key.contains("Icon")) {
+                val alt = info.key.startsWith("Alternating") && i % 2L == 1L
+                val photo = if (info.key.contains("Circle") || info.key.contains("Team"))
+                    "ellipse"
+                else
+                    info.geometry
+                val dx = if (photo == "ellipse") min(u * 0.86, v * 0.63) else u * 0.88
+                mark(
+                    i,
+                    photo,
+                    x,
+                    y + v * (if (alt) 0.14 else -0.14),
+                    dx,
+                    if (photo == "ellipse") dx else v * 0.63,
+                    0.33
+                )
+                links[links.size - 1L] = links[links.size - 1L].{
+                    picture: true,
+                    nodeId: if (art.source.isSome) art.nodes[i].id else ""
+                }
+                node(i, "rect", x, y + v * (if (alt) -0.345 else 0.345), u * 0.88, v * 0.22)
+            } else {
+                val d = min(u, v) * 0.76
+                if (!path) mark(i, "rect", x, y - v * 0.41, u * 0.91, v * 0.09, 0.65)
+                if (info.geometry == "ellipse")
+                    node(i, "ellipse", x, y, d, d)
+                else
+                    node(i, info.geometry, x, y, u * (if (path) 0.78 else 0.91), v * 0.7)
+            }
+        }
+    }
+
+    private fun sequence(info: SmartLayout) {
+        val key = info.family
+        val pitch = width / n
+        val unit = min(pitch, height)
+        if (key == "balance") {
+            mark(0L, "triangle", cx, height * 0.82, side * 0.35, height * 0.36)
+            mark(0L, "rect", cx, height * 0.63, width * 0.98, height * 0.035)
+        }
+        for (i in 0L..<count) {
+            val pos = i.toDouble() + 0.5
+            val x = pitch * pos
+            val rise = pos / n
+            val even = i % 2L == 0L
+
+            if (key == "equation" || key == "plusandminus") {
+                if (i > 0L)
+                    mark(
+                        0L,
+                        if (i == count - 1L && key == "equation")
+                            "mathEqual"
+                        else if (key == "plusandminus" && !even) "mathMinus" else "mathPlus",
+                        x - pitch * 0.5,
+                        cy,
+                        unit * 0.23,
+                        unit * 0.23
+                    )
+                node(i, info.geometry, x, cy, unit * 0.72, unit * 0.72)
+            } else if (key == "overlap") {
+                val d = min(height, width / (0.65 * n + 0.35))
+                node(i, "ellipse", cx + (pos - n * 0.5) * d * 0.65, cy, d, d, opacity = 0.62)
+            } else if (key == "gear") {
+                val d = min(0.72 * height, width / (n * 0.88 + 0.12))
+                node(
+                    i,
+                    if (even) "gear9" else "gear6",
+                    cx + (pos - n * 0.5) * d * 0.88,
+                    cy + d * (if (even) -0.12 else 0.12),
+                    d,
+                    d
+                )
+            } else if (key == "increasingcircleprocess" || key == "increasingarrowsprocess") {
+                val d = unit * (0.42 + rise * 0.56)
+                node(
+                    i,
+                    if (key == "increasingcircleprocess") "ellipse" else "rightArrow",
+                    x,
+                    cy,
+                    d,
+                    d
+                )
+            } else if (key == "alternatinghexagons") {
+                val d = min(unit * 0.97, height * 0.65)
+                node(i, "hexagon", x, cy + d * (if (even) -0.22 else 0.22), d, d)
+            } else if (key == "up" || key == "down") {
+                val y = height * (0.21 + 0.58 * (if (key == "up") 1.0 - rise else rise))
+                node(i, info.geometry, x, y, pitch * 0.9, min(height * 0.4, unit * 0.84))
+            } else if (key == "opposingideas")
+                node(
+                    i,
+                    if (x <= cx) "rightArrow" else "leftArrow",
+                    x,
+                    cy,
+                    pitch * 0.95,
+                    min(height * 0.84, pitch * 0.7)
+                )
+            else
+                node(
+                    i,
+                    info.geometry,
+                    x,
+                    height * 0.34,
+                    pitch * 0.86,
+                    min(unit * 0.86, height * 0.52)
+                )
+        }
+    }
+
+    /** A row can have a marker, a photograph, a rule or a second lane.
+     * Place these independently from the label and keep the semantic
+     * order for keyboard editing and for rebuilding the drawing cache. */
+    private fun lanes(key: String) {
+        val pitch = height / n
+        val badge = min(pitch * 0.84, width * 0.23)
+        for (i in 0L..<count) {
+            val y = (i.toDouble() + 0.5) * pitch
+            if (key == "LinedList") {
+                val indent = min(width * 0.42, art.nodes[i].level.toDouble() * badge * 0.7)
+                mark(i, "rect", width * 0.5, y + pitch * 0.46, width, pitch * 0.024)
+                mark(i, "ellipse", indent + badge * 0.38, y, badge * 0.46, badge * 0.46)
+                val x = indent + badge
+                node(i, "rect", (width + x) * 0.5, y, width - x, pitch * 0.8, opacity = 0.0)
+                faces[i] = faces[i].{textColor: "27394A"}
+            } else if (key == "vList3") {
+                mark(i, "ellipse", badge * 0.55, y, badge, badge, 0.36)
+                links[links.size - 1L] = links[links.size - 1L].{
+                    picture: true,
+                    nodeId: if (art.source.isSome) art.nodes[i].id else ""
+                }
+                node(
+                    i,
+                    "roundRect",
+                    width * 0.5 + badge * 0.61,
+                    y,
+                    width - badge * 1.22,
+                    pitch * 0.78
+                )
+            } else if (key == "vList6") {
+                node(i, "rightArrow", cx, y, width, pitch * 0.88)
+            } else {
+                val arrow = key == "chevron2" || key == "VerticalActionList"
+                val w = if (arrow) width * 0.29 else width * 0.16
+                if (arrow)
+                    mark(i, "chevron", w * 0.5, y, w, pitch * 0.86, rotation = 0.0)
+                else
+                    mark(i, "rect", w * 0.5, y, w, pitch * 0.86, 0.54)
+                node(i, "roundRect", cx + w * 0.53, y, width - w * 1.06, pitch * 0.86)
+            }
+        }
+    }
+
+    private fun grouped(info: SmartLayout) {
+        val pitch = width / n
+        for (i in 0L..<count) {
+            val x = pitch * (i.toDouble() + 0.5)
+            if (info.key == "BlockDescendingList") {
+                val h = height * (1.0 - 0.58 * i.toDouble() / n)
+                node(i, "rect", x, height - h * 0.5, pitch * 0.92, h)
+            } else {
+                val w = pitch * 0.8
+                val h = min(height * 0.9, w * 1.2)
+                mark(i, "roundRect", x, cy, w, h, 0.27)
+                if (i + 1L < count)
+                    mark(
+                        i,
+                        "rightArrow",
+                        x + pitch * 0.5,
+                        cy,
+                        pitch * 0.17,
+                        min(h * 0.3, pitch * 0.19)
+                    )
+                node(i, "roundRect", x, cy - h * 0.16, w * 0.94, h * 0.53)
+            }
+        }
+    }
+
+    fun structured(info: SmartLayout): Array<SmartBox> {
+        when (info.key) {
+            case "LinedList" -> lanes(info.key)
+            case "vList3" -> lanes(info.key)
+            case "vList5" -> lanes(info.key)
+            case "vList6" -> lanes(info.key)
+            case "chevron2" -> lanes(info.key)
+            case "VerticalActionList" -> lanes(info.key)
+            case "BubblePictureList" -> grid(info)
+            case "PictureLineup" -> grid(info)
+            case "pList2" -> grid(info)
+            case "BlockDescendingList" -> grouped(info)
+            case "hProcess7" -> grouped(info)
+            case "StepDownProcess" -> sequence(info)
+            case "StepUpProcess" -> sequence(info)
+            case "target1" -> target(info.family)
+            case "target2" -> target(info.family)
+            case "venn2" -> target(info.family)
+            else -> return []
+        }
+        return boxes()
+    }
+
+    fun preset(info: SmartLayout): Array<SmartBox> {
+        val key = info.family
+
+        if (key == "time" || key == "timeV")
+            timeline(key == "timeV", info.key)
+        else if (key == "stack" || key == "target" || key == "targetList")
+            target(key)
+        else if (key == "sectors")
+            rings(key)
+        else if (key ==
+            "grid" ||
+            key ==
+            "rows" ||
+            key ==
+            "pictures" ||
+            key ==
+            "bending" ||
+            key ==
+            "cards"
+        )
+            grid(info)
+        else if (key == "inverted" || key == "funnel") {
+            val h = height / n
+            for (i in 0L..<count) {
+                val y = h * (i.toDouble() + 0.5)
+                val w = width * (1.0 - i.toDouble() / n * (if (key == "funnel") 0.72 else 1.0))
+                node(
+                    i, if (i == count - 1L && key == "inverted") "triangle" else "trapezoid", cx, y,
+                    w, h * 0.95,
+                    flip = true, adjustment = Some(
+                        width * (if (key == "funnel") 36000.0 else 50000.0) / n / min(w, h * 0.95)
+                    )
+                )
+            }
+        } else if (key == "spiralpicture" || key == "hexagoncluster" || key == "circlerelationship"
+        ) {
+            val spiral = key == "spiralpicture"
+            val around = max(1.0, n - 1.0)
+            val d = side * min(0.35, 2.2 / around)
+            for (i in 0L..<count) {
+                val a = 6.283185307179586 * (i - 1L).toDouble() / around
+                val radius = if (i == 0L)
+                    0.0
+                else
+                    (side - d) * 0.5 * (if (spiral) sqrt(i.toDouble() / around) else 1.0)
+                node(i, info.geometry, cx + radius * cos(a), cy + radius * sin(a), d, d)
+            }
+        } else {
+            for (
+                simple in [
+                    "process",
+                    "vertical",
+                    "chevron",
+                    "matrix",
+                    "cycle",
+                    "radial",
+                    "list",
+                    "hierarchy",
+                    "treeH",
+                    "pyramid",
+                    "relationship"
+                ]
+            )
+                if (key == simple) return []
+            sequence(info)
+        }
+        return boxes()
+    }
+}
+
+internal fun smartFont(w: Double, h: Double, label: String, kind: String = "rect"): Double {
+    // Fit the inscribed text rectangle, with the same point size for
+    // titles split into several lines. Leave room for CJK line leading.
+    val letters = max(1.0, label.charLength.toDouble())
+    val round = kind == "ellipse" || kind == "donut" || kind.startsWith("gear")
+    val tapered = kind == "chevron" || kind.endsWith("Arrow") || kind == "triangle"
+    val width = w * (if (round) 0.68 else if (tapered) 0.69 else 0.88)
+    val height = h * (if (round) 0.56 else if (tapered) 0.54 else 0.62)
+    var size = min(width / letters, height)
+    // A short node should stay on one line whenever possible.
+    if (letters > 3.0) {
+        val limit = min(64L, label.charLength)
+        for (lines in 2L..limit) {
+            val columns = (label.charLength + lines - 1L) / lines
+            val candidate = min(width / columns.toDouble(), height / lines.toDouble())
+            if (candidate > size) size = candidate
+            if (height / lines.toDouble() <= size) break
+        }
+    }
+    return max(1.0, min(66.0, size))
+}

@@ -1,0 +1,65 @@
+package scoop.document.editor
+
+import scoop.collections.HashMap
+import scoop.office.docx.*
+import scoop.text.*
+
+/** Parse just the switches needed to refresh locally. Word receives the
+ * complete original instruction, including its quoting and other switches. */
+internal class ContentsOptions(field: DocxField) {
+    private val switches = HashMap<String, String>()
+    private val levels = HashMap<String, Long>()
+    var depth = 3L
+    var first = 1L
+
+    init {
+        val parts = field.instruction.replace("\t", " ").split('\\')
+        for (i in 1L..<parts.size) {
+            val part = parts[i].trim()
+            if (part == "") continue
+            val key = part.substringBefore(' ').substringBefore('"').lowercaseAscii()
+            val value = if (part.contains('"'))
+                part.substringAfter('"').substringBefore('"')
+            else
+                part.substringAfter(key).trim()
+            switches[key] = value
+        }
+        val outline = switches["o"] ?: ""
+        first = maxSize(1L, minSize(9L, outline.substringBefore('-').toLongOrNone() ?: 1L))
+        depth = maxSize(first, minSize(9L, outline.substringAfter('-').toLongOrNone() ?: 3L))
+        val pairs = (switches["t"] ?: "").replace(";", ",").split(',')
+        var i = 0L
+        while (i + 1L < pairs.size) {
+            val level = pairs[i + 1L].trim().toLongOrNone() ?: 0L
+            if (level in 1L..9L) {
+                levels[pairs[i].trim().lowercaseAscii()] = level
+                depth = maxSize(depth, level)
+            }
+            i += 2L
+        }
+    }
+
+    val links: Boolean get() = switches["h"] != None
+    val separator: String get() = switches["p"] ?: "\t"
+    val bookmark: String get() = switches["b"] ?: ""
+    val special: Boolean
+        get() = switches["c"] != None || switches["a"] != None || switches["f"] != None
+
+    fun numbers(level: Long): Boolean {
+        val skip = switches["n"] ?: return true
+        if (skip == "") return false
+        val start = skip.substringBefore('-').toLongOrNone() ?: 1L
+        val end = skip.substringAfter('-').toLongOrNone() ?: start
+        return level < start || level > end
+    }
+
+    fun level(rule: Format, sheet: DocxStyleSheet): Long {
+        if (switches["t"] != None) {
+            val name = sheet.lookup(rule.sourceStyle)?.name ?: rule.sourceStyle
+            val custom = levels[name.lowercaseAscii()]
+            if (custom != None) return custom!!
+            if (switches["o"] == None && switches["u"] == None) return 0L
+        }
+        return if (rule.heading >= first && rule.heading <= depth) rule.heading else 0L
+    }
+}

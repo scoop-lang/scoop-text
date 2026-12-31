@@ -63,6 +63,7 @@ private val defaultTools = [
         "文本框",
         "锚定框",
         "目录",
+        "更新目录",
         "分页符",
         "分栏符",
         "制表符",
@@ -356,7 +357,8 @@ public class Actions public constructor(
             case "组件" -> e.embed("审阅", 80.0, 26.0)
             case "脚注" -> message = documentCommand(e, name, page, clipboard)
             case "尾注" -> message = documentCommand(e, name, page, clipboard)
-            case "目录" -> message = documentCommand(e, name, page, clipboard)
+            case "目录" -> message = e.insertContents(engine)
+            case "更新目录" -> message = e.updateContents(engine)
             case "锚定框" -> message = documentCommand(e, name, page, clipboard)
             case "表格" ->
                 e

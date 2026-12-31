@@ -9,7 +9,7 @@ private fun dimension(value: String, positive: Boolean = true): Double {
     return n
 }
 
-private fun colorValue(value: String): String {
+internal fun colorValue(value: String): String {
     val hex = value.uppercaseAscii()
     if (hex.byteLength !=
         6L ||
@@ -151,13 +151,16 @@ public fun pptxTableCommand(
 /** Assign one local shape property. Geometry changes opt out of placeholder inheritance. */
 public fun pptxShapeProperty(s: PptxShape, key: String, value: String): PptxShape = when (key) {
     case "text" ->
-        s.{
-            text: value,
-            paragraphs: if (s.paragraphs.size == 0L)
-                []
-            else
-                pptxRewriteRuns(s.paragraphs, value, s.font)
-        }
+        if (s.kind == "smartArt")
+            pptxEditSmartArt(s, "outline", value)
+        else
+            s.{
+                text: value,
+                paragraphs: if (s.paragraphs.size == 0L)
+                    []
+                else
+                    pptxRewriteRuns(s.paragraphs, value, s.font)
+            }
     case "x" -> s.{x: dimension(value, false), inherited: false}
     case "y" -> s.{y: dimension(value, false), inherited: false}
     case "width" -> s.{width: dimension(value), inherited: false}
@@ -166,6 +169,19 @@ public fun pptxShapeProperty(s: PptxShape, key: String, value: String): PptxShap
     case "flipX" -> s.{flipX: !s.flipX, inherited: false}
     case "flipY" -> s.{flipY: !s.flipY, inherited: false}
     case "fill" -> s.{fill: colorValue(value)}
+    case "stroke" -> pptxLineProperty(s, key, value)
+    case "lineGradient" -> pptxLineProperty(s, key, value)
+    case "linePattern" -> pptxLineProperty(s, key, value)
+    case "lineWidth" -> pptxLineProperty(s, key, value)
+    case "lineDash" -> pptxLineProperty(s, key, value)
+    case "lineCap" -> pptxLineProperty(s, key, value)
+    case "lineJoin" -> pptxLineProperty(s, key, value)
+    case "lineCompound" -> pptxLineProperty(s, key, value)
+    case "lineAlignment" -> pptxLineProperty(s, key, value)
+    case "lineStart" -> pptxLineProperty(s, key, value)
+    case "lineEnd" -> pptxLineProperty(s, key, value)
+    case "lineOpacity" -> pptxLineProperty(s, key, value)
+    case "lineMiter" -> pptxLineProperty(s, key, value)
     case "hidden" -> s.{hidden: !s.hidden}
     case "color" -> fontChange(s) { f -> f.{color: colorValue(value)} }
     case "font" -> fontChange(s) { f -> f.{family: value} }

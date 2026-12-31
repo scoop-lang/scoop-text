@@ -5,6 +5,8 @@ import scoop.office.pptx.*
 public fun pptxCanEditLabel(shape: PptxShape): Boolean = shape.kind !=
     "group" &&
     shape.kind !=
+    "smartArt" &&
+    shape.kind !=
     "chart" &&
     shape.kind !=
     "object" &&

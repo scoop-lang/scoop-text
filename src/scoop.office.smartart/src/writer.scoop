@@ -1,0 +1,342 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+internal fun a(name: String, value: String): XmlAttribute = XmlAttribute(name, value)
+
+internal fun xml(body: (XmlWriter) -> Unit !{Throw<Throwable>}): Array<Byte> {
+    val result = StringBuilder()
+    val w = XmlWriter { text -> result.append(text) }
+    w.declaration()
+    body(w)
+    w.finish()
+    return result.toString().toByteArray()
+}
+
+private fun changed(e: XmlElement, key: String, value: String): Array<XmlAttribute> {
+    val attrs = ArrayList<XmlAttribute>()
+    for (item in e.attributes)
+        if (item.name != key) attrs.add(item)
+    attrs.add(a(key, value))
+    return attrs.toArray()
+}
+
+internal fun XmlWriter.body(
+    name: String,
+    value: String,
+    old: XmlElement = absent,
+    size: Double = 18.0,
+    textColor: String = "FFFFFF"
+) {
+    startElement(name, [a("xmlns:a", drawing)])
+    for (tag in ["bodyPr", "lstStyle"]) {
+        val e = old.child(tag)
+        if (e !== absent)
+            writeElement(e)
+        else if (tag == "bodyPr")
+            emptyElement(
+                "a:bodyPr",
+                [a("anchor", "ctr"), a("lIns", "0"), a("rIns", "0"), a("tIns", "0"), a("bIns", "0")]
+            )
+        else
+            emptyElement("a:lstStyle")
+    }
+    val p = old.child("p")
+    val props = p.child("pPr")
+    val run = p.child("r").child("rPr")
+    val end = p.child("endParaRPr")
+    for (line in value.split('\n')) {
+        startElement("a:p")
+        if (props !== absent) writeElement(props) else emptyElement("a:pPr", [a("algn", "ctr")])
+        startElement("a:r")
+        if (run !== absent)
+            writeElement(run)
+        else if (end !== absent) {
+            startElement("a:rPr", end.attributes)
+            for (child in end.elements())
+                writeElement(child)
+            endElement()
+        } else if (name == "dsp:txBody") {
+            startElement("a:rPr", [a("sz", (size * 100.0).toLong().toString())])
+            startElement("a:solidFill")
+            emptyElement("a:srgbClr", [a("val", textColor)])
+            endElement()
+            endElement()
+        }
+        startElement("a:t")
+        text(line)
+        endElement()
+        endElement()
+        endElement()
+    }
+    endElement()
+}
+
+/** Change the two text projections together. Untouched parts, extensions,
+ * transitions and all unmodified rich runs stay in their original order. */
+private class Rewrite(val art: SmartArt, val rid: String) {
+    val updates = HashMap<String, String>()
+    fun prepare() {
+        val old = art.source ?: return
+        for (i in 0L..<art.nodes.size) {
+            val node = art.nodes[i]
+            if (node.label != old.nodes[i].label) updates[node.id] = node.label
+        }
+        for (p in art.points) {
+            if (p.kind != "pres") continue
+            val value = updates[art.nodeForShape(p.id)] ?: continue
+            updates[p.id] = value
+        }
+    }
+    fun copy(w: XmlWriter, node: XmlElement) {
+        if (rid ==
+            "" &&
+            node.localName ==
+            "ext" &&
+            node.child("dataModelExt").namespaceUri ==
+            Some(dsp)
+        )
+            return
+        if (node.localName == "dataModelExt" && node.namespaceUri == Some(dsp)) {
+            if (rid == "") return
+            w.emptyElement(node.name, changed(node, "relId", rid))
+            return
+        }
+        val point = node.localName == "pt"
+        val shape = node.localName == "sp"
+        val value = updates[node.attr("modelId")]
+        if ((point || shape) && value != None && (!point || node.attr("type", "node") != "pres")) {
+            w.startElement(node.name, node.attributes)
+            val key = if (point) "t" else "txBody"
+            for (e in node.elements()) {
+                if (e.localName == "prSet") {
+                    w.startElement(e.name, changed(e, "phldr", "0"))
+                    for (c in e.elements())
+                        w.writeElement(c)
+                    w.endElement()
+                } else if (e.localName == key) w.body(e.name, value!!, e) else w.writeElement(e)
+            }
+            if (node.child(key) === absent && point) w.body("dgm:t", value!!)
+            w.endElement()
+            return
+        }
+        if (point || shape || node.localName == "cxnLst") {
+            w.writeElement(node)
+            return
+        }
+        w.startElement(node.name, node.attributes)
+        for (child in node.children)
+            when (child) {
+                case XmlNode.Element(val e) -> copy(w, e)
+                case XmlNode.Text(val t) -> w.text(t)
+                case XmlNode.CData(val t) -> w.cdata(t)
+                case XmlNode.Comment(val t) -> w.comment(t)
+                case XmlNode.ProcessingInstruction(val target, val data) ->
+                    w.processingInstruction(target, data)
+                else -> Unit
+            }
+        w.endElement()
+    }
+}
+
+private fun place(
+    pkg: OpcBuilder,
+    host: String,
+    id: String,
+    name: String,
+    kind: String,
+    mediaType: String,
+    part: Part
+) {
+    val file = "ppt/diagrams/" + name + ".xml"
+    pkg.add(file, mediaType, part.bytes)
+    pkg.relate(host, OpcRelationship(id, kind, file))
+    var index = 0L
+    for (asset in part.media) {
+        val target = "ppt/media/" +
+            name +
+            "_" +
+            index.toString() +
+            "." +
+            when (asset.mime) {
+                case "image/png" -> "png"
+                case "image/jpeg" -> "jpeg"
+                case "image/svg+xml" -> "svg"
+                case "image/gif" -> "gif"
+                else -> "bin"
+            }
+        index += 1L
+        pkg.add(target, asset.mime, asset.bytes)
+        pkg.relate(file, OpcRelationship(asset.id, rel + "/image", target))
+    }
+}
+
+// Keep quick styles, effect lists and image relationships when adapting
+// a user-supplied layout. Add only treatments missing from the original.
+private fun stylePart(
+    art: SmartArt,
+    kind: String,
+    prior: Part?,
+    boxes: Array<SmartBox>
+): Part {
+    if ((prior?.bytes?.size ?: 0L) == 0L) return Part(definition(art, kind, boxes))
+    val saved = prior!!
+    if (boxes.size == 0L) return saved
+    val root = Xml.parse(saved.bytes).root
+    val names = HashMap<String, Boolean>()
+    for (e in root.elements())
+        if (e.localName == "styleLbl") names[e.attr("name")] = true
+    val missing = ArrayList<XmlElement>()
+    for (e in Xml.parse(definition(art, kind, boxes)).root.elements())
+        if (e.localName == "styleLbl" && names[e.attr("name")].isNone) missing.add(e)
+    if (missing.size == 0L) return saved
+    val extended = xml { w ->
+        w.startElement(root.name, root.attributes)
+        for (e in root.elements())
+            if (e.localName != "extLst") w.writeElement(e)
+        for (e in missing) {
+            w
+                .startElement(
+                    "dgm:styleLbl",
+                    [a("xmlns:dgm", dgm), a("xmlns:a", drawing), a("name", e.attr("name"))]
+                )
+            for (entry in e.elements())
+                w.writeElement(entry)
+            w.endElement()
+        }
+        for (e in root.elements())
+            if (e.localName == "extLst") w.writeElement(e)
+        w.endElement()
+    }
+    return saved.{bytes: extended}
+}
+
+/** Each diagram gets private parts even after duplication. The host supplies
+ * a unique nonnegative number in its own package, not a file path. */
+public fun writeSmartArt(
+    pkg: OpcBuilder,
+    host: String,
+    number: Long,
+    art: SmartArt,
+    width: Double,
+    height: Double,
+    out: XmlWriter,
+    defaultAccent: String = ""
+) {
+    val id = number.toString()
+    val base = "sa" + id
+    val cached = art.canReuseLayout()
+    val source = art.source
+    val key = base + "Drawing"
+    val reuse = cached && (source?.drawing?.bytes?.size ?: 0L) > 0L
+    val patch = Rewrite(art, if (reuse) key else "")
+    if (cached) patch.prepare()
+    val boxes = if (cached)
+        []
+    else
+        layoutSmartArt(art, width, height, defaultAccent = defaultAccent)
+    val data = if (cached)
+        source!!.data.{bytes: xml { w -> patch.copy(w, source!!.root) }}
+    else
+        Part(dataModel(art, key), source?.data?.media ?: [])
+    val mime = "application/vnd.openxmlformats-officedocument.drawingml."
+    val keepLayout = source?.layoutKey ==
+        Some(art.layout) &&
+        source!!.layout.bytes.size >
+        0L &&
+        (cached || source!!.definition.child("layoutNode").attr("name") != "scoop_" + art.layout)
+    val spec = art.selected?.root ?: if (keepLayout) source!!.definition else absent
+    val overflow = !cached && capacityExceeded(art, spec)
+    val authored = overflow || (art.selected.isNone && !keepLayout)
+    val layout = if (overflow || (!cached && spec.adaptiveLayout()))
+        Part(
+            fitDiagramLayout(art, spec, overflow, boxes, width, height),
+            if (art.selected.isSome) [] else source!!.layout.media
+        )
+    else if (art.selected.isSome)
+        Part(art.selected!!.bytes)
+    else if (keepLayout)
+        source!!.layout
+    else
+        Part(definition(art, "layoutDef", boxes, width, height))
+    val treatments = if (authored) boxes else []
+    val style = stylePart(art, "styleDef", source?.style, treatments)
+    val preservePalette = cached || (art.palette.size == 0L && (source?.palette?.size ?: 0L) == 0L)
+    val colors = stylePart(
+        art,
+        "colorsDef",
+        if (preservePalette) source?.colors else None,
+        treatments
+    )
+    place(
+        pkg,
+        host,
+        base + "Data",
+        "data" + id,
+        rel + "/diagramData",
+        mime + "diagramData+xml",
+        data
+    )
+    place(
+        pkg,
+        host,
+        base + "Layout",
+        "layout" + id,
+        rel + "/diagramLayout",
+        mime + "diagramLayout+xml",
+        layout
+    )
+    place(
+        pkg,
+        host,
+        base + "Style",
+        "quickStyle" + id,
+        rel + "/diagramQuickStyle",
+        mime + "diagramStyle+xml",
+        style
+    )
+    place(
+        pkg,
+        host,
+        base + "Colors",
+        "colors" + id,
+        rel + "/diagramColors",
+        mime + "diagramColors+xml",
+        colors
+    )
+    if (reuse || !cached) {
+        val visual = if (!reuse)
+            Part(drawingCache(boxes), source?.data?.media ?: [])
+        else if (patch.updates.size == 0L)
+            source!!.drawing
+        else
+            source!!
+                .drawing.{bytes: xml { w -> patch.copy(w, Xml.parse(source!!.drawing.bytes).root) }}
+        place(
+            pkg,
+            host,
+            key,
+            "drawing" + id,
+            cacheRel,
+            "application/vnd.ms-office.drawingml.diagramDrawing+xml",
+            visual
+        )
+    }
+    out.startElement("a:graphicData", [a("uri", dgm)])
+    out
+        .emptyElement(
+            "dgm:relIds",
+            [
+                a("xmlns:dgm", dgm),
+                a("xmlns:r", rel),
+                a("r:dm", base + "Data"),
+                a("r:lo", base + "Layout"),
+                a("r:qs", base + "Style"),
+                a("r:cs", base + "Colors")
+            ]
+        )
+    out.endElement()
+}

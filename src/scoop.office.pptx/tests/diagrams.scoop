@@ -1,0 +1,132 @@
+package scoop.office.pptx
+
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.text.*
+
+@Test private class DiagramRoundTrip {
+    private fun reload(s: PptxShape): PptxShape = readPptx(
+        writePptx(PptxPresentation([PptxSlide([s])]))
+    )
+        .slides[0L]
+        .shapes[0L]
+
+    @Test fun cacheAndDataFollowTheSameEdit() {
+        val first = reload(pptxNewSmartArt("开始\n中间\n完成"))
+        assertEquals("smartArt", first.kind)
+        assertTrue(first.children.size == 0L)
+        assertEquals(5L, pptxSmartArtShapes(first).size)
+        val changed = pptxShapeProperty(first, "text", "申请\n审批\n完成")
+        val saved = reload(changed)
+        assertEquals(changed.text, saved.text)
+        var matched = false
+        for (v in pptxSmartArtShapes(saved)) {
+            if (v.text == "审批") matched = true
+            assertTrue(v.text != "中间")
+        }
+        assertTrue(matched)
+        val inserted = pptxEditSmartArt(saved, "child", "核验", 1L)
+        assertEquals("申请\n审批\n\t核验\n完成", reload(inserted).text)
+        assertEquals("开始\n中间\n完成", first.text)
+    }
+
+    @Test fun repeatedFramesDoNotAliasDrawingPartsOrShapeIds() {
+        val shape = pptxNewSmartArt("总办\n\t人事\n\t研发", "hierarchy")
+        val art = pptxEditSmartArt(pptxEditSmartArt(shape, "color", "B2235A"), "reverse")
+        val bytes = writePptx(PptxPresentation([PptxSlide([art, shape]), PptxSlide([shape])]))
+        val deck = readPptx(bytes)
+        val one = deck.slides[0L].shapes[0L]
+        val two = deck.slides[0L].shapes[1L]
+        assertTrue(one.id != two.id)
+        assertEquals("B2235A", pptxSmartArtColor(one))
+        assertEquals("", pptxSmartArtColor(two))
+        assertEquals("hierarchy", pptxSmartArtLayout(one))
+        assertTrue(!pptxSameDiagram(one, two))
+        assertEquals("B2235A", pptxSmartArtColor(reload(one)))
+        assertTrue(pptxSameDiagram(one, reload(one)))
+        assertTrue(!pptxSameDiagram(pptxEditSmartArt(one, "reverse"), one))
+        assertEquals(two.text, deck.slides[1L].shapes[0L].text)
+    }
+
+    @Test fun arbitraryDefinitionAndChildReflowUseTheSameLayout() {
+        val custom = """<layoutDef uniqueId="urn:custom:steps"><layoutNode>
+          <alg type="lin"><param type="linDir" val="fromT"/></alg>
+          <forEach axis="ch"><layoutNode><alg type="tx"/><shape type="hexagon"/>
+          <presOf axis="self"/></layoutNode></forEach></layoutNode></layoutDef>"""
+        val a = pptxWithSmartArtLayout(pptxNewSmartArt("甲\n乙"), custom.toByteArray())
+        assertEquals("urn:custom:steps", pptxSmartArtLayout(a))
+        val b = reload(a)
+        val more = pptxEditSmartArt(b, "after", "丙", 1L)
+        assertEquals("urn:custom:steps", pptxSmartArtLayout(reload(more)))
+        assertEquals("甲\n乙\n丙", more.text)
+        assertEquals("", pptxSmartArtLayoutFile("../../tmp/untrusted"))
+    }
+
+    private fun storedLayout(item: PptxShape): String {
+        val pkg = readOpc(writePptx(PptxPresentation([PptxSlide([item])])))
+        for (edge in pkg.relationships("ppt/slides/slide1.xml"))
+            if (edge.type.endsWith("/diagramLayout"))
+                return String.fromUtf8(pkg.requireBytes(edge.target))
+        return ""
+    }
+
+    @Test fun overCapacityLayoutDoesNotDiscardSiblingsOnSave() {
+        val spec = """<layoutDef uniqueId="urn:custom:two">
+          <layoutNode name="pair"><varLst><chMax val="2"/></varLst>
+          <alg type="lin"/><forEach axis="ch"><layoutNode><alg type="tx"/>
+          <shape type="rect"/><presOf axis="self"/></layoutNode></forEach></layoutNode>
+          </layoutDef>"""
+        val pair = pptxWithSmartArtLayout(pptxNewSmartArt("甲\n乙"), spec.toByteArray())
+        assertEquals(spec, storedLayout(pair))
+        val overflow = pptxEditSmartArt(reload(pair), "after", "丙", 1L)
+        val recovered = reload(overflow)
+        assertEquals("甲\n乙\n丙", recovered.text)
+        assertTrue(storedLayout(recovered).contains("scoop_auto_capacity"))
+        val more = reload(pptxEditSmartArt(recovered, "after", "丁", 2L))
+        assertEquals("甲\n乙\n丙\n丁", more.text)
+        assertEquals(2L, storedLayout(more).split("scoop_auto_capacity").size)
+        val smaller = pptxEditSmartArt(more, "outline", "甲\n乙")
+        val xml = storedLayout(smaller)
+        assertTrue(!xml.contains("scoop_auto_capacity") && xml.contains("chMax"))
+        assertEquals("urn:custom:two", pptxSmartArtLayout(reload(smaller)))
+    }
+
+    @Test fun numericPathsIncludeTheSmartArtPresets() {
+        for (
+            key in [
+                "pie",
+                "blockArc",
+                "gear6",
+                "gear9",
+                "mathEqual",
+                "mathPlus",
+                "funnel",
+                "circularArrow",
+                "quadArrow"
+            ]
+        ) {
+            val parts = pptxShapePaths(PptxShape(kind = key))
+            assertEquals(1L, parts.size)
+            assertTrue(parts[0L].data.startsWith("M "))
+            assertTrue(parts[0L].data.endsWith(" Z"))
+        }
+    }
+
+    @Test fun layoutsAndEmbeddedFontPayloadsSurviveSaving() {
+        for (key in pptxSmartArtLayouts()) {
+            val a = reload(pptxNewSmartArt("春\n夏\n秋\n冬", key))
+            assertEquals(key, pptxSmartArtLayout(a))
+            assertTrue(pptxSmartArtShapes(a).size >= 4L)
+        }
+        val font = PptxEmbeddedFont(
+            "测试",
+            [PptxFontFile("bold", "opaque".toByteArray())],
+            charset = "-122"
+        )
+        val d = readPptx(writePptx(PptxPresentation([PptxSlide([])], fonts = [font])))
+        assertEquals(1L, d.fonts.size)
+        assertEquals("-122", d.fonts[0L].charset)
+        assertEquals("bold", d.fonts[0L].files[0L].style)
+        assertEquals(6L, d.fonts[0L].files[0L].bytes.size)
+    }
+}

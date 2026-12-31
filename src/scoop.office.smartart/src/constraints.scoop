@@ -1,0 +1,91 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.xml.*
+
+/** Geometry and user variables share one namespace per composite. A missing
+ * dependency is not zero. Defer it until its value is known, including
+ * dependencies on a following sibling or the derived far edge of a box. */
+internal class DiagramConstraints(val width: Double, val height: Double) {
+    private val values = HashMap<String, Double>()
+    private val bounds = max(width, height) * 32.0
+
+    private fun derive(prefix: String, start: String, middle: String, end: String, extent: String) {
+        val a = values[prefix + start]
+        val b = values[prefix + end]
+        val c = values[prefix + middle]
+        val size = values[prefix + extent] ?: if (a.isSome && b.isSome) b!! - a!! else return
+        val lo = a ?: if (b.isSome) b!! - size else (c ?: return) - size * 0.5
+        if (values[prefix + extent].isNone) values[prefix + extent] = size
+        if (a.isNone) values[prefix + start] = lo
+        if (b.isNone) values[prefix + end] = lo + size
+        if (c.isNone) values[prefix + middle] = lo + size * 0.5
+    }
+
+    private fun assign(r: XmlElement): Boolean {
+        val dest = r.attr("forName")
+        val prop = r.attr("type")
+        val scope = r.attr("for")
+        val prefix = if (dest == "" && (scope == "ch" || scope == "des"))
+            "*" + r.attr("ptType")
+        else
+            dest
+        val key = prefix + "/" + prop
+        val src = r.attr("refForName") + "/" + r.attr("refType", prop)
+        if (prefix == "" && (prop == "w" || prop == "h")) return false
+        val value = if (r.attr("val") != "")
+            r.scalar("val", 0.0)
+        else
+            (values[src] ?: return false) * r.scalar("fact", 1.0)
+        val old = values[key]
+        if (old == Some(value) || !value.isFinite() || abs(value) > bounds) return false
+        if (old.isSome) {
+            if (r.attr("op") == "gte" && old!! >= value) return false
+            if (r.attr("op") == "lte" && old!! <= value) return false
+        }
+        values[key] = value
+        return true
+    }
+
+    fun solve(parent: DiagramBranch) {
+        values["/w"] = width
+        values["/h"] = height
+        values["/l"] = 0.0
+        values["/t"] = 0.0
+        values["/ctrX"] = width * 0.5
+        values["/ctrY"] = height * 0.5
+        values["/r"] = width
+        values["/b"] = height
+        if (parent.rules.size == 0L) return
+        for (_ in 0L..<12L) {
+            var changed = false
+            for (rule in parent.rules)
+                if (assign(rule)) changed = true
+            if (!changed) break
+            for (child in parent.children) {
+                val key = child.name + "/"
+                derive(key, "l", "ctrX", "r", "w")
+                derive(key, "t", "ctrY", "b", "h")
+            }
+        }
+    }
+    fun get(b: DiagramBranch, prop: String): Double? {
+        val type = if (b.transition || b.algorithm == "conn") "sibTrans" else "node"
+        if (b.name != "") {
+            val entry = values[b.name + "/" + prop]
+            if (entry.isSome) return entry
+        }
+        val own = values["*" + type + "/" + prop]
+        return if (own.isSome) own else values["*/" + prop]
+    }
+}
+
+internal struct DiagramFrame(val x: Double, val y: Double, val w: Double, val h: Double) {
+    fun fit(ratio: Double): DiagramFrame {
+        if (ratio <= 0.0) return this
+        val a = min(w, h * ratio)
+        val b = min(h, w / ratio)
+        return DiagramFrame(x + (w - a) * 0.5, y + (h - b) * 0.5, a, b)
+    }
+}

@@ -1,0 +1,195 @@
+package scoop.office.pptx
+
+import scoop.office.smartart.*
+import scoop.collections.*
+import scoop.xml.*
+import scoop.text.*
+
+/** Drawing-cache IDs belong to the diagram, never to the slide shape tree. */
+public class PptxDiagram internal constructor(
+    public val model: SmartArt,
+    public val visuals: Array<PptxShape>
+)
+
+public fun pptxSmartArtColor(s: PptxShape): String {
+    val palette = s.diagram?.model?.palette ?: return ""
+    return if (palette.size == 0L) "" else palette[0L]
+}
+
+public fun pptxSmartArtLayouts(): Array<String> = smartArtLayouts()
+
+public fun pptxSmartArtLayoutName(key: String): String = smartArtLayoutInfo(key)?.name ?: key
+
+public fun pptxSmartArtLayoutCategory(key: String): String = smartArtLayoutInfo(key)?.category ?:
+    "自定义"
+
+/** Return only a gallery basename from trusted catalog metadata. */
+public fun pptxSmartArtLayoutFile(key: String): String {
+    val item = smartArtLayoutInfo(key) ?: return ""
+    if (item.key == "vertical") return ""
+    return item.id.substringAfter("/layout/").lowercaseAscii() + ".glo"
+}
+
+public fun pptxWithSmartArtLayout(s: PptxShape, bytes: Array<Byte>): PptxShape {
+    val art = s.diagram?.model ?: throw IllegalArgumentException(Some("请先选择 SmartArt"))
+    return pptxWithSmartArt(s, smartArtDesign(art, readSmartLayout(bytes)))
+}
+
+public fun pptxSmartArtLayout(s: PptxShape): String = s.diagram?.model?.layout ?: ""
+
+public fun pptxSmartArtShapes(s: PptxShape): Array<PptxShape> = s.diagram?.visuals ?: []
+
+public fun pptxSameDiagram(a: PptxShape, b: PptxShape): Boolean {
+    val x = a.diagram ?: return b.diagram.isNone
+    val y = b.diagram ?: return false
+    if (x === y) return true
+    val left = x.model
+    val right = y.model
+    if (left.layoutId !=
+        right.layoutId ||
+        left.styleId !=
+        right.styleId ||
+        left.colorId !=
+        right.colorId ||
+        left.nodes.size !=
+        right.nodes.size ||
+        left.reversed !=
+        right.reversed ||
+        left.palette.size !=
+        right.palette.size
+    )
+        return false
+    for (i in 0L..<left.nodes.size)
+        if (left.nodes[i] != right.nodes[i]) return false
+    for (i in 0L..<left.palette.size)
+        if (left.palette[i] != right.palette[i]) return false
+    return true
+}
+
+private fun generated(art: SmartArt, w: Double, h: Double): Array<PptxShape> {
+    val boxes = layoutSmartArt(art, w, h, defaultAccent = PptxTheme().colors[4L])
+    return Array<PptxShape>(boxes.size) { i ->
+        val b = boxes[i]
+        val visual = PptxShape(
+            b.text, b.x, b.y, b.width, b.height, b.kind, name = b.nodeId,
+            font = PptxFont(b.size, color = b.textColor), image = b.image, fill = if (b.kind ==
+                "line"
+            )
+                ""
+            else
+                b.fill,
+            stroke = if (b.kind == "line") b.fill else b.stroke, rotation = b.rotation, align =
+                "center",
+            flipY = b.flipY, id = i + 2L
+        )
+        val props = PptxAppearance(
+            geometry = b.kind, anchor = "ctr", clip = true,
+            fill = PptxBrush(visual.fill, b.opacity), line = PptxBrush(visual.stroke), lineWidth =
+                1.5,
+            adjustment = b.adjustment, adjustment2 = b.adjustment2, image = b.image,
+            start = if (b.adjustment2.isSome) (b.adjustment ?: 0.0) / 60000.0 else 270.0,
+            end = (b.adjustment2 ?: 0.0) / 60000.0
+        )
+        val options = XmlElement(
+            "bodyPr",
+            [
+                XmlAttribute("lIns", "0"),
+                XmlAttribute("rIns", "0"),
+                XmlAttribute("tIns", "0"),
+                XmlAttribute("bIns", "0")
+            ]
+        )
+        val body = XmlElement("txBody", children = [XmlNode.Element(options)])
+        val e = XmlElement(
+            "sp",
+            [XmlAttribute("modelId", b.nodeId)],
+            children = [XmlNode.Element(body)]
+        )
+        visual.{source: Some(PptxShapeSource(e, visual, [], [], props))}
+    }
+}
+
+internal fun attachDiagram(
+    shape: PptxShape,
+    art: SmartArt,
+    cache: Array<PptxShape> = []
+): PptxShape {
+    val visuals = if (cache.size > 0L) cache else generated(art, shape.width, shape.height)
+    return shape.{
+        kind: "smartArt",
+        text: art.outline(),
+        diagram: Some(PptxDiagram(art, visuals)),
+        viewport: PptxViewport(width = shape.width, height = shape.height)
+    }
+}
+
+public fun pptxNewSmartArt(text: String = "开始\n处理\n完成", layout: String = "process"): PptxShape =
+    attachDiagram(
+        PptxShape(width = 480.0, height = 270.0, name = "SmartArt"),
+        newSmartArt(text, layout)
+    )
+
+/** Replace the model as a single undoable change. If only labels changed,
+ * preserve custom positioning and the original node formatting. */
+public fun pptxWithSmartArt(shape: PptxShape, art: SmartArt): PptxShape {
+    val old = shape.diagram ?: return attachDiagram(shape, art)
+    if (art === old.model) return shape
+    if (art.canReuseLayout() &&
+        old.model.canReuseLayout() &&
+        old.visuals.size >
+        0L &&
+        art.drawingPath !=
+        ""
+    ) {
+        val changes = HashMap<String, String>()
+        for (i in 0L..<art.nodes.size) {
+            val node = art.nodes[i]
+            if (node.label != old.model.nodes[i].label) changes[node.id] = node.label
+        }
+        val visuals = Array<PptxShape>(old.visuals.size) { i ->
+            val v = old.visuals[i]
+            val id = v.source?.element?.str("modelId") ?: ""
+            val value = changes[art.nodeForShape(id)]
+            if (value == None)
+                v
+            else
+                v.{text: value!!, paragraphs: pptxRewriteRuns(v.paragraphs, value!!, v.font)}
+        }
+        return shape.{diagram: Some(PptxDiagram(art, visuals)), text: art.outline()}
+    }
+    return attachDiagram(shape, art)
+}
+
+public fun pptxEditSmartArt(
+    shape: PptxShape,
+    action: String,
+    value: String = "",
+    index: Long = 0L
+): PptxShape {
+    val art = shape.diagram?.model ?: throw IllegalArgumentException(Some("请先选择 SmartArt"))
+    val next = when (action) {
+        case "outline" -> smartArtOutline(art, value)
+        case "layout" -> smartArtDesign(art, value, art.reversed, art.palette)
+        case "reverse" -> smartArtDesign(art, art.layout, !art.reversed, art.palette)
+        case "color" ->
+            smartArtDesign(art, art.layout, art.reversed, if (value == "") [] else [value])
+        else -> smartArtEdit(art, index, action, value)
+    }
+    return pptxWithSmartArt(shape, next)
+}
+
+/** Look up a semantic node for a visual. Decorative connectors have no node. */
+public fun pptxSmartArtNode(s: PptxShape, visual: PptxShape): Long {
+    val model = s.diagram?.model ?: return -1L
+    val id = visual.source?.element?.str("modelId") ?: visual.name
+    if (id == "") return -1L
+    val node = model.nodeForShape(id)
+    for (i in 0L..<model.nodes.size)
+        if (model.nodes[i].id == node) return i
+    return -1L
+}
+
+public fun pptxSmartArtLabel(s: PptxShape, index: Long): String {
+    val model = s.diagram?.model ?: return ""
+    return if (index >= 0L && index < model.nodes.size) model.nodes[index].label else ""
+}

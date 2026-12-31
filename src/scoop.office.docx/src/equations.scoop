@@ -1,0 +1,124 @@
+package scoop.office.docx
+
+import scoop.text.*
+import scoop.xml.*
+
+private val mathNS = "http://schemas.openxmlformats.org/officeDocument/2006/math"
+
+private val strictMathNS = "http://purl.oclc.org/ooxml/officeDocument/math"
+
+private fun XmlElement.isMath(): Boolean = namespaceUri ==
+    Some(mathNS) ||
+    namespaceUri ==
+    Some(strictMathNS)
+
+internal fun XmlElement.isEquation(): Boolean = isMath() &&
+    (localName == "oMath" || localName == "oMathPara")
+
+private fun XmlElement.mathChild(key: String): XmlElement {
+    for (e in elements())
+        if (e.isMath() && e.localName == key) return e
+    return emptyElement
+}
+
+private fun XmlElement.mathValue(default: String = ""): String = attributeNS(Some(mathNS), "val") ?:
+    attributeNS(Some(strictMathNS), "val") ?:
+    default
+
+// An equation normally inherits m, w and other namespace bindings from the
+// document root. Capture the used names so the fragment is self-contained.
+internal fun equationXml(root: XmlElement): String {
+    val names = ArrayList<XmlAttribute>()
+    fun remember(name: String, uri: String?) {
+        val ns = uri ?: return
+        val prefix = name.substringBefore(':', "")
+        if (prefix == "xml" || prefix == "xmlns" || name == "xmlns") return
+        val attr = if (prefix == "") "xmlns" else "xmlns:" + prefix
+        for (item in names)
+            if (item.name == attr) return
+        names.add(XmlAttribute(attr, ns))
+    }
+    fun visit(e: XmlElement) {
+        remember(e.name, e.namespaceUri)
+        for (a in e.attributes)
+            remember(a.name, a.namespaceUri)
+        for (c in e.elements())
+            visit(c)
+    }
+    visit(root)
+    for (a in root.attributes)
+        if (a.name != "xmlns" && !a.name.startsWith("xmlns:")) names.add(a)
+    val result = StringBuilder()
+    val x = XmlWriter { text -> result.append(text) }
+    x.startElement(root.name, names.toArray())
+    for (child in root.elements())
+        x.writeElement(child)
+    x.endElement()
+    x.finish()
+    return result.toString()
+}
+
+/** A layout-independent view of the Office Math tree. Original OMML is
+ * retained separately on the run, including control and run properties. */
+public class DocxMathPart internal constructor(
+    public val kind: String,
+    public val text: String = "",
+    public val children: Array<DocxMathPart> = []
+)
+
+private fun mathPart(e: XmlElement): DocxMathPart {
+    fun child(key: String): DocxMathPart = mathPart(e.mathChild(key))
+    val name = e.localName
+    if (name == "r") return DocxMathPart("text", e.mathChild("t").textContent)
+    if (name == "f") return DocxMathPart(name, children = [child("num"), child("den")])
+    if (name == "rad") return DocxMathPart(name, children = [child("e"), child("deg")])
+    if (name == "sSub" || name == "sSup" || name == "sSubSup")
+        return DocxMathPart("script", children = [child("e"), child("sub"), child("sup")])
+    if (name == "limLow" || name == "limUpp")
+        return DocxMathPart(name, children = [child("e"), child("lim")])
+    if (name == "acc")
+        return DocxMathPart(
+            name,
+            e.mathChild("accPr").mathChild("chr").mathValue("ˆ"),
+            [child("e")]
+        )
+    if (name == "nary")
+        return DocxMathPart(
+            name,
+            e.mathChild("naryPr").mathChild("chr").mathValue("∫"),
+            [child("sub"), child("sup"), child("e")]
+        )
+    val parts = ArrayList<DocxMathPart>()
+    if (name == "d") {
+        val props = e.mathChild("dPr")
+        val separator = props.mathChild("sepChr").mathValue("|")
+        parts.add(DocxMathPart("text", props.mathChild("begChr").mathValue("(")))
+        for (field in e.elements()) {
+            if (field.localName != "e") continue
+            if (parts.size > 1L) parts.add(DocxMathPart("text", separator))
+            parts.add(mathPart(field))
+        }
+        parts.add(DocxMathPart("text", props.mathChild("endChr").mathValue(")")))
+    } else {
+        for (field in e.elements())
+            if (field.isMath() && !field.localName.endsWith("Pr")) parts.add(mathPart(field))
+    }
+    return DocxMathPart("row", children = parts.toArray())
+}
+
+internal fun equationRoot(xml: String): XmlElement {
+    val e = Xml.parse(xml.toByteArray()).root
+    if (!e.isEquation()) throw IllegalArgumentException(Some("无效的 Office Math 公式"))
+    return e
+}
+
+public fun docxMathPart(xml: String): DocxMathPart = mathPart(equationRoot(xml))
+
+internal fun XmlElement.equationAlignment(): String {
+    if (localName != "oMathPara") return ""
+    return when (mathChild("oMathParaPr").mathChild("jc").mathValue()) {
+        case "left" -> "left"
+        case "right" -> "right"
+        else -> "center"
+    }
+}

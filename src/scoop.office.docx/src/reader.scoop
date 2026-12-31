@@ -41,6 +41,7 @@ internal fun vmlPoints(value: String): Double {
 private struct NoteBody(val text: String, val font: DocxFont?)
 
 private class Reader(val pkg: OpcPackage) {
+    private val bodyFields = WordFields()
     private val main = target(pkg.relationships(), "officeDocument")
     private val links = pkg.relationships(main)
     private val sheet = part("styles")
@@ -282,6 +283,10 @@ private class Reader(val pkg: OpcPackage) {
         tag: String = ""
     ) {
         for (e in parent.elements()) {
+            if (e.isEquation()) {
+                out.add(DocxRun(e.textContent, font, url, equation = equationXml(e)))
+                continue
+            }
             if (!e.isWord()) {
                 if (e.localName == "AlternateContent") {
                     val choice = e.first("Choice")
@@ -366,11 +371,24 @@ private class Reader(val pkg: OpcPackage) {
                                     field = field
                                 )
                             )
-                    else
+                    else if (field == "TOC" || field == "PAGEREF") {
+                        out.add(fieldBegin(e, font, url))
+                        out.add(DocxRun(e.attr("instr"), font, field = "code"))
+                        out.add(DocxRun("", font, field = "separate"))
+                        inlineContent(e, font, rels, out, url, tag)
+                        out.add(DocxRun("", font, url, field = "end"))
+                    } else
                         inlineContent(e, font, rels, out, url, tag)
                 }
 
-                case "fldChar" -> out.add(DocxRun("", font, field = e.attr("fldCharType")))
+                case "fldChar" -> {
+                    val kind = e.attr("fldCharType")
+                    if (kind == "begin")
+                        out.add(fieldBegin(e, font, url))
+                    else
+                        out.add(DocxRun("", font, url, field = kind))
+                }
+
                 case "instrText" -> out.add(DocxRun(e.textContent, font, field = "code"))
 
                 case "commentRangeStart" -> {
@@ -486,10 +504,15 @@ private class Reader(val pkg: OpcPackage) {
     private fun paragraph(
         p: XmlElement,
         table: Array<XmlElement>,
-        rels: Array<OpcRelationship>
+        rels: Array<OpcRelationship>,
+        fields: WordFields = WordFields()
     ): DocxParagraph {
         val props = p.child("pPr")
         var style = styles.paragraph(props, table)
+        for (child in p.elements()) {
+            if (child.isEquation() && child.localName == "oMathPara")
+                style = style.{alignment: child.equationAlignment()}
+        }
         if (sheet.name == "_" && props.child("spacing").name == "_" && style.numbering?.id == None)
             style = style.{implicitSpacing: true}
         val runs = ArrayList<DocxRun>()
@@ -497,37 +520,7 @@ private class Reader(val pkg: OpcPackage) {
         // Paragraph-mark formatting is independent of the formatting of text in the runs.
         if (props.child("rPr").name != "_")
             style = style.{font: styles.font(style.font, props.child("rPr"))}
-        val result = ArrayList<DocxRun>()
-        // Field codes and their cached display may span several runs. Ignore
-        // unknown instructions, keeping their visible result and nested fields.
-        var i = 0L
-        while (i < runs.size) {
-            val r = runs[i]
-            i += 1L
-            if (r.field != "begin") {
-                if (r.field != "end" && r.field != "code" && r.field != "separate") result.add(r)
-                continue
-            }
-            val code = StringBuilder()
-            while (i < runs.size && runs[i].field == "code") {
-                code.append(runs[i].text)
-                i += 1L
-            }
-            val field = code.toString().trim().substringBefore(' ').uppercaseAscii()
-            if (field != "PAGE" && field != "NUMPAGES") continue
-            val display = StringBuilder()
-            var font = r.font
-            if (i < runs.size && runs[i].field == "separate") {
-                i += 1L
-                if (i < runs.size) font = runs[i].font
-                while (i < runs.size && runs[i].field == "") {
-                    display.append(runs[i].text)
-                    i += 1L
-                }
-            }
-            result.add(DocxRun(display.toString(), font, field = field))
-        }
-        return DocxParagraph(style, result.toArray())
+        return DocxParagraph(style, fields.visible(runs))
     }
 
     // Block content controls (including a generated TOC) are allowed in a
@@ -624,8 +617,20 @@ private class Reader(val pkg: OpcPackage) {
         if (path == "") return base
         val rels = pkg.relationships(path)
         val paragraphs = ArrayList<DocxParagraph>()
-        for (p in Xml.parse(pkg.requireBytes(path)).root.elements())
-            if (p.localName == "p" && p.isWord()) {
+        // Page number galleries are block content controls. Only walk the
+        // visible branch, avoiding control metadata and deleted revisions.
+        fun readLines(container: XmlElement) {
+            for (p in container.elements()) {
+                if (!p.isWord()) continue
+                if (p.localName == "sdt") {
+                    readLines(p.child("sdtContent"))
+                    continue
+                }
+                if (p.localName == "customXml" || p.localName == "ins" || p.localName == "moveTo") {
+                    readLines(p)
+                    continue
+                }
+                if (p.localName != "p") continue
                 val line = paragraph(p, [], rels)
                 val rule = p.child("pPr").child("pBdr").child("bottom")
                 val kind = rule.attr("val")
@@ -636,6 +641,8 @@ private class Reader(val pkg: OpcPackage) {
                     paragraphs.add(line.{style: line.style.{after: line.style.after + gap}})
                 }
             }
+        }
+        readLines(Xml.parse(pkg.requireBytes(path)).root)
         return when (e.attr("type")) {
             case "first" -> base.{first: paragraphs.toArray()}
             case "even" -> base.{even: paragraphs.toArray()}
@@ -665,7 +672,8 @@ private class Reader(val pkg: OpcPackage) {
                     s.value("type", "nextPage"), s.child("pgNumType").attr("start").toLongOrNone(),
                     m.points("header", 36.0), m.points("footer", 36.0), s.on("titlePg"), headers,
                     footers, grid.attr("type"), grid.points("linePitch"),
-                    compat.on("adjustLineHeightInTable") && !compat.on("doNotSnapToGridInCell")
+                    compat.on("adjustLineHeightInTable") && !compat.on("doNotSnapToGridInCell"),
+                    s.child("pgNumType").attr("fmt")
                 )
             )
         firstBlock = blocks.size
@@ -676,7 +684,7 @@ private class Reader(val pkg: OpcPackage) {
             if (!e.isWord()) continue
             when (e.localName) {
                 case "p" -> {
-                    blocks.add(DocxBlock.Paragraph(paragraph(e, [], links)))
+                    blocks.add(DocxBlock.Paragraph(paragraph(e, [], links, bodyFields)))
                     val sect = e.child("pPr").child("sectPr")
                     if (sect.name != "_") section(sect)
                 }

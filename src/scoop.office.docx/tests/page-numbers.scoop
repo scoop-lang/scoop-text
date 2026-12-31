@@ -1,0 +1,53 @@
+package scoop.office.docx
+
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class FooterContentControls {
+    @Test
+    fun galleryShowsOnlyVisiblePageFieldsAndPreservesSectionFormat() {
+        val ns = " xmlns:w='" + wordNS + "' xmlns:r='" + linkNS + "'"
+        val xml = "<w:document" +
+            ns +
+            "><w:body><w:p/><w:sectPr>" +
+            "<w:footerReference w:type='default' r:id='footer'/><w:pgNumType w:fmt='upperRoman'/>" +
+            "</w:sectPr></w:body></w:document>"
+        val footer = "<w:ftr" +
+            ns +
+            "><w:sdt><w:sdtPr><w:alias w:val='Page numbers'/></w:sdtPr>" +
+            "<w:sdtContent><w:p><w:pPr><w:jc w:val='center'/></w:pPr>" +
+            "<w:r><w:fldChar w:fldCharType='begin'/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r>" +
+            "<w:r><w:fldChar w:fldCharType='separate'/></w:r><w:r><w:t>II</w:t></w:r>" +
+            "<w:r><w:fldChar w:fldCharType='end'/></w:r></w:p></w:sdtContent></w:sdt>" +
+            "<w:del><w:p><w:r><w:t>deleted</w:t></w:r></w:p></w:del><w:p/></w:ftr>"
+        val archive = OpcBuilder()
+        archive
+            .add(
+                "document.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                xml.toByteArray()
+            )
+        archive
+            .add(
+                "footer.xml",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+                footer.toByteArray()
+            )
+        archive.relate("", OpcRelationship("main", linkNS + "/officeDocument", "document.xml"))
+        archive.relate("document.xml", OpcRelationship("footer", linkNS + "/footer", "footer.xml"))
+        val original = readDocx(archive.build())
+        for (doc in [original, readDocx(writeDocx(original))]) {
+            val section = doc.sections[0L]
+            assertEquals("upperRoman", section.numberFormat)
+            assertTrue(section.firstNumber.isNone)
+            val lines = section.footer.normal
+            assertEquals(2L, lines.size)
+            assertEquals("center", lines[0L].style.alignment)
+            assertEquals(1L, lines[0L].runs.size)
+            assertEquals("PAGE", lines[0L].runs[0L].field)
+            assertEquals("II", lines[0L].runs[0L].text)
+        }
+    }
+}

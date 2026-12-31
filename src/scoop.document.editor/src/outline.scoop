@@ -133,6 +133,9 @@ internal fun chapterRevision(
         notes: Array<Note>(doc.notes.size) { i ->
             doc.notes[i].{range: map.span(doc.notes[i].range)}
         },
+        wordFields: Array<WordField>(doc.wordFields.size) { i ->
+            doc.wordFields[i].{range: map.span(doc.wordFields[i].range)}
+        },
         paper: doc
             .paper.{
                 objects: Array<FloatBox>(doc.paper.objects.size) { i ->

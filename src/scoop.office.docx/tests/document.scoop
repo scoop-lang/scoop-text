@@ -47,6 +47,93 @@ private fun paragraph(d: DocxDocument, index: Long = 0L): DocxParagraph = when (
 
 @Test
 private class WordprocessingML {
+    @Test fun crossParagraphContentsAndPageReferencesKeepTheirInstructionsAndResults() {
+        val body = "<p:sdt><p:sdtContent><p:p>" +
+            "<p:r><p:fldChar p:fldCharType='begin' p:dirty='true'/><p:instrText> TO</p:instrText></p:r>" +
+            "<p:r><p:instrText>C \\o &quot;2-4&quot; \\h </p:instrText><p:fldChar p:fldCharType='separate'/></p:r>" +
+            "<p:hyperlink p:anchor='Chapter'><p:r><p:t>章节</p:t><p:tab/></p:r>" +
+            "<p:fldSimple p:instr=' PAGEREF Chapter \\h '><p:r><p:t>IV</p:t></p:r></p:fldSimple>" +
+            "</p:hyperlink></p:p><p:p><p:r><p:t>附录</p:t><p:fldChar p:fldCharType='end'/></p:r></p:p>" +
+            "</p:sdtContent></p:sdt>" +
+            "<p:p><p:fldSimple p:instr=' TOC \\u ' p:fldLock='1'/></p:p>"
+        val doc = readDocx(fixture(body))
+        val bytes = writeDocx(doc)
+        for (copy in [doc, readDocx(bytes)]) {
+            val first = paragraph(copy).runs
+            val last = paragraph(copy, 1L).runs
+            assertEquals(" TOC \\o \"2-4\" \\h ", first[0L].marker!!.field!!.instruction)
+            assertTrue(first[0L].marker!!.field!!.dirty)
+            assertEquals("章节", first[1L].text)
+            assertEquals("\t", first[2L].text)
+            assertEquals(" PAGEREF Chapter \\h ", first[3L].marker!!.field!!.instruction)
+            assertEquals("IV", first[4L].text)
+            assertEquals("#Chapter", first[4L].hyperlink)
+            assertEquals(first[3L].marker!!.id, first[5L].marker!!.id)
+            assertEquals(first[0L].marker!!.id, last[1L].marker!!.id)
+            assertEquals("附录", last[0L].text)
+            assertTrue(paragraph(copy, 2L).runs[0L].marker!!.field!!.locked)
+        }
+        val pkg = readOpc(bytes)
+        val xml = String.fromUtf8(pkg.requireBytes("word/document.xml"))
+        assertTrue(xml.contains("w:fldCharType=\"separate\""))
+        assertTrue(xml.contains("w:instrText xml:space=\"preserve\""))
+        assertTrue(xml.contains("w:fldLock=\"true\""))
+        val settings = pkg.bytes("word/settings.xml") ?: []
+        assertFalse(String.fromUtf8(settings).contains("w:updateFields"))
+    }
+
+    @Test fun aPageFieldMustNotForceACachedContentsFieldToRefreshOnOpen() {
+        val body =
+            "<p:p><p:fldSimple p:instr=' TOC '><p:r><p:t>手动修改</p:t></p:r></p:fldSimple></p:p>" +
+                "<p:p><p:fldSimple p:instr=' PAGE '><p:r><p:t>2</p:t></p:r></p:fldSimple></p:p>"
+        val bytes = writeDocx(readDocx(fixture(body)))
+        val pkg = readOpc(bytes)
+        val settings = pkg.bytes("word/settings.xml") ?: []
+        assertFalse(String.fromUtf8(settings).contains("w:updateFields"))
+        val raw = String.fromUtf8(pkg.requireBytes("word/document.xml"))
+        assertFalse(raw.contains("w:dirty="))
+        val saved = readDocx(bytes)
+        assertFalse(paragraph(saved).runs[0L].marker!!.field!!.dirty)
+        assertEquals("手动修改", paragraph(saved).runs[1L].text)
+        assertEquals("PAGE", paragraph(saved, 1L).runs[0L].field)
+    }
+
+    @Test fun contentsAfterTheFirstSectionKeepsLivePageFieldsWithoutForcingUpdates() {
+        val toc = readDocx(
+            fixture(
+                "<p:p><p:r><p:t>封面</p:t></p:r></p:p>" +
+                    "<p:p><p:fldSimple p:instr=' TOC '><p:r><p:t>第一章</p:t></p:r></p:fldSimple></p:p>"
+            )
+        )
+        val line = DocxParagraph(
+            DocxParagraphStyle(),
+            [DocxRun("", field = "PAGE"), DocxRun("/"), DocxRun("9", field = "NUMPAGES")]
+        )
+        val band = DocxBand([line])
+        val file = writeDocx(
+            toc.{
+                sections: [DocxSection(footer = band), DocxSection(firstBlock = 1L, header = band)]
+            }
+        )
+        val pkg = readOpc(file)
+        val settings = pkg.bytes("word/settings.xml") ?: []
+        assertFalse(String.fromUtf8(settings).contains("w:updateFields"))
+        var count = 0L
+        for (link in pkg.relationships("word/document.xml")) {
+            if (!link.type.endsWith("/header") && !link.type.endsWith("/footer")) continue
+            val raw = String.fromUtf8(pkg.requireBytes(link.target))
+            assertTrue(raw.contains("w:instr=\" PAGE \""))
+            assertTrue(raw.contains("w:instr=\" NUMPAGES \""))
+            assertFalse(raw.contains("w:dirty="))
+            count += 1L
+        }
+        assertEquals(2L, count)
+        val saved = readDocx(file)
+        assertEquals("PAGE", saved.sections[0L].footer.normal[0L].runs[0L].field)
+        assertEquals("9", saved.sections[1L].header.normal[0L].runs[2L].text)
+        assertEquals("TOC", paragraph(saved, 1L).runs[0L].marker!!.field!!.kind)
+    }
+
     @Test fun gridAlignmentCanOverrideAStyleInEitherDirection() {
         val definitions = "<p:style p:type='paragraph' p:styleId='Off'><p:name p:val='Off'/>" +
             "<p:pPr><p:snapToGrid p:val='0'/></p:pPr></p:style>"
@@ -92,7 +179,7 @@ private class WordprocessingML {
             "<p:tab p:val='left' p:pos='240'/><p:tab p:val='center' p:pos='480'/></p:tabs></p:pPr></p:style>" +
             "<p:style p:type='paragraph' p:styleId='Section'><p:basedOn p:val='Parent'/><p:pPr>" +
             "<p:numPr><p:numId p:val='3'/></p:numPr><p:tabs><p:tab p:val='clear' p:pos='240'/>" +
-            "<p:tab p:val='right' p:pos='720'/></p:tabs></p:pPr></p:style>" +
+            "<p:tab p:val='right' p:pos='720' p:leader='dot'/></p:tabs></p:pPr></p:style>" +
             "<p:style p:type='numbering' p:styleId='Sections'><p:pPr><p:numPr><p:numId p:val='4'/></p:numPr></p:pPr></p:style>"
         val numbers =
             "<p:abstractNum p:abstractNumId='1'><p:numStyleLink p:val='Sections'/></p:abstractNum>" +
@@ -112,7 +199,7 @@ private class WordprocessingML {
             assertEquals(-18.0, rule.firstLine)
             val line = paragraph(doc).style
             assertEquals(1L, line.tabs.size)
-            assertEquals(DocxTab(36.0, "right"), line.tabs[0L])
+            assertEquals(DocxTab(36.0, "right", "dot"), line.tabs[0L])
             assertEquals(2L, line.numbering!!.level)
         }
     }

@@ -1,0 +1,58 @@
+package scoop.office.docx
+
+import scoop.office.opc.*
+import scoop.test.*
+import scoop.text.*
+
+@Test
+private class OfficeMath {
+    private fun first(document: DocxDocument): DocxParagraph = when (document.blocks[0L]) {
+        case Paragraph(val p) -> p
+        else -> throw IllegalArgumentException(Some("paragraph expected"))
+    }
+
+    @Test
+    fun equationsInheritNamespaceBindingsAndKeepRunProperties() {
+        for (
+            math in [
+                "http://schemas.openxmlformats.org/officeDocument/2006/math",
+                "http://purl.oclc.org/ooxml/officeDocument/math"
+            ]
+        ) {
+            val xml = "<w:document xmlns:w='" +
+                wordNS +
+                "' xmlns:eq='" +
+                math +
+                "'>" +
+                "<w:body><w:p><eq:oMathPara><eq:oMathParaPr><eq:jc eq:val='right'/></eq:oMathParaPr>" +
+                "<eq:oMath><eq:f><eq:num><eq:r><w:rPr><w:b/></w:rPr><eq:t>a&amp;b</eq:t></eq:r></eq:num>" +
+                "<eq:den><eq:r><eq:t>2</eq:t></eq:r></eq:den></eq:f></eq:oMath></eq:oMathPara>" +
+                "</w:p></w:body></w:document>"
+            val archive = OpcBuilder()
+            archive
+                .add(
+                    "story.xml",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                    xml.toByteArray()
+                )
+            archive.relate("", OpcRelationship("main", linkNS + "/officeDocument", "story.xml"))
+            val before = readDocx(archive.build())
+            val p = first(readDocx(writeDocx(before)))
+            assertEquals("right", p.style.alignment)
+            assertEquals(1L, p.runs.size)
+            val r = p.runs[0L]
+            assertEquals("a&b2", r.text)
+            assertTrue(r.equation.contains("<w:b"))
+            assertEquals(first(before).runs[0L].equation, r.equation)
+            val fraction = docxMathPart(r.equation).children[0L].children[0L]
+            assertEquals("f", fraction.kind)
+            assertEquals("a&b", fraction.children[0L].children[0L].text)
+            assertEquals("2", fraction.children[1L].children[0L].text)
+        }
+    }
+
+    @Test
+    fun unrelatedXmlCannotMasqueradeAsAnEquation() {
+        assertFailsWith<IllegalArgumentException> { docxMathPart("<oMath xmlns='urn:example'/>") }
+    }
+}

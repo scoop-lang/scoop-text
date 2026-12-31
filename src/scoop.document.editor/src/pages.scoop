@@ -138,6 +138,15 @@ public class Book public constructor(
         }
         return number
     }
+    /** Field result for PAGE and TOC links, including section numbering style. */
+    public fun pageLabel(page: Long): String {
+        var code = story.paper.decor?.numberFormat ?: ""
+        for (section in decorations) {
+            if (section.block >= layout.knownBlocks || layout.pageOf(section.block) > page) break
+            code = section.style.numberFormat
+        }
+        return numberLabel(pageNumber(page), officeNumberFormat(code))
+    }
     public fun bodyPage(page: Long): Long? {
         if (preview || !contains(page) || page < layout.contentsPages) return None
         for (i in layout.page(page).generated)

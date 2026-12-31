@@ -1,0 +1,639 @@
+package scoop.office.smartart
+
+import scoop.math.*
+import scoop.xml.*
+import scoop.collections.HashMap
+import scoop.text.*
+
+/** One visual primitive in frame-local points. Connectors precede the
+ * nodes that cover their endpoints. nodeId is empty for decorations. */
+public struct SmartBox(
+    val nodeId: String,
+    val kind: String,
+    val x: Double,
+    val y: Double,
+    val width: Double,
+    val height: Double,
+    val fill: String,
+    val text: String = "",
+    val size: Double = 16.0,
+    val rotation: Double = 0.0,
+    val flipY: Boolean = false,
+    val opacity: Double = 1.0,
+    val adjustment: Double? = None,
+    val stroke: String = "",
+    val adjustment2: Double? = None,
+    val picture: Boolean = false,
+    val imageId: String = "",
+    val image: Array<Byte> = [],
+    val textColor: String = "FFFFFF"
+)
+
+// A new diagram names the accent1_2 scheme. Its node1 style repeats
+// the host's first accent. A multicolour design supplies its own palette.
+private val defaultColors = ["4472C4"]
+
+/** Use when no Office drawing is available, or after an edit that invalidates geometry. */
+public fun layoutSmartArt(
+    art: SmartArt,
+    width: Double,
+    height: Double,
+    theme: Array<String> = [],
+    defaultAccent: String = ""
+): Array<SmartBox> {
+    val host = if (theme.size == 0L && (art.source?.theme?.size ?: 0L) == 0L && defaultAccent != "")
+        [defaultAccent]
+    else
+        theme
+    val layout = arrangeSmartArt(art, width, height, host)
+    return bindPictures(art, layout)
+}
+
+private fun arrangeSmartArt(
+    art: SmartArt,
+    width: Double,
+    height: Double,
+    theme: Array<String>
+): Array<SmartBox> {
+    val nodes = art.nodes
+    val count = nodes.size
+    if (count == 0L || width <= 0.0 || height <= 0.0 || !width.isFinite() || !height.isFinite())
+        return []
+    val resolved = art.source?.theme ?: []
+    val palette = if (art.palette.size > 0L)
+        art.palette
+    else if (theme.size > 0L) theme else if (resolved.size > 0L) resolved else defaultColors
+    val plan = DiagramDefinition(art)
+    plan.resolve()
+    val outline = art.source?.outline ?: if (theme.size > 0L) "FFFFFF" else ""
+    fun bordered(b: SmartBox): SmartBox = if (b.kind == "line" || b.opacity == 0.0 || b.nodeId == ""
+    )
+        b
+    else
+        b.{stroke: outline}
+    val info = smartArtLayoutInfo(art.layout)
+    val design = info?.family ?: art.layout
+    var geometry = if (plan.nodeKind != "" && plan.nodeKind != "none")
+        plan.nodeKind
+    else
+        info?.geometry ?: ""
+    fun orient(b: SmartBox, mirror: Boolean): SmartBox {
+        if (!mirror) return b
+        return b.{
+            x: width - b.x - b.width,
+            rotation: if (b.kind == "rightArrow" || b.kind == "leftArrow" || b.kind == "chevron")
+                180.0 - b.rotation
+            else
+                b.rotation,
+            flipY: if (b.kind == "line") !b.flipY else b.flipY,
+            adjustment: if (b.adjustment2.isSome)
+                Some(10800000.0 - b.adjustment2!!)
+            else
+                b.adjustment,
+            adjustment2: if (b.adjustment2.isSome)
+                Some(10800000.0 - (b.adjustment ?: 0.0))
+            else
+                None
+        }
+    }
+    // For geometry with a shared centre or variable sectors, solve all
+    // angles together so that insertion redistributes the complete turn.
+    if (info.isSome && plan.usesFixedSlots()) {
+        val layout = info!!
+        for (
+            special in [
+                "sectors",
+                "funnel",
+                "hexagoncluster",
+                "alternatinghexagons",
+                "gear",
+                "increasingarrowsprocess",
+                "increasingcircleprocess"
+            ]
+        ) {
+            if (layout.family != special) continue
+            val built = DiagramSurface(art, width, height, palette).preset(layout)
+            if (built.size > 0L)
+                return Array<SmartBox>(built.size) { i -> orient(bordered(built[i]), art.reversed) }
+        }
+    }
+    // Keep photo slots, connectors and captions in the same logical cell.
+    // Unlike a generic composite, these templates can expand beyond their
+    // example point count without replicating the background per point.
+    if (info.isSome && (plan.usesFixedSlots() || plan.algorithm == "")) {
+        val layout = info!!
+        val specialised = DiagramSurface(art, width, height, palette).structured(layout)
+        if (specialised.size > 0L)
+            return Array<SmartBox>(specialised.size) { i ->
+                orient(bordered(specialised[i]), art.reversed)
+            }
+    }
+    val explicit = plan.composite(width, height, palette)
+    if (explicit.size > 0L && (info.isNone || readable(art, explicit, width, height)))
+        return Array<SmartBox>(explicit.size) { i -> bordered(explicit[i]) }
+    val expanded = plan.arrange(width, height, palette)
+    if (expanded.size > 0L && (info.isNone || readable(art, expanded, width, height)))
+        return Array<SmartBox>(expanded.size) { i -> bordered(expanded[i]) }
+    val reflow = info.isSome &&
+        (explicit.size > 0L || expanded.size > 0L || plan.algorithm == "composite")
+    if (info.isSome) {
+        val built = DiagramSurface(art, width, height, palette).preset(info!!)
+        if (built.size > 0L)
+            return Array<SmartBox>(built.size) { i -> orient(bordered(built[i]), art.reversed) }
+        if (reflow || design == "treeH") geometry = info!!.geometry
+    }
+    val ink = art.source?.connector ?: ""
+    val connector = if (art.palette.size == 0L && ink != "") ink else palette[0L]
+    val boxes = ArrayList<SmartBox>()
+    val links = ArrayList<SmartBox>()
+    val n = count.toDouble()
+    fun box(i: Long, kind: String, x: Double, y: Double, w: Double, h: Double) {
+        val node = nodes[i]
+        val color = if (node.color != "" && art.palette.size == 0L)
+            node.color
+        else
+            palette[i % palette.size]
+        val size = smartFont(w, h, node.label, kind)
+        val adjustment = if (kind == "trapezoid") Some(width * 50000.0 / n / min(w, h)) else None
+        boxes
+            .add(
+                SmartBox(
+                    node.id, kind, x, y, w, h, color, node.label, size,
+                    opacity = if (art.layout == "relationship") 0.5 else 1.0, adjustment =
+                        adjustment
+                )
+            )
+    }
+    fun line(x1: Double, y1: Double, x2: Double, y2: Double) {
+        links
+            .add(
+                SmartBox(
+                    "", "line", min(x1, x2), min(y1, y2), abs(x1 - x2), abs(y1 - y2), connector,
+                    flipY = (x1 > x2) != (y1 > y2)
+                )
+            )
+    }
+    val dir = plan.param("linDir", "")
+    val key = if (reflow || design == "treeH" || design == "hierarchy")
+        design
+    else
+        when (plan.algorithm) {
+            case "lin" ->
+                if (dir == "fromB" || dir == "fromT")
+                    "vertical"
+                else if (art.layout == "chevron" || plan.nodeKind == "chevron")
+                    "chevron"
+                else
+                    "process"
+            case "hierRoot" -> "hierarchy"
+            case "hierChild" -> "hierarchy"
+            case "pyra" -> "pyramid"
+            case "snake" -> if (art.layout == "matrix") "matrix" else "list"
+            case "cycle" ->
+                if (art.layout == "radial" || art.layout == "relationship") art.layout else "cycle"
+            else -> family(art.layout)
+        }
+    val mirror = if (plan.algorithm == "lin" && dir != "")
+        dir == "fromR"
+    else if (plan.algorithm == "cycle" && plan.param("spanAng", "") != "")
+        false
+    else if (plan.algorithm == "snake" && plan.param("grDir", "") != "")
+        plan.param("grDir", "").endsWith("R")
+    else
+        art.reversed
+    val sideways = design ==
+        "treeH" ||
+        plan.param("hierAlign", "").startsWith("l") ||
+        plan.param("hierAlign", "").startsWith("r")
+    if (key == "hierarchy" || key == "treeH") {
+        val across = if (sideways) height else width
+        val down = if (sideways) width else height
+        // An assistant occupies a side branch of its manager's trunk.
+        // Reserve tiers for those branches before placing ordinary reports.
+        val parents = MutableArray<Long>(count) { _ -> -1L }
+        val last = MutableArray<Long>(65L) { _ -> -1L }
+        val assistants = MutableArray<Long>(count) { _ -> 0L }
+        val branch = MutableArray<Long>(count) { _ -> -1L }
+        val span = MutableArray<Long>(count) { _ -> 0L }
+        val widths = MutableArray<Long>(count) { _ -> 0L }
+        val row = MutableArray<Long>(count) { _ -> 0L }
+        val x = MutableArray<Double>(count) { _ -> 0.0 }
+        val cursor = MutableArray<Double>(count) { _ -> 0.0 }
+        for (i in 0L..<count) {
+            val level = nodes[i].level
+            val parent = last[level]
+            parents[i] = parent
+            last[level + 1L] = i
+            if (parent >=
+                0L &&
+                nodes[i].assistant &&
+                (i + 1L == count || nodes[i + 1L].level <= level)
+            ) {
+                branch[i] = assistants[parent]
+                assistants[parent] += 1L
+            }
+        }
+        var depth = 0L
+        for (i in 0L..<count) {
+            val boss = parents[i]
+            if (boss >= 0L) {
+                val skipped = if (branch[i] >= 0L) branch[i] / 2L else (assistants[boss] + 1L) / 2L
+                row[i] = row[boss] + 1L + skipped
+                depth = max(depth, row[i])
+            }
+        }
+        var total = 0L
+        var j = count
+        while (j > 0L) {
+            j -= 1L
+            span[j] = max(widths[j], if (assistants[j] > 0L) 2L else 1L)
+            if (branch[j] >= 0L) continue
+            if (parents[j] < 0L) total += span[j] else widths[parents[j]] += span[j]
+        }
+        val gap = max(0.0, plan.ratio("sp", "", 0.21))
+        // Layout definitions express height over width before the axis swap.
+        // A caption or a separator may have its own much smaller height.
+        val proposed = plan.ratio("h", "", 0.5)
+        val photo = art.layout ==
+            "CirclePictureHierarchy" ||
+            art.layout ==
+            "HalfCircleOrganizationChart"
+        val ratio = if (art.layout == "OrgChartCircle")
+            1.0
+        else if (art.layout == "OrgChartOval")
+            0.68
+        else if (photo) 1.28 else if (proposed < 0.22) 0.5 else proposed
+        val aspect = if (sideways) 1.0 / ratio else ratio
+        val w = min(
+            across / (total.toDouble() * (1.0 + gap) - gap),
+            down / (aspect + depth.toDouble() * (aspect + gap))
+        )
+        val h = w * aspect
+        val dx = w * (1.0 + gap)
+        val dy = w * (aspect + gap)
+        val top = (down - depth.toDouble() * dy) * 0.5
+        var left = (across - total.toDouble() * dx) * 0.5
+        for (i in 0L..<count) {
+            val boss = parents[i]
+            val size = span[i].toDouble() * dx
+            val y = top + row[i].toDouble() * dy
+            if (boss < 0L) {
+                x[i] = left + size * 0.5
+                left += size
+            } else if (branch[i] >= 0L) {
+                x[i] = x[boss] + (if (branch[i] % 2L == 0L) -0.5 else 0.5) * dx
+            } else {
+                x[i] = cursor[boss] + size * 0.5
+                cursor[boss] += size
+            }
+            cursor[i] = x[i] - widths[i].toDouble() * dx * 0.5
+            if (photo && !sideways) {
+                val diameter = min(w * 0.9, h * 0.7)
+                boxes
+                    .add(
+                        SmartBox(
+                            if (art.source.isSome) nodes[i].id else "", if (art.layout ==
+                                "HalfCircleOrganizationChart"
+                            )
+                                "roundRect"
+                            else
+                                "ellipse",
+                            x[i] - diameter * 0.5, y - h * 0.5, diameter, diameter, palette[
+                                i % palette.size
+                            ],
+                            opacity = 0.35, picture = true
+                        )
+                    )
+                box(i, "roundRect", x[i] - w * 0.5, y + h * 0.21, w, h * 0.29)
+            } else {
+                val kind = if (art.layout == "OrgChartCircle" || art.layout == "OrgChartOval")
+                    "ellipse"
+                else if (geometry == "") "rect" else geometry
+                box(i, kind, x[i] - w * 0.5, y - h * 0.5, w, h)
+            }
+            if (boss < 0L) continue
+            val from = top + row[boss].toDouble() * dy + h * 0.5
+            val junction = if (branch[i] >= 0L) y else y - dy * 0.5
+            line(x[boss], from, x[boss], junction)
+            if (x[boss] != x[i]) line(x[boss], junction, x[i], junction)
+            if (branch[i] < 0L) line(x[i], junction, x[i], y - h * 0.5)
+        }
+    } else if (key == "cycle" || key == "radial" || key == "relationship") {
+        val radius = min(width, height) * 0.5
+        val center = key == "radial"
+        val around = max(1.0, if (center) n - 1.0 else n)
+        val initial = plan.value("stAng", 0.0) * 0.017453292519943295 - 1.5707963267948966
+        val span = plan.value("spanAng", 360.0) * 0.017453292519943295
+        val step = span / (if (abs(span) < 6.283185 && around > 1.0) around - 1.0 else around)
+        val distanceFactor = (1.0 + plan.ratio("sibSp", "", 0.5)) /
+            max(0.001, abs(2.0 * sin(step * 0.5)))
+        var minX = 1.0
+        var maxX = -1.0
+        var minY = 1.0
+        var maxY = -1.0
+        for (i in 0L..<count) {
+            val a = initial + i.toDouble() * step
+            minX = min(minX, cos(a))
+            maxX = max(maxX, cos(a))
+            minY = min(minY, sin(a))
+            maxY = max(maxY, sin(a))
+        }
+        val defined = key ==
+            "cycle" &&
+            count >
+            1L &&
+            plan.algorithm ==
+            "cycle" &&
+            abs(step) >
+            0.0001
+        val d = if (defined)
+            min(
+                width / (1.0 + (maxX - minX) * distanceFactor),
+                height / (1.0 + (maxY - minY) * distanceFactor)
+            )
+        else if (count == 1L)
+            radius * 1.4
+        else if (key == "relationship") radius * 1.2 else min(radius * 0.76, radius * 3.0 / around)
+        val orbit = if (defined) distanceFactor * d else radius - d * 0.5
+        val ox = width * 0.5 - (if (defined) (minX + maxX) * orbit * 0.5 else 0.0)
+        val oy = height * 0.5 - (if (defined) (minY + maxY) * orbit * 0.5 else 0.0)
+        for (i in 0L..<count) {
+            val a = initial + (i.toDouble() - (if (center) 1.0 else 0.0)) * step
+            val distance = if ((center && i == 0L) || count == 1L) 0.0 else orbit
+            val x = ox + distance * cos(a)
+            val y = oy + distance * sin(a)
+            box(
+                i,
+                if (geometry != "") geometry else "ellipse",
+                x - d * 0.5,
+                y - d * 0.5,
+                d,
+                d
+            )
+            if (center && i > 0L) line(width * 0.5, height * 0.5, x, y)
+            if (key == "cycle" && count > 1L && (i + 1L < count || abs(span) >= 6.283185)) {
+                val b = a + step
+                val x2 = ox + orbit * cos(b)
+                val y2 = oy + orbit * sin(b)
+                val len = max(1.0, sqrt((x - x2) * (x - x2) + (y - y2) * (y - y2)) - d)
+                val length = if (defined) min(len, d * plan.ratio("w", "sibTrans", 0.25)) else len
+                val thick = if (defined) length * 1.35 else d * 0.28
+                links
+                    .add(
+                        SmartBox(
+                            "", "rightArrow", (x + x2 - length) * 0.5, (y + y2 - thick) * 0.5,
+                            length,
+                            thick, connector,
+                            rotation = atan2(y2 - y, x2 - x) * 57.29577951308232
+                        )
+                    )
+            }
+        }
+    } else if (key == "pyramid") {
+        val h = height / n
+        for (i in 0L..<count) {
+            val w = width * (i + 1L).toDouble() / n
+            val source = if (dir == "fromB") count - 1L - i else i
+            box(
+                source,
+                if (i == 0L) "triangle" else "trapezoid",
+                (width - w) * 0.5,
+                i.toDouble() * h,
+                w,
+                h
+            )
+        }
+    } else if (key == "matrix" || key == "list") {
+        var cols = 1L
+        while (cols * cols < count)
+            cols += 1L
+        val matrix = key == "matrix"
+        val snake = !matrix && plan.algorithm == "snake"
+        val column = plan.param("flowDir", "row") == "col"
+        val span = if (column) height else width
+        val extent = if (column) width else height
+        val ratio = if (column)
+            1.0 / max(0.01, plan.ratio("h", "", 0.6))
+        else
+            max(0.01, plan.ratio("h", "", 0.6))
+        val spacing = max(0.0, plan.ratio("w", "sibTrans", 0.1))
+        fun cellSize(c: Long): Double {
+            val r = ((count + c - 1L) / c).toDouble()
+            return min(
+                span / (c.toDouble() * (1.0 + spacing) - spacing),
+                extent / (r * (ratio + spacing) - spacing)
+            )
+        }
+        if (snake) {
+            for (c in 1L..count)
+                if (cellSize(c) > cellSize(cols)) cols = c
+        }
+        val rows = (count + cols - 1L) / cols
+        val side = min(width, height)
+        if (matrix)
+            links
+                .add(
+                    SmartBox(
+                        "", "diamond", (width - side) * 0.5, (height - side) * 0.5,
+                        side, side, connector, opacity = 0.45
+                    )
+                )
+        val spanX = if (matrix) side * 0.84 else width
+        val spanY = if (matrix) side * 0.84 else height
+        val dx = spanX / cols.toDouble()
+        val dy = spanY / rows.toDouble()
+        for (i in 0L..<count) {
+            val row = i / cols
+            val current = if (row == rows - 1L) count - row * cols else cols
+            if (snake) {
+                val u = cellSize(cols)
+                val forward = plan.param("contDir", "sameDir") == "sameDir" || row % 2L == 0L
+                val offset = when (plan.param("off", "ctr")) {
+                    case "l" -> 0.0
+                    case "r" -> 1.0
+                    else -> 0.5
+                }
+                val idx = if (forward) i % cols else current - 1L - i % cols
+                val a = (span - u * (current.toDouble() * (1.0 + spacing) - spacing)) *
+                    offset +
+                    idx.toDouble() *
+                    u *
+                    (1.0 + spacing)
+                val b = (extent - u * (rows.toDouble() * (ratio + spacing) - spacing)) *
+                    0.5 +
+                    row.toDouble() *
+                    u *
+                    (ratio + spacing)
+                val shape = if (plan.nodeKind != "") plan.nodeKind else "rect"
+                if (column) box(i, shape, b, a, u * ratio, u) else box(i, shape, a, b, u, u * ratio)
+                continue
+            }
+            val x = (i % cols).toDouble() * dx + (cols - current).toDouble() * dx * 0.5
+            box(
+                i,
+                if (geometry != "") geometry else "rect",
+                (width - spanX) * 0.5 + x + dx * 0.04,
+                (height - spanY) * 0.5 + row.toDouble() * dy + dy * 0.04,
+                dx * 0.92,
+                dy * 0.92
+            )
+        }
+    } else {
+        val vertical = key == "vertical"
+        val chevron = key == "chevron"
+        val gap = if (chevron) -0.1 else plan.ratio("w", "sibTrans", 0.4)
+        val unit = (if (vertical) height else width) / (n + (n - 1.0) * gap)
+        val w = if (vertical) min(width * 0.9, unit * 3.0) else unit
+        val h = if (vertical)
+            unit
+        else
+            min(
+                height * 0.9,
+                unit * (if (plan.nodeAspect > 0.0) plan.nodeAspect else if (chevron) 0.4 else 0.6)
+            )
+        for (i in 0L..<count) {
+            val pos = (if (dir == "fromB") count - 1L - i else i).toDouble() * unit * (1.0 + gap)
+            val x = if (vertical) (width - w) * 0.5 else pos
+            val y = if (vertical) pos else (height - h) * 0.5
+            val type = if (geometry != "") geometry else if (chevron) "chevron" else "roundRect"
+            box(i, type, x, y, w, h)
+            if (plan.corner.isSome) boxes[i] = boxes[i].{adjustment: plan.corner}
+            if (!chevron && gap > 0.0 && i + 1L < count)
+                links
+                    .add(
+                        SmartBox(
+                            "", if (vertical) "downArrow" else "rightArrow",
+                            if (vertical) width * 0.5 - unit * 0.1 else x + w + unit * gap * 0.25,
+                            if (vertical)
+                                (
+                                    if (dir == "fromB")
+                                        y - unit * gap * 0.78
+                                    else
+                                        y + h + unit * gap * 0.25
+                                )
+                            else
+                                height * 0.5 - unit * gap * 0.31,
+                            if (vertical) unit * 0.2 else unit * gap * 0.53, if (vertical)
+                                unit * gap * 0.53
+                            else
+                                unit * gap * 0.62, connector, flipY = dir == "fromB"
+                        )
+                    )
+        }
+    }
+    for (b in boxes)
+        links.add(b)
+    return Array<SmartBox>(links.size) { j ->
+        val b = bordered(links[j])
+        if (sideways && (key == "hierarchy" || key == "treeH"))
+            orient(
+                b.{
+                    x: b.y,
+                    y: b.x,
+                    width: b.height,
+                    height: b.width,
+                    size: smartFont(b.height, b.width, b.text, b.kind)
+                },
+                mirror
+            )
+        else
+            orient(b, mirror)
+    }
+}
+
+/** Resolve embedded point images using only internal data-part relationships.
+ * No filename from an imported package is ever used for disk access. */
+internal fun bindPictures(art: SmartArt, boxes: Array<SmartBox>): Array<SmartBox> {
+    val source = art.source ?: return boxes
+    if (source.data.media.size == 0L) return boxes
+    val assets = HashMap<String, Media>()
+    for (item in source.data.media)
+        assets[item.id] = item
+    val pictures = HashMap<String, Media>()
+    for (pt in source.root.child("ptLst").elements()) {
+        val blip = pt.child("spPr").child("blipFill").child("blip")
+        val key = blip.attributeNS(Some(rel), "embed") ?:
+            blip.attributeNS(Some(strict), "embed") ?:
+            continue
+        pictures[pt.attr("modelId")] = assets[key] ?: continue
+    }
+    val slots = HashMap<String, Boolean>()
+    for (box in boxes)
+        if (box.picture && box.nodeId != "") slots[box.nodeId] = true
+    return Array<SmartBox>(boxes.size) { i ->
+        val b = boxes[i]
+        val image = pictures[b.nodeId]
+        if (image.isSome &&
+            (b.picture || (slots[b.nodeId].isNone && b.opacity > 0.0 && b.kind != "line"))
+        )
+            b.{imageId: image!!.id, image: image!!.bytes, opacity: 1.0}
+        else
+            b
+    }
+}
+
+/** An imported composite may have a fixed number of slots or constraints
+ * intended only for a particular outline. Reject a partial solution if it
+ * hides text, places labels outside the frame or stacks multiple labels at
+ * the same position. Use the resizable design for this semantic family. */
+private fun readable(
+    art: SmartArt,
+    boxes: Array<SmartBox>,
+    width: Double,
+    height: Double
+): Boolean {
+    if (boxes.size == 0L) return false
+    val labels = HashMap<String, Boolean>()
+    val positions = ArrayList<SmartBox>()
+    val minimum = min(width, height) / max(20.0, art.nodes.size.toDouble() * 3.0)
+    var area = 0.0
+    for (i in 0L..<boxes.size) {
+        val b = boxes[i]
+        if (b.opacity > 0.0 && b.kind != "line") area += b.width * b.height
+        if (b.text == "" || boxes.size > 512L) continue
+        val x = b.x + b.width * 0.5
+        val y = b.y + b.height * 0.5
+        var backed = b.opacity > 0.0 || b.textColor != "FFFFFF"
+        for (j in 0L..<boxes.size) {
+            val mask = boxes[j]
+            if (i == j || mask.opacity == 0.0 || mask.kind == "line") continue
+            if (x < mask.x || x > mask.x + mask.width || y < mask.y || y > mask.y + mask.height)
+                continue
+            if (j < i)
+                backed = true
+            else if (mask.opacity >=
+                0.32 &&
+                mask.kind !=
+                "frame" &&
+                mask.kind !=
+                "donut" &&
+                mask.kind !=
+                "blockArc"
+            )
+                return false
+        }
+        if (!backed) return false
+    }
+    if (area < width * height * 0.07 && art.nodes.size > 1L) return false
+    for (b in boxes) {
+        if (b.width > width * 1.1 || b.height > height * 1.1) return false
+        if (b.text == "" || b.nodeId == "") continue
+        if (b.x < -0.5 || b.y < -0.5) return false
+        if (b.x + b.width > width + 0.5 || b.y + b.height > height + 0.5) return false
+        if (b.size < minimum || min(b.width, b.height) < minimum * 1.4) return false
+        if (labels[b.nodeId].isSome) return false
+        labels[b.nodeId] = true
+        if (positions.size < 256L) {
+            for (prior in positions) {
+                val dx = abs((b.x - prior.x) + (b.width - prior.width) * 0.5)
+                val dy = abs((b.y - prior.y) + (b.height - prior.height) * 0.5)
+                val font = min(prior.size, b.size)
+                if (dy < font * 1.12 && dx < font * 2.1) return false
+            }
+            positions.add(b)
+        }
+    }
+    for (node in art.nodes)
+        if (node.label != "" && labels[node.id].isNone) return false
+    return true
+}

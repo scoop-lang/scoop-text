@@ -20,7 +20,7 @@ internal fun Paper.withBandText(isHeader: Boolean, value: String): Paper {
         if (isHeader) d.header.withText(value) else d.header,
         if (isHeader) d.footer else d.footer.withText(value),
         d.title, d.evenOdd, d.above, d.below, d.firstNumber, d.continuous, d.gridMode, d.linePitch,
-        d.gridInTables, d.page, d.headerClearance
+        d.gridInTables, d.page, d.headerClearance, d.numberFormat
     )
     return changed.{decor: Some(next)}
 }
@@ -30,11 +30,6 @@ internal fun documentCommand(editor: Editor, name: String, page: Long, clipboard
     val paper = doc.paper
     val at = editor.range.start
     when (name) {
-        case "目录" -> {
-            editor.setPaper(paper.{contents: !paper.contents})
-            return if (paper.contents) "已移除目录" else "目录已生成，请翻至首页"
-        }
-
         case "脚注" -> {
             if (clipboard == "") return "先复制注释内容"
             editor.annotate(NoteKind.Footnote, clipboard)

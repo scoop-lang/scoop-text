@@ -1,0 +1,119 @@
+package scoop.office.pptx
+
+import scoop.xml.*
+import scoop.text.*
+import scoop.office.xlsx.*
+import scoop.collections.*
+
+/** Presentation-specific DrawingML details kept apart from the editable series. */
+public struct PptxDataLabel(
+    val text: String = "",
+    val font: PptxFont = PptxFont(),
+    val dx: Double = 0.0,
+    val dy: Double = 0.0,
+    val hidden: Boolean = false,
+    val manual: Boolean = false,
+    val position: String = "",
+    val xMode: String = "factor",
+    val yMode: String = "factor"
+)
+
+public struct PptxChartStyle(
+    val colors: Array<String>,
+    val points: Array<String>,
+    val labels: Array<PptxDataLabel>,
+    val hole: Double,
+    val angle: Double,
+    val gap: Double,
+    val overlap: Double,
+    val category: PptxFont,
+    val value: PptxFont,
+    val categories: Boolean,
+    val values: Boolean,
+    val grid: Boolean,
+    val percent: Boolean,
+    val markers: Boolean,
+    val stroke: Double,
+    val fill: String
+)
+
+private fun XmlElement.decimal(key: String): Double {
+    val n = child(key).str("val").toDoubleOrNone() ?: return 0.0
+    return if (n.isFinite() && n >= -2.0 && n <= 2.0) n else 0.0
+}
+
+internal fun Theme.chartStyle(bytes: Array<Byte>, chart: XlsxChart): PptxChartStyle? {
+    val root = Xml.parse(bytes).root
+    val plot = root.child("chart").child("plotArea")
+    val series = ArrayList<XmlElement>()
+    var group = blank
+    for (e in plot.elements()) {
+        if (!e.localName.endsWith("Chart")) continue
+        if (group !== blank) return None
+        group = e
+        for (s in e.elements())
+            if (s.localName == "ser") series.add(s)
+    }
+    if (series.size == 0L || series.size != chart.series.size) return None
+    val ordered = series.sortedBy { s -> s.child("order").number("val") }
+    val base = ordered[0L]
+    val defaults = PptxFont(10.0, color = "595959")
+    val colors = Array<String>(ordered.size) { i ->
+        val props = ordered[i].child("spPr")
+        val ink = if (chart.kind == "line") props.child("ln") else props
+        val accent = "accent" + ((i % 6L) + 1L).toString()
+        brush(ink, scheme(accent, chart.series[i].color)).color
+    }
+    val pts = HashMap<Long, String>()
+    val labels = HashMap<Long, PptxDataLabel>()
+    val data = if (base.child("dLbls") !== blank) base.child("dLbls") else group.child("dLbls")
+    val font = apply(data.child("txPr").first("defRPr"), defaults)
+    for (e in base.elements()) {
+        if (e.localName != "dPt") continue
+        pts[e.child("idx").number("val")] = brush(e.child("spPr")).color
+    }
+    for (e in data.elements()) {
+        if (e.localName != "dLbl") continue
+        val rich = e.child("tx").child("rich")
+        val manual = e.child("layout").child("manualLayout")
+        val f = apply(
+            rich.first("rPr"),
+            apply(rich.first("defRPr"), apply(e.child("txPr").first("defRPr"), font))
+        )
+        labels[e.child("idx").number("val")] = PptxDataLabel(
+            rich.textContent,
+            f,
+            manual.decimal("x"),
+            manual.decimal("y"),
+            e.child("delete").flag("val"), manual !== blank,
+            e.child("dLblPos").str("val", data.child("dLblPos").str("val")),
+            manual.child("xMode").str("val", "factor"), manual.child("yMode").str("val", "factor")
+        )
+    }
+    val cat = plot.child("catAx")
+    val axis = plot.child("valAx")
+    val n = if (chart.kind == "pie" || chart.kind == "doughnut")
+        chart.series[0L].values.size
+    else
+        0L
+    return Some(
+        PptxChartStyle(
+            colors, Array<String>(n) { i ->
+                pts[i] ?: scheme("accent" + ((i % 6L) + 1L).toString(), colors[0L])
+            }, Array<PptxDataLabel>(n) { i -> labels[i] ?: PptxDataLabel(font = font) },
+            group.child("holeSize").number("val", 50L).toDouble() / 100.0,
+            group.child("firstSliceAng").number("val").toDouble(),
+            group.child("gapWidth").number("val", 150L).toDouble() / 100.0,
+            group.child("overlap").number("val").toDouble() / 100.0,
+            apply(cat.child("txPr").first("defRPr"), defaults), apply(
+                axis.child("txPr").first("defRPr"),
+                defaults
+            ),
+            !cat.child("delete").flag("val") && cat.child("tickLblPos").str("val") != "none",
+            !axis.child("delete").flag("val") && axis.child("tickLblPos").str("val") != "none",
+            axis.child("majorGridlines") !== blank, data.child("showPercent").flag("val"),
+            group.child("marker").flag("val"), base.child("spPr").child("ln").emu("w", 2.25),
+            brush(root.child("spPr")).color
+        )
+    )
+}

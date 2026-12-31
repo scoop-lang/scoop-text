@@ -1,0 +1,496 @@
+package scoop.document.editor
+
+import scoop.collections.HashMap
+import scoop.office.docx.*
+import scoop.text.*
+import scoop.text.layout.*
+
+// A hidden Word bookmark identifies each editable TOC independently of its
+// paragraph styles. Restyling an entry must not detach it from the directory.
+private val contentsPrefix = "_ScoopTOC"
+
+internal fun isContentsEntry(name: String): Boolean {
+    val key = name.lowercaseAscii().replace(" ", "")
+    val number = if (key.startsWith("toc"))
+        key.substringAfter("toc")
+    else if (key.startsWith("目录")) key.substringAfter("目录") else return false
+    return (number.toLongOrNone() ?: 0L) in 1L..9L
+}
+
+internal fun Story.contentsEntry(index: Long): Boolean {
+    val id = formats[index].sourceStyle
+    val style = styleSheet?.lookup(id) ?: None
+    return isContentsEntry(style?.name ?: id)
+}
+
+private fun Note.contentsId(): Long {
+    if (kind != NoteKind.Bookmark || !text.startsWith(contentsPrefix)) return 0L
+    return text.substringAfter(contentsPrefix).toLongOrNone() ?: 0L
+}
+
+private fun Story.contentsName(cut: ByteRange, update: Boolean): String {
+    var serial = 1L
+    for (note in notes) {
+        val id = note.contentsId()
+        if (id <= 0L) continue
+        if (update && note.range.start >= cut.start && note.range.end <= cut.end) return note.text
+        serial = maxSize(serial, id + 1L)
+    }
+    return contentsPrefix + serial.toString()
+}
+
+internal val defaultContents = DocxField(" TOC \\o \"1-3\" \\h \\z \\u ")
+
+internal struct ContentsSite(val range: ByteRange, val field: DocxField, val title: Boolean)
+
+/** Earlier Scoop releases marked the title and result with a hidden
+ * bookmark. Upgrade only those directories, never ordinary styled text. */
+internal fun Story.exportedFields(): Array<WordField> {
+    val out = ArrayList<WordField>()
+    for (field in wordFields)
+        out.add(field)
+    for (note in notes) {
+        if (note.contentsId() <= 0L || note.range.start == note.range.end) continue
+        val r = note.range
+        var found = false
+        for (f in wordFields)
+            if (f.value.kind == "TOC" && f.range.start >= r.start && f.range.start <= r.end)
+                found = true
+        if (found) continue
+        val rows = paragraphs(input)
+        val first = blockAt(rows, r.start)
+        val start = minSize(r.end, rows[first].end + 1L)
+        out.add(WordField(ByteRange(start, r.end), defaultContents))
+    }
+    return if (out.size == wordFields.size) wordFields else out.orderedFields()
+}
+
+internal fun Story.contentsAt(at: Long): ContentsSite? {
+    val rows = paragraphs(input)
+    var single: ContentsSite? = None
+    var count = 0L
+    for (f in exportedFields()) {
+        if (f.value.kind != "TOC") continue
+        val r = f.range
+        var site = ContentsSite(r, f.value, false)
+        for (n in notes) {
+            if (n.contentsId() <= 0L || n.range.start > r.start || n.range.end < r.start) continue
+            val start = rows[blockAt(rows, n.range.start)].start
+            val end = rows[blockAt(rows, maxSize(n.range.end, r.end))].end
+            site = ContentsSite(ByteRange(start, end), f.value, true)
+            break
+        }
+        if (at >= site.range.start && at <= site.range.end) return Some(site)
+        single = Some(site)
+        count += 1L
+    }
+    return if (count == 1L) single else None
+}
+
+private fun DocxStyleSheet.contentsStyle(level: Long): String {
+    val id = if (level == 0L) "TOCHeading" else "TOC" + level.toString()
+    if (lookup(id)?.kind == Some("paragraph")) return id
+    val name = if (level == 0L) "目录标题" else "目录 " + level.toString()
+    val english = if (level == 0L) "toc heading" else "toc " + level.toString()
+    for (style in definitions)
+        if (style.kind ==
+            "paragraph" &&
+            (style.name == name || style.name.lowercaseAscii() == english)
+        )
+            return style.id
+    var key = id
+    while (lookup(key)?.kind != None)
+        key += "_"
+    return key
+}
+
+// Reuse localized definitions and create missing styles through the
+// deepest level requested by this field.
+private fun Story.contentsSheet(depth: Long): DocxStyleSheet {
+    val sheet = styles()
+    val base = sheet.defaultId("paragraph")
+    val entries = ArrayList<DocxNamedStyle>()
+    for (entry in sheet.definitions)
+        entries.add(entry)
+    for (level in 0L..depth) {
+        val id = sheet.contentsStyle(level)
+        if (sheet.lookup(id)?.kind != None) continue
+        val heading = level == 0L
+        val properties = if (heading)
+            DocxParagraphStyle(font = docxFont(title), after = 9.0, keepNext = true)
+        else
+            DocxParagraphStyle(left = 12.0 * (level - 1L).toDouble(), after = 4.5)
+        entries
+            .add(
+                DocxNamedStyle(
+                    id, if (heading) "目录标题" else "目录 " + level.toString(),
+                    basedOn = base, next = base, properties = properties,
+                    defined = if (heading)
+                        styleSize or
+                            styleBold or
+                            styleColor or
+                            styleKeepNext or
+                            styleAfter or
+                            styleHeading
+                    else
+                        styleLeft or styleAfter or styleHeading
+                )
+            )
+    }
+    return if (entries.size == sheet.definitions.size)
+        sheet
+    else
+        DocxStyleSheet(entries.toArray(), sheet.defaults)
+}
+
+private fun Story.contentsWidth(index: Long): Double {
+    var columns = paper.columns
+    var width = paper.bodyWidth
+    var gap = paper.gap
+    for (i in 0L..index) {
+        val f = formats[i]
+        columns = f.sectionColumns ?: columns
+        val page = (f.section?.page ?: None) ?: continue
+        width = page.bodyWidth
+        gap = page.gap
+    }
+    return (width - gap * (columns - 1L).toDouble()) / columns.toDouble()
+}
+
+private struct ContentsEntry(
+    val level: Long,
+    val label: String,
+    val page: String,
+    val target: String,
+    val range: ByteRange
+)
+
+private fun Story.contentsEntries(options: ContentsOptions, book: Book?, numbers: Boolean): Array<
+    ContentsEntry
+> {
+    val rows = paragraphs(input)
+    val markers = listMarkers(this)
+    val sheet = styles()
+    val list = ArrayList<ContentsEntry>()
+    val names = HashMap<String, Boolean>()
+    val existing = HashMap<Long, String>()
+    var scope = ByteRange(0L, length)
+    for (n in notes) {
+        if (n.kind != NoteKind.Bookmark) continue
+        names[n.text] = true
+        if (n.text == options.bookmark) scope = n.range
+        if (n.text.startsWith("_Toc")) existing[blockAt(rows, n.range.start)] = n.text
+    }
+    var id = 1L
+    for (i in 0L..<rows.size) {
+        val row = rows[i]
+        val level = options.level(formats[i], sheet)
+        if (level <= 0L || row.start < scope.start || row.start >= scope.end) continue
+        var inField = false
+        for (f in wordFields)
+            if (f.value.kind == "TOC" && row.start >= f.range.start && row.start < f.range.end)
+                inField = true
+        if (inField) continue
+        val marker = markers[i]
+        // A manual page/column break can be the first character of a
+        // heading. Its leading caret belongs to the preceding page.
+        val raw = text(row)
+        var offset = row.start
+        for (ch in raw) {
+            if (ch != '\u{c}' && ch != '\u{b}' && ch != '\t' && ch != ' ') break
+            offset += 1L
+        }
+        val labelText = raw
+            .replace("\t", " ")
+            .replace("\u{2028}", " ")
+            .replace("\u{c}", "")
+            .replace("\u{b}", "")
+            .replace("\n", " ")
+            .trim()
+        if (labelText == "") continue
+        val label = if (marker == "") labelText else marker + " " + labelText
+        val piece = book?.locate(Position(offset, Affinity.Downstream)) ?: None
+        val page = if (!numbers || !options.numbers(level))
+            ""
+        else if (piece?.page != None) book!!.pageLabel(piece!!.page) else "1"
+        while (names["_Toc" + id.toString()] != None)
+            id += 1L
+        val target = existing[i] ?: "_Toc" + id.toString()
+        names[target] = true
+        list.add(ContentsEntry(level, label, page, target, ByteRange(offset, row.end)))
+    }
+    return list.toArray()
+}
+
+private fun Story.withTargets(entries: Array<ContentsEntry>): Story {
+    val marked = ArrayList<Note>()
+    val names = HashMap<String, Boolean>()
+    for (n in notes) {
+        marked.add(n)
+        if (n.kind == NoteKind.Bookmark) names[n.text] = true
+    }
+    for (item in entries)
+        if (names[item.target] == None) marked.add(Note(item.range, NoteKind.Bookmark, item.target))
+    return if (marked.size == notes.size) this else this.{notes: marked.toArray()}
+}
+
+private class ContentsEdit(
+    private val doc: Story,
+    private val site: ContentsSite,
+    private val options: ContentsOptions,
+    private val update: Boolean,
+    private val version: Long
+) {
+    private val cut = site.range
+    private val rows = paragraphs(doc.input)
+    private val first = blockAt(rows, cut.start)
+    private val last = blockAt(rows, cut.end)
+    private val prefix = !update && cut.start != rows[first].start
+    private val suffix = !update && cut.end != rows[last].end
+    private val trailing = update &&
+        !site.title &&
+        cut.end >
+        cut.start &&
+        cut.end ==
+        rows[last].start
+    private val sheet = doc.contentsSheet(options.depth)
+    private val source = doc.{styleSheet: Some(sheet), paper: doc.paper.{contents: false}}
+    private val width = doc.contentsWidth(first)
+    private val name = doc.contentsName(cut, update)
+    private val styles = Array<Format>(options.depth + 1L) { level ->
+        val id = sheet.contentsStyle(level)
+        val f = importedFormat(sheet.resolve(id), fromPoints(doc.paper.defaultTabStop ?: 36.0))
+        val rule = f.{heading: 0L}
+        if (level == 0L || rule.paragraph.tabs.size > 0L)
+            rule
+        else
+            rule.{
+                paragraph: rule.paragraph.{tabs: [TabStop(width, TabAlignment.End, leader = ".")]}
+            }
+    }
+
+    // Refreshing can insert earlier headings or reorder chapters. Associate
+    // direct formatting and PAGEREF switches with the destination bookmark.
+    private val linkedRows = HashMap<String, Long>()
+    init {
+        if (update)
+            for (n in doc.notes)
+                if (n.kind ==
+                    NoteKind.Link &&
+                    n.text.startsWith("#") &&
+                    n.range.start >=
+                    cut.start &&
+                    n.range.end <=
+                    cut.end
+                )
+                    linkedRows[n.text.substring(1L)] = blockAt(rows, n.range.start)
+    }
+
+    fun build(entries: Array<ContentsEntry>): Revision {
+        val buffer = RichBuffer()
+        val rules = ArrayList<Format>()
+        val notes = ArrayList<Note>()
+        val fields = ArrayList<WordField>()
+        fun add(text: String, face: RunStyle) {
+            val range = ByteRange(0L, text.byteLength)
+            // The same metrics as DOCX import, including a Latin-only
+            // entry in an East Asian paragraph and its page reference.
+            val family = if (face.font.families.size == 0L) "" else face.font.families[0L]
+            val latin = westernLineBox(family, text)
+            val run = if (latin == None || text == "\n") face else face.{lineBoxEm: latin}
+            buffer.add(plainParagraph(doc.input.stamp, text, run), range)
+        }
+        fun keep(range: ByteRange) {
+            val delta = buffer.length - range.start
+            buffer.addStory(doc, range)
+            for (note in doc.notes) {
+                val r = note.range
+                if (r.start < range.start || r.end > range.end) continue
+                if (note.contentsId() >
+                    0L ||
+                    (note.kind == NoteKind.Link && note.text.startsWith("#"))
+                )
+                    continue
+                notes.add(note.{range: r.plusBytes(delta)})
+            }
+        }
+        val before = doc.formats[first]
+        if (prefix) {
+            rules.add(before)
+            add("\n", doc.input.styleAt(cut.start))
+        }
+        val start = buffer.length
+        if (site.title) {
+            val heading = if (update)
+                before.{heading: 0L}
+            else if (prefix)
+                styles[0L]
+            else
+                styles[0L].{
+                    start: before.start,
+                    sectionColumns: before.sectionColumns,
+                    section: before.section
+                }
+            rules.add(heading)
+            if (update && rows[first].start < rows[first].end)
+                keep(rows[first])
+            else
+                add("目录", source.styleRun(heading))
+        }
+        // A field with an empty result still owns a paragraph in Word.
+        // Otherwise the first generated entry would be appended to its title.
+        val titleEnd = buffer.length
+        if (entries.size == 0L) {
+            if (site.title) {
+                rules.add(styles[1L])
+                add("\n", source.styleRun(styles[1L]))
+            } else
+                rules.add(before.{heading: 0L})
+        }
+        var fieldStart = buffer.length
+        for (i in 0L..<entries.size) {
+            val item = entries[i]
+            val byName = linkedRows[item.target]
+            val old = byName ?: first + i + (if (site.title) 1L else 0L)
+            val existing = update &&
+                old <=
+                last &&
+                (!trailing || old < last) &&
+                (linkedRows.size == 0L || byName != None)
+            val label = if (existing) doc.input.index.slice(rows[old]).substringBefore('\t') else ""
+            val same = existing && label == item.label
+            val rule = if (existing && (same || doc.contentsEntry(old)))
+                doc.formats[old].{heading: 0L}
+            else
+                styles[item.level]
+            rules.add(rule)
+            val face = if (existing && rows[old].start < rows[old].end)
+                doc.input.styleAt(rows[old].start)
+            else
+                source.styleRun(rule)
+            if (site.title || i > 0L) add("\n", face)
+            val begin = buffer.length
+            if (i == 0L) fieldStart = begin
+            if (same)
+                keep(ByteRange(rows[old].start, rows[old].start + label.byteLength))
+            else
+                add(item.label, face)
+            if (item.page != "") {
+                val tail = if (existing)
+                    ByteRange(rows[old].start + label.byteLength, rows[old].end)
+                else
+                    ByteRange(0L, 0L)
+                val pageFace = if (tail.start < tail.end) doc.input.styleAt(tail.start) else face
+                val separator = options.separator
+                add(separator, pageFace)
+                val pageStart = buffer.length
+                val saved = tail.start + separator.byteLength
+                if (same && doc.input.index.slice(tail) == separator + item.page)
+                    keep(ByteRange(saved, tail.end))
+                else
+                    add(
+                        item.page,
+                        if (saved < tail.end && separator == "\t")
+                            doc.input.styleAt(saved)
+                        else
+                            pageFace
+                    )
+                var code = DocxField(
+                    " PAGEREF " + item.target + (if (options.links) " \\h " else " ")
+                )
+                for (f in doc.wordFields)
+                    if (f.value.kind ==
+                        "PAGEREF" &&
+                        f.range.start >=
+                        tail.start &&
+                        f.range.end <=
+                        tail.end &&
+                        f
+                            .value
+                            .instruction
+                            .trim()
+                            .substringAfter(' ')
+                            .trim()
+                            .substringBefore(' ') ==
+                        item.target
+                    )
+                        code = f.value
+                fields.add(WordField(ByteRange(pageStart, buffer.length), code))
+            }
+            if (options.links)
+                notes.add(Note(ByteRange(begin, buffer.length), NoteKind.Link, "#" + item.target))
+        }
+        // Word commonly stores the closing delimiter by itself at the
+        // beginning of the following paragraph. Keep that paragraph's style.
+        if (trailing) {
+            rules.add(doc.formats[last])
+            add("\n", doc.input.styleAt(cut.end))
+        }
+        val end = buffer.length
+        if (site.title) notes.add(Note(ByteRange(start, end), NoteKind.Bookmark, name))
+        fields.add(WordField(ByteRange(fieldStart, end), site.field))
+        if (suffix) {
+            val after = doc.formats[last]
+            rules
+                .add(
+                    if (first == last)
+                        after.{
+                            start: Start.Flow,
+                            sectionColumns: None,
+                            section: None,
+                            listRestart: false
+                        }
+                    else
+                        after
+                )
+            add("\n", doc.input.styleAt(cut.end))
+        }
+        val input = buffer.build(doc.input.stamp, doc.input.base, doc.input.style)
+        val part = Story(
+            input,
+            rules.toArray(),
+            notes = notes.toArray(),
+            characters = buffer.characters(), wordFields = fields.orderedFields()
+        )
+        val next = source.replace(cut, input, version, Some(part), removeAnchors = true)
+        val caret = if (entries.size == 0L && site.title) titleEnd else end
+        return Revision(next, collapsed(cut.start + caret))
+    }
+}
+
+/** Resolve the outline after splitting the selected paragraph, then paginate
+ * with the actual directory in place. Publish only the final splice. */
+internal fun contentsRevision(
+    doc: Story,
+    site: ContentsSite,
+    update: Boolean,
+    version: Long,
+    host: LayoutEngine?
+): Revision {
+    val options = ContentsOptions(site.field)
+    val edit = ContentsEdit(doc, site, options, update, version)
+    val draft = edit.build([])
+    val initial = draft.doc.contentsEntries(options, None, true)
+    if (initial.size == 0L) return draft
+    fun paginate(layout: LayoutEngine): Revision {
+        var entries = initial
+        var next = edit.build(entries)
+        val pages = WordLayout(layout)
+        for (_ in 0L..<3L) {
+            val book = pages.layout(next.doc.staticControls(layout))
+            val fresh = next.doc.contentsEntries(options, Some(book), true)
+            var stable = fresh.size == entries.size
+            if (stable)
+                for (i in 0L..<entries.size)
+                    if (fresh[i].page != entries[i].page) stable = false
+            if (stable) break
+            entries = fresh
+            next = edit.build(entries)
+        }
+        // Resolve the targets against the final text, after the TOC expanded.
+        return next.{doc: next.doc.withTargets(next.doc.contentsEntries(options, None, false))}
+    }
+    // Direct editor clients may have no open window. Still provide a valid
+    // cached result and PAGEREF fields when exporting their documents.
+    return if (host.isNone) engine(fonts()).use { layout -> paginate(layout) } else paginate(host!!)
+}

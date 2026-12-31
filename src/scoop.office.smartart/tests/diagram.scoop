@@ -1,0 +1,74 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.test.*
+
+@Test private class DiagramTests {
+    @Test fun outlinesKeepParentIdsAndSubtrees() {
+        val doc = newSmartArt("头\n\t甲\n\t\t组\n\t乙\n尾", "hierarchy")
+        val down = smartArtEdit(doc, 1L, "down")
+        assertEquals("头\n\t乙\n\t甲\n\t\t组\n尾", down.outline())
+        assertEquals(doc.nodes[1L].id, down.nodes[2L].id)
+        assertEquals(down.nodes[2L].id, down.connections[3L].from)
+        assertEquals(doc.outline(), smartArtEdit(down, 2L, "up").outline())
+        val assistant = smartArtEdit(doc, 0L, "assistant", "助理")
+        assertTrue(assistant.nodes[4L].assistant)
+        assertEquals(doc.outline(), smartArtEdit(assistant, 4L, "remove").outline())
+        val shortened = smartArtEdit(doc, 1L, "remove")
+        assertEquals("头\n\t乙\n尾", shortened.outline())
+        assertEquals("头\n\t乙\n\t尾", smartArtEdit(shortened, 2L, "demote").outline())
+        assertEquals("头\n乙\n尾", smartArtEdit(shortened, 1L, "promote").outline())
+        assertEquals("甲", doc.nodes[1L].label)
+    }
+
+    @Test fun assistantUsesATierAboveTheOrdinaryReports() {
+        val boss = newSmartArt("总部\n\t产品\n\t研发\n\t运营", "hierarchy")
+        val art = smartArtEdit(boss, 0L, "assistant", "助理")
+        val boxes = layoutSmartArt(art, 828.0, 343.0)
+        val nodes = boxes.filter { item -> item.nodeId != "" }.toArray()
+        assertEquals(5L, nodes.size)
+        val assistant = nodes[4L]
+        assertEquals("助理", assistant.text)
+        assertTrue(assistant.x < nodes[0L].x)
+        assertTrue(assistant.y >= nodes[0L].y + nodes[0L].height)
+        assertTrue(assistant.y + assistant.height <= nodes[1L].y)
+        assertEquals(nodes[1L].y, nodes[3L].y)
+        assertTrue(nodes[3L].x + nodes[3L].width <= 828.00001)
+        val flip = layoutSmartArt(smartArtDesign(art, art.layout, true), 828.0, 343.0)
+        assertTrue(flip[flip.size - 1L].x > 414.0)
+    }
+
+    @Test fun insertionAndValidation() {
+        val a = newSmartArt("甲\n乙")
+        val b = smartArtOutline(a, "甲\n中\n乙")
+        assertEquals(a.nodes[1L].id, b.nodes[2L].id)
+        assertEquals("新\n甲\n乙", smartArtEdit(a, 0L, "before", "新").outline())
+        assertEquals("甲\n新\n乙", smartArtEdit(a, 0L, "after", "新").outline())
+        assertEquals("甲\n\t新\n乙", smartArtEdit(a, 0L, "child", "新").outline())
+        assertFailsWith<IllegalArgumentException> { smartArtOutline(a, "甲\n\t\t乙") }
+        assertFailsWith<IllegalArgumentException> { smartArtEdit(newSmartArt("一"), 0L, "remove") }
+        assertFailsWith<IllegalArgumentException> { smartArtDesign(a, "unknown") }
+        assertFailsWith<IllegalArgumentException> { smartArtDesign(a, palette = ["purple"]) }
+    }
+
+    @Test fun everyLayoutMapsAllSemanticNodes() {
+        for (name in smartArtLayouts()) {
+            val art = newSmartArt("甲\n乙\n丙\n丁", name)
+            val boxes = layoutSmartArt(art, 480.0, 270.0)
+            val reversed = layoutSmartArt(smartArtDesign(art, name, true, ["FF0000"]), 480.0, 270.0)
+            assertEquals(boxes.size, reversed.size)
+            var count = 0L
+            for (i in 0L..<boxes.size) {
+                val box = boxes[i]
+                if (box.nodeId == "") continue
+                assertEquals(art.nodes[count].id, box.nodeId)
+                assertTrue(box.width > 0.0 && box.height > 0.0 && box.size > 0.0)
+                assertTrue(box.x >= -0.001 && box.y >= -0.001)
+                assertEquals("FF0000", reversed[i].fill)
+                assertEquals(480.0 - box.x - box.width, reversed[i].x)
+                count += 1L
+            }
+            assertEquals(4L, count)
+        }
+    }
+}

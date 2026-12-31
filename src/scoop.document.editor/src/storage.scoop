@@ -139,6 +139,20 @@ private fun readStyle(a: JsonValue): RunStyle {
     }
 }
 
+private fun storedDocxTab(tab: DocxTab): JsonValue = jsonArray {
+    add(real(tab.distance))
+    add(str(tab.alignment))
+    if (tab.leader != "") add(str(tab.leader))
+}
+
+private fun tabLeader(tab: JsonValue): String = if (tab.size > 2L) tab[2L].asString() else ""
+
+private fun loadedDocxTab(tab: JsonValue): DocxTab = DocxTab(
+    tab.realAt(0L),
+    tab[1L].asString(),
+    tabLeader(tab)
+)
+
 private fun storedLines(lines: Array<BandLine>): JsonValue = jsonArray {
     for (line in lines)
         add(
@@ -153,12 +167,7 @@ private fun storedLines(lines: Array<BandLine>): JsonValue = jsonArray {
                 add(
                     jsonArray {
                         for (tab in line.tabs)
-                            add(
-                                jsonArray {
-                                    add(real(tab.distance))
-                                    add(str(tab.alignment))
-                                }
-                            )
+                            add(storedDocxTab(tab))
                     }
                 )
                 add(flag(line.positional))
@@ -200,9 +209,7 @@ private fun loadLines(value: JsonValue): Array<BandLine> = Array<BandLine>(value
             after: a.realAt(4L),
             leading: a.realAt(5L),
             rule: a[6L].asString(),
-            tabs: Array<DocxTab>(a[7L].size) { j ->
-                DocxTab(a[7L][j].realAt(0L), a[7L][j][1L].asString())
-            },
+            tabs: Array<DocxTab>(a[7L].size) { j -> loadedDocxTab(a[7L][j]) },
             positional: a[8L].asBoolean(),
             implicitSpacing: a.size > 9L && a[9L].asBoolean(),
             cachedFields: if (a.size > 10L)
@@ -262,7 +269,9 @@ private fun decoration(d: PageDecor): JsonValue = jsonArray {
         "" ||
         d.linePitch >
         0.0 ||
-        d.gridInTables
+        d.gridInTables ||
+        d.numberFormat !=
+        ""
     if (d.continuous || extra) {
         add(num(d.firstNumber ?: -1L))
         add(flag(d.continuous))
@@ -281,7 +290,8 @@ private fun decoration(d: PageDecor): JsonValue = jsonArray {
                 add(real(f.top))
                 add(real(f.bottom))
             }
-            if (d.headerClearance != 0.0) add(real(d.headerClearance))
+            if (d.headerClearance != 0.0 || d.numberFormat != "") add(real(d.headerClearance))
+            if (d.numberFormat != "") add(str(d.numberFormat))
         }
     } else if (d.firstNumber != None) add(num(d.firstNumber!!))
 }
@@ -308,7 +318,10 @@ private fun loadDecoration(value: JsonValue?): PageDecor? {
                 )
             else
                 None,
-            if (a.size == 12L) a.realAt(11L) else if (a.size > 19L) a.realAt(19L) else 0.0
+            if (a.size == 12L || a.size == 13L)
+                a.realAt(11L)
+            else if (a.size > 19L) a.realAt(19L) else 0.0,
+            if (a.size == 13L) a[12L].asString() else if (a.size > 20L) a[20L].asString() else ""
         )
     )
 }
@@ -466,7 +479,7 @@ private fun loadTabs(value: JsonValue?): Array<TabStop> {
     val tabs = value ?: return []
     return Array<TabStop>(tabs.size) { i ->
         val tab = tabs[i]
-        TabStop(tab.realAt(0L), tabTypes[tab.index(1L, tabTypes.size)])
+        TabStop(tab.realAt(0L), tabTypes[tab.index(1L, tabTypes.size)], leader = tabLeader(tab))
     }
 }
 
@@ -498,6 +511,7 @@ private fun rule(f: Format): JsonValue = jsonObject {
                         jsonArray {
                             add(real(tab.distance))
                             add(tag(tabTypes) { candidate -> candidate == tab.alignment })
+                            if (tab.leader != "") add(str(tab.leader))
                         }
                     )
             }
@@ -716,6 +730,22 @@ private fun storyData(doc: Story): JsonValue {
                 }
             )
         if (doc.validFields()) add("pageFields", flag(true))
+        if (doc.wordFields.size > 0L)
+            add(
+                "wordFields",
+                jsonArray {
+                    for (field in doc.wordFields)
+                        add(
+                            jsonArray {
+                                add(num(field.range.start))
+                                add(num(field.range.end))
+                                add(str(field.value.instruction))
+                                add(flag(field.value.dirty))
+                                add(flag(field.value.locked))
+                            }
+                        )
+                }
+            )
         add("text", str(source.text))
         if (doc.cellTabs.size > 0L)
             add(
@@ -949,11 +979,12 @@ private fun storyData(doc: Story): JsonValue {
     }
 }
 
-public fun readStory(text: String, host: LayoutEngine? = None): Story = decodeStory(
-    Json.parse(text),
-    true,
-    host
-)
+public fun readStory(text: String, host: LayoutEngine? = None): Story {
+    val data = Json.parse(text)
+    if (host.isNone && text.contains("omml:"))
+        return engine(fonts()).use { layout -> decodeStory(data, true, Some(layout)) }
+    return decodeStory(data, true, host)
+}
 
 private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story {
     check(v.field("wordLite").asLong() == 1L)
@@ -1126,9 +1157,18 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         check(span.end > span.start && (i == 0L || ranges[i - 1L].longAt(1L) <= span.start))
         CharacterRange(span, entry[2L].asString(), entry.longAt(3L))
     }
+    val fieldData = v["wordFields"] ?: jsonArray {}
+    val fields = Array<WordField>(fieldData.size) { i ->
+        val entry = fieldData[i]
+        val span = entry.range()
+        source.index.check(span)
+        val props = DocxField(entry[2L].asString(), entry[3L].asBoolean(), entry[4L].asBoolean())
+        check(props.supported)
+        WordField(span, props)
+    }
     val loaded = Story(
         source, formats, paper, notes, embeds.toArray(), cellTabs = tabs,
-        styleSheet = loadStyleSheet(v["styles"]), characters = characters
+        styleSheet = loadStyleSheet(v["styles"]), characters = characters, wordFields = fields
     )
     val story = if (v["pageFields"]?.asBoolean() == Some(true)) loaded.withFieldCache() else loaded
     val changes = v["changes"] ?: return story
@@ -1205,12 +1245,7 @@ private fun styleProperties(p: DocxParagraphStyle): JsonValue = jsonArray {
     add(
         jsonArray {
             for (tab in p.tabs)
-                add(
-                    jsonArray {
-                        add(real(tab.distance));
-                        add(str(tab.alignment))
-                    }
-                )
+                add(storedDocxTab(tab))
         }
     )
     if (p.numbering?.id != None) add(numberingData(p.numbering!!))
@@ -1223,9 +1258,7 @@ private fun loadProperties(a: JsonValue): DocxParagraphStyle = DocxParagraphStyl
     firstLine = a.realAt(8L), keepNext = a[9L].asBoolean(), keepLines = a[10L].asBoolean(),
     widows = a[11L].asBoolean(), pageBefore = a[12L].asBoolean(), contextual = a[13L].asBoolean(),
     heading = a.longAt(14L), overflowPunctuation = a[15L].asBoolean(),
-    tabs = Array<DocxTab>(a[16L].size) { i ->
-        DocxTab(a[16L][i].realAt(0L), a[16L][i][1L].asString())
-    },
+    tabs = Array<DocxTab>(a[16L].size) { i -> loadedDocxTab(a[16L][i]) },
     numbering = if (a.size > 17L) loadNumbering(Some(a[17L])) else None
 )
 

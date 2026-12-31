@@ -305,6 +305,36 @@ public class Editor public constructor(initial: Story) {
         return ""
     }
 
+    /** Insert editable paragraphs at the current selection. Only an explicit
+     * update rebuilds the entries, so typing and formatting are persistent. */
+    public fun insertContents(engine: LayoutEngine? = None): String = contents(engine, false)
+    public fun updateContents(engine: LayoutEngine? = None): String = contents(engine, true)
+    private fun contents(engine: LayoutEngine?, update: Boolean): String {
+        if (marked != None) return "请先完成文字输入"
+        val site = if (update)
+            doc.contentsAt(range.start) ?: return "请将光标放在要更新的目录中"
+        else
+            ContentsSite(range, defaultContents, true)
+        if (site.field.locked) return "目录域已锁定"
+        val options = ContentsOptions(site.field)
+        if (options.special) return "请在 Word 中更新题注或 TC 域目录"
+        if (options.bookmark != "") {
+            var found = false
+            for (n in doc.notes)
+                if (n.kind == NoteKind.Bookmark && n.text == options.bookmark) found = true
+            if (!found) return "目录引用的书签不存在"
+        }
+        val cut = site.range
+        val rows = paragraphs(doc.input)
+        for (i in blockAt(rows, cut.start)..blockAt(rows, cut.end))
+            if (doc.formats[i].table) return "请将光标移到表格外的正文段落"
+        val next = contentsRevision(doc, site, update, version(), engine)
+        val result = review.changed(doc, next.doc, cut, false, true)
+        val size = result.length - doc.length + cut.end - cut.start
+        publish(next.{doc: result}, "contents", splices = Some([TextSplice(cut, size)]))
+        return ""
+    }
+
     public fun setPaper(paper: Paper) {
         publish(state.{doc: doc.{paper: paper}})
     }

@@ -1,6 +1,8 @@
 package scoop.document.editor
 
 import scoop.graphics.*
+import scoop.office.docx.*
+import scoop.text.*
 import scoop.text.layout.*
 import scoop.text.layout.skia.*
 
@@ -18,13 +20,42 @@ internal class MathLayout(
 
 private fun larger(a: Double, b: Double): Double = if (a > b) a else b
 
-private fun symbol(layout: LayoutEngine, text: String, em: Double, margin: Double): MathLayout {
+private fun symbol(
+    layout: LayoutEngine,
+    text: String,
+    em: Double,
+    margin: Double,
+    tracking: Double = 0.0
+): MathLayout {
     val italic = text.charLength ==
         1L &&
         (text >= "A" && text <= "Z" || text >= "a" && text <= "z" || text >= "α" && text <= "ω")
     val font = face.{size: em, slant: if (italic) Slant.Italic else Slant.Upright}
-    val input = plainParagraph(SourceStamp(0L, 0L), text, body.{font: font})
+    val input = plainParagraph(SourceStamp(0L, 0L), text, body.{font: font, tracking: tracking})
     val fragment = layout.prepare(input).natural()
+    // The text fallback may lack the top/bottom symbols used for transpose
+    // and perpendicularity. Draw the two strokes instead of a missing-glyph box.
+    if (text == "⊤" || text == "⊥") {
+        for (issue in fragment.diagnostics) {
+            if (issue.code != DiagnosticCode.MissingGlyph) continue
+            val baseline = fragment.lines[0L].baseline
+            val width = em * 0.66
+            val height = em * 0.62
+            val stroke = em * 0.064
+            return MathLayout(width + tracking + 2.0 * margin, fragment.size.height, baseline) {
+                _,
+                c,
+                x,
+                y
+                ->
+                val mid = x + margin + width * 0.5
+                val top = y + baseline - height
+                val bar = if (text == "⊤") top else y + baseline - stroke
+                c.drawRect(Rect(mid - em * 0.27, bar, em * 0.54, stroke), Paint(ink))
+                c.drawRect(Rect(mid - stroke * 0.5, top, stroke, height), Paint(ink))
+            }
+        }
+    }
     val bounds = fragment.inkBounds
     val left = larger(0.0, -(bounds?.x ?: 0.0))
     val top = larger(0.0, -(bounds?.y ?: 0.0))
@@ -224,4 +255,98 @@ internal fun mathLayout(source: String, layout: LayoutEngine): MathLayout = form
 internal fun mathLayout(source: String): MathLayout {
     val parsed = parseMath(source)
     return engine(fonts()).use { layout -> formulaBox(parsed, layout) }
+}
+
+internal fun officeMathXml(kind: String): String = kind.substringAfter(':').substringAfter(':')
+
+private class WordMath(private val layout: LayoutEngine) {
+    private fun child(node: DocxMathPart, at: Long, size: Double): MathLayout? {
+        val p = node.children[at]
+        if (p.kind == "row" && p.children.size == 0L) return None
+        return Some(measure(p, size, true))
+    }
+    fun measure(node: DocxMathPart, em: Double, script: Boolean = false): MathLayout {
+        val parts = node.children
+        // Cambria Math MATH ScriptPercentScaleDown. The fallback lacks the
+        // optical spacing of its ssty glyphs, so add their mean advance gain.
+        val small = em * 0.73
+        return when (node.kind) {
+            case "row" ->
+                horizontal(Array<MathLayout>(parts.size) { i -> measure(parts[i], em, script) })
+
+            case "script" -> {
+                val box = scripts(
+                    measure(parts[0L], em, script),
+                    child(node, 2L, small),
+                    child(node, 1L, small),
+                    em
+                )
+                // SpaceAfterScript in Cambria Math design units.
+                MathLayout(box.width + em * 85.0 / 2048.0, box.height, box.baseline) {
+                    studio,
+                    c,
+                    x,
+                    y
+                    ->
+                    box.draw(studio, c, x, y)
+                }
+            }
+
+            case "limLow" -> limits(measure(parts[0L], em), None, child(node, 1L, small))
+            case "limUpp" -> limits(measure(parts[0L], em), child(node, 1L, small), None)
+            case "nary" ->
+                horizontal(
+                    [
+                        limits(
+                            symbol(layout, node.text, em * 1.35, 0.1 * em),
+                            child(node, 1L, small),
+                            child(node, 0L, small)
+                        ),
+                        measure(parts[2L], em)
+                    ]
+                )
+            case "f" -> fraction(measure(parts[0L], em * 0.86), measure(parts[1L], em * 0.86), em)
+            case "rad" ->
+                indexedRoot(radical(measure(parts[0L], em), em), child(node, 1L, small), em)
+
+            case "acc" -> {
+                val base = measure(parts[0L], em)
+                val mark = symbol(layout, node.text, small, 0.0)
+                val rise = 0.18 * em
+                MathLayout(base.width, base.height + rise, base.baseline + rise) {
+                    studio,
+                    c,
+                    x,
+                    y
+                    ->
+                    base.draw(studio, c, x, y + rise)
+                    mark.draw(studio, c, x + (base.width - mark.width) * 0.5, y)
+                }
+            }
+
+            else -> {
+                val pad = if (node.text.charLength == 1L && "+−=<>≤≥∈".contains(node.text))
+                    0.16 * em
+                else
+                    0.0
+                val tracking = if (!script)
+                    0.0
+                else if (node.text >= "0" && node.text < ":") 0.022 * em else 0.065 * em
+                symbol(layout, node.text, em, pad, tracking)
+            }
+        }
+    }
+}
+
+internal fun officeMathArt(kind: String, host: LayoutEngine?): InlineArt {
+    val em = kind.substringAfter(':').substringBefore(':').toDouble()
+    if (!em.isFinite() || em <= 0.0) throw IllegalArgumentException(Some("无效的公式字号"))
+    val root = docxMathPart(officeMathXml(kind))
+    val box = when (host) {
+        case Some(val layout) -> WordMath(layout).measure(root, em)
+        case None -> engine(fonts()).use { layout -> WordMath(layout).measure(root, em) }
+    }
+    return InlineArt(box.width, box.height, box.baseline) { studio, c, x, y ->
+        box.draw(studio, c, x, y)
+    }
 }

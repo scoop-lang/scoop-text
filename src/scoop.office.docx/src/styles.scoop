@@ -314,7 +314,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         val items = ArrayList<DocxTab>()
         for (tab in p.child("tabs").elements())
             if (tab.localName == "tab")
-                items.add(DocxTab(tab.points("pos"), tab.attr("val", "left")))
+                items.add(DocxTab(tab.points("pos"), tab.attr("val", "left"), tab.attr("leader")))
         return items.toArray()
     }
 

@@ -1,0 +1,414 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.text.*
+import scoop.xml.*
+
+/** Semantic points only. Order is depth first, parents precede their children.
+ * The document root is implicit. Empty labels and placeholders are distinct. */
+public struct SmartNode(
+    val id: String,
+    val label: String,
+    val level: Long = 0L,
+    val assistant: Boolean = false,
+    val placeholder: String = "",
+    val color: String = ""
+)
+
+public struct SmartConnection(
+    val id: String,
+    val kind: String,
+    val from: String,
+    val to: String,
+    val sourceOrder: Long,
+    val destinationOrder: Long
+)
+
+public struct SmartPoint(
+    val id: String,
+    val kind: String,
+    val associated: String,
+    val style: String,
+    val name: String
+)
+
+internal struct Media(val id: String, val mime: String, val bytes: Array<Byte>)
+
+internal struct Part(val bytes: Array<Byte> = [], val media: Array<Media> = [])
+
+internal class Original(
+    val data: Part,
+    val layout: Part,
+    val style: Part,
+    val colors: Part,
+    val drawing: Part,
+    val root: XmlElement,
+    val drawingPath: String,
+    val nodes: Array<SmartNode>,
+    val layoutKey: String,
+    val layoutId: String,
+    val reversed: Boolean,
+    val palette: Array<String>,
+    val points: Array<SmartPoint>,
+    val links: Array<SmartConnection>,
+    val theme: Array<String>,
+    val connector: String,
+    val definition: XmlElement = absent,
+    val outline: String = ""
+)
+
+private fun associations(points: Array<SmartPoint>, links: Array<SmartConnection>): HashMap<
+    String,
+    String
+> {
+    val result = HashMap<String, String>()
+    for (link in links)
+        if (link.kind == "presOf") result[link.to] = link.from
+    for (point in points)
+        if (point.associated != "") result[point.id] = point.associated
+    return result
+}
+
+/** An immutable snapshot. Use the editing functions to keep IDs, levels
+ * and the optional Office drawing cache consistent. */
+public class SmartArt internal constructor(
+    public val nodes: Array<SmartNode>,
+    public val layout: String,
+    public val layoutId: String,
+    public val styleId: String,
+    public val colorId: String,
+    public val points: Array<SmartPoint> = [],
+    public val connections: Array<SmartConnection> = [],
+    internal val source: Original? = None,
+    public val reversed: Boolean = false,
+    public val palette: Array<String> = [],
+    internal val serial: Long = 1L,
+    internal val selected: SmartLayoutDefinition? = None
+) {
+    /** Internal package path for the original rendering, never a filesystem path. */
+    public val drawingPath: String get() = if (canReuseLayout()) source?.drawingPath ?: "" else ""
+    public fun canReuseLayout(): Boolean {
+        if (selected.isSome) return false
+        val old = source ?: return false
+        if (old.layoutKey !=
+            layout ||
+            old.nodes.size !=
+            nodes.size ||
+            reversed !=
+            old.reversed ||
+            palette.size !=
+            old.palette.size
+        )
+            return false
+        for (i in 0L..<palette.size)
+            if (old.palette[i] != palette[i]) return false
+        for (i in 0L..<nodes.size) {
+            val a = old.nodes[i]
+            val b = nodes[i]
+            if (a.id !=
+                b.id ||
+                a.level !=
+                b.level ||
+                a.assistant !=
+                b.assistant ||
+                a.color !=
+                b.color
+            )
+                return false
+        }
+        return true
+    }
+    public fun outline(): String {
+        val result = StringBuilder()
+        for (i in 0L..<nodes.size) {
+            if (i > 0L) result.append("\n")
+            for (_ in 0L..<nodes[i].level)
+                result.append("\t")
+            result.append(nodes[i].label.replace("\n", "\u{2028}"))
+        }
+        return result.toString()
+    }
+    private val associated = associations(points, connections)
+    public fun nodeForShape(id: String): String = associated[id] ?: id
+}
+
+internal val prefix = "urn:microsoft.com/office/officeart/2005/8/"
+
+internal fun identifier(n: Long, kind: Long = 0L): String = "{A139F780-ED4C-4858-" +
+    (32768L + kind).toString(16).uppercaseAscii() +
+    "-" +
+    n.toString(16).uppercaseAscii().padStart(12L, '0') +
+    "}"
+
+private fun checkNodes(nodes: Array<SmartNode>) {
+    if (nodes.size > 4096L) throw IllegalArgumentException(Some("SmartArt 节点过多"))
+    val used = HashMap<String, Boolean>()
+    var level = -1L
+    for (node in nodes) {
+        if (node.id ==
+            "" ||
+            used[node.id] ==
+            Some(true) ||
+            node.level <
+            0L ||
+            node.level >
+            level +
+            1L ||
+            node.level >
+            63L
+        )
+            throw IllegalArgumentException(Some("非法 SmartArt 节点或层级"))
+        used[node.id] = true
+        level = node.level
+    }
+}
+
+private fun revise(
+    art: SmartArt,
+    nodes: Array<SmartNode>,
+    serial: Long,
+    key: String,
+    reversed: Boolean,
+    palette: Array<String>,
+    selected: SmartLayoutDefinition? = if (key == art.layout) art.selected else None
+): SmartArt {
+    checkNodes(nodes)
+    val id = selected?.id ?:
+        if (key == art.layout)
+            art.layoutId
+        else if (art.source?.layoutKey == Some(key)) art.source!!.layoutId else layoutId(key)
+    val next = SmartArt(
+        nodes,
+        key,
+        id,
+        art.styleId,
+        art.colorId,
+        art.points,
+        art.connections,
+        art.source,
+        reversed,
+        palette,
+        serial, selected
+    )
+    if (next.canReuseLayout()) {
+        val original = art.source!!
+        return SmartArt(
+            nodes,
+            key,
+            id,
+            art.styleId,
+            art.colorId,
+            original.points,
+            original.links,
+            art.source,
+            reversed,
+            palette,
+            serial
+        )
+    }
+    val points = ArrayList<SmartPoint>()
+    val links = ArrayList<SmartConnection>()
+    val parent = MutableArray<String>(65L) { _ -> identifier(0L) }
+    val count = MutableArray<Long>(65L) { _ -> 0L }
+    points.add(SmartPoint(parent[0L], "doc", "", "", ""))
+    for (i in 0L..<nodes.size) {
+        val n = nodes[i]
+        val d = n.level
+        points.add(SmartPoint(n.id, if (n.assistant) "asst" else "node", "", "", ""))
+        links.add(SmartConnection(identifier(i + 1L, 1L), "parOf", parent[d], n.id, count[d], 0L))
+        parent[d + 1L] = n.id
+        count[d + 1L] = 0L
+        count[d] += 1L
+    }
+    return SmartArt(
+        nodes,
+        key,
+        id,
+        art.styleId,
+        art.colorId,
+        points.toArray(),
+        links.toArray(),
+        art.source,
+        reversed,
+        palette,
+        serial, selected
+    )
+}
+
+public fun newSmartArt(text: String = "开始\n处理\n完成", layout: String = "process"): SmartArt =
+    smartArtOutline(
+        SmartArt(
+            [],
+            layout,
+            layoutId(layout),
+            prefix + "quickstyle/simple1",
+            prefix + "colors/accent1_2"
+        ),
+        text
+    )
+
+/** Apply an arbitrary imported layout without replacing semantic points. */
+public fun smartArtDesign(art: SmartArt, definition: SmartLayoutDefinition): SmartArt = revise(
+    art,
+    art.nodes,
+    art.serial,
+    definition.key,
+    art.reversed,
+    art.palette,
+    Some(definition)
+)
+
+public fun smartArtDesign(
+    art: SmartArt,
+    layout: String = "",
+    reversed: Boolean = false,
+    palette: Array<String> = []
+): SmartArt {
+    for (rgb in palette)
+        if (rgb.byteLength !=
+            6L ||
+            rgb.toLongOrNone(16) ==
+            None ||
+            rgb.contains('-') ||
+            rgb.contains('+')
+        )
+            throw IllegalArgumentException(Some("请输入六位 RGB 色值"))
+    return revise(
+        art,
+        art.nodes,
+        art.serial,
+        if (layout == "") art.layout else layout,
+        reversed,
+        palette
+    )
+}
+
+/** Tab-indented outline. A literal U+2028 separates paragraphs in a label. */
+public fun smartArtOutline(art: SmartArt, text: String): SmartArt {
+    if (art.outline() == text && art.nodes.size > 0L) return art
+    val rows = text.replace("\r\n", "\n").split('\n')
+    if (rows.size > 4096L) throw IllegalArgumentException(Some("SmartArt 节点过多"))
+    var serial = art.serial
+    val nodes = ArrayList<SmartNode>()
+    val used = HashMap<String, Boolean>()
+    for (point in art.points)
+        used[point.id] = true
+    var tail = 0L
+    if (rows.size != art.nodes.size) {
+        val old = art.outline().split('\n')
+        while (
+            tail <
+                rows.size &&
+                tail <
+                art.nodes.size &&
+                rows[rows.size - 1L - tail] ==
+                old[old.size - 1L - tail]
+        )
+            tail += 1L
+    }
+    for (i in 0L..<rows.size) {
+        val row = rows[i]
+        val label = row.trimStart { c -> c == '\t' }
+        val level = row.byteLength - label.byteLength
+        val value = label.replace("\u{2028}", "\n")
+        val at = if (i >= rows.size - tail)
+            art.nodes.size - (rows.size - i)
+        else if (i < art.nodes.size - tail) i else -1L
+        if (at >= 0L) {
+            val n = art.nodes[at]
+            nodes
+                .add(
+                    n.{
+                        label: value,
+                        level: level,
+                        placeholder: if (n.label == value) n.placeholder else ""
+                    }
+                )
+        } else {
+            while (used[identifier(serial)] == Some(true))
+                serial += 1L
+            nodes.add(SmartNode(identifier(serial), value, level))
+            serial += 1L
+        }
+    }
+    return revise(art, nodes.toArray(), serial, art.layout, art.reversed, art.palette)
+}
+
+private fun subtree(nodes: Array<SmartNode>, i: Long): Long {
+    var end = i + 1L
+    while (end < nodes.size && nodes[end].level > nodes[i].level)
+        end += 1L
+    return end
+}
+
+/** Index is zero based. Structural operations act on whole subtrees. */
+public fun smartArtEdit(art: SmartArt, index: Long, action: String, value: String = ""): SmartArt {
+    val nodes = art.nodes
+    if (index < 0L || index >= nodes.size) throw IllegalArgumentException(Some("请先选择 SmartArt 节点"))
+    val node = nodes[index]
+    val end = subtree(nodes, index)
+    var previous = index - 1L
+    while (previous >= 0L && nodes[previous].level > node.level)
+        previous -= 1L
+    val hasPrevious = previous >= 0L && nodes[previous].level == node.level
+    val out = ArrayList<SmartNode>()
+    var serial = art.serial
+    fun append(a: Long, b: Long, delta: Long = 0L) {
+        for (i in a..<b)
+            out.add(nodes[i].{level: nodes[i].level + delta})
+    }
+    if (action == "up" || action == "down") {
+        if (action == "up" && !hasPrevious) return art
+        if (action == "down" && (end == nodes.size || nodes[end].level != node.level)) return art
+        val start = if (action == "up") previous else index
+        val mid = if (action == "up") index else end
+        val last = if (action == "up") end else subtree(nodes, end)
+        append(0L, start)
+        append(mid, last)
+        append(start, mid)
+        append(last, nodes.size)
+    } else if (action == "promote" || action == "demote") {
+        if ((action == "promote" && node.level == 0L) || (action == "demote" && !hasPrevious))
+            return art
+        var last = end
+        if (action == "promote")
+            while (last < nodes.size && nodes[last].level >= node.level)
+                last += 1L
+        append(0L, index)
+        append(end, last)
+        append(index, end, if (action == "promote") -1L else 1L)
+        append(last, nodes.size)
+    } else if (action == "after" || action == "before" || action == "child" || action == "assistant"
+    ) {
+        val pos = if (action == "before") index else end
+        append(0L, pos)
+        val child = action == "child" || action == "assistant"
+        val ids = HashMap<String, Boolean>()
+        for (point in art.points)
+            ids[point.id] = true
+        while (ids[identifier(serial)] == Some(true))
+            serial += 1L
+        out
+            .add(
+                SmartNode(
+                    identifier(serial),
+                    value,
+                    node.level + (if (child) 1L else 0L),
+                    action == "assistant"
+                )
+            )
+        serial += 1L
+        append(pos, nodes.size)
+    } else {
+        append(0L, index)
+        if (action == "remove") {
+            if (end - index == nodes.size) throw IllegalArgumentException(Some("请保留至少一个节点"))
+            append(end, nodes.size)
+        } else {
+            if (action != "text") throw IllegalArgumentException(Some("未知 SmartArt 操作"))
+            out.add(node.{label: value, placeholder: ""})
+            append(index + 1L, nodes.size)
+        }
+    }
+    return revise(art, out.toArray(), serial, art.layout, art.reversed, art.palette)
+}

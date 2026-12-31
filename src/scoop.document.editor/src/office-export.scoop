@@ -173,6 +173,14 @@ internal fun paragraphProperties(
                 case Center -> "center"
                 case Decimal -> "decimal"
                 else -> "left"
+            },
+            when (tab.leader) {
+                case "." -> "dot"
+                case "·" -> "middleDot"
+                case "-" -> "hyphen"
+                case "_" -> "underscore"
+                case "━" -> "heavy"
+                else -> ""
             }
         )
     }
@@ -234,7 +242,7 @@ private class Exporter(private val doc: Story) {
                         None, points(style?.above ?: page.top / 2.0),
                     points(style?.below ?: page.bottom / 2.0), style?.title ?: false, header,
                     footer, style?.gridMode ?: "", style?.linePitch ?: 0.0, style?.gridInTables ?:
-                        false
+                        false, style?.numberFormat ?: ""
                 )
             )
     }
@@ -290,7 +298,43 @@ private class Exporter(private val doc: Story) {
     }
 
     private var revision = 0L
+    private val fields = doc.exportedFields()
+
+    private fun fieldMarkers(out: ArrayList<DocxRun>, at: Long, open: Boolean) {
+        // If both a page reference and its enclosing TOC stop here,
+        // close the inner field first. Empty fields have both marks at once.
+        for (n in 0L..<fields.size) {
+            val i = if (open) n else fields.size - 1L - n
+            val entry = fields[i]
+            val r = entry.range
+            if ((if (open) r.start else r.end) != at || (!open && r.start == r.end)) continue
+            var link = ""
+            if (entry.value.kind == "PAGEREF")
+                for (note in doc.notes)
+                    if (note.kind ==
+                        NoteKind.Link &&
+                        note.range.start <=
+                        r.start &&
+                        note.range.end >
+                        r.start
+                    )
+                        link = note.text
+            val id = i.toString()
+            if (open)
+                out
+                    .add(
+                        DocxRun(
+                            "", hyperlink = link,
+                            marker = Some(DocxMarker("fieldStart", id, field = Some(entry.value)))
+                        )
+                    )
+            if (!open || r.start == r.end)
+                out.add(DocxRun("", hyperlink = link, marker = Some(DocxMarker("fieldEnd", id))))
+        }
+    }
+
     private fun boundaries(out: ArrayList<DocxRun>, at: Long, open: Boolean) {
+        if (!open) fieldMarkers(out, at, false)
         for (i in 0L..<doc.notes.size) {
             val n = doc.notes[i]
             if (n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote) {
@@ -329,6 +373,7 @@ private class Exporter(private val doc: Story) {
             if (open && n.range.start == n.range.end)
                 out.add(DocxRun("", marker = Some(m.{kind: kind + "End"})))
         }
+        if (open) fieldMarkers(out, at, true)
     }
     private fun content(
         range: ByteRange,
@@ -338,6 +383,10 @@ private class Exporter(private val doc: Story) {
     ): DocxParagraph {
         val runs = ArrayList<DocxRun>()
         val font = docxFont(mark ?: doc.input.styleAt(range.start))
+        // Paragraph and cell separators belong to the story, not to a text
+        // run. Close ranges ending just after a separator before emitting
+        // the new paragraph's first run, even if the paragraph is empty.
+        if (range.start > 0L) boundaries(runs, range.start, false)
         if (f.start == Start.Column) runs.add(DocxRun("\n", font, breakType = "column"))
         var pos = range.start
         val spans = doc.input.runs
@@ -374,6 +423,10 @@ private class Exporter(private val doc: Story) {
             }
             var url = ""
             var reference = false
+            for (field in fields) {
+                if (field.range.start > pos) stop = minSize(stop, field.range.start)
+                if (field.range.end > pos) stop = minSize(stop, field.range.end)
+            }
             for (n in doc.notes) {
                 if (n.range.end <= pos || n.range.start >= stop) continue
                 if (n.range.start > pos) {
@@ -460,6 +513,11 @@ private class Exporter(private val doc: Story) {
                                 url,
                                 field = kind.split(':')[1L]
                             )
+                        )
+                } else if (kind.startsWith("omml:")) {
+                    runs
+                        .add(
+                            DocxRun(obj.alternateText, current, url, equation = officeMathXml(kind))
                         )
                 } else if (kind.startsWith("office:")) {
                     runs

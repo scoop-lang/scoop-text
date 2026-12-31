@@ -1,0 +1,300 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+import scoop.xml.*
+
+internal class DiagramBranch(val name: String, val style: String, val index: Long) {
+    var algorithm = ""
+    var shape = absent
+    var transition = false
+    val params = HashMap<String, String>()
+    val children = ArrayList<DiagramBranch>()
+    val rules = ArrayList<XmlElement>()
+    val limits = ArrayList<XmlElement>()
+    val points = ArrayList<Long>()
+    fun param(name: String, fallback: String): String = params[name] ?: fallback
+    fun value(name: String, fallback: Double): Double {
+        val n = param(name, "").toDoubleOrNone() ?: return fallback
+        return if (n.isFinite() && abs(n) <= 3600.0) n else fallback
+    }
+}
+
+private fun DiagramBranch.spacing(): Boolean = algorithm ==
+    "conn" ||
+    (algorithm == "sp" && (shape.attr("type") == "" || shape.attr("type") == "none"))
+
+/** Evaluate a presentation tree in its local coordinate systems. Geometry,
+ * connector routes and text are separate, so a hidden text rectangle can
+ * sit on an image or on a background spanning several child nodes. */
+internal class TreePlacement(private val surface: DiagramSurface) {
+    private val nodes = surface.art.nodes
+    private val seen = MutableArray<Boolean>(nodes.size) { _ -> false }
+    private var budget = 250000L
+    private var visible = 0L
+
+    fun place(tree: DiagramBranch): Array<SmartBox> {
+        val frame = DiagramFrame(0.0, 0.0, surface.width, surface.height)
+        visit(tree, frame, 28.0)
+        if (budget < 0L || visible == 0L) return []
+        // Fixed cardinality layouts may have no slot for the new point.
+        // Reflow the whole outline rather than silently dropping a label.
+        for (i in 0L..<nodes.size)
+            if (!seen[i] && nodes[i].label != "") return []
+        return surface.boxes()
+    }
+
+    private fun visit(b: DiagramBranch, outer: DiagramFrame, font: Double) {
+        if (budget <= 0L || outer.w <= 0.0 || outer.h <= 0.0) return
+        budget -= 1L + b.rules.size + b.children.size
+        val a = outer.fit(b.value("ar", 0.0))
+        if (b.children.size == 0L) {
+            leaf(b, a, font)
+            return
+        }
+        val values = DiagramConstraints(a.w, a.h)
+        values.solve(b)
+        when (b.algorithm) {
+            case "lin" -> linear(b, a, values, font)
+            case "cycle" -> circle(b, a, values, font)
+            case "snake" -> grid(b, a, values, font)
+
+            else -> {
+                for (child in b.children) {
+                    val w = values.get(child, "w") ?: a.w
+                    val h = values.get(child, "h") ?: a.h
+                    val left = values.get(child, "l") ?:
+                        if (values.get(child, "r").isSome)
+                            values.get(child, "r")!! - w
+                        else
+                            (values.get(child, "ctrX") ?: a.w * 0.5) - w * 0.5
+                    val top = values.get(child, "t") ?:
+                        if (values.get(child, "b").isSome)
+                            values.get(child, "b")!! - h
+                        else
+                            (values.get(child, "ctrY") ?: a.h * 0.5) - h * 0.5
+                    visit(
+                        child,
+                        DiagramFrame(a.x + left, a.y + top, w, h),
+                        values.get(child, "primFontSz") ?: font
+                    )
+                }
+            }
+        }
+    }
+
+    private fun leaf(b: DiagramBranch, a: DiagramFrame, font: Double) {
+        val s = b.shape
+        val type = s.attr("type")
+        val text = b.algorithm == "tx"
+        val hidden = s.attr("hideGeom") == "1" || s.attr("hideGeom") == "true"
+        val points = b.points
+        if (text && !b.transition && points.size == 0L && b.index >= 0L) points.add(b.index)
+        val i = if (points.size == 0L) b.index else points[0L]
+        val id = if (i >= 0L) nodes[i].id else ""
+        val color = surface.color(i)
+        if (b.algorithm == "conn" || type == "conn") {
+            val vertical = a.h < a.w
+            if (b.param("endSty", "arr") == "noArr") {
+                if (vertical)
+                    surface.line(a.x + a.w * 0.5, a.y, a.x + a.w * 0.5, a.y + a.h)
+                else
+                    surface.line(a.x, a.y + a.h * 0.5, a.x + a.w, a.y + a.h * 0.5)
+            } else {
+                val size = min(a.w, a.h)
+                surface
+                    .mark(
+                        i,
+                        if (vertical) "downArrow" else "rightArrow",
+                        a.x + a.w * 0.5,
+                        a.y + a.h * 0.5,
+                        size * 0.84,
+                        size * 0.84
+                    )
+            }
+            return
+        }
+        if (type == "line") {
+            surface.line(a.x, a.y, a.x + a.w, a.y + a.h)
+            return
+        }
+        val opaque = !hidden && type != "" && type != "none"
+        var first: Double? = None
+        var second: Double? = None
+        val angle = type == "pie" || type == "arc" || type == "blockArc" || type == "chord"
+        for (adj in s.child("adjLst").elements()) {
+            val adjValue = adj.scalar("val", 0.0) * (if (angle) 60000.0 else 100000.0)
+            if (adj.attr("idx") == "2")
+                second = Some(adjValue)
+            else if (first.isNone || adj.attr("idx") == "1") first = Some(adjValue)
+        }
+        val background = b.style == "bgShp" || s.scalar("zOrderOff", 0.0) < 0.0
+        val photo = s.attr("blipPhldr") == "true" || s.attr("blipPhldr") == "1"
+        val alpha = if (photo) 0.36 else if (background) 0.6 else 1.0
+        val box = SmartBox(
+            id, if (opaque) type else "rect", a.x, a.y, a.w, a.h, color,
+            rotation = s.scalar("rot", 0.0), opacity = if (opaque) alpha else 0.0,
+            adjustment = first, adjustment2 = second, picture = photo
+        )
+        val targets = ArrayList<Long>()
+        if (text)
+            for (j in points) {
+                if (seen[j]) continue
+                targets.add(j)
+                seen[j] = true
+            }
+        if (opaque && (targets.size != 1L || photo || background)) {
+            if (background) surface.links.add(box) else surface.faces.add(box)
+            visible += 1L
+        }
+        if (targets.size == 0L) return
+        val h = a.h / targets.size.toDouble()
+        for (j in 0L..<targets.size) {
+            val node = nodes[targets[j]]
+            val size = min(font, smartFont(a.w, h, node.label, box.kind))
+            val label = if (targets.size == 1L && !photo && !background)
+                box
+            else
+                SmartBox(node.id, "rect", a.x, a.y + j.toDouble() * h, a.w, h, color, opacity = 0.0)
+            val standalone = label.opacity == 0.0 && (!b.style.startsWith("rev") || photo)
+            val face = label.{
+                nodeId: node.id,
+                text: node.label,
+                size: size,
+                textColor: if (standalone) "27394A" else "FFFFFF"
+            }
+            if (face.opacity == 0.0) surface.text.add(face) else surface.faces.add(face)
+            visible += 1L
+        }
+    }
+
+    private fun linear(b: DiagramBranch, a: DiagramFrame, v: DiagramConstraints, font: Double) {
+        val dir = b.param("linDir", "fromL")
+        val column = dir == "fromT" || dir == "fromB"
+        val reverse = dir == "fromB" || dir == "fromR"
+        val span = if (column) a.h else a.w
+        val extent = if (column) a.w else a.h
+        val long = if (column) "h" else "w"
+        val cross = if (column) "w" else "h"
+        val pitch = span / b.children.size.toDouble()
+        val sizes = MutableArray<Double>(b.children.size) { _ -> 0.0 }
+        var total = 0.0
+        var tallest = 0.0
+        for (j in 0L..<b.children.size) {
+            val child = b.children[j]
+            val fallback = if (child.spacing()) pitch * 0.22 else pitch
+            sizes[j] = v.get(child, long) ?: fallback
+            total += sizes[j]
+            tallest = max(tallest, v.get(child, cross) ?: extent)
+        }
+        if (total <= 0.0 || tallest <= 0.0) return
+        val scale = min(span / total, extent / tallest)
+        val align = b.param(if (column) "vertAlign" else "horzAlign", "ctr")
+        val remainder = span - total * scale
+        var pos = if (align == "l" || align == "t")
+            0.0
+        else if (align == "b" || align == "r") remainder else remainder * 0.5
+        for (j in 0L..<b.children.size) {
+            val child = b.children[j]
+            val w = sizes[j] * scale
+            val h = (v.get(child, cross) ?: tallest) * scale
+            val main = if (reverse) span - pos - w else pos
+            val alignChild = b.param(if (column) "nodeHorzAlign" else "nodeVertAlign", "ctr")
+            val edge = if (alignChild == "l" || alignChild == "t")
+                0.0
+            else if (alignChild == "r" || alignChild == "b") extent - h else (extent - h) * 0.5
+            val frame = if (column)
+                DiagramFrame(a.x + edge, a.y + main, h, w)
+            else
+                DiagramFrame(a.x + main, a.y + edge, w, h)
+            visit(child, frame, v.get(child, "primFontSz") ?: font)
+            pos += w
+        }
+    }
+
+    private fun grid(b: DiagramBranch, a: DiagramFrame, v: DiagramConstraints, font: Double) {
+        val column = b.param("flowDir", "row") == "col"
+        val span = if (column) a.h else a.w
+        val extent = if (column) a.w else a.h
+        val cells = ArrayList<DiagramBranch>()
+        for (item in b.children)
+            if (!item.spacing()) cells.add(item)
+        val n = cells.size
+        if (n < 1L) return
+        val first = cells[0L]
+        val w = v.get(first, "w") ?: a.w
+        val h = v.get(first, "h") ?: a.h
+        if (w <= 0.0 || h <= 0.0) return
+        val ratio = if (column) w / h else h / w
+        var size = 0.0
+        var columns = 1L
+        for (k in 1L..n) {
+            val rows = ((n + k - 1L) / k).toDouble()
+            val avail = min(span / k.toDouble(), extent / (rows * ratio))
+            if (avail > size) {
+                size = avail;
+                columns = k
+            }
+        }
+        val rows = (n + columns - 1L) / columns
+        val reverse = b.param("grDir", "tL").endsWith("R")
+        for (i in 0L..<n) {
+            val row = i / columns
+            val child = cells[i]
+            val used = min(columns, n - row * columns)
+            val flip = b.param("contDir", "sameDir") != "sameDir" && row % 2L == 1L
+            val col = if (flip != reverse) used - 1L - i % columns else i % columns
+            val p = (span - size * used.toDouble()) * 0.5 + (col.toDouble() + 0.04) * size
+            val q = (extent - size * ratio * rows.toDouble()) *
+                0.5 +
+                (row.toDouble() + 0.04) *
+                size *
+                ratio
+            val d = size * 0.92
+            val frame = if (column)
+                DiagramFrame(a.x + q, a.y + p, d * ratio, d)
+            else
+                DiagramFrame(a.x + p, a.y + q, d, d * ratio)
+            visit(child, frame, v.get(child, "primFontSz") ?: font)
+        }
+    }
+
+    private fun circle(b: DiagramBranch, a: DiagramFrame, v: DiagramConstraints, font: Double) {
+        val cells = ArrayList<DiagramBranch>()
+        var link = false
+        for (item in b.children) {
+            if (item.algorithm == "conn") link = true
+            if (!item.spacing()) cells.add(item)
+        }
+        val center = if (b.param("ctrShpMap", "none") == "fNode") 1L else 0L
+        val count = max(1L, cells.size - center)
+        val span = b.value("spanAng", 360.0)
+        val step = span / (if (count > 1L && abs(span) < 360.0) count - 1L else count).toDouble()
+        val diameter = min(a.w, a.h)
+        val d = diameter * min(if (center == 1L) 0.3 else 0.4, 2.15 / count.toDouble())
+        for (j in 0L..<cells.size) {
+            val item = cells[j]
+            val ang = (b.value("stAng", 0.0) - 90.0 + (j - center).toDouble() * step) *
+                0.017453292519943295
+            val dist = if (j < center || cells.size == 1L) 0.0 else (diameter - d) * 0.5
+            val x = a.x + a.w * 0.5 + cos(ang) * dist
+            val y = a.y + a.h * 0.5 + sin(ang) * dist
+            if (link && j >= center) {
+                val next = ang + step * 0.017453292519943295
+                surface
+                    .line(
+                        x,
+                        y,
+                        a.x + a.w * 0.5 + cos(next) * dist,
+                        a.y + a.h * 0.5 + sin(next) * dist
+                    )
+            }
+            visit(
+                item,
+                DiagramFrame(x - d * 0.5, y - d * 0.5, d, d),
+                v.get(item, "primFontSz") ?: font
+            )
+        }
+    }
+}

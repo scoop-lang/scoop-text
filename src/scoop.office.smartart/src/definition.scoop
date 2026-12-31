@@ -1,0 +1,475 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.math.*
+import scoop.text.*
+import scoop.xml.*
+
+internal fun XmlElement.scalar(name: String, fallback: Double): Double {
+    val v = attr(name).toDoubleOrNone() ?: return fallback
+    return if (v.isFinite() && abs(v) <= 1000000.0) v else fallback
+}
+
+private struct Context(val index: Long, val pos: Long = 1L, val count: Long = 1L)
+
+private struct Binding(val spec: XmlElement, val context: Context)
+
+/** Evaluate the axes on the semantic tree, independent of transient presentation
+ * point IDs. Resolve layout branches again after a change to the outline. */
+internal class DiagramDefinition(private val art: SmartArt) {
+    private val nodes = art.nodes
+    private val source = art.source
+    private val root = if (art.selected.isSome)
+        art.selected!!.root.originalDiagramNode()
+    else if (source?.layoutKey == Some(art.layout) && source?.layoutId == Some(art.layoutId))
+        source!!.definition.originalDiagramNode()
+    else
+        absent
+    private val parents = MutableArray<Long>(nodes.size) { _ -> -1L }
+    private val children = Array<ArrayList<Long>>(nodes.size + 1L) { _ -> ArrayList<Long>() }
+    private val scope = ArrayList<Binding>()
+    private var budget = 65536L
+    private val loops = HashMap<String, XmlElement>()
+    private val lastSibling = MutableArray<Boolean>(nodes.size) { _ -> false }
+    private fun register(e: XmlElement, depth: Long) {
+        if (depth > 96L || budget <= 0L) return
+        budget -= 1L
+        if (e.localName == "forEach" && e.attr("name") != "") loops[e.attr("name")] = e
+        for (child in e.elements())
+            register(child, depth + 1L)
+    }
+    private val vars = HashMap<String, String>()
+    private val rules = ArrayList<XmlElement>()
+    private val params = HashMap<String, String>()
+    var algorithm = ""
+    var nodeKind = ""
+    var nodeAspect = 0.0
+    var corner: Double? = None
+    var connector = false
+
+    fun resolve() {
+        if (root === absent || root.attr("name") == "scoop_" + art.layout) return
+        val last = MutableArray<Long>(65L) { _ -> -1L }
+        for (i in 0L..<nodes.size) {
+            val depth = nodes[i].level
+            val parent = last[depth]
+            parents[i] = parent
+            children[parent + 1L].add(i)
+            last[depth + 1L] = i
+        }
+        for (siblings in children)
+            if (siblings.size > 0L) lastSibling[siblings[siblings.size - 1L]] = true
+        register(root, 0L)
+        vars["hierBranch"] = "init"
+        for (v in root.child("varLst").elements())
+            vars[v.localName] = v.attr("val")
+        for (pt in (source?.root ?: absent).child("ptLst").elements())
+            if (pt.attr("type") == "doc")
+                for (v in pt.child("prSet").child("presLayoutVars").elements())
+                    vars[v.localName] = v.attr("val")
+        vars["dir"] = if (art.reversed) "rev" else "norm"
+        walk(root, Context(-1L), 0L, scope)
+        for (b in scope) {
+            val e = b.spec
+            if (e.localName == "alg") {
+                algorithm = e.attr("type")
+                for (item in e.elements())
+                    params[item.attr("type")] = item.attr("val")
+            }
+            if (e.localName == "constrLst")
+                for (r in e.elements())
+                    rules.add(r)
+            if (e.localName != "layoutNode") continue
+            val kind = e.child("shape").attr("type")
+            if (kind == "conn" || e.child("alg").attr("type") == "conn") connector = true
+            if (nodeKind != "" || kind == "" || kind == "conn" || e.attr("styleLbl") == "bgShp")
+                continue
+            nodeKind = kind
+            val adjust = e.child("shape").child("adjLst").child("adj")
+            if (adjust !== absent) corner = Some(adjust.scalar("val", 0.0) * 100000.0)
+            for (r in e.child("constrLst").elements())
+                if (r.attr("type") == "h" && r.attr("refType") == "w")
+                    nodeAspect = r.scalar("fact", 1.0)
+        }
+    }
+
+    fun usesFixedSlots(): Boolean = root !==
+        absent &&
+        algorithm !=
+        "" &&
+        art.layoutId.startsWith("urn:microsoft.com/office/officeart/")
+
+    fun param(name: String, fallback: String): String = params[name] ?: fallback
+    fun value(name: String, fallback: Double): Double {
+        val n = param(name, "").toDoubleOrNone() ?: return fallback
+        return if (n.isFinite() && abs(n) <= 3600.0) n else fallback
+    }
+    fun ratio(key: String, filter: String, fallback: Double): Double {
+        for (r in rules) {
+            if (r.attr("type") != key || r.attr("refType") != "w") continue
+            if (filter != "" && r.attr("ptType") != filter) continue
+            return max(-0.9, min(10.0, r.scalar("fact", fallback)))
+        }
+        return fallback
+    }
+
+    private fun axis(index: Long, key: String): Array<Long> {
+        if (key == "root") return [-1L]
+        if (key == "self" || key == "none") return [index]
+        if (key == "ch") return children[index + 1L].toArray()
+        if (key == "par") return if (index >= 0L) [parents[index]] else []
+        val out = ArrayList<Long>()
+        if (key == "des" || key == "desOrSelf") {
+            if (key == "desOrSelf" && index >= 0L) out.add(index)
+            var i = index + 1L
+            while (i < nodes.size && (index < 0L || nodes[i].level > nodes[index].level)) {
+                out.add(i)
+                i += 1L
+            }
+        } else if (key == "ancst" || key == "ancstOrSelf") {
+            var i = index
+            if (key == "ancstOrSelf" && i >= 0L) out.add(i)
+            while (i >= 0L) {
+                i = parents[i]
+                out.add(i)
+            }
+        } else if (index >= 0L) {
+            if (key == "followSib" || key == "precedSib") {
+                for (i in children[parents[index] + 1L])
+                    if (if (key == "followSib") i > index else i < index) out.add(i)
+            } else if (key == "follow" || key == "preced")
+                for (i in 0L..<nodes.size)
+                    if (if (key == "follow") i > index else i < index) out.add(i)
+        }
+        return out.toArray()
+    }
+
+    private fun select(e: XmlElement, index: Long): Array<Long> {
+        val keys = e.attr("axis", "self").split(' ')
+        val types = e.attr("ptType", "all").split(' ')
+        val starts = e.attr("st").split(' ')
+        val counts = e.attr("cnt").split(' ')
+        val steps = e.attr("step").split(' ')
+        var current = [index]
+        for (j in 0L..<keys.size) {
+            val type = if (j < types.size) types[j] else "all"
+            val start = if (j < starts.size) starts[j].toLongOrNone() ?: 1L else 1L
+            val count = if (j < counts.size) counts[j].toLongOrNone() ?: 0L else 0L
+            val step = if (j < steps.size) steps[j].toLongOrNone() ?: 1L else 1L
+            val out = ArrayList<Long>()
+            for (id in current) {
+                if (type == "sibTrans" || type == "parTrans") {
+                    val transitions = if (keys[j] == "ch") axis(id, "ch") else [id]
+                    val allowLast = e.attr("hideLastTrans") ==
+                        "0" ||
+                        e.attr("hideLastTrans") ==
+                        "false"
+                    budget -= transitions.size
+                    if (budget < 0L) return []
+                    for (t in transitions)
+                        if (t >= 0L && (type == "parTrans" || allowLast || !lastSibling[t]))
+                            out.add(t)
+                    continue
+                }
+                val items = axis(id, keys[j])
+                budget -= items.size
+                if (budget < 0L) return []
+                val filtered = ArrayList<Long>()
+                for (v in items) {
+                    if (type == "asst" && (v < 0L || !nodes[v].assistant)) continue
+                    if (type == "nonAsst" && (v < 0L || nodes[v].assistant)) continue
+                    if ((type == "node" && v < 0L) || (type == "doc" && v >= 0L)) continue
+                    filtered.add(v)
+                }
+                var i = if (start < 0L) filtered.size + start else max(0L, start - 1L)
+                var copies = 0L
+                while (i >= 0L && i < filtered.size && (count <= 0L || copies < count)) {
+                    out.add(filtered[i])
+                    i += if (step == 0L) 1L else step
+                    copies += 1L
+                }
+            }
+            current = out.toArray()
+        }
+        return current
+    }
+
+    private fun matches(e: XmlElement, c: Context): Boolean {
+        val index = c.index
+        val actual = when (e.attr("func")) {
+            case "cnt" -> select(e, index).size.toString()
+            case "pos" -> c.pos.toString()
+            case "revPos" -> (c.count - c.pos + 1L).toString()
+            case "posEven" -> if (c.pos % 2L == 0L) "1" else "0"
+            case "posOdd" -> if (c.pos % 2L != 0L) "1" else "0"
+            case "even" -> if (c.pos % 2L == 0L) "1" else "0"
+            case "odd" -> if (c.pos % 2L != 0L) "1" else "0"
+            case "depth" -> if (index < 0L) "0" else (nodes[index].level + 1L).toString()
+
+            case "maxDepth" -> {
+                var depth = 0L
+                for (v in axis(index, "des"))
+                    depth = max(depth, nodes[v].level + 1L)
+                depth.toString()
+            }
+
+            case "var" -> vars[e.attr("arg")] ?: "0"
+            else -> return false
+        }
+        val expected = e.attr("val")
+        val diff = (actual.toDoubleOrNone() ?: 0.0) - (expected.toDoubleOrNone() ?: 0.0)
+        return when (e.attr("op")) {
+            case "neq" -> actual != expected
+            case "gt" -> diff > 0.0
+            case "lt" -> diff < 0.0
+            case "gte" -> diff >= 0.0
+            case "lte" -> diff <= 0.0
+            else -> actual == expected
+        }
+    }
+
+    private fun walk(e: XmlElement, c: Context, depth: Long, result: ArrayList<Binding>) {
+        if (depth > 48L || budget < 0L) return
+        for (item in e.elements()) {
+            budget -= 1L
+            if (budget < 0L) return
+            when (item.localName) {
+                case "choose" -> {
+                    for (branch in item.elements())
+                        if (branch.localName == "else" || matches(branch, c)) {
+                            walk(branch, c, depth + 1L, result)
+                            break
+                        }
+                }
+
+                case "forEach" -> {
+                    val loop = if (item.attr("ref") == "")
+                        item
+                    else
+                        loops[item.attr("ref")] ?: continue
+                    val items = select(loop, c.index)
+                    for (i in 0L..<items.size) {
+                        if (budget < 0L) break
+                        walk(loop, Context(items[i], i + 1L, items.size), depth + 1L, result)
+                    }
+                }
+
+                else -> result.add(Binding(item, c))
+            }
+        }
+    }
+
+    private fun branch(
+        e: XmlElement,
+        c: Context,
+        depth: Long,
+        parts: ArrayList<Binding>
+    ): DiagramBranch {
+        val entry = DiagramBranch(e.attr("name"), e.attr("styleLbl"), c.index)
+        if (depth > 64L || budget < 0L) return entry
+        for (b in parts) {
+            val v = b.spec
+            if (budget < 0L) break
+            when (v.localName) {
+                case "alg" -> {
+                    entry.algorithm = v.attr("type")
+                    for (p in v.elements())
+                        entry.params[p.attr("type")] = p.attr("val")
+                }
+
+                case "shape" -> entry.shape = v
+
+                case "presOf" -> {
+                    val type = v.attr("ptType")
+                    entry.transition = type == "sibTrans" || type == "parTrans"
+                    if (!entry.transition)
+                        for (i in select(v, b.context.index))
+                            if (i >= 0L) entry.points.add(i)
+                }
+
+                case "constrLst" ->
+                    for (p in v.elements())
+                        entry.rules.add(p)
+                case "ruleLst" ->
+                    for (p in v.elements())
+                        entry.limits.add(p)
+
+                case "layoutNode" -> {
+                    val child = ArrayList<Binding>()
+                    walk(v, b.context, depth, child)
+                    entry.children.add(branch(v, b.context, depth + 1L, child))
+                }
+
+                else -> Unit
+            }
+        }
+        return entry
+    }
+
+    fun arrange(width: Double, height: Double, colors: Array<String>): Array<SmartBox> {
+        if (root === absent || algorithm == "" || budget < 0L) return []
+        if (algorithm == "hierRoot" || algorithm == "hierChild" || algorithm == "pyra") return []
+        val tree = branch(root, Context(-1L), 0L, scope)
+        if (budget < 0L) return []
+        // A single repeating node can use the analytical sizing solution.
+        // Keep the full tree for nested nodes, mixed siblings and custom layouts.
+        if (algorithm != "composite") {
+            var nested = false
+            for (item in tree.children) {
+                if (item.algorithm == "hierRoot" || item.algorithm == "hierChild") return []
+                if (item.children.size > 0L && item.algorithm != "conn") nested = true
+                if (item.algorithm == "tx" && item.shape.attr("type") != nodeKind) nested = true
+                if (item.points.size > 1L || item.points.size == 1L && item.points[0L] != item.index
+                )
+                    nested = true
+            }
+            if (!nested) return []
+        }
+        return TreePlacement(DiagramSurface(art, width, height, colors)).place(tree)
+    }
+
+    /** A composite defines coordinates relative to its own aspect-fitted box.
+     * Named constraints may reference siblings declared later in the list. */
+    fun composite(width: Double, height: Double, colors: Array<String>): Array<SmartBox> {
+        if (algorithm != "composite" || rules.size == 0L || budget < 0L) return []
+        val ar = value("ar", 0.0)
+        val w = if (ar > 0.0) min(width, height * ar) else width
+        val h = if (ar > 0.0) min(height, width / ar) else height
+        val resolved = HashMap<String, Double>()
+        resolved["/w"] = w
+        resolved["/h"] = h
+        resolved["/ctrX"] = w * 0.5
+        resolved["/ctrY"] = h * 0.5
+        resolved["/l"] = 0.0
+        resolved["/t"] = 0.0
+        resolved["/r"] = w
+        resolved["/b"] = h
+        for (_ in 0L..<16L) {
+            var changed = false
+            for (r in rules) {
+                val dest = r.attr("forName")
+                if (dest == "") continue
+                val key = dest + "/" + r.attr("type")
+                val src = r.attr("refForName") + "/" + r.attr("refType", r.attr("type"))
+                val v = if (r.attr("val") != "")
+                    r.scalar("val", 0.0)
+                else
+                    (resolved[src] ?: continue) * r.scalar("fact", 1.0)
+                val old = resolved[key]
+                if (old == Some(v) || !v.isFinite() || abs(v) > 10.0 * max(w, h)) continue
+                if (old.isSome &&
+                    ((r.attr("op") == "gte" && old!! >= v) || (r.attr("op") == "lte" && old!! <= v))
+                )
+                    continue
+                resolved[key] = v
+                changed = true
+            }
+            if (!changed) break
+        }
+        val result = ArrayList<SmartBox>()
+        val covered = HashMap<Long, Boolean>()
+        for (b in scope) {
+            if (b.spec.localName != "layoutNode") continue
+            val nested = ArrayList<Binding>()
+            walk(b.spec, b.context, 0L, nested)
+            var shape = absent
+            var binding = b.context.index
+            var text = false
+            for (part in nested) {
+                val item = part.spec
+                if (item.localName == "layoutNode") return []
+                if (item.localName == "shape") shape = item
+                if (item.localName == "alg" && item.attr("type") == "tx") text = true
+                if (item.localName == "presOf" && item.attr("axis") != "") {
+                    val matched = select(item, part.context.index)
+                    binding = if (matched.size == 0L) -1L else matched[0L]
+                }
+            }
+            val kind = shape.attr("type")
+            if (kind == "" || kind == "conn") continue
+            val hidden = shape.attr("hideGeom") == "1" || shape.attr("hideGeom") == "true"
+            val name = b.spec.attr("name") + "/"
+            val dx = resolved[name + "w"] ?: continue
+            val dy = resolved[name + "h"] ?: continue
+            if (dx <= 0.0 || dy <= 0.0) continue
+            val x = resolved[name + "l"] ?:
+                if (resolved[name + "r"].isSome)
+                    resolved[name + "r"]!! - dx
+                else
+                    (resolved[name + "ctrX"] ?: w * 0.5) - dx * 0.5
+            val y = resolved[name + "t"] ?:
+                if (resolved[name + "b"].isSome)
+                    resolved[name + "b"]!! - dy
+                else
+                    (resolved[name + "ctrY"] ?: h * 0.5) - dy * 0.5
+            val label = if (text && binding >= 0L) nodes[binding].label else ""
+            if (binding < 0L && text) continue
+            if (hidden && label == "") {
+                if (binding >= 0L) covered[binding] = true
+                continue
+            }
+            if (text && binding >= 0L) covered[binding] = true
+            val nodeId = if (binding >= 0L) nodes[binding].id else ""
+            val custom = if (binding >= 0L) nodes[binding].color else ""
+            val color = if (custom != "" && art.palette.size == 0L)
+                custom
+            else
+                colors[max(0L, binding) % colors.size]
+            val opacity = if (hidden)
+                0.0
+            else if (b.spec.attr("styleLbl") == "bgShp")
+                0.45
+            else if (art.layout == "relationship") 0.5 else 1.0
+            val font = min(
+                28.0,
+                min(dy * 0.43, sqrt(dx * dy * 0.48 / max(1.0, label.charLength.toDouble())))
+            )
+            result
+                .add(
+                    SmartBox(
+                        nodeId,
+                        kind,
+                        x + (width - w) * 0.5,
+                        y + (height - h) * 0.5,
+                        dx,
+                        dy,
+                        color,
+                        label,
+                        max(1.0, font),
+                        opacity = opacity
+                    )
+                )
+        }
+        if (covered.size != nodes.size || budget < 0L || result.size == 0L) return []
+
+        // Composite constraints can extend beyond the aspect-fitted frame.
+        // Align the visible group as a unit, carrying its text boxes with it.
+        // Insets defined by the layout are intentional when the group fits.
+        var left = width
+        var top = height
+        var right = 0.0
+        var bottom = 0.0
+        for (box in result) {
+            if (box.opacity == 0.0) continue
+            left = min(left, box.x)
+            right = max(right, box.x + box.width)
+            top = min(top, box.y)
+            bottom = max(bottom, box.y + box.height)
+        }
+        fun offset(lo: Double, hi: Double, frame: Double, extent: Double, align: String): Double {
+            val start = (frame - extent) * 0.5
+            val end = start + extent
+            if (hi <= lo || hi - lo > extent || (lo >= start && hi <= end)) return 0.0
+            if (align == "l" || align == "t") return start - lo
+            if (align == "r" || align == "b") return end - hi
+            return (frame - lo - hi) * 0.5
+        }
+        val dx = offset(left, right, width, w, param("horzAlign", "ctr"))
+        val dy = offset(top, bottom, height, h, param("vertAlign", "mid"))
+        if (dx == 0.0 && dy == 0.0) return result.toArray()
+        return Array<SmartBox>(result.size) { i ->
+            val b = result[i]
+            b.{x: b.x + dx, y: b.y + dy}
+        }
+    }
+}

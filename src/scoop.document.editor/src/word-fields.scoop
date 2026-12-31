@@ -1,0 +1,71 @@
+package scoop.document.editor
+
+import scoop.collections.sortedBy
+import scoop.document.editing.TextSplice
+import scoop.office.docx.DocxField
+import scoop.text.*
+
+/** Word's field code and delimiters do not occupy source characters. Only
+ * the cached result is selected, laid out and edited as ordinary rich text. */
+public struct WordField(val range: ByteRange, val value: DocxField)
+
+internal fun ArrayList<WordField>.orderedFields(): Array<WordField> = sortedBy<WordField, Long> {
+    f
+    ->
+    2L * f.range.start + (if (f.value.kind == "TOC") 0L else 1L)
+}
+    .toArray()
+
+internal fun Story.fieldsIn(part: ByteRange): Array<WordField> {
+    val result = ArrayList<WordField>()
+    for (f in wordFields) {
+        if (f.range.start < part.start || f.range.end > part.end) continue
+        if (f.range.start == f.range.end && !selectedAnchor(f.range.start, part, length)) continue
+        result.add(f.{range: f.range.plusBytes(-part.start)})
+    }
+    return result.toArray()
+}
+
+/** Interior edits change a field's result. A replacement that consumes the
+ * field as a unit removes it, unless the author retypes its exact result.
+ * A structural insertion before or after the result stays outside the field. */
+internal fun Array<WordField>.afterFieldEdit(
+    edit: TextSplice,
+    replace: Boolean,
+    structural: Boolean,
+    added: Array<WordField> = []
+): Array<WordField> {
+    if (size == 0L && added.size == 0L) return this
+    val cut = edit.removed
+    val result = ArrayList<WordField>()
+    for (f in this) {
+        val r = f.range
+        if (replace && r.start >= cut.start && r.end <= cut.end) continue
+        val span = if (cut.start ==
+            cut.end &&
+            !structural &&
+            cut.start >=
+            r.start &&
+            cut.start <=
+            r.end
+        )
+            ByteRange(r.start, r.end + edit.inserted)
+        else if (r.end <= cut.start)
+            r
+        else if (r.start >= cut.end)
+            r.plusBytes(edit.delta)
+        else if (r.start >= cut.start && r.end <= cut.end) {
+            if (r != cut || edit.inserted == 0L) continue
+            edit.result
+        } else {
+            val start = if (r.start <= cut.start) r.start else edit.result.end
+            val end = if (r.end >= cut.end) r.end + edit.delta else cut.start
+            if (start >= end) continue
+            ByteRange(start, end)
+        }
+        result.add(f.{range: span})
+    }
+    for (f in added)
+        result.add(f.{range: f.range.plusBytes(cut.start)})
+    return result.orderedFields()
+}

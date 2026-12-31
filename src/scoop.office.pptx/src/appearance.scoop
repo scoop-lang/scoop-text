@@ -1,0 +1,350 @@
+package scoop.office.pptx
+
+import scoop.collections.*
+import scoop.text.*
+import scoop.xml.*
+
+/** DrawingML opacity and positions are fractions, distances are points, angles are degrees. */
+public struct PptxStop(val offset: Double, val color: String, val opacity: Double)
+
+public struct PptxBrush(
+    val color: String = "",
+    val opacity: Double = 1.0,
+    val stops: Array<PptxStop> = [],
+    val angle: Double = 0.0,
+    val scaled: Boolean = false,
+    val radial: Boolean = false,
+    val hatch: PptxHatch? = None,
+    val focus: PptxCrop? = None
+)
+
+public struct PptxShadow(
+    val color: String,
+    val opacity: Double,
+    val angle: Double,
+    val distance: Double,
+    val blur: Double,
+    val scaleX: Double = 1.0,
+    val scaleY: Double = 1.0,
+    val alignment: String = "ctr"
+)
+
+public struct PptxCrop(
+    val left: Double = 0.0,
+    val top: Double = 0.0,
+    val right: Double = 0.0,
+    val bottom: Double = 0.0
+)
+
+public struct PptxPictureEffect(
+    val brightness: Double = 0.0,
+    val contrast: Double = 0.0,
+    val dark: String = "",
+    val light: String = ""
+)
+
+public struct PptxAppearance(
+    val fill: PptxBrush = PptxBrush(),
+    val line: PptxBrush = PptxBrush(),
+    val text: PptxBrush = PptxBrush(),
+    val textNoFill: Boolean = false,
+    val textOutline: PptxBrush = PptxBrush(),
+    val textWidth: Double = 0.0,
+    val caps: Boolean = false,
+    val lineWidth: Double = 1.0,
+    val dash: String = "",
+    val pen: PptxStroke = PptxStroke(),
+    val shadow: PptxShadow? = None,
+    val crop: PptxCrop = PptxCrop(),
+    val frame: PptxCrop = PptxCrop(),
+    val image: Array<Byte> = [],
+    val imageOpacity: Double = 1.0,
+    val imageEffect: PptxPictureEffect? = None,
+    val geometry: String = "",
+    val adjustment: Double? = None,
+    val adjustment2: Double? = None,
+    val start: Double = 0.0,
+    val end: Double = 90.0,
+    val anchor: String = "t",
+    val wrap: Boolean = true,
+    val vertical: String = "",
+    val rotation: Double = 0.0,
+    val scale: Double = 1.0,
+    val clip: Boolean = false,
+    val chart: PptxChartStyle? = None,
+    val outerSpacing: Boolean = true,
+    val groupFill: Boolean = false
+)
+
+/** An explicit edit overrides the original fill or stroke, including a transparent edit. */
+public fun pptxAppearance(shape: PptxShape): PptxAppearance {
+    val original = sourceAppearance(shape)
+    val edit = shape.lineStyle ?: return original
+    return original.{
+        line: if (edit.ink.color == shape.stroke) edit.ink else PptxBrush(shape.stroke),
+        lineWidth: edit.weight,
+        dash: edit.dash,
+        pen: edit.pen
+    }
+}
+
+private fun sourceAppearance(shape: PptxShape): PptxAppearance {
+    val src = shape.source ?:
+        return PptxAppearance(
+            fill = PptxBrush(shape.fill), line = PptxBrush(shape.stroke), geometry = shape.kind
+        )
+    val style = src.appearance
+    val fill = shape.fill == src.original.fill
+    return style.{
+        chart: if (pptxSameChart(shape.chart, src.original.chart)) style.chart else None,
+        fill: if (fill) style.fill else PptxBrush(shape.fill),
+        image: if (fill) style.image else [],
+        groupFill: fill && style.groupFill,
+        line: if (shape.stroke == src.original.stroke) style.line else PptxBrush(shape.stroke),
+        text: if (shape.font.color == src.original.font.color) style.text else PptxBrush(),
+        textNoFill: shape.font.color == src.original.font.color && style.textNoFill,
+        geometry: if (shape.kind == src.original.kind) style.geometry else shape.kind
+    }
+}
+
+private fun unit(x: Double): Double = if (x < 0.0) 0.0 else if (x > 1.0) 1.0 else x
+
+private fun XmlElement.pct(key: String, fallback: Long = 0L): Double = number(key, fallback)
+    .toDouble() /
+    100000.0
+
+private fun XmlElement.crop(): PptxCrop = PptxCrop(pct("l"), pct("t"), pct("r"), pct("b"))
+
+private fun XmlElement.opacity(): Double {
+    var alpha = 1.0
+    for (e in elements())
+        for (t in e.elements()) {
+            when (t.localName) {
+                case "alpha" -> alpha = unit(t.pct("val"))
+                case "alphaMod" -> alpha = unit(alpha * t.pct("val"))
+                case "alphaOff" -> alpha = unit(alpha + t.pct("val"))
+                else -> Unit
+            }
+        }
+    return alpha
+}
+
+private fun channel(n: Double): Long = (unit(n) * 255.0 + 0.5).toLong()
+
+// Luminance modifiers operate on HSL lightness. A fixed hue and saturation
+// let us rescale chroma around the old and new lightness without a hue conversion.
+internal fun mappedColor(node: XmlElement, value: String): String {
+    if (node.children.size == 0L || value.byteLength != 6L) return value
+    val rgb = value.toLongOrNone(16) ?: return value
+    var r = (rgb / 65536L).toDouble() / 255.0
+    var g = (rgb / 256L % 256L).toDouble() / 255.0
+    var b = (rgb % 256L).toDouble() / 255.0
+    for (t in node.elements()) {
+        val k = t.pct("val")
+        if (t.localName == "inv") {
+            r = 1.0 - r
+            g = 1.0 - g
+            b = 1.0 - b
+        } else if (t.localName == "gray") {
+            val v = r * 0.22 + g * 0.72 + b * 0.06
+            r = v
+            g = v
+            b = v
+        } else if (t.localName.startsWith("red") ||
+            t.localName.startsWith("green") ||
+            t.localName.startsWith("blue")
+        ) {
+            fun adjust(n: Double): Double = if (t.localName.endsWith("Mod"))
+                unit(n * k)
+            else if (t.localName.endsWith("Off")) unit(n + k) else unit(k)
+            if (t.localName.startsWith("red")) r = adjust(r)
+            if (t.localName.startsWith("green")) g = adjust(g)
+            if (t.localName.startsWith("blue")) b = adjust(b)
+        } else if (t.localName == "shade" || t.localName == "tint") {
+            val offset = if (t.localName == "tint") 1.0 - k else 0.0
+            r = unit(r * k + offset)
+            g = unit(g * k + offset)
+            b = unit(b * k + offset)
+        } else if (t.localName == "lumMod" || t.localName == "lumOff" || t.localName == "satMod") {
+            val hi = if (r >= g && r >= b) r else if (g >= b) g else b
+            val lo = if (r <= g && r <= b) r else if (g <= b) g else b
+            val old = (hi + lo) * 0.5
+            val light = when (t.localName) {
+                case "lumMod" -> unit(old * k)
+                case "lumOff" -> unit(old + k)
+                else -> old
+            }
+            val base = if (old > 0.5) 1.0 - old else old
+            val range = if (light > 0.5) 1.0 - light else light
+            val scale = if (base == 0.0) 0.0 else if (t.localName == "satMod") k else range / base
+            r = unit(light + (r - old) * scale)
+            g = unit(light + (g - old) * scale)
+            b = unit(light + (b - old) * scale)
+        }
+    }
+    return (channel(r) * 65536L + channel(g) * 256L + channel(b))
+        .toString(16)
+        .padStart(6L, '0')
+        .uppercaseAscii()
+}
+
+internal fun Theme.brush(props: XmlElement, fallback: String = ""): PptxBrush {
+    if (props.child("noFill") !== blank) return PptxBrush()
+    val pattern = props.child("pattFill")
+    if (pattern !== blank) {
+        val fg = pattern.child("fgClr")
+        val bg = pattern.child("bgClr")
+        return PptxBrush(
+            color(fg, if (fallback == "") "000000" else fallback), fg.opacity(),
+            hatch = Some(PptxHatch(pattern.str("prst", "pct50"), color(bg, "FFFFFF"), bg.opacity()))
+        )
+    }
+    val grad = props.child("gradFill")
+    if (grad !== blank) {
+        val stops = ArrayList<PptxStop>()
+        for (stop in grad.child("gsLst").elements()) {
+            val rgb = color(stop, fallback)
+            if (rgb != "" && stops.size < 256L)
+                stops.add(PptxStop(unit(stop.pct("pos")), rgb, stop.opacity()))
+        }
+        val unique = ArrayList<PptxStop>()
+        for (stop in stops.sortedBy { s -> s.offset }) {
+            if (unique.size > 0L && unique[unique.size - 1L].offset == stop.offset)
+                unique[unique.size - 1L] = stop
+            else
+                unique.add(stop)
+        }
+        if (unique.size > 0L) {
+            val lin = grad.child("lin")
+            val path = grad.child("path")
+            val rect = path.child("fillToRect")
+            var middle = unique[0L]
+            for (s in unique)
+                if (s.offset <= 0.5 || middle.opacity == 0.0) middle = s
+            return PptxBrush(
+                middle.color, middle.opacity, unique.toArray(),
+                lin.number("ang").toDouble() / 60000.0, lin.flag("scaled"), path !== blank,
+                focus = if (path.str("path") == "circle" && rect !== blank)
+                    Some(rect.crop())
+                else
+                    None
+            )
+        }
+    }
+    val solid = props.child("solidFill")
+    return PptxBrush(color(solid, fallback), solid.opacity())
+}
+
+private fun XmlElement.guide(key: String): Double? {
+    for (gd in child("avLst").elements())
+        if (gd.str("name") == key) return gd.str("fmla").removePrefix("val ").toDoubleOrNone()
+    return None
+}
+
+private fun Theme.tone(ink: XmlElement, fallback: String): String {
+    return color(XmlElement("solidFill", children = [XmlNode.Element(ink)]), fallback)
+}
+
+internal fun Theme.pictureEffect(blip: XmlElement): PptxPictureEffect? {
+    val lum = blip.child("lum")
+    val duo = blip.child("duotone").elements()
+    if (lum === blank && duo.size != 2L) return None
+    return Some(
+        PptxPictureEffect(
+            unit((lum.pct("bright") + 1.0) * 0.5) * 2.0 - 1.0,
+            unit((lum.pct("contrast") + 1.0) * 0.5) * 2.0 - 1.0,
+            if (duo.size == 2L) tone(duo[0L], "000000") else "",
+            if (duo.size == 2L) tone(duo[1L], "FFFFFF") else ""
+        )
+    )
+}
+
+private fun XmlElement.hasInk(): Boolean = child("solidFill") !==
+    blank ||
+    child("gradFill") !==
+    blank ||
+    child("noFill") !==
+    blank ||
+    child("pattFill") !==
+    blank
+
+internal fun Theme.appearance(
+    e: XmlElement,
+    image: Array<Byte>,
+    inherited: XmlElement = blank
+): PptxAppearance {
+    val props = if (e.localName == "grpSp") e.child("grpSpPr") else e.child("spPr")
+    val ref = e.child("style").child("fillRef")
+    val outline = props.child("ln")
+    val geom = props.child("prstGeom")
+    val group = props.child("grpFill") !== blank
+    val picture = if (e.child("blipFill") !== blank)
+        e.child("blipFill")
+    else
+        props.child("blipFill")
+    val bg = if (picture !== blank || group || ref.number("idx") == 0L) "" else color(ref, "")
+    val body = e.child("txBody")
+    val options = body.child("bodyPr")
+    val shadow = props.child("effectLst").child("outerShdw")
+    val text = body.first("r").child("rPr")
+    val paragraph = body.child("p").child("pPr")
+    val defaults = body
+        .child("lstStyle")
+        .child("lvl" + (paragraph.number("lvl") + 1L).toString() + "pPr")
+        .child("defRPr")
+    val base = paragraph.child("defRPr")
+    val ink = if (text.hasInk()) text else if (base.hasInk()) base else defaults
+    val textLine = if (text.child("ln") !== blank)
+        text.child("ln")
+    else if (base.child("ln") !== blank) base.child("ln") else defaults.child("ln")
+    val lineRef = e.child("style").child("lnRef")
+    val inheritedLine = themePen(lineRef.number("idx"))
+    val weight = outline.emu("w", inheritedLine.emu("w", if (e.localName == "cxnSp") 1.5 else 1.0))
+    val lineBase = if (lineRef.number("idx") > 0L && outline.child("noFill") === blank)
+        color(lineRef, "")
+    else
+        ""
+    return PptxAppearance(
+        fill = brush(props, bg), line = if (outline.hasInk())
+            brush(outline, lineBase)
+        else if (inheritedLine !== blank) brush(inheritedLine, lineBase) else PptxBrush(lineBase),
+        text = brush(ink),
+        caps = text.str("cap", base.str("cap", defaults.str("cap"))) == "all",
+        textNoFill = ink.child("noFill") !== blank,
+        textOutline = brush(textLine),
+        textWidth = if (textLine === blank) 0.0 else textLine.emu("w", 0.75),
+        lineWidth = weight,
+        dash = if (outline.dashStyle() != "") outline.dashStyle() else inheritedLine.dashStyle(),
+        pen = outline.pen(inheritedLine, weight),
+        shadow = if (shadow === blank)
+            None
+        else
+            Some(
+                PptxShadow(
+                    color(shadow, "000000"), shadow.opacity(),
+                    shadow.number("dir").toDouble() / 60000.0, shadow.emu("dist"), shadow
+                        .emu("blurRad"), shadow.pct("sx", 100000L), shadow.pct("sy", 100000L),
+                    shadow.str("algn", "ctr")
+                )
+            ),
+        image = image, crop = picture.child("srcRect").crop(), frame = picture
+            .child("stretch")
+            .child("fillRect")
+            .crop(),
+        imageOpacity = unit(picture.child("blip").child("alphaModFix").pct("amt", 100000L)),
+        imageEffect = pictureEffect(picture.child("blip")),
+        geometry = geom.str("prst", if (e.localName == "cxnSp") "line" else "rect"),
+        adjustment = if (geom.guide("adj") != None) geom.guide("adj") else geom.guide("adj1"),
+        adjustment2 = geom.guide("adj2"),
+        start = (geom.guide("adj1") ?: 16200000.0) / 60000.0,
+        end = (geom.guide("adj2") ?: 0.0) / 60000.0,
+        anchor = options.str("anchor", inherited.str("anchor", "t")),
+        wrap = options.str("wrap", inherited.str("wrap")) != "none",
+        vertical = options.str("vert", inherited.str("vert")),
+        rotation = options.number("rot").toDouble() / 60000.0,
+        scale = unit(options.child("normAutofit").pct("fontScale", 100000L)),
+        clip = options.str("vertOverflow") == "clip" || options.str("horzOverflow") == "clip",
+        outerSpacing = options.flag("spcFirstLastPara", inherited.flag("spcFirstLastPara")),
+        groupFill = group
+    )
+}

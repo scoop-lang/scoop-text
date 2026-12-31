@@ -1,0 +1,94 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.test.*
+import scoop.text.*
+
+@Test private class GalleryTests {
+    @Test fun uniqueLayoutKeysRoundtripThroughCanonicalIds() {
+        val found = HashMap<String, String>()
+        for (info in smartArtCatalog()) {
+            assertTrue(found[info.id].isNone)
+            found[info.id] = info.key
+            assertEquals(info.key, smartArtLayoutInfo(info.id)!!.key)
+            assertEquals(info.id, newSmartArt("甲", info.key).layoutId)
+            for (size in [1L, 3L, 6L]) {
+                val content = if (size == 1L)
+                    "甲"
+                else if (size == 3L) "甲\n乙\n丙" else "甲\n\t乙\n\t丙\n丁\n戊\n己"
+                val design = newSmartArt(content, info.key)
+                val boxes = layoutSmartArt(design, 432.0, 336.0)
+                var shown = 0L
+                for (b in boxes) {
+                    if (b.nodeId == "") continue
+                    assertTrue(b.x.isFinite() && b.y.isFinite())
+                    assertTrue(b.width > 0.0 && b.height > 0.0)
+                    assertEquals(design.nodes[shown].label, b.text)
+                    shown += 1L
+                }
+                assertEquals(size, shown)
+            }
+        }
+        assertTrue(found.size >= 168L)
+    }
+    @Test fun portraitsAndCaptionsRemainSeparateAcrossLevels() {
+        val diagram = newSmartArt("总部\n\t制造\n\t服务", "CirclePictureHierarchy")
+        val boxes = layoutSmartArt(diagram, 430.0, 290.0)
+        val portraits = boxes.filter { b -> b.picture }.toArray()
+        val captions = boxes.filter { b -> b.text != "" }.toArray()
+        assertEquals(3L, portraits.size)
+        assertEquals(3L, captions.size)
+        for (i in 0L..<captions.size) {
+            assertTrue(portraits[i].y + portraits[i].height <= captions[i].y + 0.001)
+            assertEquals(diagram.nodes[i].id, captions[i].nodeId)
+        }
+        assertTrue(captions[0L].y < captions[1L].y)
+    }
+    @Test fun horizontalHierarchyUsesWidthBeforeAxisSwap() {
+        val layout = readSmartLayout(
+            """<layoutDef uniqueId="urn:microsoft.com/office/officeart/2009/3/layout/HorizontalOrganizationChart">
+            <layoutNode><alg type="hierRoot"><param type="hierAlign" val="lT"/></alg>
+            <constrLst><constr type="h" refType="w" fact="0.4"/></constrLst></layoutNode>
+            </layoutDef>"""
+                .toByteArray()
+        )
+        val diagram = smartArtDesign(newSmartArt("总部\n\t产品\n\t技术"), layout)
+        val boxes = layoutSmartArt(diagram, 560.0, 310.0)
+            .filter { item -> item.text != "" }
+            .toArray()
+        assertEquals(3L, boxes.size)
+        assertTrue(boxes[0L].x < boxes[1L].x && boxes[1L].y < boxes[2L].y)
+        assertTrue(boxes[0L].width > boxes[0L].height * 2.4)
+    }
+    @Test fun customBranchesAndSiblingConstraintsSurviveReflow() {
+        val layout = readSmartLayout(
+            """<layoutDef uniqueId="urn:custom:pair">
+            <layoutNode><alg type="lin"/><forEach axis="ch" ptType="node">
+            <layoutNode name="pair"><alg type="composite"/>
+            <constrLst>
+                <constr type="l" forName="caption" refForName="image" refType="r"/>
+                <constr type="w" forName="caption" refType="w" fact="0.6"/>
+                <constr type="w" forName="image" refType="w" fact="0.4"/>
+                <constr type="l" forName="image" val="0"/>
+            </constrLst>
+            <layoutNode name="image"><alg type="sp"/>
+            <choose><if func="posOdd" op="equ" val="1"><shape type="ellipse"/></if>
+            <else><shape type="diamond"/></else></choose></layoutNode>
+            <layoutNode name="caption"><alg type="tx"/><presOf axis="self"/>
+            <shape type="rect" hideGeom="true"/></layoutNode>
+            </layoutNode></forEach></layoutNode></layoutDef>"""
+                .toByteArray()
+        )
+        val a = smartArtDesign(newSmartArt("甲\n乙"), layout)
+        assertEquals("urn:custom:pair", a.layoutId)
+        val b = layoutSmartArt(a, 400.0, 100.0)
+        assertEquals(4L, b.size)
+        assertEquals("ellipse", b[0L].kind)
+        assertEquals("diamond", b[1L].kind)
+        assertEquals(80.0, b[2L].x)
+        assertEquals(280.0, b[3L].x)
+        assertEquals(0.0, b[2L].opacity)
+        val more = smartArtEdit(a, 1L, "after", "丙")
+        assertEquals(6L, layoutSmartArt(more, 600.0, 100.0).size)
+    }
+}

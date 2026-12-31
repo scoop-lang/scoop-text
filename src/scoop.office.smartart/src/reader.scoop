@@ -1,0 +1,245 @@
+package scoop.office.smartart
+
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+internal val rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+internal val strict = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+
+internal val cacheRel = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"
+
+internal val dgm = "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+
+internal val dsp = "http://schemas.microsoft.com/office/drawing/2008/diagram"
+
+internal val drawing = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+internal val absent = XmlElement("_")
+
+internal fun XmlElement.attr(key: String, fallback: String = ""): String = attribute(key) ?:
+    fallback
+
+internal fun XmlElement.child(key: String): XmlElement {
+    for (e in elements())
+        if (e.localName == key) return e
+    return absent
+}
+
+private fun XmlElement.first(key: String): XmlElement {
+    if (localName == key) return this
+    for (e in elements()) {
+        val v = e.first(key)
+        if (v !== absent) return v
+    }
+    return absent
+}
+
+private fun target(links: Array<OpcRelationship>, id: String, kind: String): String {
+    for (r in links)
+        if (!r.external &&
+            r.id ==
+            id &&
+            id !=
+            "" &&
+            (
+                if (kind == "drawing")
+                    r.type == cacheRel
+                else
+                    r.type == rel + "/" + kind || r.type == strict + "/" + kind
+            )
+        )
+            return r.target
+    return ""
+}
+
+private fun part(pkg: OpcPackage, path: String): Part {
+    if (path == "") return Part()
+    val media = ArrayList<Media>()
+    for (r in pkg.relationships(path)) {
+        if (r.external || !r.type.endsWith("/image")) continue
+        val mime = pkg.contentType(r.target)
+        if (mime.startsWith("image/")) media.add(Media(r.id, mime, pkg.bytes(r.target) ?: continue))
+    }
+    return Part(pkg.bytes(path) ?: [], media.toArray())
+}
+
+internal fun label(e: XmlElement): String {
+    val buf = StringBuilder()
+    var first = true
+    for (p in e.elements()) {
+        if (p.localName != "p") continue
+        if (!first) buf.append("\n")
+        first = false
+        for (r in p.elements()) {
+            if (r.localName == "r" || r.localName == "fld") buf.append(r.child("t").textContent)
+            if (r.localName == "br") buf.append("\n")
+        }
+    }
+    return buf.toString()
+}
+
+/** Read relationships relative to the hosting part. A diagramDrawing may
+ * be owned by the slide (PowerPoint) or by the data part (Word). */
+public fun readSmartArt(
+    pkg: OpcPackage,
+    host: String,
+    ids: XmlElement,
+    resolveColor: (XmlElement) -> String = { _ -> "" }
+): SmartArt? {
+    val links = pkg.relationships(host)
+    fun resolve(key: String, kind: String): String = target(
+        links,
+        ids.attributeNS(Some(rel), key) ?: ids.attributeNS(Some(strict), key) ?: "",
+        kind
+    )
+    val path = resolve("dm", "diagramData")
+    val data = part(pkg, path)
+    if (data.bytes.size == 0L) return None
+    val root = Xml.parse(data.bytes).root
+    if (root.localName != "dataModel") return None
+    val layout = part(pkg, resolve("lo", "diagramLayout"))
+    val style = part(pkg, resolve("qs", "diagramQuickStyle"))
+    val colors = part(pkg, resolve("cs", "diagramColors"))
+    val spec = if (layout.bytes.size > 0L) Xml.parse(layout.bytes).root else absent
+    val rid = root.child("extLst").first("dataModelExt").attr("relId")
+    var cache = target(links, rid, "drawing")
+    if (cache == "") cache = target(pkg.relationships(path), rid, "drawing")
+    if (cache != "" && (pkg.bytes(cache)?.size ?: 0L) == 0L) cache = ""
+    val points = ArrayList<SmartPoint>()
+    val nodes = LinkedHashMap<String, SmartNode>()
+    val edges = ArrayList<SmartConnection>()
+    val children = HashMap<String, ArrayList<SmartConnection>>()
+    var doc = ""
+    var options = absent
+    for (e in root.child("ptLst").elements()) {
+        if (e.localName != "pt") continue
+        val id = e.attr("modelId")
+        val type = e.attr("type", "node")
+        val pr = e.child("prSet")
+        if (id == "" || points.size >= 65536L)
+            throw IllegalArgumentException(Some("无效的 SmartArt 节点"))
+        points
+            .add(
+                SmartPoint(
+                    id,
+                    type,
+                    pr.attr("presAssocID"),
+                    pr.attr("presStyleLbl"),
+                    pr.attr("presName")
+                )
+            )
+        if (type == "doc") {
+            doc = id
+            options = pr
+        } else if (type == "node" || type == "asst") {
+            if (nodes.size >= 4096L || nodes[id].isSome)
+                throw IllegalArgumentException(Some("过多或重复的 SmartArt 节点"))
+            val ph = if (pr.attr("phldr") == "1" || pr.attr("phldr") == "true")
+                pr.attr("phldrT")
+            else
+                ""
+            nodes[id] = SmartNode(
+                id, label(e.child("t")), 0L, type == "asst", ph,
+                e.child("spPr").child("solidFill").child("srgbClr").attr("val")
+            )
+        }
+    }
+    for (e in root.child("cxnLst").elements()) {
+        if (e.localName != "cxn") continue
+        val c = SmartConnection(
+            e.attr("modelId"), e.attr("type", "parOf"), e.attr("srcId"), e.attr("destId"),
+            e.attr("srcOrd").toLongOrNone() ?: 0L, e.attr("destOrd").toLongOrNone() ?: 0L
+        )
+        edges.add(c)
+        if (c.kind != "parOf") continue
+        val group = children[c.from] ?: ArrayList<SmartConnection>()
+        group.add(c)
+        children[c.from] = group
+    }
+    val ordered = ArrayList<SmartNode>()
+    val seen = HashMap<String, Boolean>()
+    fun visit(id: String, level: Long) {
+        if (level > 63L || seen[id] == Some(true))
+            throw IllegalArgumentException(Some("SmartArt 层次包含环、重复父节点或层级过深"))
+        val n = nodes[id] ?: return
+        seen[id] = true
+        ordered.add(n.{level: level})
+        val group = children[id] ?: return
+        for (c in group.sortedBy { v -> v.sourceOrder })
+            visit(c.to, level + 1L)
+    }
+    val roots = children[doc] ?: ArrayList<SmartConnection>()
+    for (c in roots.sortedBy { v -> v.sourceOrder })
+        visit(c.to, 0L)
+    for (id in nodes.keys)
+        if (seen[id] != Some(true)) visit(id, 0L)
+    val lo = options.attr("loTypeId", spec.attr("uniqueId", layoutId("list")))
+    val key = smartArtLayoutInfo(lo)?.key ?: lo
+    val list = ordered.toArray()
+    val rtl = options.child("presLayoutVars").child("dir").attr("val") == "rev"
+    val palette = ArrayList<String>()
+    // Keep theme colors separate from explicit overrides. The host can
+    // resolve schemeClr in its own master color map without freezing it on save.
+    val themed = ArrayList<String>()
+    var connector = ""
+    var outline = ""
+    if (colors.bytes.size > 0L) {
+        for (e in Xml.parse(colors.bytes).root.elements()) {
+            val name = e.attr("name")
+            if (name == "node1")
+                for (v in e.child("linClrLst").elements()) {
+                    val rgb = if (v.localName == "srgbClr")
+                        v.attr("val")
+                    else
+                        resolveColor(XmlElement("solidFill", children = [XmlNode.Element(v)]))
+                    if (rgb.byteLength == 6L && rgb.toLongOrNone(16).isSome) outline = rgb
+                    break
+                }
+            if (name != "node1" && name != "sibTrans2D1" && name != "conn1") continue
+            for (v in e.child("fillClrLst").elements()) {
+                val literal = v.localName == "srgbClr"
+                val rgb = if (literal)
+                    v.attr("val")
+                else
+                    resolveColor(XmlElement("solidFill", children = [XmlNode.Element(v)]))
+                if (rgb.byteLength != 6L || rgb.toLongOrNone(16).isNone) continue
+                if (name != "node1") {
+                    if (connector == "") connector = rgb
+                } else {
+                    themed.add(rgb)
+                    if (literal) palette.add(rgb)
+                }
+            }
+        }
+    }
+    val swatches = if (themed.size == palette.size) palette.toArray() else []
+    val graph = points.toArray()
+    val linksData = edges.toArray()
+    return Some(
+        SmartArt(
+            list, key, lo, options.attr("qsTypeId", prefix + "quickstyle/simple1"),
+            options.attr("csTypeId", prefix + "colors/accent1_2"), graph, linksData,
+            Some(
+                Original(
+                    data,
+                    layout,
+                    style,
+                    colors,
+                    part(pkg, cache),
+                    root,
+                    cache,
+                    list,
+                    key,
+                    lo,
+                    rtl,
+                    swatches,
+                    graph,
+                    linksData, themed.toArray(), connector, spec, outline
+                )
+            ), rtl, swatches, serial = list.size + 1L
+        )
+    )
+}

@@ -1,6 +1,7 @@
 package scoop.office.pptx
 
 import scoop.collections.*
+import scoop.office.smartart.writeSmartArt
 import scoop.office.objects.OfficeObject
 import scoop.office.opc.*
 import scoop.text.*
@@ -59,6 +60,57 @@ private fun XmlWriter.rgb(value: String) {
         emptyElement("a:srgbClr", [a("val", value)])
         endElement()
     }
+}
+
+private fun XmlWriter.penColor(rgb: String, alpha: Double) {
+    startElement("a:srgbClr", [a("val", rgb)])
+    if (alpha < 1.0) emptyElement("a:alpha", [a("val", units(alpha, 100000.0))])
+    endElement()
+}
+
+private fun XmlWriter.penInk(brush: PptxBrush) {
+    val hatch = brush.hatch
+    if (brush.stops.size >= 2L) {
+        startElement("a:gradFill")
+        startElement("a:gsLst")
+        for (stop in brush.stops) {
+            startElement("a:gs", [a("pos", units(stop.offset, 100000.0))])
+            penColor(stop.color, stop.opacity)
+            endElement()
+        }
+        endElement()
+        if (brush.radial) {
+            startElement("a:path", [a("path", "circle")])
+            emptyElement(
+                "a:fillToRect",
+                [a("l", "50000"), a("t", "50000"), a("r", "50000"), a("b", "50000")]
+            )
+            endElement()
+        } else {
+            val angle = (brush.angle % 360.0 + 360.0) % 360.0
+            emptyElement("a:lin", [a("ang", units(angle, 60000.0)), a("scaled", bit(brush.scaled))])
+        }
+        endElement()
+    } else if (hatch.isSome) {
+        startElement("a:pattFill", [a("prst", hatch!!.preset)])
+        startElement("a:fgClr")
+        penColor(brush.color, brush.opacity)
+        endElement()
+        startElement("a:bgClr")
+        penColor(hatch!!.background, hatch!!.opacity)
+        endElement()
+        endElement()
+    } else if (brush.color == "")
+        emptyElement("a:noFill")
+    else {
+        startElement("a:solidFill")
+        penColor(brush.color, brush.opacity)
+        endElement()
+    }
+}
+
+private fun XmlWriter.penEnd(tag: String, e: PptxLineEnd) {
+    emptyElement("a:" + tag, [a("type", e.kind), a("w", e.w), a("len", e.len)])
 }
 
 private fun XmlWriter.spacing(name: String, spacing: PptxSpacing) {
@@ -330,6 +382,7 @@ private class PowerPoint(private val deck: PptxPresentation) {
                     case "center" -> "ctr"
                     case "right" -> "r"
                     case "justify" -> "just"
+                    case "distributed" -> "dist"
                     else -> "l"
                 }
                 val style = p.layout
@@ -339,6 +392,8 @@ private class PowerPoint(private val deck: PptxPresentation) {
                 if (style.left != None) attrs.add(a("marL", units(style.left!!)))
                 if (style.right != 0.0) attrs.add(a("marR", units(style.right)))
                 if (style.indent != 0.0) attrs.add(a("indent", units(style.indent)))
+                if (style.hangingPunct != None)
+                    attrs.add(a("hangingPunct", if (style.hangingPunct!!) "1" else "0"))
                 w.startElement("a:pPr", attrs.toArray())
                 w.spacing("lnSpc", style.line)
                 w.spacing("spcBef", style.before)
@@ -457,6 +512,86 @@ private class PowerPoint(private val deck: PptxPresentation) {
         w.endElement()
     }
 
+    private fun line(w: XmlWriter, path: String, t: PptxShape) {
+        val src = t.source
+        val old = src?.element?.child("spPr")?.child("ln") ?: blank
+        if (src.isSome && t.stroke == src!!.original.stroke && t.lineStyle.isNone) {
+            copyXml(w, path, old, src!!.links, src!!.namespaces)
+            return
+        }
+        val style = pptxLineStyle(t)
+        val p = style.pen
+        w
+            .startElement(
+                "a:ln",
+                [
+                    a("w", units(style.weight)),
+                    a("cap", p.cap),
+                    a("cmpd", p.compound),
+                    a("algn", p.alignment)
+                ]
+            )
+        // Retain the original theme reference and any transforms when editing only the pen.
+        val original = src?.appearance?.line ?: PptxBrush()
+        val b = style.ink
+        var sameInk = original.color ==
+            b.color &&
+            original.opacity ==
+            b.opacity &&
+            original.stops.size ==
+            b.stops.size &&
+            original.angle ==
+            b.angle &&
+            original.scaled ==
+            b.scaled &&
+            original.radial ==
+            b.radial &&
+            original.hatch ==
+            b.hatch
+        if (sameInk)
+            for (i in 0L..<b.stops.size)
+                if (original.stops[i] != b.stops[i]) sameInk = false
+        if (src.isSome && sameInk) {
+            for (e in old.elements())
+                if (e.localName ==
+                    "solidFill" ||
+                    e.localName ==
+                    "gradFill" ||
+                    e.localName ==
+                    "noFill" ||
+                    e.localName ==
+                    "pattFill"
+                )
+                    copyXml(w, path, e, src!!.links, src!!.namespaces)
+        } else
+            w.penInk(b)
+        if (style.dash == "custom") {
+            w.startElement("a:custDash")
+            var i = 0L
+            while (i + 1L < p.pattern.size) {
+                w
+                    .emptyElement(
+                        "a:ds",
+                        [
+                            a("d", units(p.pattern[i], 100000.0)),
+                            a("sp", units(p.pattern[i + 1L], 100000.0))
+                        ]
+                    )
+                i += 2L
+            }
+            w.endElement()
+        } else
+            w.emptyElement("a:prstDash", [a("val", style.dash)])
+        if (p.join == "miter")
+            w.emptyElement("a:miter", [a("lim", units(p.miter, 100000.0))])
+        else
+            w.emptyElement(if (p.join == "bevel") "a:bevel" else "a:round")
+        w.penEnd("headEnd", p.start)
+        w.penEnd("tailEnd", p.end)
+        if (src.isSome) copyXml(w, path, old.child("extLst"), src!!.links, src!!.namespaces)
+        w.endElement()
+    }
+
     private fun originalShape(w: XmlWriter, path: String, t: PptxShape, id: Long): Boolean {
         val src = t.source ?: return false
         val old = src.original
@@ -487,8 +622,6 @@ private class PowerPoint(private val deck: PptxPresentation) {
             t.placeholderIndex ||
             old.fill !=
             t.fill ||
-            old.stroke !=
-            t.stroke ||
             old.align !=
             t.align ||
             old.font !=
@@ -513,7 +646,8 @@ private class PowerPoint(private val deck: PptxPresentation) {
             old.flipY ==
             t.flipY
         val sameText = old.text == t.text && sameRuns(old.paragraphs, t.paragraphs)
-        if (sameText && (sameGeometry || (t.inherited && old.inherited))) {
+        val samePen = old.stroke == t.stroke && t.lineStyle.isNone
+        if (samePen && sameText && (sameGeometry || (t.inherited && old.inherited))) {
             copyXml(w, path, node, src.links, src.namespaces)
             return true
         }
@@ -529,11 +663,36 @@ private class PowerPoint(private val deck: PptxPresentation) {
             if (e.localName == "txBody") body = true
             if (!sameText && e.localName == "txBody")
                 text(w, path, t)
-            else if (e.localName == "spPr" && !sameGeometry && !t.inherited) {
+            else if (e.localName == "spPr" && ((!sameGeometry && !t.inherited) || !samePen)) {
                 w.startElement(e.name, e.attributes)
-                w.transform(t)
-                for (child in e.elements())
-                    if (child.localName != "xfrm") copyXml(w, path, child, src.links)
+                val moved = !sameGeometry && !t.inherited
+                if (moved) w.transform(t)
+                var written = samePen
+                for (child in e.elements()) {
+                    val key = child.localName
+                    if (moved && key == "xfrm") continue
+                    if (!written &&
+                        (
+                            key ==
+                                "ln" ||
+                                key ==
+                                "effectLst" ||
+                                key ==
+                                "effectDag" ||
+                                key ==
+                                "scene3d" ||
+                                key ==
+                                "sp3d" ||
+                                key ==
+                                "extLst"
+                        )
+                    ) {
+                        line(w, path, t)
+                        written = true
+                    }
+                    if (samePen || key != "ln") copyXml(w, path, child, src.links)
+                }
+                if (!written) line(w, path, t)
                 w.endElement()
             } else
                 copyXml(w, path, e, src.links)
@@ -697,6 +856,28 @@ private class PowerPoint(private val deck: PptxPresentation) {
     }
 
     private fun shape(w: XmlWriter, path: String, t: PptxShape, id: Long) {
+        if (t.kind == "smartArt") {
+            val art = t.diagram?.model ?: throw IllegalArgumentException(Some("缺少 SmartArt 数据"))
+            serial += 1L
+            w.startElement("p:graphicFrame")
+            w.identify("GraphicFrame", t, id)
+            w.transform(t, true)
+            w.startElement("a:graphic")
+            val theme = deck.theme.colors
+            writeSmartArt(
+                pkg,
+                path,
+                serial,
+                art,
+                t.width,
+                t.height,
+                w,
+                if (theme.size > 4L) theme[4L] else ""
+            )
+            w.endElement()
+            w.endElement()
+            return
+        }
         if (originalShape(w, path, t, id)) return
         if (t.kind == "group") {
             w.startElement("p:grpSp")
@@ -748,13 +929,40 @@ private class PowerPoint(private val deck: PptxPresentation) {
             "rect"
         else
             t.kind
-        w.startElement("a:prstGeom", [a("prst", kind)])
-        w.emptyElement("a:avLst")
-        w.endElement()
-        if (!picture) w.rgb(t.fill)
-        w.startElement("a:ln")
-        w.rgb(t.stroke)
-        w.endElement()
+        val src = t.source
+        val props = src?.element?.child("spPr") ?: blank
+        val geom = if (props.child("custGeom") !== blank)
+            props.child("custGeom")
+        else
+            props.child("prstGeom")
+        if (geom !== blank && src?.original?.kind == Some(t.kind))
+            copyXml(w, path, geom, src!!.links, src!!.namespaces)
+        else {
+            w.startElement("a:prstGeom", [a("prst", kind)])
+            w.emptyElement("a:avLst")
+            w.endElement()
+        }
+        if (!picture) {
+            if (src.isSome && t.fill == src!!.original.fill) {
+                for (e in props.elements())
+                    if (e.localName.endsWith("Fill"))
+                        copyXml(w, path, e, src!!.links, src!!.namespaces)
+            } else
+                w.rgb(t.fill)
+        }
+        line(w, path, t)
+        if (src.isSome)
+            for (e in props.elements())
+                if (e.localName ==
+                    "effectLst" ||
+                    e.localName ==
+                    "effectDag" ||
+                    e.localName ==
+                    "scene3d" ||
+                    e.localName ==
+                    "sp3d"
+                )
+                    copyXml(w, path, e, src!!.links, src!!.namespaces)
         w.endElement()
         // Generated IDs or geometry can require a new shell. Runs without
         // explicit fonts still depend on its original theme font reference.
@@ -887,10 +1095,13 @@ private class PowerPoint(private val deck: PptxPresentation) {
         else {
             w.startElement("a:blipFill")
             w
-                .emptyElement(
+                .startElement(
                     "a:blip",
                     [a("r:embed", resource(path, picture.bytes, picture.mime, true))]
                 )
+            if (picture.opacity < 1.0)
+                w.emptyElement("a:alphaModFix", [a("amt", units(picture.opacity, 100000.0))])
+            w.endElement()
             w.startElement("a:stretch")
             w.emptyElement("a:fillRect")
             w.endElement()
@@ -1117,7 +1328,13 @@ private class PowerPoint(private val deck: PptxPresentation) {
         content(
             main,
             "presentation.main",
-            xml("p:presentation", [a("firstSlideNum", deck.firstNumber.toString())]) { w ->
+            xml(
+                "p:presentation",
+                [
+                    a("firstSlideNum", deck.firstNumber.toString()),
+                    a("embedTrueTypeFonts", if (deck.fonts.size > 0L) "1" else "0")
+                ]
+            ) { w ->
                 w.startElement("p:sldMasterIdLst")
                 for (t in masters)
                     w
@@ -1150,6 +1367,41 @@ private class PowerPoint(private val deck: PptxPresentation) {
                         "p:notesSz",
                         [a("cx", units(deck.notesWidth)), a("cy", units(deck.notesHeight))]
                     )
+                if (deck.fonts.size > 0L) {
+                    w.startElement("p:embeddedFontLst")
+                    var fontIndex = 0L
+                    for (font in deck.fonts) {
+                        val attrs = ArrayList<XmlAttribute>()
+                        attrs.add(a("typeface", font.family))
+                        if (font.panose != "") attrs.add(a("panose", font.panose))
+                        if (font.pitchFamily != "") attrs.add(a("pitchFamily", font.pitchFamily))
+                        if (font.charset != "") attrs.add(a("charset", font.charset))
+                        w.startElement("p:embeddedFont")
+                        w.emptyElement("p:font", attrs.toArray())
+                        for (file in font.files) {
+                            if (file.style !=
+                                "regular" &&
+                                file.style !=
+                                "bold" &&
+                                file.style !=
+                                "italic" &&
+                                file.style !=
+                                "boldItalic"
+                            )
+                                continue
+                            fontIndex += 1L
+                            val path = "ppt/fonts/font" + fontIndex.toString() + ".fntdata"
+                            pkg.add(path, "application/x-fontdata", file.bytes)
+                            w
+                                .emptyElement(
+                                    "p:" + file.style,
+                                    [a("r:id", relate(main, "font", path))]
+                                )
+                        }
+                        w.endElement()
+                    }
+                    w.endElement()
+                }
                 w.sections(pages)
             }
         )

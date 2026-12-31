@@ -271,15 +271,51 @@ private class Theme(master: XmlElement, theme: XmlElement) {
         else
             face
         val u = e.str("u")
+        val link = e.child("hlinkClick") !== blank
+        val linkInk = if (link) palette.child("hlink").schemeValue() else ""
         return PptxFont(
             if (size > 0L) size.toDouble() / 100.0 else base.size,
             font,
-            color(e.child("solidFill"), base.color),
+            if (linkInk != "") linkInk else color(e.child("solidFill"), base.color),
             e.flag("b", base.bold),
             e.flag("i", base.italic),
-            if (u == "") base.underline else u != "none"
+            if (u == "") base.underline || link else u != "none",
+            if (e.attribute("spc") == None) base.spacing else e.number("spc").toDouble() / 100.0,
+            if (e.attribute("baseline") == None)
+                base.baseline
+            else
+                e.number("baseline").toDouble() / 100000.0
         )
     }
+}
+
+private fun XmlElement.spacing(key: String, fallback: PptxSpacing): PptxSpacing {
+    val spec = child(key)
+    val pts = spec.child("spcPts")
+    if (pts !== blank) return PptxSpacing(pts.number("val").toDouble() / 100.0)
+    val pct = spec.child("spcPct")
+    if (pct === blank) return fallback
+    return PptxSpacing(pct.number("val").toDouble() / 100000.0, true)
+}
+
+private fun PptxParagraphLayout.apply(props: XmlElement): PptxParagraphLayout {
+    if (props === blank) return this
+    val tabs = props.child("tabLst")
+    val stop = tabs.child("tab")
+    return PptxParagraphLayout(
+        if (props.attribute("marL") == None) left else Some(props.emu("marL")),
+        props.emu("marR", right),
+        props.emu("indent", indent),
+        if (tabs === blank)
+            firstTab
+        else if (stop.str("algn", "l") == "l" && stop.attribute("pos") != None)
+            Some(stop.emu("pos"))
+        else
+            None,
+        props.spacing("lnSpc", line),
+        props.spacing("spcBef", before),
+        props.spacing("spcAft", after)
+    )
 }
 
 private struct Mapping(
@@ -480,6 +516,7 @@ private class SlideReader(
                 var font = PptxFont()
                 var align = "l"
                 var bullet = ""
+                var layout = PptxParagraphLayout()
                 for (
                     options in [
                         defaults.child(key),
@@ -498,6 +535,7 @@ private class SlideReader(
                         continue
                     }
                     font = palette.apply(options.child("defRPr"), font)
+                    layout = layout.apply(options)
                     align = options.str("algn", align)
                     if (options.child("buNone") !== blank) bullet = ""
                     bullet = options.child("buChar").str("char", bullet)
@@ -528,7 +566,7 @@ private class SlideReader(
                     case "just" -> "justify"
                     else -> "left"
                 }
-                out.add(PptxParagraph(runs.toArray(), alignment, level, bullet))
+                out.add(PptxParagraph(runs.toArray(), alignment, level, bullet, layout))
             }
         return out.toArray()
     }

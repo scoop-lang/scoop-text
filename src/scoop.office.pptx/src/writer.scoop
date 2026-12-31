@@ -61,6 +61,16 @@ private fun XmlWriter.rgb(value: String) {
     }
 }
 
+private fun XmlWriter.spacing(name: String, spacing: PptxSpacing) {
+    if (spacing == PptxSpacing()) return
+    startElement("a:" + name)
+    if (spacing.relative)
+        emptyElement("a:spcPct", [a("val", units(spacing.value, 100000.0))])
+    else
+        emptyElement("a:spcPts", [a("val", units(spacing.value, 100.0))])
+    endElement()
+}
+
 private fun XmlWriter.transform(t: PptxShape, table: Boolean = false) {
     if (table)
         startElement("p:xfrm")
@@ -267,7 +277,9 @@ private class PowerPoint(private val deck: PptxPresentation) {
                     a("sz", units(f.size, 100.0)),
                     a("b", bit(f.bold)),
                     a("i", bit(f.italic)),
-                    a("u", if (f.underline) "sng" else "none")
+                    a("u", if (f.underline) "sng" else "none"),
+                    a("spc", units(f.spacing, 100.0)),
+                    a("baseline", units(f.baseline, 100000.0))
                 ]
             )
         w.rgb(f.color)
@@ -308,7 +320,9 @@ private class PowerPoint(private val deck: PptxPresentation) {
                 old.level ==
                 p.level &&
                 old.bullet ==
-                p.bullet
+                p.bullet &&
+                old.layout ==
+                p.layout
             )
                 copyXml(w, path, original.child("pPr"), links, ns)
             else {
@@ -318,11 +332,26 @@ private class PowerPoint(private val deck: PptxPresentation) {
                     case "justify" -> "just"
                     else -> "l"
                 }
-                w.startElement("a:pPr", [a("algn", align), a("lvl", p.level.toString())])
+                val style = p.layout
+                val attrs = ArrayList<XmlAttribute>()
+                attrs.add(a("algn", align))
+                attrs.add(a("lvl", p.level.toString()))
+                if (style.left != None) attrs.add(a("marL", units(style.left!!)))
+                if (style.right != 0.0) attrs.add(a("marR", units(style.right)))
+                if (style.indent != 0.0) attrs.add(a("indent", units(style.indent)))
+                w.startElement("a:pPr", attrs.toArray())
+                w.spacing("lnSpc", style.line)
+                w.spacing("spcBef", style.before)
+                w.spacing("spcAft", style.after)
                 if (p.bullet == "")
                     w.emptyElement("a:buNone")
                 else
                     w.emptyElement("a:buChar", [a("char", p.bullet)])
+                if (style.firstTab != None) {
+                    w.startElement("a:tabLst")
+                    w.emptyElement("a:tab", [a("pos", units(style.firstTab!!)), a("algn", "l")])
+                    w.endElement()
+                }
                 w.endElement()
             }
             val runs = original

@@ -12,7 +12,11 @@ public struct PptxFont(
     val color: String = "202124",
     val bold: Boolean = false,
     val italic: Boolean = false,
-    val underline: Boolean = false
+    val underline: Boolean = false,
+    /** Additional advance per character in points. */
+    val spacing: Double = 0.0,
+    /** Baseline offset as a fraction of the original font size. */
+    val baseline: Double = 0.0
 )
 
 public struct PptxRun(
@@ -23,11 +27,29 @@ public struct PptxRun(
     val fieldId: String = ""
 )
 
+/** Absolute points or a multiplier of the single-spaced line height. */
+public struct PptxSpacing(val value: Double = 0.0, val relative: Boolean = false) {
+    public fun points(single: Double): Double = if (relative) value * single else value
+}
+
+/** Positions are measured from the text area's left edge, except for indent
+ * which is relative to the paragraph margin and can be negative. */
+public struct PptxParagraphLayout(
+    val left: Double? = None,
+    val right: Double = 0.0,
+    val indent: Double = 0.0,
+    val firstTab: Double? = None,
+    val line: PptxSpacing = PptxSpacing(),
+    val before: PptxSpacing = PptxSpacing(),
+    val after: PptxSpacing = PptxSpacing()
+)
+
 public struct PptxParagraph(
     val runs: Array<PptxRun>,
     val align: String = "left",
     val level: Long = 0L,
-    val bullet: String = ""
+    val bullet: String = "",
+    val layout: PptxParagraphLayout = PptxParagraphLayout()
 )
 
 /** Slide order and drawing order follow the arrays. The plain text is authoritative

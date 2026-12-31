@@ -25,7 +25,7 @@ readme = "README.md"
 "scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.2.0" }
 "scoop:scoop.office.ods" = { path = "../scoop.office.ods", version = "0.2.0" }
 "scoop:scoop.office.ppt" = { path = "../scoop.office.ppt", version = "0.2.0" }
-"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.0" }
+"scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.1" }
 "scoop:scoop.office.odp" = { path = "../scoop.office.odp", version = "0.2.0" }
 "scoop:scoop.office.wps" = { path = "../scoop.office.wps", version = "0.2.0" }
 "scoop:scoop.office.format" = { path = "../scoop.office.format", version = "0.2.0" }

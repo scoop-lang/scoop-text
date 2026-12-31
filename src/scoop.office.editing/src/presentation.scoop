@@ -222,6 +222,8 @@ private fun sameShape(a: PptxShape, b: PptxShape): Boolean {
             y.level &&
             x.bullet ==
             y.bullet &&
+            x.layout ==
+            y.layout &&
             equivalent(x.runs, y.runs) { a1, b1 -> a1 == b1 }
     }
 }

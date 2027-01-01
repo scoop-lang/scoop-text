@@ -249,7 +249,18 @@ private class Integration {
         val actions = Actions(e)
         Studio()
             .use { studio ->
-                for (group in tools)
+                // The standalone canvas has direct actions only. Check the
+                // split as well, so no newly added button silently disappears.
+                for (i in 0L..<tabs.size) {
+                    var n = 0L
+                    for (name in tools[i]) {
+                        if (isWordForm(name)) continue
+                        assertEquals(name, directTools[i][n])
+                        n += 1L
+                    }
+                    assertEquals(n, directTools[i].size)
+                }
+                for (group in directTools)
                     for (name in group) {
                         if (name ==
                             "新建" ||

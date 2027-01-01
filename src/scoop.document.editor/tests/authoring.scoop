@@ -90,6 +90,26 @@ private class AuthoringCommands {
         assertEquals("甲\u{c}\u{c}\u{c}乙", e.doc.input.text)
     }
     @Test
+    fun paragraphBrushNeedsASampleAndAppliesToTheDestinationOnce() {
+        val e = authorDoc("first\nsecond")
+        val a = Actions(e)
+        val before = saveStory(e.doc)
+        a.run("应用段落格式", 0L)
+        assertEquals("请先复制段落格式", a.message)
+        assertEquals(before, saveStory(e.doc))
+        assertFalse(e.canUndo)
+        e.move(Position(0L))
+        a.run("双倍行距", 0L)
+        a.run("复制段落格式", 0L)
+        e.move(Position(6L))
+        val prior = e.doc.formats[1L].paragraph.lineHeight
+        a.run("应用段落格式", 0L)
+        assertEquals("", a.message)
+        assertEquals(LineHeight.Multiple(2.0), e.doc.formats[1L].paragraph.lineHeight)
+        e.undo()
+        assertEquals(prior, e.doc.formats[1L].paragraph.lineHeight)
+    }
+    @Test
     fun everyGroupIsReachableFromTheToolkit() {
         for (group in wordAuthoringGroups) {
             var index = -1L

@@ -90,21 +90,26 @@ private class EditorCommands {
         if (i < defaultTabs.size) defaultTabs[i] else wordKit.extensions[i - defaultTabs.size].title
     }
 
-    val tools = Array<Array<String>>(tabs.size) { i ->
-        if (i < defaultTabs.size) {
-            val items = ArrayList<String>()
-            if (i < defaultTools.size)
-                for (tool in defaultTools[i])
-                    items.add(tool)
-            for (row in wordAuthoringGroups)
-                if (row[0L] == defaultTabs[i])
-                    for (n in 1L..<row.size)
-                        items.add(row[n])
-            items.toArray()
-        } else {
+    val direct = Array<Array<String>>(tabs.size) { i ->
+        if (i < defaultTools.size)
+            defaultTools[i]
+        else if (i < defaultTabs.size)
+            []
+        else {
             val group = wordKit.extensions[i - defaultTabs.size].commands
             Array<String>(group.size) { n -> group[n].title }
         }
+    }
+
+    val tools = Array<Array<String>>(tabs.size) { i ->
+        val items = ArrayList<String>()
+        for (tool in direct[i])
+            items.add(tool)
+        for (row in wordAuthoringGroups)
+            if (row[0L] == tabs[i])
+                for (n in 1L..<row.size)
+                    items.add(row[n])
+        items.toArray()
     }
 }
 
@@ -136,7 +141,11 @@ public val wordKit: EditorKit<Actions> get() = commands.value.wordKit
 
 public val tabs: Array<String> get() = commands.value.tabs
 
+/** A host with form controls uses tools and routes isWordForm entries through
+ * wordForm and applyWordForm. Direct-only hosts keep the same tab indices. */
 public val tools: Array<Array<String>> get() = commands.value.tools
+
+public val directTools: Array<Array<String>> get() = commands.value.direct
 
 public fun buttonCommand(tab: Long, index: Long): String? = if (tab < defaultTabs.size)
     None
@@ -263,8 +272,11 @@ public class Actions public constructor(
             }
 
             case "应用段落格式" -> {
-                val sample = copiedParagraph ?: throw IllegalArgumentException(Some("请先复制段落格式"))
-                e.editParagraphs { p -> sample.{font: p.font, numbering: p.numbering} }
+                when (copiedParagraph) {
+                    case None -> message = "请先复制段落格式"
+                    case Some(val sample) ->
+                        e.editParagraphs { p -> sample.{font: p.font, numbering: p.numbering} }
+                }
             }
 
             case "清除段落格式" ->

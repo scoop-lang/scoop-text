@@ -626,7 +626,7 @@ public class WordLayout public constructor(
                     case Some(val cell) -> cellFormat(doc.input, data[r][c], cell)
                     case None -> style
                 }
-                val input = subInput(doc.input, data[r][c], format)
+                val input = arrangeSource(subInput(doc.input, data[r][c], format))
                 val column = spec?.column ?: c
                 val span = spec?.span ?: (if (c + 1L == data[r].size) columnCount - c else 1L)
                 val saved = if (cached?.cells?.size == Some(data[r].size))
@@ -1060,7 +1060,7 @@ public class WordLayout public constructor(
                     case Some(val prior) -> prior
 
                     case None -> {
-                        val full = subInput(doc.input, part, format)
+                        val full = arrangeSource(subInput(doc.input, part, format))
                         val fresh = if (initial &&
                             f.dropLines in
                             2L..4L &&

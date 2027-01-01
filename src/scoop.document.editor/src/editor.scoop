@@ -133,6 +133,14 @@ public class Editor public constructor(initial: Story) {
             2048L
         )
             throw IllegalArgumentException(Some("请选择一段连续文字，并输入单行拼音"))
+        if (annotation != "")
+            for (run in p.runs)
+                if ((run.style.paintId and (twoLineFlag + combineFlag)) !=
+                    0L &&
+                    intersect(run.range, cut) !=
+                    None
+                )
+                    throw IllegalArgumentException(Some("请先清除选区内的双行合一或纵横混排"))
         val retained = ArrayList<RubySpan>()
         for (span in p.ruby)
             if (intersect(span.range, cut) == None) retained.add(span)

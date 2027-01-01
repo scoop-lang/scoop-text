@@ -12,7 +12,7 @@
 [dependencies]
 "scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.3" }
 "scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.2.0" }
-"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.2.0" }
+"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.2.1" }
 ```
 
 ```scoop

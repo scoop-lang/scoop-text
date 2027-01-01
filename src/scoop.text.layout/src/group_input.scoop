@@ -10,10 +10,6 @@ internal fun resolveGroups(
     ruby: Array<RubySpan>,
     combined: Array<CombinedSpan>
 ): Array<InlineGroup> {
-    verify(
-        combined.size == 0L || mode != WritingMode.HorizontalTb,
-        "combined text needs vertical writing"
-    )
     val result = ArrayList<InlineGroup>()
     var r = 0L
     var c = 0L
@@ -44,7 +40,16 @@ internal fun resolveGroups(
             r += 1L
         } else {
             verify(positive(combined[c].extent ?: 1.0), "invalid combined text extent")
-            result.add(InlineGroup(range, None, combined[c].extent))
+            val split = combined[c].twoLines
+            verify(
+                split || mode != WritingMode.HorizontalTb,
+                "combined text needs vertical writing"
+            )
+            verify(
+                !split || TextIndex(index.slice(range)).graphemes.size > 2L,
+                "two lines need two graphemes"
+            )
+            result.add(InlineGroup(range, None, combined[c].extent, split))
             c += 1L
         }
         last = range.end

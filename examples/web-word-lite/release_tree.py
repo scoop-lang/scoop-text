@@ -5,6 +5,7 @@ import hashlib
 ASSETS = {
     "engine.mjs",
     "editor.mjs",
+    "word-forms.mjs",
     "icons.mjs",
     "worker.mjs",
     "session.mjs",

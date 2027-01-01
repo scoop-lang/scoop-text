@@ -39,6 +39,57 @@ private fun valueOf(e: Editor, name: String, key: String): String {
 @Test
 private class AuthoringCommands {
     @Test
+    fun twoLinesAndVerticalNumbersKeepAllTextThroughSaveAndUndo() {
+        val e = authorDoc("重要12")
+        e.select(ByteRange(0L, 6L))
+        perform(e, "中文版式", "{\"arrange\":\"split\"}")
+        assertEquals("重要12", e.doc.input.text)
+        assertEquals(0L, e.doc.input.ruby.size)
+        assertEquals("split", valueOf(e, "中文版式", "arrange"))
+        e.select(ByteRange(6L, 8L))
+        perform(e, "中文版式", "{\"arrange\":\"combine\"}")
+        val copy = savedCopy(e)
+        val p = copy.doc.input
+        assertEquals("重要12", p.text)
+        assertTrue(typography(p.styleAt(0L)).twoLines)
+        assertTrue(typography(p.styleAt(6L)).verticalCombine)
+        val range = ByteRange(0L, 8L)
+        val horizontal = arrangeSource(subInput(p, range, ParagraphFormat()))
+        assertEquals(1L, horizontal.combined.size)
+        assertTrue(horizontal.combined[0L].twoLines)
+        val vertical = arrangeSource(
+            subInput(p, range, ParagraphFormat(writingMode = WritingMode.VerticalRl))
+        )
+        assertEquals(2L, vertical.combined.size)
+        assertEquals(ByteRange(6L, 8L), vertical.combined[1L].range)
+        copy.select(range)
+        perform(copy, "中文版式", "{\"arrange\":\"clear\"}")
+        assertEquals(0L, arrangeSource(copy.doc.input).combined.size)
+        copy.undo()
+        assertTrue(typography(copy.doc.input.styleAt(0L)).twoLines)
+        assertEquals("重要12", copy.doc.input.text)
+    }
+    @Test
+    fun oneBlankPageAndCursorAtEitherEdgeAndInsideText() {
+        val e = authorDoc("甲乙")
+        e.move(Position(6L))
+        perform(e, "空白页")
+        assertEquals("甲乙\u{c}", e.doc.input.text)
+        assertEquals(7L, e.range.start)
+        e.undo()
+        e.move(Position(0L))
+        perform(e, "空白页")
+        assertEquals("\u{c}甲乙", e.doc.input.text)
+        assertEquals(0L, e.range.start)
+        e.undo()
+        e.select(ByteRange(3L, 6L))
+        perform(e, "空白页")
+        assertEquals("甲\u{c}\u{c}乙", e.doc.input.text)
+        assertEquals(4L, e.range.start)
+        perform(e, "空白页")
+        assertEquals("甲\u{c}\u{c}\u{c}乙", e.doc.input.text)
+    }
+    @Test
     fun everyGroupIsReachableFromTheToolkit() {
         for (group in wordAuthoringGroups) {
             var index = -1L

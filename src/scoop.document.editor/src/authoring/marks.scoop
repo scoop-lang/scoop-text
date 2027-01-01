@@ -4,6 +4,74 @@ import scoop.graphics.*
 import scoop.text.*
 import scoop.text.layout.*
 
+/** Derive atomic groups only once the paragraph's actual writing mode is
+ * known. Storage, editing, and search keep the original bytes and style runs.
+ * A partial edit may leave a single character or an overlapping annotation.
+ * Such a remainder stays readable and cannot invalidate page layout. */
+internal fun arrangeSource(p: ParagraphInput): ParagraphInput {
+    val mask = if (p.style.writingMode == WritingMode.HorizontalTb)
+        twoLineFlag
+    else
+        twoLineFlag + combineFlag
+    if (p.combined.size > 0L) return p
+    var active = (p.base.paintId and mask) != 0L
+    if (!active)
+        for (r in p.runs)
+            if ((r.style.paintId and mask) != 0L) {
+                active = true
+                break
+            }
+    if (!active) return p
+    val result = ArrayList<CombinedSpan>()
+    val edges = p.index.graphemes
+    var first = 0L
+    var flag = 0L
+    var note = 0L
+    for (i in 0L..<edges.size) {
+        val pos = edges[i]
+        var current = 0L
+        if (i + 1L < edges.size) {
+            while (note < p.ruby.size && p.ruby[note].range.end <= pos)
+                note += 1L
+            if (note == p.ruby.size || edges[i + 1L] <= p.ruby[note].range.start)
+                current = p.styleAt(pos).paintId and mask
+            if (current != 0L)
+                for (ch in p.index.slice(ByteRange(pos, edges[i + 1L])))
+                    if (ch.code <
+                        32 ||
+                        ch.code ==
+                        133 ||
+                        ch.code ==
+                        8232 ||
+                        ch.code ==
+                        8233 ||
+                        ch.code ==
+                        65532
+                    )
+                        current = 0L
+        }
+        if (current != flag || i - first >= 64L) {
+            if (flag != 0L && (flag == combineFlag || i > first + 1L))
+                result
+                    .add(CombinedSpan(ByteRange(edges[first], pos), twoLines = flag != combineFlag))
+            flag = current
+            first = i
+        }
+    }
+    if (result.size == 0L) return p
+    return resolvedParagraph(
+        p.stamp,
+        p.text,
+        p.base,
+        p.runs,
+        p.objects,
+        p.style,
+        p.ruby,
+        result.toArray(),
+        Some(p.index)
+    )
+}
+
 /** A drop capital keeps its original UTF-8 range for editing. Exclusion is
  * supplied by the document pager and the large glyph is drawn in its box. */
 internal const val dropPaint: Long = 4611686018427387904L

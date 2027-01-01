@@ -9,6 +9,10 @@ import scoop.text.layout.*
  * paints use stable palette indices, never offsets into a process-local map. */
 private const val effectUnit: Long = 8589934592L
 
+internal const val twoLineFlag: Long = 1152921504606846976L
+
+internal const val combineFlag: Long = 2305843009213693952L
+
 internal const val keepDecorations: Long = -4294967240L
 
 private val inks = [
@@ -116,7 +120,9 @@ internal fun encodedEffects(t: DocxTypography, mark: String): Long {
         524288L +
         entry(highlights, mark) *
         8388608L
-    return palette * effectUnit
+    return palette *
+        effectUnit +
+        (if (t.twoLines) twoLineFlag else if (t.verticalCombine) combineFlag else 0L)
 }
 
 internal fun paintEffects(id: Long): DocxTypography {
@@ -126,7 +132,9 @@ internal fun paintEffects(id: Long): DocxTypography {
         inks[(p / 16L) and 15L], border = inks[(p / 256L) and 15L], shade = inks[
             (p / 4096L) and 15L
         ],
-        line = lines[(p / 65536L) and 7L], lineColor = inks[(p / 524288L) and 15L]
+        line = lines[(p / 65536L) and 7L], lineColor = inks[(p / 524288L) and 15L],
+        twoLines = (id and twoLineFlag) != 0L,
+        verticalCombine = (id and combineFlag) != 0L
     )
 }
 

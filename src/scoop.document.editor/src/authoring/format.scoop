@@ -134,7 +134,13 @@ internal fun formatForm(e: Editor, f: ToolFields, id: String): WordForm {
 
         case "中文版式" -> {
             f.text("scale", "字符缩放（百分比）", t.scale.toString())
-            f.pick("arrange", "文字排列", "normal=正常|split=双行合一|combine=纵横混排|clear=清除特殊排列")
+            f
+                .pick(
+                    "arrange",
+                    "文字排列",
+                    "normal=保持排列|split=双行合一|combine=纵横混排（竖排）|clear=清除特殊排列",
+                    if (t.twoLines) "split" else if (t.verticalCombine) "combine" else "normal"
+                )
         }
 
         case "带圈字符" -> f.text("char", "单个字符或 1 至 20", e.doc.text(e.range))
@@ -300,46 +306,41 @@ private fun insertCover(e: Editor, d: WordFormValues) {
 private fun arrangeText(e: Editor, d: WordFormValues) {
     val scale = d.bounded("scale", 10L, 600L)
     val mode = d.text("arrange")
-    if (mode == "combine" || mode == "clear" || mode == "split") {
+    if (mode == "combine" || mode == "split") {
         val r = e.range
-        val value = e.doc.text(r)
-        if (r.start ==
-            r.end ||
-            value.contains('\n') ||
-            value.contains('\t') ||
-            value.charLength >
-            64L
-        )
+        if (r.start == r.end || r.end - r.start > 256L)
             throw IllegalArgumentException(Some("请先选择同一行内的短文字"))
-        if (mode == "split") {
-            val mid = (value.charLength + 1L) / 2L
-            if (mid == value.charLength) throw IllegalArgumentException(Some("请至少选择两个字符"))
-            val p = e.current
-            val half = p.{font: p.font.{size: p.font.size * 0.6}}
-            val clip = paragraphInput(e.doc.input.stamp, half) {
-                ruby(value.slice(mid, value.charLength), value.slice(0L, mid), half)
-            }
-            e.paste(story(clip))
-            return
-        }
-        val p = e.doc.input
-        val spans = ArrayList<CombinedSpan>()
-        for (item in p.combined)
-            if (intersect(item.range, r) == None) spans.add(item)
-        if (mode == "combine") spans.add(CombinedSpan(r))
-        val input = resolvedParagraph(
-            p.stamp,
-            p.text,
-            p.base,
-            p.runs,
-            p.objects,
-            p.style,
-            p.ruby,
-            spans.toArray()
-        )
-        e.revise(e.doc.{input: input})
+        val value = e.doc.text(r)
+        for (ch in value)
+            if (ch.code <
+                32 ||
+                ch.code ==
+                133 ||
+                ch.code ==
+                8232 ||
+                ch.code ==
+                8233 ||
+                ch.code ==
+                65532
+            )
+                throw IllegalArgumentException(Some("请勿跨行选择或包含对象"))
+        val count = TextIndex(value).graphemes.size - 1L
+        if (count > 64L || (mode == "split" && count < 2L))
+            throw IllegalArgumentException(Some("最多选择 64 个字符，双行合一至少需要两个字符"))
+        for (span in e.doc.input.ruby)
+            if (intersect(span.range, r) != None) throw IllegalArgumentException(Some("请先移除选区内的拼音"))
     }
-    e.format { s -> s.{scaleInline: scale.toDouble() / 100.0} }
+    e
+        .format { s ->
+            val flag = if (mode == "split")
+                twoLineFlag
+            else if (mode == "combine") combineFlag else 0L
+            val paint = if (mode == "normal")
+                s.paintId
+            else
+                (s.paintId and (twoLineFlag - 1L)) + flag
+            s.{scaleInline: scale.toDouble() / 100.0, paintId: paint}
+        }
 }
 
 internal fun applyFormat(e: Editor, name: String, id: String, d: WordFormValues) {
@@ -442,8 +443,15 @@ internal fun applyFormat(e: Editor, name: String, id: String, d: WordFormValues)
         case "空白页" -> {
             val pos = e.range.start
             e.move(Position(pos))
-            e.type("\u{c}\u{c}")
-            e.move(Position(pos + 1L))
+            val index = e.doc.input.index
+            val left = pos ==
+                0L ||
+                (index.isBoundary(pos - 1L) && index.slice(ByteRange(pos - 1L, pos)) == "\u{c}")
+            val right = pos ==
+                e.doc.length ||
+                (index.isBoundary(pos + 1L) && index.slice(ByteRange(pos, pos + 1L)) == "\u{c}")
+            e.type(if (left || right) "\u{c}" else "\u{c}\u{c}")
+            e.move(Position(if (left) pos else pos + 1L))
         }
 
         case "首字下沉" -> {

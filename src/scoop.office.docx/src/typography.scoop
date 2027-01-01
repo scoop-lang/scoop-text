@@ -21,7 +21,9 @@ public struct DocxTypography(
     val lineColor: String = "",
     val border: String = "",
     val shade: String = "",
-    val scale: Long = 100L
+    val scale: Long = 100L,
+    val twoLines: Boolean = false,
+    val verticalCombine: Boolean = false
 )
 
 private fun XmlElement.modern(key: String): XmlElement {
@@ -39,7 +41,9 @@ private fun XmlElement.modernAttr(key: String, base: String): String = attribute
 internal fun XmlElement.hasTypography(): Boolean {
     for (e in elements()) {
         if (e.namespaceUri == Some(word2010NS)) return true
-        if (e.isWord() && "|u|shadow|outline|bdr|shd|w|".contains("|" + e.localName + "|"))
+        if (e.isWord() &&
+            "|u|shadow|outline|bdr|shd|w|eastAsianLayout|".contains("|" + e.localName + "|")
+        )
             return true
     }
     return false
@@ -56,6 +60,11 @@ internal fun XmlElement.typography(base: DocxTypography): DocxTypography {
     val shade = child("shd").attr("fill", base.shade)
     val set = modern("stylisticSets").modern("stylisticSet")
     val scale = child("w").number("val", base.scale)
+    val layout = child("eastAsianLayout")
+    fun enabled(name: String, fallback: Boolean): Boolean {
+        val value = layout.attr(name, "")
+        return if (value == "") fallback else value == "true" || value == "1" || value == "on"
+    }
     return DocxTypography(
         if (edge.name == "_") on("outline", base.outline) else edge.modern("noFill").name == "_",
         modern("shadow").name != "_" || on("shadow", base.shadow),
@@ -72,7 +81,8 @@ internal fun XmlElement.typography(base: DocxTypography): DocxTypography {
             base.border
         else if (frame.attr("val") == "none") "" else frame.attr("color", "auto"),
         if (shade == "auto") "" else shade,
-        if (scale in 1L..600L) scale else 100L
+        if (scale in 1L..600L) scale else 100L,
+        enabled("combine", base.twoLines), enabled("vert", base.verticalCombine)
     )
 }
 
@@ -119,6 +129,10 @@ internal fun XmlWriter.writeFrame(p: DocxParagraphStyle) {
 internal fun XmlWriter.characterFrame(t: DocxTypography) {
     if (t.border != "") edge("bdr", t.border)
     shade(t.shade)
+    if (t.twoLines)
+        emptyElement("w:eastAsianLayout", [prop("combine", "1")])
+    else if (t.verticalCombine)
+        emptyElement("w:eastAsianLayout", [prop("vert", "1"), prop("vertCompress", "1")])
 }
 
 internal fun XmlWriter.writeTypography(t: DocxTypography) {

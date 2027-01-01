@@ -15,6 +15,26 @@ internal fun emitGroup(
     advance: Double
 ) {
     when (group) {
+        case TwoLines(val first, val second) -> {
+            // Both halves have ordinary source ranges (never generated text).
+            fun drawHalf(run: GroupRun, top: Double) {
+                val baseline = top + run.metrics.ascent
+                val local = row.{
+                    top: top,
+                    bottom: baseline + run.metrics.descent,
+                    baseline: baseline
+                }
+                var cursor = start + (advance - run.length) / 2.0
+                for (child in run.items) {
+                    emit(p, output, axes, local, segment, child, cursor, child.advance)
+                    cursor += child.advance
+                }
+            }
+            val top = row.baseline - item.metrics.ascent
+            drawHalf(first, top)
+            drawHalf(second, top + first.metrics.ascent + first.metrics.descent)
+        }
+
         case Combined(val base, val scale) ->
             emitCombined(p, output, axes, row, segment, base, scale, start, advance)
 

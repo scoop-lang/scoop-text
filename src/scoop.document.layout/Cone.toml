@@ -22,7 +22,7 @@ unhandled-throw = "error"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"
 "scoop:scoop.text" = { path = "../scoop.text", version = "0.2.0" }
-"scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.2.0" }
+"scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.2.1" }
 
 [test-dependencies]
 "scoop:scoop.text.layout.skia" = { path = "../scoop.text.layout.skia", version = "0.2.1" }

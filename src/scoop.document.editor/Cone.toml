@@ -34,11 +34,11 @@ unhandled-throw = "error"
 [dependencies]
 "scoop:scoop.office.format" = { path = "../scoop.office.format", version = "0.2.1" }
 "scoop:scoop.office" = { path = "../scoop.office", version = "0.2.1" }
-"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.1" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.2" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.2.0" }
-"scoop:scoop.document.view" = { path = "../scoop.document.view", version = "0.2.0" }
+"scoop:scoop.document.view" = { path = "../scoop.document.view", version = "0.2.1" }
 "scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.2.0" }
-"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.2.1" }
+"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.2.2" }
 "scoop:scoop.json" = "0.2.0"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"

@@ -24,7 +24,7 @@ unhandled-throw = "error"
 "scoop:scoop.text" = { path = "../scoop.text", version = "0.2.0" }
 "scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.2.0" }
 "scoop:scoop.office" = { path = "../scoop.office", version = "0.2.1" }
-"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.1" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.2" }
 "scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.2.0" }
 "scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.2" }
 

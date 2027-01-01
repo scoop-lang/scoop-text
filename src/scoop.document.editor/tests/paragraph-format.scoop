@@ -1,0 +1,125 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.test.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun paragraphEditor(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(41L, 1L), text, body))
+)
+
+private fun roundTripParagraphs(e: Editor): Editor = Editor(
+    importDocument(readDocx(exportDocument(readStory(saveStory(e.doc)))))
+)
+
+@Test
+private class EditableParagraphs {
+    @Test
+    fun characterIndentsTrackEachParagraphFontAndKeepThePointFallback() {
+        val e = paragraphEditor("one\ntwo")
+        e.select(ByteRange(0L, 7L))
+        e.editParagraphs { p -> p.{leftChars: Some(1.0), firstLineChars: Some(2.0), right: 6.0} }
+        e.select(ByteRange(0L, 3L))
+        applyWordSize(e, 18.0)
+        e.select(ByteRange(4L, 7L))
+        applyWordSize(e, 12.0)
+        val copy = roundTripParagraphs(e)
+        copy.select(ByteRange(0L, 7L))
+        val props = copy.selectedParagraphs()
+        assertEquals(36.0, props[0L].firstLine)
+        assertEquals(Some(2.0), props[1L].firstLineChars)
+        assertEquals(24.0, props[1L].firstLine)
+        assertEquals(6.0, props[0L].right)
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(copy.doc)
+                assertEquals(48.0, book.pieces[0L].fragment.input.style.firstLineDelta)
+                assertEquals(32.0, book.pieces[1L].fragment.input.style.firstLineDelta)
+            }
+        copy.editParagraphs { p -> p.{leftChars: None, left: 6.0, firstLineChars: Some(-1.0)} }
+        assertEquals(-18.0, copy.selectedParagraphs()[0L].firstLine)
+        copy.undo()
+        assertEquals(36.0, copy.selectedParagraphs()[0L].firstLine)
+    }
+
+    @Test
+    fun mirrorAndGridAreAppliedDuringFlowOnly() {
+        val style = DocxParagraphStyle(left = 18.0, right = 6.0, mirrorIndents = true)
+        val p = DocxParagraph(
+            style,
+            [DocxRun("A"), DocxRun("\n", breakType = "page"), DocxRun("B")]
+        )
+        val doc = DocxDocument(
+            [DocxBlock.Paragraph(p)],
+            [DocxSection(gridMode = "linesAndChars", linePitch = 16.0, charSpace = 2048L)]
+        )
+        val e = roundTripParagraphs(Editor(importDocument(doc)))
+        assertEquals(2048L, documentModel(e.doc).sections[0L].charSpace)
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val a = layout.layout(e.doc)
+                val first = a.pieces[0L]
+                val last = a.pieces[a.pieces.size - 1L]
+                assertEquals(2L, a.count)
+                assertTrue(first.fragment.input.style.endIndent > 8.0)
+                assertEquals(first.x + first.fragment.input.style.endIndent - 24.0, last.x)
+                assertEquals(6.0, e.selectedParagraphs()[0L].right)
+                e
+                    .editParagraphs { s ->
+                        s.{adjustRightInd: false, mirrorIndents: false, snapToGrid: false}
+                    }
+                val b = layout.layout(e.doc)
+                assertEquals(b.pieces[0L].x, b.pieces[b.pieces.size - 1L].x)
+                assertEquals(8.0, b.pieces[0L].fragment.input.style.endIndent)
+                assertTrue(b.pieces[0L].fragment.input.style.lineGrid == None)
+            }
+    }
+
+    @Test
+    fun foldingRetainsTextOffsetsAndPrintsAllPages() {
+        val e = paragraphEditor("A\none\nB\ntwo\nC")
+        e.editParagraphs { p -> p.{heading: 1L, collapsed: true} }
+        e.select(ByteRange(6L, 6L))
+        e.editParagraphs { p -> p.{heading: 2L, pageBefore: true} }
+        e.select(ByteRange(12L, 12L))
+        e.editParagraphs { p -> p.{heading: 1L} }
+        val copy = roundTripParagraphs(e)
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val a = layout.layout(copy.doc)
+                assertEquals(2L, a.pieces.size)
+                assertEquals(12L, a.pieces[1L].start)
+                assertEquals(2L, Typesetter(studio.layout, copy.doc).layout().count)
+                copy.toggleHeading()
+                assertEquals(5L, layout.layout(copy.doc).pieces.size)
+                copy.toggleHeading()
+                assertEquals(2L, layout.layout(copy.doc).pieces.size)
+                copy.select(ByteRange(8L, 8L))
+                assertEquals(5L, layout.layout(copy.doc).pieces.size)
+                assertFalse(copy.canUndo)
+                assertTrue(roundTripParagraphs(copy).doc.formats[0L].folded)
+            }
+    }
+
+    @Test
+    fun invalidSecondParagraphLeavesTheEntireSelectionUnchanged() {
+        val e = paragraphEditor("one\ntwo")
+        e.select(ByteRange(0L, 7L))
+        val first = MutableArray<Boolean>(1L) { _ -> true }
+        assertFailsWith<IllegalArgumentException> {
+            e
+                .editParagraphs { p ->
+                    val inset = if (first[0L]) 2.0 else 500.0
+                    first[0L] = false
+                    p.{leftChars: Some(inset)}
+                }
+        }
+        assertFalse(e.canUndo)
+        assertTrue(e.doc.formats[0L].leftChars == None)
+        e.editParagraphs { p -> p }
+        assertFalse(e.canUndo)
+    }
+}

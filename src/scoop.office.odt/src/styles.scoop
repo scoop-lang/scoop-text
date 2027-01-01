@@ -5,6 +5,10 @@ import scoop.office.docx.*
 import scoop.text.*
 import scoop.xml.*
 
+// Preserve editable Word attributes without standard ODF equivalents.
+// Standard ODF consumers still get the resolved lengths and spacing.
+internal val paragraphNS = "https://scoop-lang.org/ns/office/paragraph/1.0"
+
 internal val office = "urn:oasis:names:tc:opendocument:xmlns:office:1.0"
 
 internal val textNS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0"
@@ -56,6 +60,42 @@ internal fun String.points(fallback: Double = 0.0): Double {
             case "px" -> 0.75
             else -> return fallback
         }
+}
+
+private fun XmlElement.characters(name: String, length: String, prior: Double?): Double? {
+    val n = getAttr(paragraphNS, name).toDoubleOrNone()
+    if (n == None) return if (getAttr(fo, length) == "") prior else None
+    odtCheck(n!! >= -3168.0 && n!! <= 3168.0, "character indent")
+    return n
+}
+
+private fun XmlElement.tabStops(prior: Array<DocxTab>): Array<DocxTab> {
+    val group = child(styleNS, "tab-stops")
+    if (group.name == "_") return prior
+    val stops = ArrayList<DocxTab>()
+    var last = 0.0
+    for (tab in group.elements()) {
+        if (!tab.isTag(styleNS, "tab-stop")) continue
+        val position = tab.getAttr(styleNS, "position").points()
+        if (position <= last || position > 3168.0) continue
+        last = position
+        val alignment = when (tab.getAttr(styleNS, "type")) {
+            case "right" -> "right"
+            case "center" -> "center"
+            case "char" -> "decimal"
+            else -> "left"
+        }
+        val leader = when (tab.getAttr(styleNS, "leader-text")) {
+            case "." -> "dot"
+            case "·" -> "middleDot"
+            case "-" -> "hyphen"
+            case "_" -> "underscore"
+            case "━" -> "heavy"
+            else -> ""
+        }
+        stops.add(DocxTab(position, alignment, leader))
+    }
+    return stops.toArray()
 }
 
 private fun String.scale(base: Double): Double {
@@ -144,6 +184,7 @@ internal class Styles {
         if (p.name == "_") return style
         val value = p.getAttr(fo, "line-height")
         val leading = value.points()
+        val minimum = p.getAttr(styleNS, "line-height-at-least").points()
         val align = p.getAttr(fo, "text-align", style.alignment)
         return style.{
             alignment: when (align) {
@@ -152,15 +193,38 @@ internal class Styles {
                 case "right" -> "end";
                 else -> align
             },
+            tabs: p.tabStops(style.tabs),
+            leftChars: p.characters("left-chars", "margin-left", style.leftChars),
+            rightChars: p.characters("right-chars", "margin-right", style.rightChars),
+            firstLineChars: p.characters("first-line-chars", "text-indent", style.firstLineChars),
+            mirrorIndents: p.switch(paragraphNS, "mirror-indents", style.mirrorIndents),
+            adjustRightInd: p.switch(paragraphNS, "adjust-right-indent", style.adjustRightInd),
+            collapsed: p.switch(paragraphNS, "collapsed", style.collapsed),
+            contextual: p.switch(paragraphNS, "contextual", style.contextual),
+            autoSpaceDE: p.switch(paragraphNS, "auto-space-de", style.autoSpaceDE),
+            autoSpaceDN: p.switch(paragraphNS, "auto-space-dn", style.autoSpaceDN),
+            overflowPunctuation: p
+                .getAttr(
+                    styleNS,
+                    "punctuation-wrap",
+                    if (style.overflowPunctuation) "hanging" else "simple"
+                ) ==
+                "hanging",
+            snapToGrid: p.switch(styleNS, "snap-to-layout-grid", style.snapToGrid),
+            widows: (p.getAttr(fo, "widows").toLongOrNone() ?: (if (style.widows) 2L else 1L)) > 1L,
             left: p.getAttr(fo, "margin-left").points(style.left),
             right: p.getAttr(fo, "margin-right").points(style.right),
             before: p.getAttr(fo, "margin-top").points(style.before),
             after: p.getAttr(fo, "margin-bottom").points(style.after),
             firstLine: p.getAttr(fo, "text-indent").points(style.firstLine),
-            line: if (value.endsWith('%'))
+            line: if (minimum > 0.0)
+                minimum
+            else if (value.endsWith('%'))
                 value.scale(1.0)
             else if (leading > 0.0) leading else style.line,
-            lineRule: if (value.endsWith('%'))
+            lineRule: if (minimum > 0.0)
+                "atLeast"
+            else if (value.endsWith('%'))
                 "auto"
             else if (leading > 0.0) "exact" else style.lineRule,
             pageBefore: p.getAttr(fo, "break-before", if (style.pageBefore) "page" else "auto") ==

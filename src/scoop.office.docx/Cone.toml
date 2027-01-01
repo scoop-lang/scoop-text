@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.docx"
-version = "0.2.1"
+version = "0.2.2"
 kind = "library"
 description = "DOCX 读写、样式解析与文档结构"
 categories = ["text"]
@@ -14,6 +14,9 @@ repository = "https://github.com/scoop-lang/scoop-text"
 homepage = "https://scoop-lang.org/"
 documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.docx/README.md"
 readme = "README.md"
+
+[diagnostics]
+unhandled-throw = "error"
 
 [dependencies]
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.2.0" }

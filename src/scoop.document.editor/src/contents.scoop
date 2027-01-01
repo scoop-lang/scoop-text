@@ -475,7 +475,7 @@ internal fun contentsRevision(
     fun paginate(layout: LayoutEngine): Revision {
         var entries = initial
         var next = edit.build(entries)
-        val pages = WordLayout(layout)
+        val pages = WordLayout(layout, expandHeadings = true)
         for (_ in 0L..<3L) {
             val book = pages.layout(next.doc.staticControls(layout))
             val fresh = next.doc.contentsEntries(options, Some(book), true)

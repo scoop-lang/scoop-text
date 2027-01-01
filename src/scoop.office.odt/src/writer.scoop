@@ -20,6 +20,7 @@ private fun xmlDocument(root: String, body: (XmlWriter) -> Unit !{Throw<Throwabl
             "office:document-" + root,
             [
                 a("xmlns:office", office),
+                a("xmlns:scoop", paragraphNS),
                 a("xmlns:style", styleNS),
                 a("xmlns:text", textNS),
                 a("xmlns:table", tableNS),
@@ -64,7 +65,11 @@ private fun XmlWriter.literal(s: String) {
     else if (token.toString() != "") text(token.toString())
 }
 
-private struct StyleRecord(val family: String, val props: Array<XmlAttribute>)
+private struct StyleRecord(
+    val family: String,
+    val props: Array<XmlAttribute>,
+    val tabs: Array<DocxTab>
+)
 
 private class Writer(val doc: DocxDocument) {
     val files = ArrayList<OdfFile>()
@@ -82,7 +87,11 @@ private class Writer(val doc: DocxDocument) {
             if (s == name) return
         faces.add(name)
     }
-    private fun style(family: String, props: Array<XmlAttribute>): String {
+    private fun style(
+        family: String,
+        props: Array<XmlAttribute>,
+        tabs: Array<DocxTab> = []
+    ): String {
         val key = StringBuilder().append(family)
         for (p in props)
             key
@@ -92,9 +101,17 @@ private class Writer(val doc: DocxDocument) {
                 .append(p.value.byteLength.toString())
                 .append(":")
                 .append(p.value)
+        for (tab in tabs)
+            key
+                .append("|tab:")
+                .append(pt(tab.distance))
+                .append(":")
+                .append(tab.alignment)
+                .append(":")
+                .append(tab.leader)
         val name = names[key.toString()]
         if (name != None) return name!!
-        styles.add(StyleRecord(family, props))
+        styles.add(StyleRecord(family, props, tabs))
         val id = "S" + styles.size.toString()
         names[key.toString()] = id
         return id
@@ -133,7 +150,23 @@ private class Writer(val doc: DocxDocument) {
         props.add(a("fo:margin-left", pt(s.left)))
         props.add(a("fo:margin-right", pt(s.right)))
         props.add(a("fo:text-indent", pt(s.firstLine)))
-        if (s.line > 0.0)
+        if (s.leftChars != None) props.add(a("scoop:left-chars", s.leftChars!!.toString()))
+        if (s.rightChars != None) props.add(a("scoop:right-chars", s.rightChars!!.toString()))
+        if (s.firstLineChars != None)
+            props.add(a("scoop:first-line-chars", s.firstLineChars!!.toString()))
+        if (s.mirrorIndents) props.add(a("scoop:mirror-indents", "true"))
+        if (!s.adjustRightInd) props.add(a("scoop:adjust-right-indent", "false"))
+        if (s.collapsed) props.add(a("scoop:collapsed", "true"))
+        if (s.contextual) props.add(a("scoop:contextual", "true"))
+        if (!s.autoSpaceDE) props.add(a("scoop:auto-space-de", "false"))
+        if (!s.autoSpaceDN) props.add(a("scoop:auto-space-dn", "false"))
+        props.add(a("style:punctuation-wrap", if (s.overflowPunctuation) "hanging" else "simple"))
+        props.add(a("style:snap-to-layout-grid", if (s.snapToGrid) "true" else "false"))
+        props.add(a("fo:widows", if (s.widows) "2" else "1"))
+        props.add(a("fo:orphans", if (s.widows) "2" else "1"))
+        if (s.lineRule == "atLeast" && s.line > 0.0)
+            props.add(a("style:line-height-at-least", pt(s.line)))
+        else if (s.line > 0.0)
             props
                 .add(
                     a(
@@ -147,7 +180,7 @@ private class Writer(val doc: DocxDocument) {
         if (s.keepNext) props.add(a("fo:keep-with-next", "always"))
         if (s.keepLines) props.add(a("fo:keep-together", "always"))
         if (s.pageBefore) props.add(a("fo:break-before", "page"))
-        return style("paragraph", props.toArray())
+        return style("paragraph", props.toArray(), s.tabs)
     }
     private fun cellStyle(c: DocxCell, borders: Boolean): String {
         val props = ArrayList<XmlAttribute>()
@@ -221,7 +254,34 @@ private class Writer(val doc: DocxDocument) {
                     "style:style",
                     [a("style:name", "S" + (i + 1L).toString()), a("style:family", s.family)]
                 )
-            x.emptyElement("style:" + s.family + "-properties", s.props)
+            if (s.tabs.size == 0L)
+                x.emptyElement("style:" + s.family + "-properties", s.props)
+            else {
+                x.startElement("style:paragraph-properties", s.props)
+                x.startElement("style:tab-stops")
+                for (tab in s.tabs) {
+                    val attrs = ArrayList<XmlAttribute>()
+                    attrs.add(a("style:position", pt(tab.distance)))
+                    val decimal = tab.alignment == "decimal"
+                    attrs.add(a("style:type", if (decimal) "char" else tab.alignment))
+                    if (decimal) attrs.add(a("style:char", "."))
+                    val leader = when (tab.leader) {
+                        case "dot" -> "."
+                        case "middleDot" -> "·"
+                        case "hyphen" -> "-"
+                        case "underscore" -> "_"
+                        case "heavy" -> "━"
+                        else -> ""
+                    }
+                    if (leader != "") {
+                        attrs.add(a("style:leader-style", "solid"))
+                        attrs.add(a("style:leader-text", leader))
+                    }
+                    x.emptyElement("style:tab-stop", attrs.toArray())
+                }
+                x.endElement()
+                x.endElement()
+            }
             x.endElement()
         }
         for (i in 0L..<lists.size) {

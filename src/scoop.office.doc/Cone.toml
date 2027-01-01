@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.doc"
-version = "0.2.0"
+version = "0.2.1"
 kind = "library"
 description = "Word 97–2003 二进制文档读写"
 categories = ["text"]
@@ -15,9 +15,12 @@ homepage = "https://scoop-lang.org/"
 documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.doc/README.md"
 readme = "README.md"
 
+[diagnostics]
+unhandled-throw = "error"
+
 [dependencies]
 "scoop:scoop.compression" = "0.2.0"
-"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.1" }
+"scoop:scoop.office.docx" = { path = "../scoop.office.docx", version = "0.2.2" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.2.0" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"

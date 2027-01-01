@@ -141,7 +141,8 @@ public class PageDecor internal constructor(
     public val gridInTables: Boolean = false,
     public val page: PageFormat? = None,
     public val headerClearance: Double = 0.0,
-    public val numberFormat: String = ""
+    public val numberFormat: String = "",
+    public val charSpace: Long = 0L
 )
 
 public struct SheetCell(
@@ -409,7 +410,7 @@ private fun decor(s: DocxSection, doc: DocxDocument): PageDecor = PageDecor(
                     fromPoints(s.bottom)
                 )
             )
-        ), headerClearance(doc, s), s.numberFormat
+        ), headerClearance(doc, s), s.numberFormat, s.charSpace
 )
 
 private fun leftOutset(p: DocxParagraphStyle): Double {
@@ -521,6 +522,8 @@ internal fun importedFormat(
             0L,
         markerWidth = if (n?.id != None && p.left >= 0.0) Some(fromPoints(p.left)) else None,
         leftOutset = leftOutset(p), rightOutset = if (p.right < 0.0) fromPoints(-p.right) else 0.0,
+        leftChars = p.leftChars, rightChars = p.rightChars, firstLineChars = p.firstLineChars,
+        mirrorIndents = p.mirrorIndents, adjustRightInd = p.adjustRightInd, collapsed = p.collapsed,
         sourceStyle = p.id, snapToGrid = p.snapToGrid, direct = p.direct, contextual = p.contextual,
         hanging = if (n?.id == None) None else Some(-fromPoints(p.firstLine))
     )

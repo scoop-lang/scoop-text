@@ -148,6 +148,30 @@ private class WordprocessingML {
         assertEquals(15.6, saved.sections[0L].linePitch)
     }
 
+    @Test fun paragraphGeometryKeepsUnitsAndExplicitOverrides() {
+        val styles = "<p:style p:type='paragraph' p:styleId='P'><p:name p:val='正文'/><p:pPr>" +
+            "<p:ind p:leftChars='150' p:firstLineChars='200'/><p:mirrorIndents/></p:pPr></p:style>"
+        val body = "<p:p><p:pPr><p:pStyle p:val='P'/><p:adjustRightInd p:val='0'/>" +
+            "<p:ind p:endChars='50' p:hangingChars='125' p:hanging='300'/>" +
+            "<p:outlineLvl p:val='0'/><x:collapsed xmlns:x='" +
+            word2012NS +
+            "'/></p:pPr></p:p>" +
+            "<p:p><p:pPr><p:pStyle p:val='P'/><p:ind p:left='100' p:firstLine='0'/>" +
+            "<p:mirrorIndents p:val='0'/></p:pPr></p:p>" +
+            "<p:sectPr><p:docGrid p:type='linesAndChars' p:charSpace='2048' p:linePitch='240'/></p:sectPr>"
+        val doc = readDocx(writeDocx(readDocx(fixture(body, styles))))
+        val a = paragraph(doc).style
+        assertEquals(Some(1.5), a.leftChars)
+        assertEquals(Some(0.5), a.rightChars)
+        assertEquals(Some(-1.25), a.firstLineChars)
+        assertTrue(a.collapsed && a.mirrorIndents && !a.adjustRightInd)
+        assertEquals(2048L, doc.sections[0L].charSpace)
+        val b = paragraph(doc, 1L).style
+        assertTrue(b.leftChars == None && b.firstLineChars == None)
+        assertEquals(5.0, b.left)
+        assertTrue(!b.mirrorIndents && b.adjustRightInd && !b.collapsed)
+    }
+
     @Test fun paragraphAndCharacterInheritanceRetainLocalAndExplicitOffValues() {
         val definitions =
             "<p:style p:type='paragraph' p:styleId='Root' p:default='1'><p:name p:val='父样式'/>" +

@@ -134,8 +134,60 @@ public class Editor public constructor(initial: Story) {
         }
         publish(next.{doc: review.changed(doc, next.doc, span, true, false)}, "format", Some(span))
     }
+    private var inspected: Array<Format>? = None
+    private var hasFolds = false
+    private fun revealCursor(offset: Long) {
+        if (inspected?.size == None || !(inspected!! === doc.formats)) {
+            inspected = Some(doc.formats)
+            hasFolds = false
+            for (rule in doc.formats)
+                if (rule.folded) {
+                    hasFolds = true
+                    break
+                }
+        }
+        if (!hasFolds) return
+        val row = blockAt(paragraphs(doc.input), offset)
+        val active = doc.formats[row]
+        var level = if (!active.table && active.heading > 0L) active.heading else 10L
+        var i = row
+        var changed = false
+        val reveal = MutableArray<Boolean>(doc.formats.size) { _ -> false }
+        while (i > 0L && level > 1L) {
+            i -= 1L
+            val rule = doc.formats[i]
+            if (rule.table || rule.heading <= 0L || rule.heading >= level) continue
+            level = rule.heading
+            if (rule.folded) {
+                changed = true
+                reveal[i] = true
+            }
+        }
+        if (changed) {
+            val rules = Array<Format>(doc.formats.size) { j ->
+                if (reveal[j]) doc.formats[j].{expanded: true} else doc.formats[j]
+            }
+            history.amend(state.{doc: doc.{formats: rules, edit: None}})
+            changes += 1L
+        }
+    }
+
+    /** Expand or fold the current heading for this view only. */
+    public fun toggleHeading() {
+        val row = blockAt(paragraphs(doc.input), range.start)
+        val rule = doc.formats[row]
+        if (!rule.collapsed || rule.heading == 0L || rule.table || marked != None) return
+        val rules = Array<Format>(doc.formats.size) { i ->
+            if (i == row) rule.{expanded: !rule.expanded} else doc.formats[i]
+        }
+        history
+            .amend(state.{doc: doc.{formats: rules, edit: None}, selection: collapsed(range.start)})
+        changes += 1L
+    }
+
     public fun select(anchor: Position, cursor: Position) {
         val i = doc.input.index
+        if (cursor.offset == anchor.offset) revealCursor(i.snap(cursor).offset)
         history
             .amend(
                 state.{

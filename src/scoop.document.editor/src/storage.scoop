@@ -262,7 +262,9 @@ private fun decoration(d: PageDecor): JsonValue = jsonArray {
     add(flag(d.evenOdd))
     add(real(d.above))
     add(real(d.below))
-    val extra = d.headerClearance !=
+    val extra = d.charSpace !=
+        0L ||
+        d.headerClearance !=
         0.0 ||
         d.page !=
         None ||
@@ -291,8 +293,10 @@ private fun decoration(d: PageDecor): JsonValue = jsonArray {
                 add(real(f.top))
                 add(real(f.bottom))
             }
-            if (d.headerClearance != 0.0 || d.numberFormat != "") add(real(d.headerClearance))
-            if (d.numberFormat != "") add(str(d.numberFormat))
+            if (d.headerClearance != 0.0 || d.numberFormat != "" || d.charSpace != 0L)
+                add(real(d.headerClearance))
+            if (d.numberFormat != "" || d.charSpace != 0L) add(str(d.numberFormat))
+            if (d.charSpace != 0L) add(num(d.charSpace))
         }
     } else if (d.firstNumber != None) add(num(d.firstNumber!!))
 }
@@ -319,10 +323,13 @@ private fun loadDecoration(value: JsonValue?): PageDecor? {
                 )
             else
                 None,
-            if (a.size == 12L || a.size == 13L)
+            if (a.size >= 12L && a.size <= 14L)
                 a.realAt(11L)
             else if (a.size > 19L) a.realAt(19L) else 0.0,
-            if (a.size == 13L) a[12L].asString() else if (a.size > 20L) a[20L].asString() else ""
+            if (a.size == 13L || a.size == 14L)
+                a[12L].asString()
+            else if (a.size > 20L) a[20L].asString() else "",
+            if (a.size == 14L) a.longAt(13L) else if (a.size == 22L) a.longAt(21L) else 0L
         )
     )
 }
@@ -488,6 +495,12 @@ private fun rule(f: Format): JsonValue = jsonObject {
     val p = f.paragraph
     if (p.hanLatinSpacing != 0.0) add("hanLatinSpacing", real(p.hanLatinSpacing))
     if (p.hanDigitSpacing != None) add("hanDigitSpacing", real(p.hanDigitSpacing!!))
+    if (f.leftChars != None) add("leftChars", real(f.leftChars!!))
+    if (f.rightChars != None) add("rightChars", real(f.rightChars!!))
+    if (f.firstLineChars != None) add("firstLineChars", real(f.firstLineChars!!))
+    if (f.mirrorIndents) add("mirrorIndents", flag(true))
+    if (!f.adjustRightInd) add("adjustRightInd", flag(false))
+    if (f.collapsed) add("collapsed", flag(true))
     if (!f.snapToGrid) add("snapToGrid", flag(false))
     if (p.lineGrid != None) {
         add("lineGrid", real(p.lineGrid!!.pitch))
@@ -640,6 +653,11 @@ private fun readRule(v: JsonValue): Format {
         styleName, number = loadNumbering(v["listSource"]), markerWidth = v["markerWidth"]
             ?.asDouble(),
         row = loadRow(v["row"]), section = loadDecoration(v["section"]),
+        leftChars = v["leftChars"]?.asDouble(), rightChars = v["rightChars"]?.asDouble(),
+        firstLineChars = v["firstLineChars"]?.asDouble(),
+        mirrorIndents = v["mirrorIndents"]?.asBoolean() ?: false,
+        adjustRightInd = v["adjustRightInd"]?.asBoolean() ?: true,
+        collapsed = v["collapsed"]?.asBoolean() ?: false,
         snapToGrid = v["snapToGrid"]?.asBoolean() ?: true, sourceStyle = v["sourceStyle"]
             ?.asString() ?:
             "", direct = v["direct"]?.asLong() ?: 0L,

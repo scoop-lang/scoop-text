@@ -177,6 +177,40 @@ public class Actions public constructor(
     private fun flag(bit: Long) {
         editor.format { s -> s.{paintId: s.paintId xor bit} }
     }
+    private fun indent(increase: Boolean) {
+        editor
+            .formatParagraph { f ->
+                val chars = f.leftChars
+                if (chars == None) {
+                    val p = f.paragraph
+                    val step = if (increase && p.startIndent < 72.0)
+                        18.0
+                    else if (!increase &&
+                        p.startIndent >=
+                        18.0 &&
+                        p.startIndent +
+                        p.firstLineDelta >=
+                        18.0
+                    )
+                        -18.0
+                    else
+                        0.0
+                    f.{paragraph: p.{startIndent: p.startIndent + step}}
+                } else {
+                    val value = chars!!
+                    val next = if (increase) value + 1.0 else if (value >= 1.0) value - 1.0 else 0.0
+                    if (next *
+                        editor.current.font.size >=
+                        editor.doc.paper.bodyWidth -
+                        f.paragraph.endIndent
+                    )
+                        f
+                    else
+                        f.{leftChars: Some(next)}
+                }
+            }
+    }
+
     private fun list(mode: ListKind) {
         editor.formatParagraph { f -> f.withList(if (f.list == mode) ListKind.None else mode) }
     }
@@ -326,14 +360,8 @@ public class Actions public constructor(
             case "分散" -> align(Alignment.Distribute)
             case "项目符号" -> list(ListKind.Bullet)
             case "编号" -> list(ListKind.Decimal)
-            case "缩进+" ->
-                paragraph { p ->
-                    if (p.startIndent < 72.0) p.{startIndent: p.startIndent + 18.0} else p
-                }
-            case "缩进−" ->
-                paragraph { p ->
-                    if (p.startIndent >= 18.0) p.{startIndent: p.startIndent - 18.0} else p
-                }
+            case "缩进+" -> indent(true)
+            case "缩进−" -> indent(false)
             case "行距" ->
                 paragraph { p ->
                     p.{

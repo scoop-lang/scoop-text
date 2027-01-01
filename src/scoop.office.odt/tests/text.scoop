@@ -45,6 +45,26 @@ private fun words(p: DocxParagraph): String {
 
 @Test
 private class TextDocument {
+    @Test fun paragraphUnitsAndTabStopsRoundTrip() {
+        val props = DocxParagraphStyle(
+            heading = 1L, collapsed = true, mirrorIndents = true,
+            firstLineChars = Some(-1.5), firstLine = -18.0, adjustRightInd = false, widows = false,
+            lineRule = "atLeast", line = 15.0, contextual = true, overflowPunctuation = false,
+            tabs = [DocxTab(36.0, "right", "dot"), DocxTab(100.0, "decimal")]
+        )
+        val paragraph = DocxParagraph(props, [DocxRun("section")])
+        val model = DocxDocument([DocxBlock.Paragraph(paragraph)])
+        val s = para(readOdt(writeOdt(model))).style
+        assertTrue(s.collapsed && s.mirrorIndents && s.contextual && !s.adjustRightInd)
+        assertFalse(s.widows || s.overflowPunctuation)
+        assertEquals(Some(-1.5), s.firstLineChars)
+        assertEquals(-18.0, s.firstLine)
+        assertEquals("atLeast", s.lineRule)
+        assertEquals(15.0, s.line)
+        assertEquals(props.tabs[0L], s.tabs[0L])
+        assertEquals(props.tabs[1L], s.tabs[1L])
+    }
+
     @Test fun mixedContentAndInheritedStyles() {
         val source = document(
             "<t:h t:outline-level='2' t:style-name='b'>试写<t:s t:c='3'/><t:a l:href='https://example.org'><t:span t:style-name='em'>Link</t:span></t:a><t:tab/>尾<t:line-break/>换行</t:h>",

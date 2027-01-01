@@ -201,7 +201,14 @@ public struct DocxParagraphStyle(
     val direct: Long = 0L,
     val snapToGrid: Boolean = true,
     val autoSpaceDE: Boolean = true,
-    val autoSpaceDN: Boolean = true
+    val autoSpaceDN: Boolean = true,
+    /** Character distances take precedence over the corresponding point fallback. */
+    val leftChars: Double? = None,
+    val rightChars: Double? = None,
+    val firstLineChars: Double? = None,
+    val mirrorIndents: Boolean = false,
+    val adjustRightInd: Boolean = true,
+    val collapsed: Boolean = false
 )
 
 public struct DocxParagraph(val style: DocxParagraphStyle, val runs: Array<DocxRun>)
@@ -269,7 +276,9 @@ public struct DocxSection(
     val gridMode: String = "",
     val linePitch: Double = 0.0,
     val gridInTables: Boolean = false,
-    val numberFormat: String = ""
+    val numberFormat: String = "",
+    /** Signed change to the standard character pitch in 1/4096 pt. */
+    val charSpace: Long = 0L
 )
 
 /** Formatting of a built-in footnote or endnote rule, separate from numbered notes. */

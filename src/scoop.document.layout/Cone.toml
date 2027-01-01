@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.document.layout"
-version = "0.2.1"
+version = "0.2.2"
 kind = "library"
 description = "文档流、分节分页、表格、浮动对象、注释与增量布局"
 categories = ["text"]
@@ -14,6 +14,9 @@ repository = "https://github.com/scoop-lang/scoop-text"
 homepage = "https://scoop-lang.org/"
 documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.document.layout/README.md"
 readme = "README.md"
+
+[diagnostics]
+unhandled-throw = "error"
 
 [dependencies]
 "scoop:scoop.core" = "0.1.0"

@@ -4,7 +4,7 @@
 
 给定一段带样式的文字、固定字体或系统字面快照和可用空间，排出可以绘制、选择和继续排版的行。段落可以跨越宽度不同的栏，在图片两侧使用不相交的区间。引擎关闭后，片段仍保留字形位置、对象、文字映射和查询几何。
 
-从[可编辑的 Word Lite](examples/word-lite/README.md)试用多栏分页、浮图、跨页表格、目录、脚注与嵌入控件，或查看[双页 PDF 示例](examples/pdf/README.md)和[本版实现与测试范围](docs/08-implementation.md)。设计文档 01 至 07 说明分层、约束和验收目标。正式调用请按下表中的包说明和源码签名。
+从[可编辑的 Word Lite](examples/word-lite/README.md)试用多栏分页、浮图、跨页表格、目录、脚注与嵌入控件，或查看[双页 PDF 示例](examples/pdf/README.md)和[本版实现与测试范围](docs/08-implementation.md)。设计文档 01 至 07 说明分层、约束和验收目标。正式调用请按下表中的包说明和源码签名，文件处理参见 [Office 异常契约](docs/office-errors.md)。
 
 | Cone | 用途 |
 | --- | --- |

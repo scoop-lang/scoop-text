@@ -2,15 +2,17 @@
 
 桌面与浏览器可直接依赖的富文档编辑器。它在 [scoop.document.editing](../scoop.document.editing/README.md) 的历史、权限和文本变换之上提供正文、样式、表格、对象、修订、校对与文件交换。窗口、文件系统、线程、词典来源以及示例内容由宿主提供。
 
+[Office 异常契约](../../docs/office-errors.md) 列出读写接口的效应行、错误分类和宿主恢复方式。
+
 ## 建立会话
 
 在当前仓库的示例目录下可使用与 [Word Lite](../../examples/word-lite/Cone.toml) 相同的本地依赖。其他项目将路径替换为自己的检出目录，并声明直接导入的文本和排版库。
 
 ```toml
 [dependencies]
-"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.1.2" }
-"scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.1.2" }
-"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.1.3" }
+"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.2" }
+"scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.2.0" }
+"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.2.0" }
 ```
 
 ```scoop

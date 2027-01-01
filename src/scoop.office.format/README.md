@@ -2,6 +2,8 @@
 
 在选定编辑器或读取整个文档前识别文件。库只依赖容器与元数据解析组件，不加载文字、工作簿、演示模型或图形引擎。
 
+[Office 异常契约](../../docs/office-errors.md) 列出读写接口的效应行、错误分类和宿主恢复方式。
+
 ```scoop
 import scoop.office.format.*
 

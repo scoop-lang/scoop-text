@@ -99,8 +99,30 @@ internal fun incoming(field: Int): Array<Byte> {
 }
 
 /** Keep the document owner alive until app.close() retires the worker. */
-fun main() {
+fun main(): Int !{} {
+    try {
+        runExample()
+        return 0
+    } catch (e: Exception) {
+        eprintln(e.message ?: "web-word-lite failed")
+        return 1
+    } catch (e: Throwable) {
+        e.printStackTrace()
+        return 1
+    }
+}
+
+private fun runExample() {
     val reader = WebEditor()
+    try {
+        mount(reader)
+    } catch (e: Throwable) {
+        reader.close()
+        throw e
+    }
+}
+
+private fun mount(reader: WebEditor) {
     @Unsafe {
         val calls = foreignCallback<(Ptr<Unit>, Int) -> Int>(
             { command: Int -> reader.dispatch(command) }, 0, ForeignCallbackMode.Reusable
@@ -111,12 +133,15 @@ fun main() {
                 {
                     try {
                         reader.close()
+                        1
+                    } catch (e: Throwable) {
+                        e.printStackTrace()
+                        0
                     } finally {
                         @Unsafe {
                             releaseForeignCallback(calls)
                         }
                     }
-                    1
                 }, 0, ForeignCallbackMode.OneShot
             )
             try {

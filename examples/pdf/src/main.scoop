@@ -76,7 +76,20 @@ private fun export(fonts: FontPack): PdfOutput {
         }
 }
 
-fun main(args: Array<String>) {
+fun main(args: Array<String>): Int !{} {
+    try {
+        runExample(args)
+        return 0
+    } catch (e: Exception) {
+        eprintln(e.message ?: "pdf failed")
+        return 1
+    } catch (e: Throwable) {
+        e.printStackTrace()
+        return 1
+    }
+}
+
+private fun runExample(args: Array<String>) {
     if (args.size != 4L)
         throw IllegalArgumentException(Some("expected Latin font, CJK font and output path"))
     val fonts = fontPack(

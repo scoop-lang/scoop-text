@@ -3,6 +3,7 @@ package scoop.office.odt
 import scoop.collections.HashMap
 import scoop.office.docx.*
 import scoop.office.odf.*
+import scoop.office.format.*
 import scoop.text.*
 import scoop.xml.*
 
@@ -484,4 +485,6 @@ private class Writer(val doc: DocxDocument) {
     }
 }
 
-public fun writeOdt(document: DocxDocument): Array<Byte> = Writer(document).build()
+public fun writeOdt(document: DocxDocument): Array<Byte> !OfficeErrors = officeCodec {
+    Writer(document).build()
+}

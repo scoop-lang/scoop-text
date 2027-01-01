@@ -74,7 +74,9 @@ public class Book public constructor(
     public val backdrop: Book? = None,
     public val preparedRows: Long = 0L,
     public val section: SectionBand? = None,
-    public val decorations: Array<Decoration> = []
+    public val decorations: Array<Decoration> = [],
+    /** Only set on a failed display. Export never consumes a fallback book. */
+    public val displayFailure: Throwable? = None
 ) {
     public val boundary: Long get() = section?.end ?: count
     public fun covers(page: Long, through: Long): Boolean = contains(page) &&
@@ -424,6 +426,8 @@ public fun canStream(doc: Story): Boolean {
 /** Use one instance per editor to retain the last successful layout. A new file with the
  * same revision stamp is still compared by text, style, annotations and object metrics. */
 public class WordLayout public constructor(private val engine: LayoutEngine) {
+    // Prepare the immutable placeholder before entering a display callback.
+    private val placeholder = emptyDocumentLayout()
     private val pager = DocumentPager(engine)
     private val session = DocumentSession(engine)
     private var previous: Array<DocumentBlock> = []
@@ -687,18 +691,16 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
 
     /** Leave editing and undo available if the requested geometry cannot be laid out.
      * No stale positions from another revision are exposed. Exports always use layout(). */
-    public fun forDisplay(doc: Story): Book {
+    public fun forDisplay(doc: Story): Book !{} {
         try {
             return layout(doc)
-        } catch (_: LayoutException) {
-            return unavailable(doc)
-        } catch (_: IllegalArgumentException) {
-            return unavailable(doc)
+        } catch (error: Throwable) {
+            return unavailable(doc, Some(error))
         }
     }
 
-    public fun unavailable(doc: Story): Book {
-        return Book(doc, [], emptyDocumentLayout(), [], true)
+    public fun unavailable(doc: Story, failure: Throwable? = None): Book !{} {
+        return Book(doc, [], placeholder, [], true, displayFailure = failure)
     }
 
     private fun reusableTablePrefix(doc: Story, edit: StoryEdit?): Long {

@@ -19,6 +19,8 @@ internal fun unknown(): Nothing = throw IllegalArgumentException(
 
 private fun binary(data: Array<Byte>): OfficeInput {
     val streams = readCfb(data)
+    if (cfbStream(streams, "EncryptedPackage")?.size != None)
+        throw OfficeException(OfficeFailure.Encrypted, "Encrypted Office package")
     var macros = false
     for (stream in streams) {
         val name = "/" + stream.name.lowercaseAscii() + "/"
@@ -115,9 +117,12 @@ public fun officePayload(bytes: Array<Byte>): Array<Byte> {
 /** Detect the actual format from its container. Only ambiguous binary
  * variants use an extension hint. Programs should read the returned bytes
  * with the indicated parser, which validates the entire document. */
-public fun inspectOfficeInput(bytes: Array<Byte>, formatHint: String = ""): OfficeInput {
+public fun inspectOfficeInput(bytes: Array<Byte>, formatHint: String = ""): OfficeInput
+    !OfficeErrors = officeCodec { identify(bytes, formatHint) }
+
+private fun identify(bytes: Array<Byte>, formatHint: String): OfficeInput {
     if (bytes.size > 134217728L)
-        throw IllegalArgumentException(Some("Office input exceeds 128 MiB"))
+        throw OfficeException(OfficeFailure.LimitExceeded, "Office input exceeds 128 MiB")
     val data = officePayload(bytes)
     if (isCfb(data)) return compatibleVariant(binary(data), formatHint)
     var first = 0L
@@ -128,5 +133,6 @@ public fun inspectOfficeInput(bytes: Array<Byte>, formatHint: String = ""): Offi
             return OfficeInput(data, "wordlite", "text")
         unknown()
     }
+    if (data.size < 4L || data[0L].toInt() != 80 || data[1L].toInt() != 75) unknown()
     return packageInput(data)
 }

@@ -2,6 +2,7 @@ package scoop.document.editor
 
 import scoop.io.encoding.Base64
 import scoop.office.docx.*
+import scoop.office.format.*
 import scoop.text.*
 import scoop.text.layout.*
 
@@ -745,6 +746,10 @@ private class Exporter(private val doc: Story) {
     }
 }
 
-public fun documentModel(story: Story): DocxDocument = Exporter(story).build()
+public fun documentModel(story: Story): DocxDocument !OfficeErrors = officeCodec {
+    Exporter(story).build()
+}
 
-public fun exportDocument(story: Story): Array<Byte> = writeDocx(documentModel(story))
+public fun exportDocument(story: Story): Array<Byte> !OfficeErrors = officeCodec {
+    writeDocx(documentModel(story))
+}

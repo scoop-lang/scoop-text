@@ -1,6 +1,7 @@
 package scoop.office.odt
 
 import scoop.office.docx.*
+import scoop.office.format.*
 import scoop.office.odf.*
 import scoop.test.*
 
@@ -118,7 +119,73 @@ private class TextDocument {
         assertEquals(3L, para(out).style.numbering!!.levels[0L].start)
         assertEquals(para(out).style.numbering!!.id, para(out, 1L).style.numbering!!.id)
     }
+    @Test
+    fun tenDeclaredLevelsUseTheirNumberRatherThanSourceOrder() {
+        val styles = StringBuilder()
+        styles.append("<t:list-style s:name='L'>")
+        for (i in 10L downTo 1L)
+            styles
+                .append(
+                    "<t:list-level-style-number t:level='" +
+                        i.toString() +
+                        "' t:start-value='" +
+                        i.toString() +
+                        "' s:num-prefix='%'/>"
+                )
+        styles.append("</t:list-style>")
+        val source = document(
+            "<t:list t:style-name='L'><t:list-item><t:p>first</t:p>" +
+                "<t:list><t:list-item><t:p>child</t:p></t:list-item></t:list>" +
+                "</t:list-item></t:list>", styles.toString()
+        )
+        val model = readOdt(source)
+        val first = para(model).style.numbering!!
+        val next = para(model, 1L).style.numbering!!
+        assertEquals(9L, first.levels.size)
+        assertEquals(1L, first.levels[0L].start)
+        assertEquals(9L, first.levels[8L].start)
+        assertEquals(1L, next.level)
+        assertEquals("%%%2.", next.levels[1L].pattern)
+        assertEquals(first.id, next.id)
+        assertEquals("child", words(para(readDocx(writeDocx(model)), 1L)))
+    }
+
+    @Test
+    fun nestingAndInvalidLevelIdentifiersFailBeforeLayout() {
+        var body = "<t:p>nested</t:p>"
+        for (_ in 0L..<9L)
+            body = "<t:list><t:list-item>" + body + "</t:list-item></t:list>"
+        val item = para(readOdt(document(body))).style.numbering!!
+        assertEquals(8L, item.level)
+        assertEquals(9L, item.levels.size)
+        val deep = document("<t:list><t:list-item>" + body + "</t:list-item></t:list>")
+        val err = assertFailsWith<OfficeException> { readOdt(deep) }
+        assertEquals(OfficeFailure.Unsupported, err.kind)
+        for (level in ["0", "-1", "x", "99999999999999999999999"]) {
+            val invalid = document(
+                "<t:list t:style-name='L'/>",
+                "<t:list-style s:name='L'><t:list-level-style-number t:level='" +
+                    level +
+                    "'/></t:list-style>"
+            )
+            assertFailsWith<IllegalArgumentException> { readOdt(invalid) }
+        }
+    }
+
+    @Test
+    fun brokenXmlRetainsItsCause() {
+        val input = writeOdf(OdfPackage("text", "<broken>"))
+        val error = assertFailsWith<OfficeException> { readOdt(input) }
+        assertEquals(OfficeFailure.Damaged, error.kind)
+        assertTrue(error.cause.isSome)
+    }
+
     @Test fun malformedInputAndBudgets() {
+        val note = document("<t:p><t:note><t:note-body>abc</t:note-body></t:note></t:p>")
+        assertFailsWith<IllegalArgumentException> { readOdt(note, OdtLimits(characters = 2L)) }
+        assertFailsWith<IllegalArgumentException> {
+            readOdt(document("<t:p>abc</t:p>"), OdtLimits(characters = Long.MIN_VALUE))
+        }
         val cycle = document(
             "<t:p t:style-name='self'/>",
             "<s:style s:name='self' s:family='paragraph' s:parent-style-name='self'/>"

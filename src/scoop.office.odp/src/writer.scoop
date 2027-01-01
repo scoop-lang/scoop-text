@@ -1,6 +1,7 @@
 package scoop.office.odp
 
 import scoop.office.odf.*
+import scoop.office.format.*
 import scoop.office.pptx.*
 import scoop.text.*
 import scoop.xml.*
@@ -333,4 +334,6 @@ private class Writer(val deck: PptxPresentation) {
     }
 }
 
-public fun writeOdp(presentation: PptxPresentation): Array<Byte> = Writer(presentation).write()
+public fun writeOdp(presentation: PptxPresentation): Array<Byte> !OfficeErrors = officeCodec {
+    Writer(presentation).write()
+}

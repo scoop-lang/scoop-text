@@ -2,18 +2,42 @@ package scoop.document.editor
 
 import scoop.office.*
 import scoop.office.docx.*
+import scoop.office.format.*
 import scoop.text.*
+import scoop.text.layout.LayoutException
 
-public fun officeText(bytes: Array<Byte>, ext: String): DocxDocument = when (readOffice(
-    bytes,
-    ext
-)
-) {
-    case Document(val d) -> d
-    else -> throw IllegalArgumentException(Some("请选择文本文档"))
+/** Equation measurement can additionally fail or be cancelled by the host. */
+public effectalias DocumentErrors = {Throw<LayoutException>, ..OfficeErrors}
+
+internal fun loadManuscript(read: () -> Story !{Throw<Throwable>}): Story !DocumentErrors {
+    try {
+        return read()
+    } catch (e: LayoutException) {
+        throw e
+    } catch (e: OfficeException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        throw e
+    } catch (e: DecodingException) {
+        throw OfficeException(OfficeFailure.Damaged, "Invalid manuscript", Some(e))
+    } catch (e: IndexOutOfBoundsException) {
+        throw OfficeException(OfficeFailure.Damaged, "Invalid manuscript range", Some(e))
+    } catch (e: Throwable) {
+        throw OfficeException(OfficeFailure.Internal, "Document import failed", Some(e))
+    }
 }
 
-public fun exportText(story: Story, ext: String): Array<Byte> = writeOffice(
+public fun officeText(bytes: Array<Byte>, ext: String): DocxDocument !OfficeErrors =
+    when (readOffice(
+        bytes,
+        ext
+    )
+    ) {
+        case Document(val d) -> d
+        else -> throw IllegalArgumentException(Some("请选择文本文档"))
+    }
+
+public fun exportText(story: Story, ext: String): Array<Byte> !OfficeErrors = writeOffice(
     OfficeFile.Document(documentModel(story)),
     ext
 )

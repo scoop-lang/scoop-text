@@ -3,6 +3,7 @@ package scoop.office.odp
 import scoop.collections.HashMap
 import scoop.office.objects.*
 import scoop.office.odf.*
+import scoop.office.format.*
 import scoop.office.pptx.*
 import scoop.text.*
 import scoop.xml.*
@@ -355,4 +356,6 @@ private class Reader(val pkg: OdfPackage) {
     }
 }
 
-public fun readOdp(bytes: Array<Byte>): PptxPresentation = Reader(readOdf(bytes)).read()
+public fun readOdp(bytes: Array<Byte>): PptxPresentation !OfficeErrors = officeCodec {
+    Reader(readOdf(bytes)).read()
+}

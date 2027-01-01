@@ -13,7 +13,12 @@ public struct PaintStyle(
     val thickness: Double = 1.0,
     val stroke: TextStroke? = None,
     val shadow: TextShadow? = None,
-    val emphasis: Emphasis? = None
+    val emphasis: Emphasis? = None,
+    val glow: Color? = None,
+    val reflection: Boolean = false,
+    val border: Color? = None,
+    val underlineColor: Color? = None,
+    val underlinePattern: String = "single"
 )
 
 public interface Palette {
@@ -119,6 +124,29 @@ private class Painter(
                     case Some(val bounds) -> canvas.clipRect(bounds.toRect(), false)
                     case None -> Unit
                 }
+                when (style.glow) {
+                    case Some(val light) -> drawRun(canvas, source, run, light, 2.0, 2.5, true)
+                    case None -> Unit
+                }
+                if (style.reflection && !run.vertical) {
+                    // Reflection uses outlines so PDF text extraction remains unique.
+                    val baseline = run.glyphs[0L].origin.y + run.size * 0.16
+                    canvas
+                        .withState { layer ->
+                            layer.translate(0.0, baseline * 1.55)
+                            layer.scale(1.0, -0.55)
+                            val c = style.foreground
+                            drawRun(
+                                layer,
+                                source,
+                                run,
+                                Color(c.red, c.green, c.blue, c.alpha * 0.27),
+                                0.0,
+                                0.5,
+                                true
+                            )
+                        }
+                }
                 when (style.shadow) {
                     case Some(val shadow) ->
                         canvas
@@ -180,8 +208,21 @@ private class Painter(
 
             case None -> Unit
         }
+        when (style.border) {
+            case Some(val edge) ->
+                target.drawRect(bounds.toRect(), Paint(edge, PaintingStyle.Stroke, 0.8))
+            case None -> Unit
+        }
         decorationRects(fragment.input.style.writingMode, baseline, bounds, style) { box ->
-            target.drawRect(box.toRect(), Paint(style.foreground))
+            val under = style.underline &&
+                (
+                    if (fragment.input.style.writingMode == WritingMode.HorizontalTb)
+                        box.y >= baseline
+                    else
+                        box.x >= bounds.x + bounds.width - style.thickness
+                )
+            val color = if (under) style.underlineColor ?: style.foreground else style.foreground
+            target.drawRect(box.toRect(), Paint(color))
         }
     }
 }

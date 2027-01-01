@@ -76,7 +76,8 @@ public class Book public constructor(
     public val section: SectionBand? = None,
     public val decorations: Array<Decoration> = [],
     /** Only set on a failed display. Export never consumes a fallback book. */
-    public val displayFailure: Throwable? = None
+    public val displayFailure: Throwable? = None,
+    internal val dropRows: Array<Long> = []
 ) {
     public val boundary: Long get() = section?.end ?: count
     public fun covers(page: Long, through: Long): Boolean = contains(page) &&
@@ -354,7 +355,7 @@ private fun blockFormat(f: Format, marker: String): BlockFormat {
         marker,
         if (marker == "") 0.0 else f.markerWidth ?: markerIndent(marker, f.listLevel),
         f.heading, leftOutset = f.leftOutset, rightOutset = f.rightOutset,
-        continuous = f.section?.continuous == Some(true)
+        continuous = f.section?.continuous == Some(true), sectionParity = f.sectionParity
     )
 }
 
@@ -369,6 +370,16 @@ public fun sameStory(doc: Story, prior: Story): Boolean = (
     doc.formats &&
     prior.paper.objects ===
     doc.paper.objects &&
+    prior.paper.sources ===
+    doc.paper.sources &&
+    prior.paper.footnoteFormat ==
+    doc.paper.footnoteFormat &&
+    prior.paper.endnoteFormat ==
+    doc.paper.endnoteFormat &&
+    prior.paper.lineNumberStep ==
+    doc.paper.lineNumberStep &&
+    prior.paper.autoHyphenation ==
+    doc.paper.autoHyphenation &&
     prior.paper.width ==
     doc.paper.width &&
     prior.paper.height ==
@@ -615,7 +626,7 @@ public class WordLayout public constructor(
                     case Some(val cell) -> cellFormat(doc.input, data[r][c], cell)
                     case None -> style
                 }
-                val input = subInput(doc.input, data[r][c], format)
+                val input = arrangeSource(subInput(doc.input, data[r][c], format))
                 val column = spec?.column ?: c
                 val span = spec?.span ?: (if (c + 1L == data[r].size) columnCount - c else 1L)
                 val saved = if (cached?.cells?.size == Some(data[r].size))
@@ -1019,11 +1030,18 @@ public class WordLayout public constructor(
                     row +
                     1L <
                     blocks.size
-                val format = if (initial)
+                val normal = if (initial)
                     f.numberedParagraph(engine, labels[row], doc.input.styleAt(part.start))
                 else
                     f.paragraph.{firstLineDelta: 0.0}
+                val format = if (p.autoHyphenation)
+                    normal.{hyphenation: Hyphenation.Dictionary}
+                else
+                    normal
                 val current = when (if (whole &&
+                    f.dropLines ==
+                    0L &&
+                    !p.autoHyphenation &&
                     f.number?.id ==
                     None &&
                     f.leftChars ==
@@ -1042,7 +1060,17 @@ public class WordLayout public constructor(
                     case Some(val prior) -> prior
 
                     case None -> {
-                        val fresh = subInput(doc.input, part, format)
+                        val full = arrangeSource(subInput(doc.input, part, format))
+                        val fresh = if (initial &&
+                            f.dropLines in
+                            2L..4L &&
+                            !f.table &&
+                            part.start <
+                            part.end
+                        )
+                            dropSource(full)
+                        else
+                            full
                         retained(j, fresh) ?:
                             retained(previous.size - (firstRows.size - j), fresh) ?:
                             fresh
@@ -1119,52 +1147,84 @@ public class WordLayout public constructor(
             }
             sources[j].block
         }
-        val floats = Array<FloatingObject>(p.objects.size) { id ->
-            val box = p.objects[id]
-            when (box.anchor) {
-                case None -> FloatingObject(FloatAnchor.Page(box.page), box.bounds)
+        val caps = ArrayList<Long>()
+        for (row in 0L..<blocks.size) {
+            if (doc.formats[row].dropLines !in
+                2L..4L ||
+                owner[row] <
+                0L ||
+                doc.formats[row].table ||
+                blocks[row].start ==
+                blocks[row].end
+            )
+                continue
+            caps.add(row)
+        }
+        val floats = Array<FloatingObject>(p.objects.size + caps.size) { id ->
+            if (id >= p.objects.size) {
+                val row = caps[id - p.objects.size]
+                val size = doc.input.styleAt(blocks[row].start).font.size
+                val height = size * doc.formats[row].dropLines.toDouble()
+                val width = (pages[row] ?: sheet).columnWidth(columns[row])
+                FloatingObject(
+                    FloatAnchor.Block(owner[row]),
+                    LayoutRect(
+                        0.0,
+                        0.0,
+                        if (height > width * 0.65) width * 0.65 else height,
+                        height * 1.12
+                    )
+                )
+            } else {
+                val box = p.objects[id]
+                when (box.anchor) {
+                    case None -> FloatingObject(FloatAnchor.Page(box.page), box.bounds)
 
-                case Some(val offset) -> {
-                    val r = blockAt(blocks, offset)
-                    val region = pages[r] ?: sheet
-                    val width = region.columnWidth(columns[r])
-                    if (owner[r] < 0L)
-                        FloatingObject(FloatAnchor.Block(0L), box.bounds, hidden = true)
-                    else if (box.wrap != "") {
-                        val side = when (box.wrap) {
-                            case "wrapNone" -> WrapSide.Behind
-                            case "wrapTopAndBottom" -> WrapSide.AboveBelow
-                            else -> WrapSide.Both
+                    case Some(val offset) -> {
+                        val r = blockAt(blocks, offset)
+                        val region = pages[r] ?: sheet
+                        val width = region.columnWidth(columns[r])
+                        if (owner[r] < 0L)
+                            FloatingObject(FloatAnchor.Block(0L), box.bounds, hidden = true)
+                        else if (box.wrap != "") {
+                            val side = when (box.wrap) {
+                                case "wrapNone" -> WrapSide.Behind
+                                case "wrapTopAndBottom" -> WrapSide.AboveBelow
+                                else -> WrapSide.Both
+                            }
+                            val label = box.bounds
+                            val rawX = if (box.relativeX == "page")
+                                label.x - region.margin
+                            else
+                                label.x
+                            val x = if (side == WrapSide.Behind)
+                                rawX
+                            else if (rawX < 0.0)
+                                0.0
+                            else if (rawX + label.width > width) width - label.width else rawX
+                            val y = if (box.relativeY == "margin") label.y + region.top else label.y
+                            FloatingObject(
+                                FloatAnchor.Block(blockAt(starts, offset)), label.{x: x, y: y},
+                                side = side,
+                                pageY = box.relativeY == "page" || box.relativeY == "margin",
+                                reserveLine = inFlow(box) && rowsWithArt[blockAt(starts, offset)]
+                            )
+                        } else {
+                            val inline = if (box.bounds.width < width * 0.66)
+                                box.bounds.width
+                            else
+                                width * 0.66
+                            val h = if (!box.hasPicture)
+                                box.bounds.height
+                            else
+                                box.bounds.height * inline / box.bounds.width
+                            val rect = box.bounds.{x: width - inline, width: inline, height: h}
+                            FloatingObject(
+                                FloatAnchor.Block(blockAt(starts, offset)),
+                                rect,
+                                padding = 5.0
+                            )
                         }
-                        val label = box.bounds
-                        val rawX = if (box.relativeX == "page") label.x - region.margin else label.x
-                        val x = if (side == WrapSide.Behind)
-                            rawX
-                        else if (rawX < 0.0)
-                            0.0
-                        else if (rawX + label.width > width) width - label.width else rawX
-                        val y = if (box.relativeY == "margin") label.y + region.top else label.y
-                        FloatingObject(
-                            FloatAnchor.Block(blockAt(starts, offset)), label.{x: x, y: y}, side =
-                                side,
-                            pageY = box.relativeY == "page" || box.relativeY == "margin",
-                            reserveLine = inFlow(box) && rowsWithArt[blockAt(starts, offset)]
-                        )
-                    } else {
-                        val inline = if (box.bounds.width < width * 0.66)
-                            box.bounds.width
-                        else
-                            width * 0.66
-                        val h = if (!box.hasPicture)
-                            box.bounds.height
-                        else
-                            box.bounds.height * inline / box.bounds.width
-                        val rect = box.bounds.{x: width - inline, width: inline, height: h}
-                        FloatingObject(
-                            FloatAnchor.Block(blockAt(starts, offset)),
-                            rect,
-                            padding = 5.0
-                        )
                     }
                 }
             }
@@ -1174,7 +1234,7 @@ public class WordLayout public constructor(
                 val source = DocumentSource(sheet, firstRows.size, floats, load = load)
                 pager
                     .paginate(source, request.firstPages, control = control) { partial ->
-                        request.publish(snapshot(doc, sources, starts, partial))
+                        request.publish(snapshot(doc, sources, starts, partial, caps.toArray()))
                     }
             }
 
@@ -1240,7 +1300,7 @@ public class WordLayout public constructor(
                     .layout(DocumentInput(sheet, data, floats, notes.toArray(), outline), control)
             }
         }
-        val book = snapshot(doc, sources, starts, result)
+        val book = snapshot(doc, sources, starts, result, caps.toArray())
         val data = Array<DocumentBlock>(sources.size) { n -> sources[n].retained() }
         byRow = Array<ParagraphInput?>(blocks.size) { row ->
             if (owner[row] < 0L)
@@ -1289,7 +1349,8 @@ public class WordLayout public constructor(
         doc: Story,
         sources: ArrayList<SourceBlock>,
         starts: Array<ByteRange>,
-        result: DocumentLayout
+        result: DocumentLayout,
+        dropRows: Array<Long> = []
     ): Book {
         val pieces = Array<Piece>(result.pieces.size) { n ->
             val item = result.pieces[n]
@@ -1349,7 +1410,7 @@ public class WordLayout public constructor(
             borders,
             blockRanges = starts,
             preparedRows = prepared,
-            decorations = styles.toArray()
+            decorations = styles.toArray(), dropRows = dropRows
         )
     }
 }

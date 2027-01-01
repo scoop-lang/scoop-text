@@ -30,13 +30,14 @@ internal val golden = Color(0.99, 0.91, 0.64)
 
 public fun LayoutRect.rect(): Rect = Rect(x, y, width, height)
 
-private fun rgb(n: Long): Color = Color(
+internal fun rgb(n: Long): Color = Color(
     ((n / 65536L) and 255L).toDouble() / 255.0,
     ((n / 256L) and 255L).toDouble() / 255.0, (n and 255L).toDouble() / 255.0
 )
 
 private class Inks : Palette {
     public override fun resolve(paintId: Long): PaintStyle {
+        if (paintId == dropPaint) return PaintStyle(Color(0.0, 0.0, 0.0, 0.0))
         val tone = if ((paintId and wordRgbFlag) != 0L)
             rgb(paintId / 64L)
         else
@@ -48,9 +49,23 @@ private class Inks : Palette {
                 case 5L -> Color(0.78, 0.17, 0.17)
                 case _ -> Color(0.18, 0.21, 0.26)
             }
+        val t = paintEffects(paintId)
+        val accent = rgb(t.accent.toLongOrNone(16) ?: 0x417BC8L)
+        fun paint(hex: String): Color? = if (hex == "")
+            None
+        else
+            Some(rgb(hex.toLongOrNone(16) ?: 0L))
         return PaintStyle(
-            tone, if ((paintId and 32L) != 0L) Some(golden) else None,
-            (paintId and 8L) != 0L, (paintId and 16L) != 0L
+            tone, if ((paintId and 32L) != 0L) Some(rgb(markerColor(paintId))) else paint(t.shade),
+            (paintId and 8L) != 0L, (paintId and 16L) != 0L,
+            thickness = if (t.line == "thick") 2.0 else 1.0,
+            stroke = if (t.outline) Some(TextStroke(2.4, accent)) else None,
+            shadow = if (t.shadow)
+                Some(TextShadow(Point(2.0, 2.0), 1.5, Color(0.08, 0.1, 0.14, 0.45)))
+            else
+                None,
+            glow = if (t.glow) Some(accent) else None, reflection = t.reflection,
+            border = paint(t.border), underlineColor = paint(t.lineColor), underlinePattern = t.line
         )
     }
 }
@@ -71,7 +86,14 @@ public class Studio public constructor(
     public val faces: SkiaFonts get() = platform!!
     public val layout = when (pinned) {
         case Some(val pack) ->
-            skiaEngine(pack, EngineOptions(missingGlyph = MissingGlyphPolicy.Placeholder))
+            skiaEngine(
+                pack,
+                EngineOptions(
+                    missingGlyph = MissingGlyphPolicy.Placeholder,
+                    hyphenators = wordHyphenators(),
+                    allowDegradation = true
+                )
+            )
         case None -> engine(faces)
     }
     public val renderer = when (pinned) {
@@ -273,7 +295,8 @@ public class Studio public constructor(
         marked: ByteRange?,
         proof: Boolean,
         marks: Array<SourceMark> = [],
-        showAnnotations: Boolean = true
+        showAnnotations: Boolean = true,
+        options: WordViewOptions? = None
     ) {
         val p = book.paperAt(page)
         val edge = p.width - p.right
@@ -308,12 +331,17 @@ public class Studio public constructor(
         val content = book.layout.page(page)
         for (index in content.objects) {
             val placement = book.layout.objects[index]
+            if (placement.index >= p.objects.size) {
+                val n = placement.index - p.objects.size
+                if (n in 0L..<book.dropRows.size)
+                    drawInitial(c, book.story, book.dropRows[n], placement.box)
+                continue
+            }
             val item = p.objects[placement.index]
             val r = placement.box
             if (item.foreground) continue
             if (item.hasPicture) {
-                if (!paintShapes(c, item.art, r.rect()))
-                    drawPicture(c, picture(item.image), r.rect(), item.crop)
+                drawFloating(c, item, r.rect())
                 continue
             }
             c.drawRoundRect(r.rect(), 7.0, 7.0, Paint(tint))
@@ -360,15 +388,21 @@ public class Studio public constructor(
                     )
                 firstFoot = false
             }
+            val noteNumber = numberLabel(
+                g.note + 1L,
+                officeNumberFormat(
+                    if (g.kind == GeneratedKind.Endnote) p.endnoteFormat else p.footnoteFormat
+                )
+            )
             if (g.note >= 0L && g.fragment.consumed.start == 0L)
                 if (p.decor?.title == None)
-                    label(c, (g.note + 1L).toString() + ".", p.margin, g.y, 11.0, teal, true)
+                    label(c, noteNumber + ".", p.margin, g.y, 11.0, teal, true)
                 else {
                     val base = g.fragment.input.base
                     val mark = base.{font: base.font.{size: base.font.size * 0.65}}
                     val label = layout
                         .prepare(
-                            plainParagraph(SourceStamp(0L, 0L), (g.note + 1L).toString(), mark)
+                            plainParagraph(SourceStamp(0L, 0L), noteNumber, mark)
                         )
                         .natural()
                     val baseline = g.fragment.lines[0L].baseline - base.font.size * 0.35
@@ -393,7 +427,20 @@ public class Studio public constructor(
         if (p.decor?.title == None)
             for (index in content.references) {
                 val ref = book.layout.references[index]
-                label(c, (ref.note + 1L).toString(), p.margin - 20.0, ref.point.y, 10.0, teal, true)
+                val kind = book.layout.generated
+                var format = p.footnoteFormat
+                for (g in kind)
+                    if (g.note == ref.note && g.kind == GeneratedKind.Endnote)
+                        format = p.endnoteFormat
+                label(
+                    c,
+                    numberLabel(ref.note + 1L, officeNumberFormat(format)),
+                    p.margin - 20.0,
+                    ref.point.y,
+                    10.0,
+                    teal,
+                    true
+                )
             }
         for (index in content.borders) {
             val border = book.borders[index]
@@ -414,9 +461,25 @@ public class Studio public constructor(
                         )
                     )
         }
+        var lineNumber = 0L
         for (index in content.pieces) {
             val item = book.pieces[index]
             val box = item.box
+            if (!item.cell && item.paragraphIndex in 0L..<book.story.formats.size) {
+                val rule = book.story.formats[item.paragraphIndex]
+                val fill = rule.fill.toLongOrNone(16)
+                if (fill != None) c.drawRect(box.rect(), Paint(rgb(fill!!)))
+                if (rule.border != "")
+                    c
+                        .drawRect(
+                            box.rect(),
+                            Paint(
+                                rgb(rule.border.toLongOrNone(16) ?: 0L),
+                                PaintingStyle.Stroke,
+                                1.0
+                            )
+                        )
+            }
             if (item.shaded) c.drawRect(box.rect(), Paint(tint))
             if (item.marker != "") {
                 val rtl = item.fragment.lines.size > 0L && item.fragment.lines[0L].baseRtl
@@ -473,7 +536,13 @@ public class Studio public constructor(
                     continue
                 if (note.kind !=
                     NoteKind.Link &&
-                    !(showAnnotations && note.kind == NoteKind.Comment)
+                    !(
+                        showAnnotations &&
+                            (options?.showComments ?: true) &&
+                            (options?.includes(note) ?: true) &&
+                            note.kind ==
+                            NoteKind.Comment
+                    )
                 )
                     continue
                 for (b in item.boxes(note.range)) {
@@ -496,6 +565,21 @@ public class Studio public constructor(
             }
             val origin = Point(item.x, item.y)
             drawComponentText(c, renderer, item.fragment, origin, inks)
+            if (!item.cell && p.lineNumberStep > 0L) {
+                for (line in item.fragment.lines) {
+                    lineNumber += 1L
+                    if (lineNumber % p.lineNumberStep == 0L)
+                        label(
+                            c,
+                            lineNumber.toString(),
+                            box.x - 30.0,
+                            item.y + line.baseline - 10.0,
+                            10.0,
+                            faint
+                        )
+                }
+            }
+            if (options?.showTabs != None) drawEditingMarks(c, item, book.story, options!!)
             for (o in item.fragment.objects) {
                 val entry = book.story.embedded(o.key)
                 val kind = entry.kind
@@ -547,12 +631,9 @@ public class Studio public constructor(
         }
         for (index in content.objects) {
             val placement = book.layout.objects[index]
+            if (placement.index >= p.objects.size) continue
             val item = p.objects[placement.index]
-            if (item.foreground &&
-                item.hasPicture &&
-                !paintShapes(c, item.art, placement.box.rect())
-            )
-                drawPicture(c, picture(item.image), placement.box.rect(), item.crop)
+            if (item.foreground && item.hasPicture) drawFloating(c, item, placement.box.rect())
         }
         when (selection) {
             case Some(val sel) ->
@@ -565,6 +646,21 @@ public class Studio public constructor(
         }
     }
 
+    private fun drawFloating(c: Canvas, item: FloatBox, box: Rect) {
+        c.save()
+        try {
+            if (item.rotation != 0L) {
+                val x = box.x + box.width * 0.5
+                val y = box.y + box.height * 0.5
+                c.translate(x, y)
+                c.rotate(item.rotation.toDouble() * 0.017453292519943295)
+                c.translate(-x, -y)
+            }
+            if (!paintShapes(c, item.art, box)) drawPicture(c, picture(item.image), box, item.crop)
+        } finally {
+            c.restore()
+        }
+    }
     private fun drawMark(c: Canvas, piece: Piece, mark: SourceMark) {
         val range = mark.range
         if (range.start == range.end) {

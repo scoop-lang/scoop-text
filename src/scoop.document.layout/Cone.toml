@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.document.layout"
-version = "0.2.2"
+version = "0.2.3"
 kind = "library"
 description = "文档流、分节分页、表格、浮动对象、注释与增量布局"
 categories = ["text"]
@@ -22,8 +22,8 @@ unhandled-throw = "error"
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"
 "scoop:scoop.text" = { path = "../scoop.text", version = "0.2.0" }
-"scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.2.0" }
+"scoop:scoop.text.layout" = { path = "../scoop.text.layout", version = "0.2.1" }
 
 [test-dependencies]
-"scoop:scoop.text.layout.skia" = { path = "../scoop.text.layout.skia", version = "0.2.0" }
+"scoop:scoop.text.layout.skia" = { path = "../scoop.text.layout.skia", version = "0.2.1" }
 "scoop:scoop.test" = "0.1.0"

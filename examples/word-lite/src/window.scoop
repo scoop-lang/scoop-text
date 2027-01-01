@@ -291,11 +291,15 @@ private struct Button(
 
 private fun buttons(width: Double, selected: Long): Array<Button> {
     val list = ArrayList<Button>()
-    for (i in 0L..<tabs.size)
-        list.add(Button(tabs[i], Rect(119.0 + i.toDouble() * 56.0, 5.0, 52.0, 29.0), i))
+    var x = 119.0
+    for (i in 0L..<tabs.size) {
+        if (directTools[i].size == 0L) continue
+        list.add(Button(tabs[i], Rect(x, 5.0, 52.0, 29.0), i))
+        x += 56.0
+    }
     list.add(Button("上一页", Rect(width - 143.0, 5.0, 62.0, 29.0)))
     list.add(Button("下一页", Rect(width - 77.0, 5.0, 62.0, 29.0)))
-    val names = tools[selected]
+    val names = directTools[selected]
     val size = (width - 22.0) / names.size.toDouble()
     val w = if (size > 90.0) 90.0 else size
     for (i in 0L..<names.size)

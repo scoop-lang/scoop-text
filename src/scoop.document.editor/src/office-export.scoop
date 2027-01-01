@@ -43,12 +43,8 @@ internal fun docxFont(style: RunStyle): DocxFont {
             points(style.baselineShift)
         else
             0.0,
-        (style.paintId and 8L) != 0L, (style.paintId and 16L) != 0L, if ((style.paintId and 32L) !=
-            0L
-        )
-            "yellow"
-        else
-            "", kerningFrom = kern, script = script
+        (style.paintId and 8L) != 0L, (style.paintId and 16L) != 0L, highlightName(style.paintId),
+        typography = typography(style), kerningFrom = kern, script = script
     )
 }
 
@@ -132,7 +128,8 @@ private fun toPicture(box: FloatBox): DocxPicture {
             r.width
         ), points(r.height), box.caption, true,
         if (box.wrap == "") "wrapSquare" else box.wrap, box.wrap != "" && !box.foreground,
-        box.relativeX, box.relativeY, points(r.x), points(r.y), "", "", box.crop, box.art
+        box.relativeX, box.relativeY, points(r.x), points(r.y), "", "", box.crop, box.art, box
+            .rotation
     )
 }
 
@@ -190,6 +187,7 @@ internal fun paragraphProperties(
         autoSpaceDN = (p.hanDigitSpacing ?: p.hanLatinSpacing) > 0.0,
         leftChars = f.leftChars, rightChars = f.rightChars, firstLineChars = f.firstLineChars,
         mirrorIndents = f.mirrorIndents, adjustRightInd = f.adjustRightInd, collapsed = f.collapsed,
+        border = f.border, fill = f.fill, dropLines = f.dropLines,
         id = id, direct = f.direct, snapToGrid = f.snapToGrid, font = font, alignment = alignment,
         before = points(f.before),
         after = points(f.after), line = leading, lineRule = how, left = points(
@@ -223,7 +221,7 @@ private class Exporter(private val doc: Story) {
     private var previousKind = ListKind.None
     private var styleRun = 0L
 
-    private fun section(first: Long, style: PageDecor?) {
+    private fun section(first: Long, style: PageDecor?, parity: String = "") {
         val header = if (style?.title != None)
             exportBand(style!!.header, cached)
         else
@@ -240,12 +238,16 @@ private class Exporter(private val doc: Story) {
                     points(page.right), points(page.top), points(page.bottom), columns, points(
                         page.gap
                     ),
-                    if (style?.continuous == Some(true)) "continuous" else "nextPage", style
+                    if (style?.continuous == Some(true))
+                        "continuous"
+                    else if (parity == "evenPage" || parity == "oddPage") parity else "nextPage",
+                    style
                         ?.firstNumber ?:
                         None, points(style?.above ?: page.top / 2.0),
                     points(style?.below ?: page.bottom / 2.0), style?.title ?: false, header,
                     footer, style?.gridMode ?: "", style?.linePitch ?: 0.0, style?.gridInTables ?:
-                        false, style?.numberFormat ?: "", style?.charSpace ?: 0L
+                        false, style?.numberFormat ?: "", style?.charSpace ?: 0L, paper
+                        .lineNumberStep
                 )
             )
     }
@@ -446,9 +448,45 @@ private class Exporter(private val doc: Story) {
                 )
                     reference = true
             }
+            var ruby = ""
+            var annotation: DocxFont? = None
+            for (r in doc.input.ruby) {
+                if (r.range.start > pos) stop = minSize(stop, r.range.start)
+                if (r.range.start == pos && r.range.end <= range.end) {
+                    stop = r.range.end
+                    ruby = r.text
+                    annotation = Some(docxFont(r.style))
+                }
+            }
+            var previous: DocxFont? = None
+            var author = ""
+            var date = ""
             var insert = ""
             for (change in doc.changes) {
-                if (change.formatting) continue
+                if (change.formatting) {
+                    if (change.range.start > pos) stop = minSize(stop, change.range.start)
+                    if (pos >= change.range.start && pos < change.range.end) {
+                        val from = pos - change.range.start
+                        if (from <
+                            change.before.length &&
+                            change.before.input.index.isBoundary(from)
+                        ) {
+                            val old = docxFont(change.before.input.styleAt(from))
+                            if (docxFontDifference(old, current) != 0L) {
+                                previous = Some(old)
+                                author = change.author
+                                date = change.date
+                            }
+                            stop = minSize(stop, change.range.end)
+                            for (span in change.before.input.runs)
+                                if (span.range.end > from) {
+                                    stop = minSize(stop, change.range.start + span.range.end);
+                                    break
+                                }
+                        }
+                    }
+                    continue
+                }
                 val span = change.range
                 if (span.start == pos && change.before.length != 0L) {
                     revision += 1L
@@ -552,7 +590,14 @@ private class Exporter(private val doc: Story) {
             if (!embedded && !reference) {
                 val text = doc.input.index.slice(ByteRange(pos, stop)).replace("\u{2028}", "\n")
                 if (!text.contains('\u{c}') && !text.contains('\u{b}'))
-                    runs.add(DocxRun(text, current, url))
+                    runs
+                        .add(
+                            DocxRun(
+                                text, current, url, rubyText = ruby, rubyFont = annotation,
+                                previousFont = previous,
+                                revisionAuthor = author, revisionDate = date
+                            )
+                        )
                 else {
                     var firstPage = true
                     for (page in text.split('\u{c}')) {
@@ -605,6 +650,27 @@ private class Exporter(private val doc: Story) {
             numbering(f),
             if (sheet?.definitions?.size == None) f.sourceStyle else doc.styleId(f)
         )
+        for (change in doc.changes) {
+            if (!change.formatting ||
+                change.range.start >
+                range.start ||
+                change.range.end <
+                range.end
+            )
+                continue
+            val at = range.start - change.range.start
+            if (at < 0L || at > change.before.length) continue
+            val prior = change.before.formats[blockAt(paragraphs(change.before.input), at)]
+            val old = paragraphProperties(
+                prior,
+                prior.paragraph,
+                font,
+                prior.number,
+                prior.sourceStyle
+            )
+            if (docxParagraphDifference(old, style) != 0L)
+                return DocxParagraph(style, runs.toArray(), Some(old), change.author, change.date)
+        }
         return DocxParagraph(style, runs.toArray())
     }
 
@@ -707,7 +773,11 @@ private class Exporter(private val doc: Story) {
             val f = doc.formats[i]
             columns = f.sectionColumns ?: columns
             if (i > 0L && (f.sectionColumns != None || f.section?.title != None))
-                section(blocks.size, if (f.section?.title != None) f.section else paper.decor)
+                section(
+                    blocks.size,
+                    if (f.section?.title != None) f.section else paper.decor,
+                    f.sectionParity
+                )
             if (f.table)
                 i = table(i)
             else {
@@ -745,7 +815,9 @@ private class Exporter(private val doc: Story) {
                     rule.endnote,
                     rule.continuation
                 )
-            }, doc.exportStyleSheet(), paper.characterSpacingControl
+            }, doc.exportStyleSheet(), paper.characterSpacingControl, autoHyphenation = paper
+                .autoHyphenation, sources = paper.sources, footnoteFormat = paper.footnoteFormat,
+            endnoteFormat = paper.endnoteFormat
         )
     }
 }

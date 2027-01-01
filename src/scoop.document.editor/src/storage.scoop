@@ -73,7 +73,9 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
     add(str(s.language))
     add(real(s.tracking))
     add(real(s.wordSpacing))
-    if (s.lineBoxEm !=
+    val scaled = s.scaleInline != 1.0
+    if (scaled ||
+        s.lineBoxEm !=
         None ||
         s.features.size !=
         0L ||
@@ -90,9 +92,9 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
                     add(str(name))
             }
         )
-    if (s.lineBoxEm != None || s.heightFactor != None || s.features.size != 0L)
+    if (scaled || s.lineBoxEm != None || s.heightFactor != None || s.features.size != 0L)
         add(real(s.heightFactor ?: 0.0))
-    if (s.lineBoxEm != None || s.features.size != 0L)
+    if (scaled || s.lineBoxEm != None || s.features.size != 0L)
         add(
             jsonArray {
                 for (f in s.features)
@@ -104,10 +106,12 @@ private fun style(s: RunStyle): JsonValue = jsonArray {
                     )
             }
         )
-    if (s.lineBoxEm != None) add(real(s.lineBoxEm!!))
+    if (scaled || s.lineBoxEm != None) add(real(s.lineBoxEm ?: 0.0))
+    if (scaled) add(real(s.scaleInline))
 }
 
 private fun readStyle(a: JsonValue): RunStyle {
+    if (a.size > 12L) check(a.realAt(12L) >= 0.01 && a.realAt(12L) <= 6.0)
     val minimum = if ((a.longAt(3L) and wordScriptFlag) != 0L)
         fromPoints(1.0) * wordScriptScale
     else
@@ -129,7 +133,8 @@ private fun readStyle(a: JsonValue): RunStyle {
         language: a[5L].asString(),
         tracking: a.realAt(6L),
         wordSpacing: a.realAt(7L),
-        lineBoxEm: if (a.size > 11L) Some(a.realAt(11L)) else None,
+        scaleInline: if (a.size > 12L) a.realAt(12L) else 1.0,
+        lineBoxEm: if (a.size > 11L && a.realAt(11L) != 0.0) Some(a.realAt(11L)) else None,
         heightFactor: if (a.size > 9L && a.realAt(9L) != 0.0) Some(a.realAt(9L)) else None,
         features: if (a.size > 10L)
             Array<Feature>(a[10L].size) { i ->
@@ -500,6 +505,10 @@ private fun rule(f: Format): JsonValue = jsonObject {
     if (f.firstLineChars != None) add("firstLineChars", real(f.firstLineChars!!))
     if (f.mirrorIndents) add("mirrorIndents", flag(true))
     if (!f.adjustRightInd) add("adjustRightInd", flag(false))
+    if (f.sectionParity != "") add("parity", str(f.sectionParity))
+    if (f.border != "") add("border", str(f.border))
+    if (f.fill != "") add("fill", str(f.fill))
+    if (f.dropLines > 0L) add("dropLines", num(f.dropLines))
     if (f.collapsed) add("collapsed", flag(true))
     if (!f.snapToGrid) add("snapToGrid", flag(false))
     if (p.lineGrid != None) {
@@ -657,6 +666,9 @@ private fun readRule(v: JsonValue): Format {
         firstLineChars = v["firstLineChars"]?.asDouble(),
         mirrorIndents = v["mirrorIndents"]?.asBoolean() ?: false,
         adjustRightInd = v["adjustRightInd"]?.asBoolean() ?: true,
+        sectionParity = v["parity"]?.asString() ?: "",
+        border = v["border"]?.asString() ?: "", fill = v["fill"]?.asString() ?: "",
+        dropLines = v["dropLines"]?.asLong() ?: 0L,
         collapsed = v["collapsed"]?.asBoolean() ?: false,
         snapToGrid = v["snapToGrid"]?.asBoolean() ?: true, sourceStyle = v["sourceStyle"]
             ?.asString() ?:
@@ -703,6 +715,7 @@ private fun savedArt(art: DocxArt): JsonValue = jsonArray {
                 add(flag(part.fill));
                 add(flag(part.arrows));
                 add(flag(part.dash))
+                if (part.color != "") add(str(part.color))
             }
         )
 }
@@ -712,16 +725,17 @@ private fun loadedArt(a: JsonValue): DocxArt {
     val parts = Array<DocxShape>(a.size - 2L) { i ->
         val row = a[i + 2L]
         check(
-            row.size ==
-                10L &&
-                (row.longAt(0L) == 1L || row.longAt(0L) == 20L || row.longAt(0L) == 202L)
+            row.size in
+                10L..11L &&
+                (row.longAt(0L) in 1L..3L || row.longAt(0L) == 20L || row.longAt(0L) == 202L)
         )
         for (k in 1L..4L)
             check(row.realAt(k).isFinite() && row.realAt(k) >= -32768.0 && row.realAt(k) <= 32768.0)
         DocxShape(
             row.longAt(0L), row.realAt(1L), row.realAt(2L), row.realAt(3L), row.realAt(4L), row[5L]
                 .asString(),
-            row[6L].asBoolean(), row[7L].asBoolean(), row[8L].asBoolean(), row[9L].asBoolean()
+            row[6L].asBoolean(), row[7L].asBoolean(), row[8L].asBoolean(), row[9L].asBoolean(),
+            if (row.size > 10L) row[10L].asString() else ""
         )
     }
     return DocxArt(a.longAt(0L), Base64.Default.decode(a[1L].asString()), parts)
@@ -730,9 +744,69 @@ private fun loadedArt(a: JsonValue): DocxArt {
 private fun storyData(doc: Story): JsonValue {
     val p = doc.paper
     val source = doc.input
-    check(source.ruby.size == 0L && source.combined.size == 0L)
     return jsonObject {
         add("wordLite", num(1L))
+        var rotated = false
+        for (o in p.objects)
+            if (o.rotation != 0L) rotated = true
+        if (rotated)
+            add(
+                "rotations",
+                jsonArray {
+                    for (o in p.objects)
+                        add(num(o.rotation))
+                }
+            )
+        if (p.sources.size > 0L)
+            add(
+                "sources",
+                jsonArray {
+                    for (s in p.sources)
+                        add(
+                            jsonArray {
+                                add(str(s.tag));
+                                add(str(s.title));
+                                add(str(s.author));
+                                add(str(s.year));
+                                add(str(s.publisher));
+                                add(str(s.kind))
+                            }
+                        )
+                }
+            )
+        if (p.footnoteFormat != "") add("footnoteFormat", str(p.footnoteFormat))
+        if (p.endnoteFormat != "") add("endnoteFormat", str(p.endnoteFormat))
+        if (p.lineNumberStep > 0L) add("lineNumberStep", num(p.lineNumberStep))
+        if (p.autoHyphenation) add("autoHyphenation", flag(true))
+        if (source.ruby.size > 0L)
+            add(
+                "ruby",
+                jsonArray {
+                    for (r in source.ruby)
+                        add(
+                            jsonArray {
+                                add(num(r.range.start));
+                                add(num(r.range.end));
+                                add(str(r.text));
+                                add(style(r.style))
+                            }
+                        )
+                }
+            )
+        if (source.combined.size > 0L)
+            add(
+                "combined",
+                jsonArray {
+                    for (r in source.combined)
+                        add(
+                            jsonArray {
+                                add(num(r.range.start));
+                                add(num(r.range.end));
+                                add(real(r.extent ?: 0.0))
+                            }
+                        )
+                }
+            )
         if (doc.styleSheet?.definitions?.size != None)
             add("styles", styleSheetData(doc.styleSheet!!))
         if (doc.characters.size > 0L)
@@ -1063,7 +1137,15 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         v.field("text").asString(),
         readStyle(v.field("base")),
         runs,
-        objects
+        objects,
+        ruby = Array<RubySpan>(v["ruby"]?.size ?: 0L) { i ->
+            val r = v.field("ruby")[i]
+            RubySpan(r.range(), r[2L].asString(), readStyle(r[3L]))
+        },
+        combined = Array<CombinedSpan>(v["combined"]?.size ?: 0L) { i ->
+            val r = v.field("combined")[i]
+            CombinedSpan(r.range(), if (r.realAt(2L) > 0.0) Some(r.realAt(2L)) else None)
+        }
     )
     val rules = v.field("paragraphs")
     check(rules.size == paragraphs(source).size)
@@ -1091,7 +1173,8 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
                 DocxCrop(a.longAt(12L), a.longAt(13L), a.longAt(14L), a.longAt(15L))
             else
                 DocxCrop(),
-            if (a.size > 16L) Some(loadedArt(a[16L])) else None
+            if (a.size > 16L) Some(loadedArt(a[16L])) else None, (v["rotations"]?.longAt(i) ?: 0L) %
+                360L
         )
     }
     val p = v.field("paper")
@@ -1120,7 +1203,19 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         Array<NoteDivider>(v["noteRules"]?.size ?: 0L) { i ->
             val rule = v.field("noteRules")[i]
             NoteDivider(loadLines(rule[0L])[0L], rule[1L].asBoolean(), rule[2L].asBoolean())
-        }, v["characterSpacingControl"]?.asString() ?: ""
+        }, v["characterSpacingControl"]?.asString() ?: "", v["lineNumberStep"]?.asLong() ?: 0L,
+        v["autoHyphenation"]?.asBoolean() ?: false,
+        Array<DocxSource>(v["sources"]?.size ?: 0L) { i ->
+            val row = v.field("sources")[i]
+            DocxSource(
+                row[0L].asString(),
+                row[1L].asString(),
+                row[2L].asString(),
+                row[3L].asString(),
+                row[4L].asString(),
+                row[5L].asString()
+            )
+        }, v["footnoteFormat"]?.asString() ?: "", v["endnoteFormat"]?.asString() ?: ""
     )
     val authors = v["noteAuthors"]
     val references = v["noteReferences"]

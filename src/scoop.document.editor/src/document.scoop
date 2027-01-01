@@ -4,6 +4,7 @@ import scoop.text.*
 import scoop.document.editing.TextSplice
 import scoop.office.docx.DocxNumbering
 import scoop.office.docx.DocxReply
+import scoop.office.docx.DocxSource
 import scoop.office.docx.DocxCrop
 import scoop.office.docx.DocxPicture
 import scoop.office.docx.DocxArt
@@ -60,7 +61,11 @@ public struct Format(
     val adjustRightInd: Boolean = true,
     val collapsed: Boolean = false,
     /** A transient reveal never changes the saved default for this heading. */
-    val expanded: Boolean = false
+    val expanded: Boolean = false,
+    val border: String = "",
+    val fill: String = "",
+    val dropLines: Long = 0L,
+    val sectionParity: String = ""
 ) {
     public val folded: Boolean get() = heading > 0L && collapsed && !expanded && !table
 }
@@ -82,7 +87,12 @@ public struct Paper(
     val compatibilityMode: Long? = None,
     val defaultTabStop: Double? = None,
     val separators: Array<NoteDivider> = [],
-    val characterSpacingControl: String = ""
+    val characterSpacingControl: String = "",
+    val lineNumberStep: Long = 0L,
+    val autoHyphenation: Boolean = false,
+    val sources: Array<DocxSource> = [],
+    val footnoteFormat: String = "",
+    val endnoteFormat: String = ""
 ) {
     public val right: Double get() = marginRight ?: margin
     public val top: Double get() = marginTop ?: margin
@@ -102,7 +112,8 @@ public struct FloatBox(
     val relativeX: String = "column",
     val relativeY: String = "paragraph",
     val crop: DocxCrop = DocxCrop(),
-    val art: DocxArt? = None
+    val art: DocxArt? = None,
+    val rotation: Long = 0L
 ) {
     public val hasPicture: Boolean get() = image != "" || art?.flags != None
 }

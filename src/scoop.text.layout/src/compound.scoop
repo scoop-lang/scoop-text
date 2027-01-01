@@ -24,10 +24,21 @@ public struct RubySpan(
     val overhang: Double = 0.0
 )
 
-public struct CombinedSpan(val range: ByteRange, val extent: Double? = None)
+/** Two-line text (warichu) keeps both rows in the source. Otherwise the
+ * horizontal group occupies one vertical cell (tate-chu-yoko). */
+public struct CombinedSpan(
+    val range: ByteRange,
+    val extent: Double? = None,
+    val twoLines: Boolean = false
+)
 
 /** A validated atomic layout interval. Ruby annotations are split only at declared boundaries. */
-internal struct InlineGroup(val range: ByteRange, val ruby: RubySpan?, val extent: Double? = None)
+internal struct InlineGroup(
+    val range: ByteRange,
+    val ruby: RubySpan?,
+    val extent: Double? = None,
+    val twoLines: Boolean = false
+)
 
 internal fun ParagraphInput.groupAt(offset: Long): InlineGroup? {
     var low = 0L

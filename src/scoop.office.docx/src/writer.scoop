@@ -47,8 +47,9 @@ private fun xmlPart(root: String, contents: (XmlWriter) -> Unit !{Throw<Throwabl
             [
                 a("xmlns:w", wordNS),
                 a("xmlns:w15", word2012NS),
+                a("xmlns:w14", word2010NS),
                 a("xmlns:mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
-                a("mc:Ignorable", "w15"),
+                a("mc:Ignorable", "w15 w14"),
                 a("xmlns:r", linkNS),
                 a("xmlns:wp", wp),
                 a("xmlns:a", drawing),
@@ -61,8 +62,16 @@ private fun xmlPart(root: String, contents: (XmlWriter) -> Unit !{Throw<Throwabl
     return buffer.toString().toByteArray()
 }
 
-private fun XmlWriter.font(f: DocxFont, superscript: Boolean = false, mask: Long = -1L) {
-    if (mask == 0L && f.characterStyle == "" && !superscript) return
+private fun XmlWriter.font(
+    f: DocxFont,
+    superscript: Boolean = false,
+    mask: Long = -1L,
+    previous: DocxFont? = None,
+    revisionId: Long = 0L,
+    author: String = "",
+    date: String = ""
+) {
+    if (mask == 0L && f.characterStyle == "" && !superscript && previous?.size == None) return
     begin("rPr")
     if (f.characterStyle != "") prop("rStyle", f.characterStyle)
     val family = ArrayList<XmlAttribute>()
@@ -81,6 +90,8 @@ private fun XmlWriter.font(f: DocxFont, superscript: Boolean = false, mask: Long
         prop("color", if (f.color == "") "auto" else f.color)
     if ((mask and styleTracking) != 0L && (mask >= 0L || f.tracking != 0.0))
         prop("spacing", units(f.tracking))
+    if ((mask and styleTypography) != 0L && f.typography.scale != 100L)
+        prop("w", f.typography.scale.toString())
     if ((mask and styleKerningFrom) != 0L) prop("kern", units(f.kerningFrom, 2.0))
     if ((mask and styleShift) != 0L && (mask >= 0L || f.shift != 0.0))
         prop("position", units(f.shift, 2.0))
@@ -88,14 +99,35 @@ private fun XmlWriter.font(f: DocxFont, superscript: Boolean = false, mask: Long
     if ((mask and styleHighlight) != 0L && (mask >= 0L || f.highlight != ""))
         prop("highlight", if (f.highlight == "") "none" else f.highlight)
     if ((mask and styleUnderline) != 0L && (mask >= 0L || f.underline))
-        prop("u", if (f.underline) "single" else "none")
+        emptyElement(
+            "w:u",
+            [
+                w("val", if (f.underline) f.typography.line else "none"),
+                w("color", if (f.typography.lineColor == "") "auto" else f.typography.lineColor)
+            ]
+        )
+    if ((mask and styleTypography) != 0L) characterFrame(f.typography)
     if (superscript)
         prop("vertAlign", "superscript")
     else if ((mask and styleScript) != 0L && (mask >= 0L || f.script != ""))
         prop("vertAlign", if (f.script == "") "baseline" else f.script)
     if ((mask and styleLanguage) != 0L && f.language != "und")
         emptyElement("w:lang", [w("val", f.language)])
+    if ((mask and styleTypography) != 0L) writeTypography(f.typography)
+    if (previous?.size != None) {
+        startElement("w:rPrChange", revisionAttributes(revisionId, author, date))
+        font(previous!!)
+        endElement()
+    }
     endElement()
+}
+
+private fun revisionAttributes(id: Long, author: String, date: String): Array<XmlAttribute> {
+    val attrs = ArrayList<XmlAttribute>()
+    attrs.add(w("id", id.toString()))
+    attrs.add(w("author", author))
+    if (date != "") attrs.add(w("date", date))
+    return attrs.toArray()
 }
 
 private fun XmlWriter.literal(text: String) {
@@ -180,7 +212,10 @@ private fun XmlWriter.image(p: DocxPicture, id: String, number: String) {
     endElement()
     endElement()
     startElement("pic:spPr")
-    startElement("a:xfrm")
+    if (p.rotation == 0L)
+        startElement("a:xfrm")
+    else
+        startElement("a:xfrm", [a("rot", ((p.rotation % 360L) * 60000L).toString())])
     emptyElement("a:off", origin)
     emptyElement("a:ext", size)
     endElement()
@@ -232,6 +267,7 @@ private class Writer(val doc: DocxDocument) {
     private val threads = HashMap<String, CommentThread>()
     private var nextComment = 0L
     private var paraSerial = 10000000L
+    private var formatSerial = 1000000L
     private fun attributes(m: DocxMarker, id: String): Array<XmlAttribute> {
         val attrs = ArrayList<XmlAttribute>()
         attrs.add(w("id", id));
@@ -471,7 +507,17 @@ private class Writer(val doc: DocxDocument) {
             x.endElement()
         } else {
             x.begin("r")
-            x.font(r.font, r.note != "", mask)
+            if (r.previousFont?.size != None) formatSerial += 1L
+            x
+                .font(
+                    r.font,
+                    r.note != "",
+                    mask,
+                    r.previousFont,
+                    formatSerial,
+                    r.revisionAuthor,
+                    r.revisionDate
+                )
             if (r.note != "") {
                 val notes = if (r.endnote) end else foot
                 notes.add(r)
@@ -480,6 +526,29 @@ private class Writer(val doc: DocxDocument) {
                         if (r.endnote) "w:endnoteReference" else "w:footnoteReference",
                         [w("id", notes.size.toString())]
                     )
+            } else if (r.rubyText != "") {
+                val rt = r.rubyFont ?: r.font.{size: r.font.size * 0.5}
+                x.begin("ruby")
+                x.begin("rubyPr")
+                x.prop("rubyAlign", "distributeSpace")
+                x.prop("hps", units(rt.size, 2.0))
+                x.prop("hpsRaise", units(r.font.size, 2.0))
+                x.prop("hpsBaseText", units(r.font.size, 2.0))
+                x.prop("lid", if (r.font.language == "und") "zh-CN" else r.font.language)
+                x.endElement()
+                x.begin("rt");
+                x.begin("r");
+                x.font(rt);
+                x.literal(r.rubyText);
+                x.endElement();
+                x.endElement()
+                x.begin("rubyBase");
+                x.begin("r");
+                x.font(r.font);
+                x.literal(r.text);
+                x.endElement();
+                x.endElement()
+                x.endElement()
             } else if (r.picture?.part != None)
                 picture(x, source, r.picture!!)
             else if (r.breakType != "")
@@ -527,6 +596,7 @@ private class Writer(val doc: DocxDocument) {
                 x.prop("numId", "0")
             x.endElement()
         }
+        if ((mask and styleFrame) != 0L) x.writeFrame(p)
         if ((mask and styleTabs) != 0L && p.tabs.size > 0L) {
             x.begin("tabs")
             for (tab in p.tabs) {
@@ -663,6 +733,18 @@ private class Writer(val doc: DocxDocument) {
                     docxFontDifference(p.font, inherited.font)
             )
         if (sect?.firstBlock != None) section(x, sect!!)
+        if (para.previousStyle?.alignment != None) {
+            formatSerial += 1L
+            x
+                .startElement(
+                    "w:pPrChange",
+                    revisionAttributes(formatSerial, para.revisionAuthor, para.revisionDate)
+                )
+            x.begin("pPr")
+            paragraphProperties(x, para.previousStyle!!, -1L)
+            x.endElement()
+            x.endElement()
+        }
         if ((mask and styleCollapsed) != 0L && (mask >= 0L || p.collapsed))
             x.emptyElement("w15:collapsed", [w("val", if (p.collapsed) "1" else "0")])
         x.endElement()
@@ -822,6 +904,12 @@ private class Writer(val doc: DocxDocument) {
                     w("gutter", "0")
                 ]
             )
+        if (s.lineNumberStep > 0L)
+            x
+                .emptyElement(
+                    "w:lnNumType",
+                    [w("countBy", s.lineNumberStep.toString()), w("restart", "newPage")]
+                )
         if (s.firstNumber != None || s.numberFormat != "") {
             val numbering = ArrayList<XmlAttribute>()
             if (s.numberFormat != "") numbering.add(w("fmt", s.numberFormat))
@@ -892,6 +980,12 @@ private class Writer(val doc: DocxDocument) {
 
     private fun noteRules(x: XmlWriter, kind: String, references: Boolean) {
         var opened = false
+        val numbering = if (kind == "endnote") doc.endnoteFormat else doc.footnoteFormat
+        if (references && numbering != "") {
+            x.begin(kind + "Pr")
+            x.prop("numFmt", numbering)
+            opened = true
+        }
         for (continuation in [false, true]) {
             for (rule in doc.separators) {
                 if (rule.endnote != (kind == "endnote") || rule.continuation != continuation)
@@ -977,7 +1071,12 @@ private class Writer(val doc: DocxDocument) {
         // A global refresh also rewrites editable TOC results and can
         // prompt on open. Retain the page-only refresh policy elsewhere.
         val refresh = hasPageFields && !hasContents
-        if (doc.characterSpacingControl !=
+        if (doc.sources.size > 0L) {
+            writeSources(pkg, doc.sources);
+            val _ = link(mainPath, "customXml", "customXml/item1.xml")
+        }
+        if (doc.autoHyphenation ||
+            doc.characterSpacingControl !=
             "" ||
             gridInTables ||
             refresh ||
@@ -992,6 +1091,7 @@ private class Writer(val doc: DocxDocument) {
             val settings = xmlPart("settings") { x ->
                 if (doc.defaultTabStop != None)
                     x.prop("defaultTabStop", units(doc.defaultTabStop!!))
+                if (doc.autoHyphenation) x.prop("autoHyphenation", "true")
                 if (doc.evenAndOdd) x.emptyElement("w:evenAndOddHeaders")
                 if (doc.characterSpacingControl != "")
                     x.prop("characterSpacingControl", doc.characterSpacingControl)

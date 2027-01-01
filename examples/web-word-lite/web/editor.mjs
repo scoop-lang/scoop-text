@@ -1,3 +1,4 @@
+import { showWordForm, captureFrame } from "./word-forms.mjs";
 import { createWorkspace, documentFormat, documentName, familyOf } from "./workspace.mjs";
 import { Session, screenCachePages } from "./session.mjs";
 import { decorate } from "./icons.mjs";
@@ -38,6 +39,7 @@ const workspace = createWorkspace({
   }
 });
 call("state").then(async result => {
+  await loadWordTools();
   apply(result, true);
   $("loading").hidden = true;
   document.querySelector("header").inert = false;
@@ -641,10 +643,12 @@ document.addEventListener("keydown", event => {
   event.preventDefault();
 });
 const ribbons = {
-  开始: "样式 字号 | 加粗 斜体 下划线 删除线 高亮 字色 | 居左 居中 居右 两端 | 项目符号 编号 行距 段距 | 缩进− 缩进+",
-  插入: "图片 表格 表头 组件 公式 编辑公式 | 文本框 锚定框 目录 | 脚注 尾注 链接 | 分页符 分栏符 | 上标 下标",
+  开始: "样式 字号 | 加粗 斜体 下划线 删除线 高亮 字色 | 居左 居中 居右 两端 | 项目符号 编号 行距 段距 | 缩进− 缩进+ 段落设置",
+  样式: "管理样式 编号模板 | 格式刷 应用格式 清除格式",
+  段落: "段落设置 复制段落格式 应用段落格式 清除段落格式 | 居左 居中 居右 两端 分散 | 行距 段距",
+  插入: "图片 屏幕截图 嵌入对象 提取附件 表格 表头 组件 公式 编辑公式 | 文本框 锚定框 目录 | 脚注 尾注 链接 | 分页符 分栏符 | 上标 下标",
   布局: "单栏 双栏 | 横向 纵向 窄边距 常规 | 页眉 页脚 | 多级编号 升级 降级 重新编号 | 段中不分 与下段同页",
-  审阅: "批注 下一批注 回复批注 解决批注 | 修订 上一修订 下一修订 接受 拒绝 | 检查文档 下个问题 应用建议 忽略",
+  审阅: "比较文档 批注 下一批注 回复批注 解决批注 | 修订 上一修订 下一修订 接受 拒绝 | 检查文档 下个问题 应用建议 忽略",
 };
 const letters = { 加粗: "𝐁", 斜体: "𝐼", 下划线: "U", 删除线: "S", 高亮: "▰", 字色: "A" };
 const iconsOnly = ["居左", "居中", "居右", "两端", "项目符号", "编号", "行距"];
@@ -666,6 +670,75 @@ function ask(title, value = "") {
   });
 }
 async function action(name) {
+  if (name === "屏幕截图" || name === "嵌入对象" || name === "提取附件") {
+    if (!state || fileBusy || reading) return;
+    const owner = state;
+    try {
+      if (name === "提取附件") {
+        const result = await call("extract");
+        const url = URL.createObjectURL(new Blob([result.bytes],{type:"application/octet-stream"}));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = result.source;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        return;
+      }
+      const capture = name === "屏幕截图";
+      const file = capture ? await captureFrame() : await new Promise(resolve => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = ".docx,.xlsx,.pptx,.odt,.ods,.odp,.pdf,.csv,.txt";
+        input.onchange = () => resolve(input.files[0]);
+        input.oncancel = () => resolve(null);
+        input.click();
+      });
+      if (!file) return;
+      if (!capture && file.size > 8*1024*1024) throw Error("请选择 8 MiB 以内的附件");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (reading || fileBusy || state !== owner || workspace.current !== "text") throw Error("编辑位置已变化，请重新插入");
+      await edit(capture ? "image" : "attach", file.name, [current], bytes);
+    } catch (error) { if (error.name !== "AbortError") notify(error.message); }
+    finally { focusEditor(); }
+    return;
+  }
+  if (name === "比较文档") {
+    if (!state || fileBusy || reading) return;
+    const owner = state;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".docx,.odt,.doc,.wps";
+    input.onchange = async () => {
+      const file = input.files[0];
+      if (!file) return;
+      try {
+        if (file.size > 64 * 1024 * 1024) throw Error("比较文档不能超过 64 MiB");
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (reading || fileBusy || state !== owner || workspace.current !== "text") throw Error("请重新选择要比较的文档");
+        await call("compare", file.name.split(".").pop().toLowerCase(), [], bytes);
+        await action("比较文本");
+      } catch (error) { notify(error.message); }
+      finally { await call("compare").catch(error => notify(error.message)); }
+    };
+    input.click();
+    return;
+  }
+  if (formNames.has(name)) {
+    if (!state || fileBusy || reading) return;
+    const { generation, position } = state;
+    try {
+      await showWordForm(name,
+        async selected => JSON.parse((await call("promptValue", name, [0, Date.now() - new Date().getTimezoneOffset() * 60000], selected)).source),
+        async data => {
+          if (reading || fileBusy || workspace.current !== "text") throw Error("文档暂时无法编辑");
+          data.localMillis = Date.now() - new Date().getTimezoneOffset() * 60000;
+          const next = await call("command", name, [current, generation, position[0], position[2]], JSON.stringify(data));
+          apply(next);
+        });
+    } catch (error) { notify(error.message); }
+    focusEditor();
+    return;
+  }
   if (name === "图片") return $("picture").click();
   if (questions[name]) {
     try {
@@ -739,13 +812,22 @@ function updateControls() {
     if (select.value !== size) select.value = size;
   }
 }
-for (const title of Object.keys(ribbons)) {
+const formNames = new Set(["管理样式", "编号模板", "段落设置"]);
+async function loadWordTools() {
+  const groups = JSON.parse((await call("promptValue", "word.commands")).source);
+  for (const [title, ...names] of groups) {
+    ribbons[title] = (ribbons[title] ? ribbons[title] + " | " : "") + names.join(" ");
+    for (const name of names) formNames.add(name);
+  }
+  ribbons.开始 += " | 文本效果 字体修饰 中文字号 更改大小写 样式库 显示编辑标记 边框和底纹";
+  for (const title of Object.keys(ribbons)) {
   const item = document.createElement("button");
   item.textContent = title;
   item.onclick = () => tab(title);
   $("tabs").append(item);
+  }
+  tab("开始");
 }
-tab("开始");
 $("mode").onclick = () => {
   reading = !reading;
   ime.readOnly = reading;

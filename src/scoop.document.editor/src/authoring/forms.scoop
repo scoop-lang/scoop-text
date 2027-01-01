@@ -1,0 +1,183 @@
+package scoop.document.editor
+
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.json.*
+
+/** View preferences and clock are host input. Never save them in the document,
+ * let them dirty a save point, or show nonprinting marks on paper. */
+public class WordViewOptions {
+    public var showSpaces = false
+    public var showTabs = false
+    public var showParagraphs = false
+    public var showComments = true
+    public var commentState = ""
+    public var commentAuthor = ""
+    public var revisionMode = "all"
+    public var revisionAuthor = ""
+    public var revisionKind = ""
+    public var localMillis = 0L
+    public var comparison: Story? = None
+}
+
+/** Use the same command registry for canvas and DOM clients. */
+public val wordAuthoringGroups = [
+    ["字体", "中文字号", "更改大小写", "字体修饰", "文本效果", "艺术字", "拼音指南", "带圈字符", "中文版式", "样式库"],
+    ["段落", "段落排序", "边框和底纹", "显示编辑标记", "符号列表"],
+    [
+        "插入",
+        "封面",
+        "空白页",
+        "形状",
+        "图标",
+        "SmartArt",
+        "图表",
+        "首字下沉",
+        "高级符号",
+        "日期和时间",
+        "数字",
+        "插入域",
+        "页码",
+        "书签管理",
+        "交叉引用"
+    ],
+    ["布局", "页面设置", "页眉页脚", "分节符", "行号和断字", "选择窗格", "排列对象", "组合对象"],
+    [
+        "引用",
+        "自定义目录",
+        "脚注和尾注",
+        "题注编号",
+        "交叉引用",
+        "更新域",
+        "图表目录",
+        "插入引文",
+        "管理引文",
+        "参考文献",
+        "标记条目",
+        "索引",
+        "标记引文",
+        "引文目录"
+    ],
+    ["审阅", "批注窗格", "上一批注", "审阅窗格", "原稿和终稿", "标记选项", "比较文本", "同义词库", "校对语言", "检查辅助功能", "定义条款"]
+]
+
+internal fun isAuthoringForm(name: String): Boolean {
+    for (row in wordAuthoringGroups)
+        for (i in 1L..<row.size)
+            if (row[i] == name) return true
+    return false
+}
+
+internal fun choices(spec: String): Array<WordChoice> {
+    val items = spec.split('|')
+    return Array<WordChoice>(items.size) { i ->
+        val s = items[i]
+        if (s.contains("="))
+            WordChoice(s.substringBefore('='), s.substringAfter('='))
+        else
+            WordChoice(s, s)
+    }
+}
+
+internal class ToolFields(val title: String) {
+    val fields = ArrayList<WordSetting>()
+    fun text(key: String, label: String, value: String = "") {
+        fields.add(WordSetting(key, label, value))
+    }
+    fun number(key: String, label: String, value: Double) {
+        text(key, label, paragraphNumber(value))
+    }
+    fun options(key: String, label: String, items: Array<WordChoice>, current: String = "") {
+        if (items.size == 0L) throw IllegalArgumentException(Some("当前文档中没有可选的" + label))
+        var value = items[0L].id
+        for (item in items)
+            if (current == item.id) value = current
+        fields.add(WordSetting(key, label, value, items))
+    }
+    fun pick(key: String, label: String, spec: String, current: String = "") {
+        options(key, label, choices(spec), current)
+    }
+    fun toggle(key: String, label: String, value: Boolean) {
+        pick(key, label, "0=否|1=是", if (value) "1" else "0")
+    }
+    fun form(hint: String, items: Array<WordChoice> = [], current: String = ""): WordForm {
+        var id = if (items.size > 0L) items[0L].id else ""
+        for (item in items)
+            if (item.id == current) id = current
+        return WordForm(title, id, items, fields.toArray(), hint)
+    }
+}
+
+private fun category(name: String): Int {
+    val key = "|" + name + "|"
+    if ("|页面设置|分节符|行号和断字|页眉页脚|页码|".contains(key)) return 0
+    if ("|选择窗格|排列对象|组合对象|图标|形状|SmartArt|图表|".contains(key)) return 1
+    if ("|自定义目录|脚注和尾注|题注编号|交叉引用|更新域|图表目录|插入引文|管理引文|参考文献|标记条目|索引|标记引文|引文目录|插入域|日期和时间|书签管理|"
+        .contains(key)
+    )
+        return 2
+    if ("|批注窗格|上一批注|审阅窗格|原稿和终稿|标记选项|比较文本|同义词库|检查辅助功能|定义条款|".contains(key)) return 3
+    return 4
+}
+
+internal fun authoringForm(editor: Editor, name: String, selected: String): WordForm {
+    val fields = ToolFields(name)
+    return when (category(name)) {
+        case 0 -> pageForm(editor, fields)
+        case 1 -> artForm(editor, fields, selected)
+        case 2 -> referenceForm(editor, fields, selected)
+        case 3 -> reviewForm(editor, fields, selected)
+        else -> formatForm(editor, fields, selected)
+    }
+}
+
+internal fun applyAuthoringForm(
+    editor: Editor,
+    name: String,
+    id: String,
+    data: WordFormValues,
+    engine: LayoutEngine?
+) {
+    // The compatibility host sends JSON. Validate choices again at submission
+    // before accepting indices or emitting XML tokens from an external host.
+    val form = authoringForm(editor, name, id)
+    if (form.selected != id) throw IllegalArgumentException(Some("目标已变更，请重新选择"))
+    for (item in form.fields) {
+        if (item.choices.size == 0L) continue
+        var found = false
+        for (option in item.choices)
+            if (data.raw(item.key) == option.id) found = true
+        if (!found) throw IllegalArgumentException(Some("请选择有效的" + item.label))
+    }
+    if (name == "原稿和终稿") return
+    val view = editor.viewOptions
+    if (name == "显示编辑标记") {
+        view.showSpaces = data.yes("spaces")
+        view.showTabs = data.yes("tabs")
+        view.showParagraphs = data.yes("paragraph")
+        return
+    }
+    if (name == "标记选项") {
+        view.showComments = data.yes("comments")
+        view.commentState = data.text("state")
+        view.commentAuthor = data.raw("commentAuthor")
+        view.revisionMode = data.text("mode")
+        view.revisionKind = data.text("kind")
+        view.revisionAuthor = data.raw("author")
+        return
+    }
+    editor
+        .transaction(name) { e ->
+            e.viewOptions.commentAuthor = view.commentAuthor
+            e.viewOptions.commentState = view.commentState
+            e.viewOptions.localMillis = view.localMillis
+            e.viewOptions.comparison = view.comparison
+            when (category(name)) {
+                case 0 -> applyPage(e, name, data)
+                case 1 -> applyArt(e, name, id, data)
+                case 2 -> applyReference(e, name, id, data, engine)
+                case 3 -> applyReview(e, name, id, data)
+                else -> applyFormat(e, name, id, data)
+            }
+        }
+}

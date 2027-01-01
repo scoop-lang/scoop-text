@@ -6,6 +6,7 @@ import scoop.text.layout.backend.*
 /** Children are shaped once. Line breaking only sees the envelope of each atomic group. */
 internal enum CompoundItem {
     Annotated(GroupRun, RubySpan, GroupRun),
+    TwoLines(GroupRun, GroupRun),
     Combined(GroupRun, Double)
 }
 
@@ -83,11 +84,42 @@ internal fun prepareGroup(
     val parentStyle = style.{baselineShift: 0.0, heightFactor: None}
     val mode = when (group.ruby) {
         case Some(_) -> input.style.writingMode
-        case None -> WritingMode.HorizontalTb
+        case None -> if (group.twoLines) input.style.writingMode else WritingMode.HorizontalTb
     }
     val format = paragraphFormat {
         writingMode = mode
         baseDirection = if (level % 2 == 1) Direction.Rtl else Direction.Ltr
+    }
+    if (group.twoLines) {
+        val middle = first + (end - first + 1L) / 2L
+        fun smallerStyle(s: RunStyle): RunStyle = s.{
+            font: s.font.{size: s.font.size * 0.5},
+            baselineShift: s.baselineShift * 0.5
+        }
+        fun half(from: Long, to: Long): GroupRun {
+            val part = ByteRange(edges[from], edges[to])
+            val runs = subStyles(input, part)
+            val child = resolvedParagraph(
+                input.stamp, input.index.slice(part), smallerStyle(input.base),
+                Array<StyleRun>(runs.size) { n -> runs[n].{style: smallerStyle(runs[n].style)} },
+                [], format
+            )
+            return component(engine, child, budget, part, part.start, from, false, diagnostics)
+        }
+        val top = half(first, middle)
+        val bottom = half(middle, end)
+        val firstSize = measure(top.metrics.ascent + top.metrics.descent)
+        val secondSize = measure(bottom.metrics.ascent + bottom.metrics.descent)
+        val height = measure(firstSize + secondSize)
+        val metrics = Metrics(height * 0.8, height * 0.2)
+        return Some(
+            Item(
+                range, first, end, parentStyle, level, Kind.Text, analysis.breakAfter[end - 1L],
+                larger(top.length, bottom.length), metrics, None, None, Some(
+                    CompoundItem.TwoLines(top, bottom)
+                )
+            )
+        )
     }
     val baseInput = resolvedParagraph(
         input.stamp, input.index.slice(range), input.base,
@@ -160,6 +192,7 @@ internal fun rubyOverhang(input: ParagraphInput, previous: Item, current: Item):
             smaller(limit, larger(0.0, note.length - base.length))
         }
 
+        case TwoLines(_, _) -> 0.0
         case Combined(_, _) -> 0.0
     }
 }

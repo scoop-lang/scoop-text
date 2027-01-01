@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.text.layout"
-version = "0.2.0"
+version = "0.2.1"
 kind = "library"
 description = "连续段落、跨栏排版、文字几何与源映射"
 categories = ["text"]
@@ -14,6 +14,9 @@ repository = "https://github.com/scoop-lang/scoop-text"
 homepage = "https://scoop-lang.org/"
 documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.text.layout/README.md"
 readme = "README.md"
+
+[diagnostics]
+unhandled-throw = "error"
 
 [dependencies]
 "scoop:scoop.core" = "0.1.0"

@@ -1,0 +1,99 @@
+package scoop.document.editor
+
+import scoop.text.layout.*
+import scoop.json.*
+
+private fun choices(data: Array<WordChoice>): JsonValue = jsonArray {
+    for (entry in data)
+        add(
+            jsonArray {
+                add(JsonValue.fromString(entry.id))
+                add(JsonValue.fromString(entry.label))
+            }
+        )
+}
+
+public fun wordFormSource(editor: Editor, title: String, selected: String): String {
+    val form = wordForm(editor, title, selected)
+    return Json
+        .stringify(
+            jsonObject {
+                add("selected", JsonValue.fromString(form.selected))
+                add("choices", choices(form.choices))
+                add("hint", JsonValue.fromString(form.hint))
+                if (title == "文本效果" || title == "艺术字")
+                    add(
+                        "presets",
+                        jsonArray {
+                            for (i in 1L..<presets.size) {
+                                val p = presets[i]
+                                add(
+                                    jsonArray {
+                                        add(JsonValue.fromString(i.toString()))
+                                        add(JsonValue.fromString(p.title))
+                                        add(JsonValue.fromString(p.text))
+                                        add(JsonValue.fromString(p.edge))
+                                        add(JsonValue.fromLong(p.mask))
+                                    }
+                                )
+                            }
+                        }
+                    )
+                if (title == "段落设置") {
+                    add("sample", JsonValue.fromString(form.sample))
+                    add(
+                        "tabs",
+                        jsonArray {
+                            for (tab in paragraphTabs)
+                                add(JsonValue.fromString(tab))
+                        }
+                    )
+                }
+                add("removable", JsonValue.fromBoolean(form.removable))
+                add(
+                    "fields",
+                    jsonArray {
+                        for (field in form.fields)
+                            add(
+                                jsonObject {
+                                    add("key", JsonValue.fromString(field.key))
+                                    add("label", JsonValue.fromString(field.label))
+                                    add("value", JsonValue.fromString(field.value))
+                                    add("choices", choices(field.choices))
+                                }
+                            )
+                    }
+                )
+            }
+        )
+}
+
+public fun submitWordForm(
+    editor: Editor,
+    title: String,
+    source: String,
+    engine: LayoutEngine? = None
+) {
+    val data = Json.parse(source)
+    editor.viewOptions.localMillis = data["localMillis"]?.asLong() ?: editor.viewOptions.localMillis
+    applyWordForm(
+        editor,
+        title,
+        data["id"]!!.asString(),
+        data["operation"]!!.asString(),
+        data["values"]!!, engine
+    )
+}
+
+public fun wordAuthoringSource(): String = Json
+    .stringify(
+        jsonArray {
+            for (row in wordAuthoringGroups)
+                add(
+                    jsonArray {
+                        for (name in row)
+                            add(JsonValue.fromString(name))
+                    }
+                )
+        }
+    )

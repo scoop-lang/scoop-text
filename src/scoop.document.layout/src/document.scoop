@@ -100,7 +100,9 @@ public struct BlockFormat(
     /** Effective geometry of this block when it belongs to a different section. */
     val page: PageFormat? = None,
     /** Translation from the recto text origin to the verso origin. Width stays constant. */
-    val evenPageOffset: Double = 0.0
+    val evenPageOffset: Double = 0.0,
+    /** Physical parity required by an odd/even section break. */
+    val sectionParity: String = ""
 )
 
 public enum BlockContent {

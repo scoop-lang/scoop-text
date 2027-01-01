@@ -15,7 +15,7 @@ private fun Story.captionStyle(): String {
     return "Caption"
 }
 
-private fun Story.isCaption(index: Long): Boolean {
+internal fun Story.isCaption(index: Long): Boolean {
     val rule = formats[index]
     return rule.sourceStyle ==
         captionStyle() ||

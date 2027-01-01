@@ -155,6 +155,7 @@ def office_members():
             "src/scoop.document.layout",
             "src/scoop.document.editor",
             "src/scoop.text.layout",
+            "src/scoop.text.layout.skia",
         )
         or (d.startswith("src/scoop.office.") and d != "src/scoop.office.editing")
     ]
@@ -168,13 +169,20 @@ def prepare_project(project):
         folder = project.parent / member
         source = ROOT / "src" / member
         shutil.copytree(source / "src", folder / "src", dirs_exist_ok=True)
+        if member == "scoop.text.layout.skia":
+            shutil.copytree(source / "native", folder / "native", dirs_exist_ok=True)
+            shutil.copyfile(source / "UNICODE-LICENSE.txt", folder / "UNICODE-LICENSE.txt")
         for file in ("Cone.toml", "README.md"):
             shutil.copyfile(source / file, folder / file)
-    # The editor and registry Skia adapter share this checkout's layout engine.
+    # The editor and Skia adapter share this checkout's layout engine.
     # Only the manifests in the temporary build tree are rewritten.
     for member in members:
         manifest = project.parent / member / "Cone.toml"
-        source = manifest.read_text().partition("[test-dependencies]")[0]
+        dependencies, _, tests = manifest.read_text().partition("[test-dependencies]")
+        # The Skia adapter also declares its target-specific native bridge.
+        source = dependencies
+        if "[native]" in tests:
+            source += "[native]" + tests.partition("[native]")[2]
         for dep in tomllib.loads(source)["dependencies"].values():
             if (
                 isinstance(dep, dict)
@@ -205,7 +213,6 @@ def stage_candidates(project, pdf):
     # platform-specific sources in the standalone copies used by the editor.
     candidates = {
         "scoop.text": ROOT,
-        "scoop.text.layout.skia": ROOT,
         "scoop.text.layout.ui": ROOT,
         "scoop.text.layout.compat": ROOT,
         "scoop.pdf.writer": pdf,
@@ -255,9 +262,8 @@ def compile_word_lite(work, bundle, offline, pdf):
     for command in ("resolve", "fetch"):
         subprocess.run(["scoop", "pm", command, project, *pm_flags], check=True)
     dependencies = packages(project, cache, candidates)
-    if candidates:
-        sdk = stage_sdk(work, sdk, dependencies["scoop.graphics"])
-        flags = ["--target", TARGET, "--sysroot", sdk]
+    sdk = stage_sdk(work, sdk, dependencies["scoop.graphics"])
+    flags = ["--target", TARGET, "--sysroot", sdk]
     subprocess.run(
         [
             "scoop",

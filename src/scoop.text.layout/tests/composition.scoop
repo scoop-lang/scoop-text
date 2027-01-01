@@ -6,6 +6,29 @@ import scoop.test.*
 @Test
 private class CompositionTest {
     @Test
+    fun twoLineGroupShapesBothHalvesWithSourceAndSelection() {
+        val input = resolvedParagraph(
+            SourceStamp(1L, 2L), "abcd", probeStyle,
+            combined = [CombinedSpan(ByteRange(0L, 4L), twoLines = true)]
+        )
+        LayoutEngine(Probe())
+            .use { e ->
+                val fragment = e.prepare(input).layout(80.0).fragment
+                assertEquals(1L, fragment.lines.size)
+                assertEquals("abcd", fragment.copyText(fragment.consumed))
+                val runs = fragment.glyphRuns()
+                assertEquals(4L, runs.size)
+                for (i in 0L..<runs.size) {
+                    assertEquals(ByteRange(i, i + 1L), runs[i].source)
+                    assertEquals(None, runs[i].generated)
+                }
+                val top = fragment.selection(ByteRange(0L, 2L))[0L].rect
+                val bottom = fragment.selection(ByteRange(2L, 4L))[0L].rect
+                assertEquals(top.x, bottom.x)
+                assertTrue(top.y < bottom.y)
+            }
+    }
+    @Test
     fun manualHyphenDoesNotChangeSource() {
         LayoutEngine(Probe())
             .use { e ->

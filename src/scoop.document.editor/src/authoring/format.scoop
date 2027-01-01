@@ -1,0 +1,475 @@
+package scoop.document.editor
+
+import scoop.document.layout.numberLabel
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.office.docx.*
+
+private val colorMenu =
+    "=无|417BC8=蓝|EB655F=红|69C1D5=青|AA8AC7=紫|8DAB56=绿|666666=灰|FFFFFF=白|000000=黑|FFE699=浅黄|E7F2FF=浅蓝|FCE6E5=浅红|E2F0D9=浅绿|D9D9D9=浅灰|D97821=橙|7030A0=深紫"
+
+internal struct TextPreset(val title: String, val text: String, val edge: String, val mask: Long)
+
+internal val presets = [
+    TextPreset("清除效果", "", "", 0L),
+    TextPreset("石墨阴影", "666666", "", 2L),
+    TextPreset("雾蓝阴影", "88A9D2", "417BC8", 2L),
+    TextPreset("珊瑚轮廓", "FCE6E5", "EB655F", 1L),
+    TextPreset("冰蓝轮廓", "FFFFFF", "69C1D5", 3L),
+    TextPreset("紫藤", "AA8AC7", "7030A0", 2L),
+    TextPreset("银灰发光", "9A9A9A", "D9D9D9", 8L),
+    TextPreset("海蓝映像", "69C1D5", "417BC8", 4L),
+    TextPreset("淡紫轮廓", "EEE7F8", "AA8AC7", 1L),
+    TextPreset("蓝色发光", "FFFFFF", "417BC8", 9L),
+    TextPreset("嫩绿阴影", "CBE59E", "8DAB56", 3L),
+    TextPreset("黑色白边", "444444", "FFFFFF", 3L),
+    TextPreset("蓝灰阴影", "666666", "69C1D5", 3L),
+    TextPreset("青色映像", "69C1D5", "FFFFFF", 5L),
+    TextPreset("红边阴影", "FFFFFF", "EB655F", 3L),
+    TextPreset("浅金发光", "FFF5CE", "FFE699", 10L)
+]
+
+private fun effectForm(e: Editor, f: ToolFields, id: String): WordForm {
+    val options = ArrayList<WordChoice>()
+    options.add(WordChoice("custom", "当前文字"))
+    for (i in 0L..<presets.size)
+        options.add(WordChoice(i.toString(), presets[i].title))
+    val n = id.toLongOrNone() ?: (if (f.title == "艺术字" && id == "") 1L else -1L)
+    val t = typography(e.current)
+    val p = if (n in 0L..<presets.size)
+        presets[n]
+    else
+        TextPreset(
+            "", "", t.accent,
+            (if (t.outline) 1L else 0L) +
+                (if (t.shadow) 2L else 0L) +
+                (if (t.reflection) 4L else 0L) +
+                (if (t.glow) 8L else 0L)
+        )
+    if (f.title == "艺术字") {
+        f.text("title", "艺术字文字", e.doc.text(e.range))
+        f.text("size", "字号（磅）", "36")
+    }
+    f.text("fill", "字色（六位 RGB，留空保留）", p.text)
+    f.pick("accent", "效果颜色", colorMenu, p.edge)
+    f.toggle("outline", "轮廓", (p.mask and 1L) != 0L)
+    f.toggle("shadow", "阴影", (p.mask and 2L) != 0L)
+    f.toggle("reflect", "映像", (p.mask and 4L) != 0L)
+    f.toggle("glow", "发光", (p.mask and 8L) != 0L)
+    f.pick("num", "数字样式", "=字体默认|lining=等高数字|oldStyle=旧式数字", t.numForm)
+    f.pick("spacing", "数字间距", "=字体默认|tabular=等宽|proportional=比例", t.numSpacing)
+    f
+        .pick(
+            "liga",
+            "连字",
+            "=字体默认|none=无|standard=标准|standardContextual=标准和上下文|contextual=上下文|discretional=任意|historical=历史|all=全部",
+            t.ligatures
+        )
+    val sets = Array<WordChoice>(21L) { i ->
+        WordChoice(i.toString(), if (i == 0L) "字体默认" else "样式集 " + i.toString())
+    }
+    f.options("set", "样式集", sets, t.stylisticSet.toString())
+    return f
+        .form(
+            "选择预设或分别调整效果。数字、连字和样式集需要所选字体支持。",
+            options.toArray(),
+            if (n < 0L) "custom" else n.toString()
+        )
+}
+
+private val symbols = [
+    "©®™§¶†‡№℃℉‰‱✓✔✗✘★☆●○◎◆◇■□▲△※…—–·",
+    "±×÷≠≈≤≥∞∑∏√∫∂∆∇π°∠⊥∥∈∉∩∪⊂⊃∅∀∃←→↑↓↔⇒⇔",
+    "αβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ",
+    "¥€£¢₽₹₩₿₺₴₫¤$＄￥",
+    "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ"
+]
+
+private val cases = "lower=全部小写|upper=全部大写|title=每个单词首字母大写|sentence=句首大写|swap=切换大小写"
+
+internal fun formatForm(e: Editor, f: ToolFields, id: String): WordForm {
+    val t = typography(e.current)
+    val current = e.doc.formats[blockAt(paragraphs(e.doc.input), e.range.start)]
+    when (f.title) {
+        case "中文字号" ->
+            f
+                .pick(
+                    "size",
+                    "字号（磅）",
+                    "42=初号 · 42|36=小初 · 36|26=一号 · 26|24=小一 · 24|22=二号 · 22|18=小二 · 18|16=三号 · 16|15=小三 · 15|14=四号 · 14|12=小四 · 12|10.5=五号 · 10.5|9=小五 · 9|7.5=六号 · 7.5|6.5=小六 · 6.5|5.5=七号 · 5.5|5=八号 · 5",
+                    paragraphNumber(wordPointSize(e.current))
+                )
+        case "更改大小写" -> f.pick("case", "转换方式", cases)
+
+        case "字体修饰" -> {
+            f
+                .pick(
+                    "line",
+                    "下划线",
+                    "=无|single=单线|double=双线|thick=粗线|dotted=点线|dash=虚线|wave=波浪线",
+                    if ((e.current.paintId and 8L) == 0L) "" else t.line
+                )
+            f.pick("lineColor", "下划线颜色", colorMenu, t.lineColor)
+            f
+                .pick(
+                    "highlight",
+                    "突出显示",
+                    "=无|yellow=黄|green=绿|cyan=青|magenta=洋红|blue=蓝|red=红|darkBlue=深蓝|darkCyan=深青|darkGreen=深绿|darkMagenta=深紫|darkRed=深红|darkYellow=深黄|darkGray=深灰|lightGray=浅灰|black=黑|white=白",
+                    highlightName(e.current.paintId)
+                )
+            f.pick("border", "字符边框", colorMenu, t.border)
+            f.pick("shade", "字符底纹", colorMenu, t.shade)
+            f.number("tracking", "字符间距（磅）", e.current.tracking * 0.75)
+        }
+
+        case "文本效果" -> return effectForm(e, f, id)
+        case "艺术字" -> return effectForm(e, f, id)
+
+        case "拼音指南" -> {
+            var initial = ""
+            for (r in e.doc.input.ruby)
+                if (r.range == e.range) initial = r.text
+            f.text("phonetic", "拼音（留空移除）", initial)
+        }
+
+        case "中文版式" -> {
+            f.text("scale", "字符缩放（百分比）", t.scale.toString())
+            f
+                .pick(
+                    "arrange",
+                    "文字排列",
+                    "normal=保持排列|split=双行合一|combine=纵横混排（竖排）|clear=清除特殊排列",
+                    if (t.twoLines) "split" else if (t.verticalCombine) "combine" else "normal"
+                )
+        }
+
+        case "带圈字符" -> f.text("char", "单个字符或 1 至 20", e.doc.text(e.range))
+        case "符号列表" -> f.pick("bullet", "项目符号", "•|○|▪|–|▸|◆|✓|★|☐")
+
+        case "边框和底纹" -> {
+            f.pick("border", "段落边框", colorMenu, current.border)
+            f.pick("fill", "段落底纹", colorMenu, current.fill)
+        }
+
+        case "段落排序" -> {
+            f.pick("key", "排序依据", "text=文字|numeric=数字")
+            f.pick("order", "顺序", "asc=升序|desc=降序")
+        }
+
+        case "显示编辑标记" -> {
+            f.toggle("spaces", "空格", e.viewOptions.showSpaces)
+            f.toggle("tabs", "制表符", e.viewOptions.showTabs)
+            f.toggle("paragraph", "段落标记", e.viewOptions.showParagraphs)
+            return f.form("标记只在编辑时显示，不会打印或写入文件。")
+        }
+
+        case "样式库" -> {
+            val sheet = e.doc.styles()
+            val items = ArrayList<WordChoice>()
+            for (s in sheet.definitions)
+                if (s.kind == "paragraph" || s.kind == "character")
+                    items.add(WordChoice(s.id, s.name))
+            if (items.size == 0L) throw IllegalArgumentException(Some("请先创建样式"))
+            val selected = if (id == "") items[0L].id else id
+            val p = sheet.resolve(selected)
+            return f
+                .form(
+                    p.font.latin +
+                        "  ·  " +
+                        paragraphNumber(p.font.size) +
+                        " 磅" +
+                        (if (p.font.bold) "  ·  加粗" else "") +
+                        "  ·  段后 " +
+                        paragraphNumber(p.after) +
+                        " 磅",
+                    items.toArray(),
+                    selected
+                )
+        }
+
+        case "封面" -> {
+            f.pick("theme", "模板", "simple=简约|blue=深蓝|green=松绿")
+            f.text("title", "标题", "文档标题")
+            f.text("subtitle", "副标题")
+            f.text("author", "作者", e.review.author)
+        }
+
+        case "空白页" -> return f.form("在光标位置插入空白页，将后续内容移至下一页。")
+        case "首字下沉" -> f.pick("lines", "下沉行数", "0=无|2=两行|3=三行|4=四行", current.dropLines.toString())
+
+        case "高级符号" -> {
+            val n = id.toLongOrNone() ?: 0L
+            val chars = symbols[if (n in 0L..<symbols.size) n else 0L]
+            f
+                .options(
+                    "symbol",
+                    "符号",
+                    Array<WordChoice>(chars.charLength) { i ->
+                        val c = chars.slice(i, i + 1L);
+                        WordChoice(c, c)
+                    }
+                )
+            f.text("custom", "输入其他字符（可选）")
+            return f
+                .form(
+                    "按类别挑选，也可输入其他 Unicode 字符。",
+                    choices("0=常用|1=数学与箭头|2=希腊字母|3=货币|4=编号"),
+                    n.toString()
+                )
+        }
+
+        case "数字" -> {
+            f.text("value", "整数", e.doc.text(e.range))
+            f
+                .pick(
+                    "format",
+                    "数字格式",
+                    "chineseCounting=中文小写|chineseLegalSimplified=中文大写|decimalFullWidth=全角|upperRoman=大写罗马数字|lowerRoman=小写罗马数字|upperLetter=大写字母|lowerLetter=小写字母|decimal=阿拉伯数字"
+                )
+        }
+
+        case "校对语言" ->
+            f
+                .pick(
+                    "language",
+                    "所选文字的语言",
+                    "und=自动|zh-CN=中文（简体）|zh-TW=中文（繁体）|en-US=英语（美国）|en-GB=英语（英国）|ja-JP=日语|fr-FR=法语|de-DE=德语|es-ES=西班牙语|zxx=不校对",
+                    e.current.language
+                )
+        else -> throw IllegalArgumentException(Some("未知文字格式"))
+    }
+    return f.form("设置应用于当前选区或光标所在位置。")
+}
+
+private fun titleCase(text: String, kind: String): String {
+    val out = StringBuilder()
+    var first = true
+    for (c in text) {
+        val s = c.toString()
+        if (c in 'a'..'z' || c in 'A'..'Z') {
+            val upper = kind ==
+                "upper" ||
+                (kind == "swap" && c in 'a'..'z') ||
+                ((kind == "title" || kind == "sentence") && first)
+            out.append(if (upper) s.uppercaseAscii() else s.lowercaseAscii())
+            first = false
+        } else {
+            out.append(s)
+            if (kind == "title" || ".?!。！？\n".contains(s)) first = true
+        }
+    }
+    return out.toString()
+}
+
+private fun changeCase(e: Editor, kind: String) {
+    val p = e.doc.input
+    val r = e.range
+    if (r.start == r.end) throw IllegalArgumentException(Some("请先选择英文文字"))
+    // ASCII case changes preserve every byte offset, including marks, pictures
+    // and styles inside the selection.
+    val text = p.index.slice(ByteRange(0L, r.start)) +
+        titleCase(p.index.slice(r), kind) +
+        p.index.slice(ByteRange(r.end, e.doc.length))
+    val input = resolvedParagraph(
+        p.stamp,
+        text,
+        p.base,
+        p.runs,
+        p.objects,
+        p.style,
+        p.ruby,
+        p.combined
+    )
+    e.revise(e.review.changed(e.doc, e.doc.{input: input}, r, false, false))
+}
+
+private fun insertCover(e: Editor, d: WordFormValues) {
+    val heading = d.required("title", 500L)
+    val theme = d.text("theme")
+    val cover = heading + "\n" + d.text("subtitle") + "\n" + d.text("author") + "\u{c}\n"
+    if (cover.byteLength > 4096L) throw IllegalArgumentException(Some("封面内容过长"))
+    e.move(Position(0L))
+    e.type(cover)
+    e.select(ByteRange(0L, cover.byteLength - 1L))
+    e.formatParagraph { r -> r.{paragraph: r.paragraph.{alignment: Alignment.Center}, after: 24.0} }
+    e.select(ByteRange(0L, heading.byteLength))
+    e.formatParagraph { r -> r.{before: 120.0} }
+    applyWordSize(e, 32.0)
+    e.format { r -> r.{font: r.font.{weight: 700}} }
+    applyWordColor(
+        e,
+        if (theme == "green") "12645A" else if (theme == "blue") "214A86" else "293444"
+    )
+    e.move(Position(cover.byteLength))
+}
+
+private fun arrangeText(e: Editor, d: WordFormValues) {
+    val scale = d.bounded("scale", 10L, 600L)
+    val mode = d.text("arrange")
+    if (mode == "combine" || mode == "split") {
+        val r = e.range
+        if (r.start == r.end || r.end - r.start > 256L)
+            throw IllegalArgumentException(Some("请先选择同一行内的短文字"))
+        val value = e.doc.text(r)
+        for (ch in value)
+            if (ch.code <
+                32 ||
+                ch.code ==
+                133 ||
+                ch.code ==
+                8232 ||
+                ch.code ==
+                8233 ||
+                ch.code ==
+                65532
+            )
+                throw IllegalArgumentException(Some("请勿跨行选择或包含对象"))
+        val count = TextIndex(value).graphemes.size - 1L
+        if (count > 64L || (mode == "split" && count < 2L))
+            throw IllegalArgumentException(Some("最多选择 64 个字符，双行合一至少需要两个字符"))
+        for (span in e.doc.input.ruby)
+            if (intersect(span.range, r) != None) throw IllegalArgumentException(Some("请先移除选区内的拼音"))
+    }
+    e
+        .format { s ->
+            val flag = if (mode == "split")
+                twoLineFlag
+            else if (mode == "combine") combineFlag else 0L
+            val paint = if (mode == "normal")
+                s.paintId
+            else
+                (s.paintId and (twoLineFlag - 1L)) + flag
+            s.{scaleInline: scale.toDouble() / 100.0, paintId: paint}
+        }
+}
+
+internal fun applyFormat(e: Editor, name: String, id: String, d: WordFormValues) {
+    if (name == "文本效果" || name == "艺术字") {
+        if (name == "艺术字") {
+            val text = d.required("title", 1024L)
+            val start = e.range.start
+            if (text != e.doc.text(e.range)) e.type(text)
+            e.select(ByteRange(start, start + text.byteLength))
+            applyWordSize(e, d.number("size", 36.0, 1.0, 400.0))
+        }
+        val fill = d.text("fill")
+        if (fill !=
+            "" &&
+            (
+                fill.charLength !=
+                    6L ||
+                    fill.toLongOrNone(16) ==
+                    None ||
+                    fill.contains("-") ||
+                    fill.contains("+")
+            )
+        )
+            throw IllegalArgumentException(Some("字色应为六位 RGB"))
+        val set = d.bounded("set", 0L, 20L)
+        e
+            .format { s ->
+                val t = typography(s).{
+                    outline: d.yes("outline"),
+                    shadow: d.yes("shadow"),
+                    reflection: d.yes("reflect"),
+                    glow: d.yes("glow"),
+                    accent: d.text("accent"),
+                    numForm: d.text("num"),
+                    numSpacing: d.text("spacing"),
+                    ligatures: d.text("liga"),
+                    stylisticSet: set
+                }
+                withTypography(s, t, highlightName(s.paintId), (s.paintId and 8L) != 0L, fill)
+            }
+        return
+    }
+    when (name) {
+        case "中文字号" -> applyWordSize(e, d.number("size"))
+        case "更改大小写" -> changeCase(e, d.text("case"))
+
+        case "字体修饰" -> {
+            val line = d.text("line")
+            val tracking = fromPoints(d.number("tracking", 0.0, -10.0, 100.0))
+            e
+                .format { s ->
+                    val t = typography(s).{
+                        line: if (line == "") "single" else line,
+                        lineColor: d.text("lineColor"),
+                        border: d.text("border"),
+                        shade: d.text("shade")
+                    }
+                    withTypography(s, t, d.text("highlight"), line != "").{tracking: tracking}
+                }
+        }
+
+        case "拼音指南" -> e.phonetic(d.text("phonetic"))
+        case "中文版式" -> arrangeText(e, d)
+
+        case "带圈字符" -> {
+            val s = d.required("char", 16L)
+            val n = s.toLongOrNone() ?: 0L
+            if (n in 1L..20L)
+                e.type(symbols[4L].slice(n - 1L, n))
+            else if (s.charLength == 1L)
+                e.type(s + "\u{20dd}")
+            else
+                throw IllegalArgumentException(Some("请输入单个字符或 1 至 20"))
+        }
+
+        case "边框和底纹" ->
+            e
+                .formatParagraph { f ->
+                    f.{
+                        border: d.text("border"),
+                        fill: d.text("fill"),
+                        direct: f.direct or styleFrame
+                    }
+                }
+        case "段落排序" -> e.orderParagraphs(d.text("key") == "numeric", d.text("order") == "desc")
+        case "样式库" -> e.applyNamedStyle(id)
+
+        case "符号列表" -> {
+            val level = DocxLevel(
+                format = "bullet",
+                pattern = d.text("bullet"),
+                left = Some(18.0),
+                hanging = Some(12.0)
+            )
+            e.applyNumbering(DocxNumbering("bullet-" + d.text("bullet"), 0L, [level]), false)
+        }
+
+        case "封面" -> insertCover(e, d)
+
+        case "空白页" -> {
+            val pos = e.range.start
+            e.move(Position(pos))
+            val index = e.doc.input.index
+            val left = pos ==
+                0L ||
+                (index.isBoundary(pos - 1L) && index.slice(ByteRange(pos - 1L, pos)) == "\u{c}")
+            val right = pos ==
+                e.doc.length ||
+                (index.isBoundary(pos + 1L) && index.slice(ByteRange(pos, pos + 1L)) == "\u{c}")
+            e.type(if (left || right) "\u{c}" else "\u{c}\u{c}")
+            e.move(Position(if (left) pos else pos + 1L))
+        }
+
+        case "首字下沉" -> {
+            val lines = d.bounded("lines", 0L, 4L)
+            e.formatParagraph { f -> f.{dropLines: lines, direct: f.direct or styleFrame} }
+        }
+
+        case "高级符号" ->
+            e.type(if (d.text("custom") == "") d.text("symbol") else d.required("custom", 256L))
+        case "数字" ->
+            e
+                .type(
+                    numberLabel(
+                        d.bounded("value", 0L, 999999999L),
+                        officeNumberFormat(d.text("format"))
+                    )
+                )
+        case "校对语言" -> e.format { s -> s.{language: d.text("language")} }
+        else -> throw IllegalArgumentException(Some("不支持的文字格式"))
+    }
+}

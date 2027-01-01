@@ -11,14 +11,14 @@ supported-targets = ["wasm32-unknown-wasmgc"]
 unhandled-throw = "error"
 
 [dependencies]
-"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.2" }
+"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.3" }
 "scoop:scoop.office" = { path = "../../src/scoop.office", version = "0.2.1" }
-"scoop:scoop.office.docx" = { path = "../../src/scoop.office.docx", version = "0.2.2" }
+"scoop:scoop.office.docx" = { path = "../../src/scoop.office.docx", version = "0.2.3" }
 "scoop:scoop.office.objects" = { path = "../../src/scoop.office.objects", version = "0.2.0" }
 "scoop:scoop.office.xlsx" = { path = "../../src/scoop.office.xlsx", version = "0.2.0" }
 "scoop:scoop.office.pptx" = { path = "../../src/scoop.office.pptx", version = "0.2.2" }
 "scoop:scoop.document.editing" = { path = "../../src/scoop.document.editing", version = "0.2.0" }
-"scoop:scoop.document.layout" = { path = "../../src/scoop.document.layout", version = "0.2.2" }
+"scoop:scoop.document.layout" = { path = "../../src/scoop.document.layout", version = "0.2.3" }
 "scoop:scoop.document.view" = { path = "../../src/scoop.document.view", version = "0.2.1" }
 "scoop:scoop.json" = "0.2.0"
 "scoop:scoop.core" = "0.1.0"
@@ -30,8 +30,8 @@ unhandled-throw = "error"
 "scoop:scoop.ui" = "0.2.0"
 "scoop:scoop.window" = "0.2.0"
 "scoop:scoop.text" = "0.2.0"
-"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.2.0" }
-"scoop:scoop.text.layout.skia" = "0.2.0"
+"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.2.1" }
+"scoop:scoop.text.layout.skia" = { path = "../../src/scoop.text.layout.skia", version = "0.2.1" }
 "scoop:scoop.text.layout.ui" = "0.2.0"
 
 [native]
@@ -44,3 +44,4 @@ default = "https://registry.scoop-lang.org/"
 
 [overrides]
 "scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout" }
+"scoop:scoop.text.layout.skia" = { path = "../../src/scoop.text.layout.skia" }

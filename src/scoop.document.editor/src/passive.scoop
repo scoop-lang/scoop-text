@@ -39,3 +39,51 @@ internal fun passiveArt(kind: String): InlineArt {
         studio.label(c, text, x + 10.0, y + 6.0, 12.0, ink)
     }
 }
+
+/** Store a copy as an inert file. No document relationship to the original
+ * path is ever made and neither insertion nor extraction activates the file. */
+public struct WordAttachment(val name: String, val bytes: Array<Byte>) {
+    public val extension: String get() = name.substring(name.lastIndexOf('.') + 1L).lowercaseAscii()
+}
+
+public val wordAttachmentTypes = ["docx", "xlsx", "pptx", "odt", "ods", "odp", "pdf", "txt", "csv"]
+
+private fun checkedAttachment(name: String, bytes: Array<Byte>): WordAttachment {
+    if (name ==
+        "" ||
+        name.charLength >
+        200L ||
+        name.startsWith(".") ||
+        !name.contains('.') ||
+        name.trim() !=
+        name
+    )
+        throw IllegalArgumentException(Some("附件名称无效"))
+    for (c in name)
+        if (c.code < 32 || c.code in 8234..8238 || c.code in 8294..8297 || "/\\:*?\"<>|".contains(c)
+        )
+            throw IllegalArgumentException(Some("附件名称包含无效字符"))
+    if (bytes.size == 0L || bytes.size > 8388608L)
+        throw IllegalArgumentException(Some("请选择 8 MiB 以内的非空文件"))
+    val item = WordAttachment(name, bytes)
+    for (ext in wordAttachmentTypes)
+        if (ext == item.extension) return item
+    throw IllegalArgumentException(Some("仅支持嵌入文档、表格、演示、PDF 和文本文件"))
+}
+
+public fun Editor.attachFile(name: String, data: Array<Byte>) {
+    val item = checkedAttachment(name, data)
+    val info = OfficeObject("attachment", item.name, item.bytes, "application/octet-stream")
+    insertObject(officeKind(info), "[附件 " + item.name + "]", 166.0, 30.0, 22.0)
+}
+
+public fun Editor.selectedAttachment(): WordAttachment {
+    for (obj in doc.input.objects) {
+        if (obj.range.end < range.start || obj.range.start > range.end) continue
+        val kind = doc.embedded(obj.key).kind
+        if (!kind.startsWith("office:")) continue
+        val item = officeItem(kind)
+        if (item.kind == "attachment") return checkedAttachment(item.name, item.data)
+    }
+    throw IllegalArgumentException(Some("请先选中嵌入的附件"))
+}

@@ -1,0 +1,327 @@
+package scoop.document.editor
+
+import scoop.document.layout.PageFormat
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun Editor.sectionIndex(): Long {
+    val i = blockAt(paragraphs(doc.input), range.start)
+    var section = 0L
+    for (j in 1L..i)
+        if (doc.formats[j].section?.title != None || doc.formats[j].sectionColumns != None)
+            section = j
+    return section
+}
+
+private fun Editor.decoration(index: Long): PageDecor {
+    val paper = doc.paper
+    val empty = PageBand([], [], [])
+    val inherited = paper.decor ?:
+        PageDecor(
+            empty.{normal: [BandLine(paper.header, body, "left")]},
+            empty.{normal: [BandLine(paper.footer + "{PAGE}", body, "right")]}, false, false, paper
+                .top /
+                2.0, paper.bottom / 2.0, None
+        )
+    if (index == 0L) return inherited
+    return doc.formats[index].section ?: inherited
+}
+
+private fun firstText(lines: Array<BandLine>): String = if (lines.size > 0L) lines[0L].text else ""
+
+private fun distance(px: Double): String = paragraphNumber(px * 25.4 / 96.0)
+
+internal fun pageForm(e: Editor, f: ToolFields): WordForm {
+    val paper = e.doc.paper
+    val index = e.sectionIndex()
+    val section = e.decoration(index)
+    val sheet = section.page ?: paper.sheet()
+    when (f.title) {
+        case "页面设置" -> {
+            f.pick("size", "纸张", "custom=自定义|A4|A3|A5|B5|Letter|Legal")
+            f
+                .pick(
+                    "direction",
+                    "页面方向",
+                    "portrait=纵向|landscape=横向",
+                    if (sheet.width > sheet.height) "landscape" else "portrait"
+                )
+            f.text("width", "宽度（毫米）", distance(sheet.width))
+            f.text("height", "高度（毫米）", distance(sheet.height))
+            f.text("left", "左边距（毫米）", distance(sheet.margin))
+            f.text("right", "右边距（毫米）", distance(sheet.right))
+            f.text("top", "上边距（毫米）", distance(sheet.top))
+            f.text("bottom", "下边距（毫米）", distance(sheet.bottom))
+            f.text("gutter", "左侧增加装订线（毫米）", "0")
+            f
+                .text(
+                    "columns",
+                    "等宽栏数（1 至 12）",
+                    (e.doc.formats[index].sectionColumns ?: sheet.columns).toString()
+                )
+            f.text("gap", "栏间距（毫米）", distance(sheet.gap))
+            f.pick("scope", "应用于", "section=本节|all=整篇文档")
+            return f.form("选择纸型后按标准宽高排版。选择自定义时使用输入的尺寸。")
+        }
+
+        case "页眉页脚" -> {
+            f.toggle("title", "首页不同", section.title)
+            f.toggle("even", "奇偶页不同", section.evenOdd)
+            f.text("header", "默认页眉", firstText(section.header.normal))
+            f.text("footer", "默认页脚", firstText(section.footer.normal))
+            f.text("firstH", "首页页眉", firstText(section.header.first))
+            f.text("firstF", "首页页脚", firstText(section.footer.first))
+            f.text("evenH", "偶数页眉", firstText(section.header.even))
+            f.text("evenF", "偶数页脚", firstText(section.footer.even))
+            f.text("above", "页眉距顶端（毫米）", distance(section.above))
+            f.text("below", "页脚距底端（毫米）", distance(section.below))
+            return f.form("编辑本节各页眉和页脚的第一行。使用 {PAGE} 和 {NUMPAGES} 表示当前页码和总页数。")
+        }
+
+        case "页码" -> {
+            f.pick("where", "插入位置", "footer=页脚|header=页眉|remove=删除页码")
+            f.pick("variant", "应用于", "normal=默认页|first=首页|even=偶数页|all=全部页面")
+            f.pick("align", "对齐方式", "left=左对齐|center=居中|right=右对齐", "center")
+            f
+                .pick(
+                    "format",
+                    "编号格式",
+                    "decimal=1, 2, 3|lowerRoman=i, ii, iii|upperRoman=I, II, III|lowerLetter=a, b, c|upperLetter=A, B, C|chineseCounting=一、二、三",
+                    section.numberFormat
+                )
+            f
+                .text(
+                    "first",
+                    "起始页码（留空续前节）",
+                    if (section.firstNumber != None) section.firstNumber!!.toString() else ""
+                )
+            f
+                .pick(
+                    "label",
+                    "样式",
+                    "{PAGE}=1|第 {PAGE} 页=第 1 页|{PAGE} / {NUMPAGES}=1 / 5|第 {PAGE} 页，共 {NUMPAGES} 页=第 1 页，共 5 页"
+                )
+            return f.form("在本节插入或移除页码。保留页眉、页脚中的其他文字。")
+        }
+
+        case "分节符" -> {
+            f
+                .pick(
+                    "break",
+                    "节的起始位置",
+                    "nextPage=下一页|continuous=连续|oddPage=奇数页|evenPage=偶数页|remove=移除本节分隔"
+                )
+            return f.form("在光标处开始新节。可在页面设置中单独调整本节。")
+        }
+
+        else -> {
+            f.text("line", "每页行号间隔（0 为关闭）", paper.lineNumberStep.toString())
+            f
+                .pick(
+                    "hyphen",
+                    "英文断字",
+                    "manual=仅手动|auto=按语言自动断字|insert=插入可选连字符",
+                    if (paper.autoHyphenation) "auto" else "manual"
+                )
+            return f.form("行号按页重新计数。自动断字依赖当前排版引擎的语言词典。")
+        }
+    }
+}
+
+private fun bandText(lines: Array<BandLine>, text: String, align: String = ""): Array<BandLine> {
+    if (text.byteLength > 4096L || text.contains('\n') || text.contains('\r'))
+        throw IllegalArgumentException(Some("页眉和页脚请使用单行文字"))
+    if (lines.size == 0L)
+        return if (text == "") [] else [BandLine(text, body, if (align == "") "left" else align)]
+    return Array<BandLine>(lines.size) { i ->
+        val line = lines[i]
+        if (i != 0L) line else line.{text: text, align: if (align == "") line.align else align}
+    }
+}
+
+private fun numberedBand(b: PageBand, where: String, d: WordFormValues): PageBand {
+    val variant = d.text("variant")
+    val add = d.text("where") == where
+    fun numbered(lines: Array<BandLine>, key: String): Array<BandLine> {
+        if (variant != key && variant != "all") return lines
+        val old = firstText(lines)
+        val left = old
+            .replace("第 {PAGE} 页，共 {NUMPAGES} 页", "")
+            .replace("{PAGE} / {NUMPAGES}", "")
+            .replace("第 {PAGE} 页", "")
+            .replace("{PAGE}", "")
+            .replace("{NUMPAGES}", "")
+            .trim()
+        if (!add && old == left) return lines
+        val text = if (!add)
+            left
+        else if (left == "") d.text("label") else left + "  " + d.text("label")
+        return bandText(lines, text, if (add) d.text("align") else "")
+    }
+    return PageBand(
+        numbered(b.normal, "normal"),
+        numbered(b.first, "first"),
+        numbered(b.even, "even")
+    )
+}
+
+private fun PageDecor.update(d: WordFormValues, command: String, page: PageFormat?): PageDecor {
+    val bands = command == "页眉页脚"
+    val numbers = command == "页码"
+    val split = command == "分节符"
+    val headerNext = if (bands)
+        PageBand(
+            bandText(header.normal, d.raw("header")),
+            bandText(header.first, d.raw("firstH")),
+            bandText(header.even, d.raw("evenH"))
+        )
+    else if (numbers) numberedBand(header, "header", d) else header
+    val footerNext = if (bands)
+        PageBand(
+            bandText(footer.normal, d.raw("footer")),
+            bandText(footer.first, d.raw("firstF")),
+            bandText(footer.even, d.raw("evenF"))
+        )
+    else if (numbers) numberedBand(footer, "footer", d) else footer
+    val start = if (numbers)
+        (if (d.text("first") == "") None else Some(d.bounded("first", 1L, 32767L)))
+    else if (split) None else firstNumber
+    return PageDecor(
+        headerNext, footerNext, if (bands)
+            d.yes("title")
+        else
+            title || (numbers && d.text("variant") == "first"),
+        if (bands) d.yes("even") else evenOdd || (numbers && d.text("variant") == "even"),
+        if (bands) d.mm("above") else above, if (bands) d.mm("below") else below, start,
+        if (split) d.text("break") == "continuous" else continuous, gridMode, linePitch,
+        gridInTables, page, headerClearance,
+        if (numbers) d.text("format") else numberFormat, charSpace
+    )
+}
+
+private fun WordFormValues.mm(key: String): Double = number(key, 0.0, 0.0, 1000.0) * 96.0 / 25.4
+
+private fun pageSettings(d: WordFormValues): PageFormat {
+    val sizes = when (d.text("size")) {
+        case "A3" -> [297.0, 420.0]
+        case "A4" -> [210.0, 297.0]
+        case "A5" -> [148.0, 210.0]
+        case "B5" -> [176.0, 250.0]
+        case "Letter" -> [215.9, 279.4]
+        case "Legal" -> [215.9, 355.6]
+        else -> [d.number("width", 0.0, 25.0, 1000.0), d.number("height", 0.0, 25.0, 1000.0)]
+    }
+    val flip = (sizes[0L] > sizes[1L]) != (d.text("direction") == "landscape")
+    val sheet = PageFormat(
+        sizes[if (flip) 1L else 0L] * 96.0 / 25.4, sizes[if (flip) 0L else 1L] * 96.0 / 25.4,
+        d.mm("left") + d.mm("gutter"), d.mm("gap"), d.bounded("columns", 1L, 12L), Some(
+            d.mm("right")
+        ), Some(d.mm("top")), Some(d.mm("bottom"))
+    )
+    if (sheet.bodyHeight <
+        48.0 ||
+        sheet.bodyWidth -
+        (sheet.columns - 1L).toDouble() *
+        sheet.gap <
+        24.0 *
+        sheet.columns.toDouble()
+    )
+        throw IllegalArgumentException(Some("纸张可用空间不足，请减小边距或栏数"))
+    return sheet
+}
+
+internal fun applyPage(e: Editor, name: String, d: WordFormValues) {
+    val p = e.doc.paper
+    if (name == "行号和断字") {
+        val step = d.bounded("line", 0L, 100L)
+        if (d.text("hyphen") == "insert") e.type("\u{ad}")
+        e.setPaper(e.doc.paper.{lineNumberStep: step, autoHyphenation: d.text("hyphen") == "auto"})
+        return
+    }
+    val index = e.sectionIndex()
+    val section = e.decoration(index)
+    val settings = name == "页面设置"
+    val all = settings && d.text("scope") == "all"
+    val sheet = if (settings) pageSettings(d) else section.page ?: p.sheet()
+    if (name == "分节符") {
+        val kind = d.text("break")
+        if (kind == "remove") {
+            if (index == 0L) throw IllegalArgumentException(Some("当前为第一节"))
+            val rules = e.doc.formats
+            e
+                .revise(
+                    e
+                        .doc.{
+                            formats: Array<Format>(rules.size) { i ->
+                                if (i == index)
+                                    rules[i].{
+                                        section: None,
+                                        sectionColumns: None,
+                                        sectionParity: ""
+                                    }
+                                else
+                                    rules[i]
+                            }
+                        }
+                )
+            return
+        }
+        val current = blockAt(paragraphs(e.doc.input), e.range.start)
+        if (e.doc.formats[current].table) throw IllegalArgumentException(Some("请在表格外分节"))
+        e.move(Position(e.range.start))
+        if (e.range.start == 0L || e.range.start != paragraphs(e.doc.input)[current].start)
+            e.type("\n")
+        val next = section.update(d, name, Some(sheet))
+        if (p.decor?.title == None) e.setPaper(e.doc.paper.{decor: Some(e.decoration(0L))})
+        e
+            .formatParagraph { f ->
+                f.{
+                    section: Some(next),
+                    sectionColumns: Some(sheet.columns),
+                    sectionParity: if (kind == "oddPage" || kind == "evenPage") kind else ""
+                }
+            }
+        return
+    }
+    val base = section.update(d, name, if (index == 0L) None else Some(sheet))
+    val initial = if (index == 0L)
+        base
+    else if (all) e.decoration(0L).update(d, name, None) else e.decoration(0L)
+    val paper = p.{
+        decor: Some(initial),
+        header: firstText(initial.header.normal),
+        footer: firstText(initial.footer.normal)
+    }
+    val result = if (settings && (all || index == 0L))
+        paper.{
+            width: sheet.width,
+            height: sheet.height,
+            margin: sheet.margin,
+            marginTop: sheet.marginTop,
+            marginRight: sheet.marginRight,
+            marginBottom: sheet.marginBottom,
+            columns: sheet.columns,
+            gap: sheet.gap
+        }
+    else
+        paper
+    val rules = e.doc.formats
+    val formats = Array<Format>(rules.size) { i ->
+        val rule = rules[i]
+        if (i == 0L) {
+            if (rule.sectionColumns != None && settings && (index == 0L || all))
+                rule.{sectionColumns: Some(sheet.columns)}
+            else
+                rule
+        } else if (i == index)
+            rule.{section: Some(base), sectionColumns: Some(sheet.columns)}
+        else if (all && (rule.sectionColumns != None || rule.section?.title != None))
+            rule.{
+                section: Some(e.decoration(i).update(d, name, Some(sheet))),
+                sectionColumns: Some(sheet.columns)
+            }
+        else
+            rule
+    }
+    e.revise(e.doc.{paper: result, formats: formats})
+}

@@ -18,7 +18,14 @@ public struct DocxField(
             .substringBefore(' ')
             .substringBefore('\\')
             .uppercaseAscii()
-    public val supported: Boolean get() = kind == "TOC" || kind == "PAGEREF"
+    /** Only inert in-document fields. Do not retain active external commands. */
+    public val supported: Boolean
+        get() {
+            val key = kind
+            if (key == "" || key.contains("|") || instruction.byteLength > 8192L) return false
+            return "|TOC|PAGEREF|REF|NOTEREF|SEQ|DATE|TIME|NUMWORDS|NUMCHARS|XE|INDEX|TA|TOA|CITATION|BIBLIOGRAPHY|"
+                .contains("|" + key + "|")
+        }
 }
 
 internal fun fieldBegin(e: XmlElement, font: DocxFont, url: String): DocxRun {

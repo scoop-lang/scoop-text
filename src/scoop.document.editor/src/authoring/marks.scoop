@@ -1,0 +1,141 @@
+package scoop.document.editor
+
+import scoop.graphics.*
+import scoop.text.*
+import scoop.text.layout.*
+
+/** A drop capital keeps its original UTF-8 range for editing. Exclusion is
+ * supplied by the document pager and the large glyph is drawn in its box. */
+internal const val dropPaint: Long = 4611686018427387904L
+
+internal fun dropSource(p: ParagraphInput): ParagraphInput {
+    if (p.text == "" || p.index.graphemes.size < 2L) return p
+    val end = p.index.graphemes[1L]
+    val b = RichBuffer()
+    b.add(p, ByteRange(0L, end)) { s -> s.{paintId: dropPaint, scaleInline: 0.1} }
+    b.add(p, ByteRange(end, p.text.byteLength))
+    return b.build(p.stamp, p.base, p.style)
+}
+
+internal fun Studio.drawInitial(c: Canvas, doc: Story, row: Long, box: LayoutRect) {
+    val cut = paragraphs(doc.input)[row]
+    val index = doc.input.index
+    var stop = cut.start
+    for (offset in index.graphemes)
+        if (offset > cut.start) {
+            stop = offset;
+            break
+        }
+    if (stop <= cut.start || stop > cut.end) return
+    val text = index.slice(ByteRange(cut.start, stop))
+    val original = doc.input.styleAt(cut.start)
+    val size = if (box.width < box.height) box.width else box.height
+    val style = original.{font: original.font.{size: size * 0.93}}
+    val initial = layout.prepare(plainParagraph(doc.input.stamp, text, style)).natural()
+    drawControlText(c, initial, box.x, box.y)
+}
+
+internal fun Studio.drawEditingMarks(c: Canvas, piece: Piece, story: Story, view: WordViewOptions) {
+    if (!view.showSpaces && !view.showTabs && !view.showParagraphs) return
+    val index = story.input.index
+    if (piece.range.end >
+        story.length ||
+        !index.isBoundary(piece.range.start) ||
+        !index.isBoundary(piece.range.end)
+    )
+        return
+    val text = index.slice(piece.range)
+    var offset = piece.range.start
+    val pen = Color(0.15, 0.49, 0.76, 0.8)
+    fun mark(at: Long, value: String) {
+        val r = piece.caret(Position(at)) ?: return
+        label(c, value, r.x, r.y, 10.0, pen)
+    }
+    for (ch in text) {
+        if (view.showSpaces && ch == ' ') mark(offset, "·")
+        if (view.showTabs && ch == '\t') mark(offset, "→")
+        if (view.showParagraphs && ch.code == 8232) mark(offset, "↵")
+        offset += ch.toString().byteLength
+    }
+    if (view.showParagraphs &&
+        (
+            offset ==
+                story.length ||
+                (
+                    offset <
+                        story.length &&
+                        index.isBoundary(offset + 1L) &&
+                        index.slice(ByteRange(offset, offset + 1L)) ==
+                        "\n"
+                )
+        )
+    )
+        mark(offset, "¶")
+}
+
+/** Conservative English affix breaks, restricted to single-byte English
+ * words. Other languages keep explicit soft hyphens only. */
+private class EnglishBreaks(public override val language: String) : Hyphenator {
+    public override val version = "1"
+    public override val source = "English prefixes and suffixes"
+    public override fun positions(word: TextIndex): Array<Long> {
+        val value = word.text.lowercaseAscii()
+        val n = value.byteLength
+        if (n < 7L || n > 128L) return []
+        for (ch in value)
+            if (ch !in 'a'..'z') return []
+        val out = ArrayList<Long>()
+        var previous = 0L
+        for (
+            prefix in [
+                "counter",
+                "inter",
+                "intra",
+                "trans",
+                "under",
+                "super",
+                "over",
+                "anti",
+                "auto",
+                "non",
+                "pre",
+                "mis",
+                "dis",
+                "un"
+            ]
+        ) {
+            if (value.startsWith(prefix) && n - prefix.byteLength >= 4L) {
+                previous = prefix.byteLength
+                out.add(previous)
+                break
+            }
+        }
+        for (
+            suffix in [
+                "ability",
+                "ation",
+                "ment",
+                "ness",
+                "able",
+                "ible",
+                "ful",
+                "less",
+                "ing",
+                "ly"
+            ]
+        ) {
+            val at = n - suffix.byteLength
+            if (value.endsWith(suffix) && at >= previous + 3L) {
+                out.add(at);
+                break
+            }
+        }
+        return out.toArray()
+    }
+}
+
+internal fun wordHyphenators(): Array<Hyphenator> = [
+    EnglishBreaks("en"),
+    EnglishBreaks("und"),
+    EnglishBreaks("zh")
+]

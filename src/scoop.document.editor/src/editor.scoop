@@ -1,5 +1,7 @@
 package scoop.document.editor
 
+import scoop.collections.sortedBy
+
 import scoop.document.editing.*
 import scoop.text.*
 import scoop.office.docx.DocxCrop
@@ -47,6 +49,103 @@ public class Editor public constructor(initial: Story) {
     public val canUndo: Boolean get() = history.canUndo
     public val canRedo: Boolean get() = history.canRedo
     public val review = ReviewSession()
+    public val viewOptions = WordViewOptions()
+    /** A compound authoring command operates on an isolated editor. This
+     * keeps validation and layout failures from publishing a partial edit. */
+    internal fun transaction(title: String, change: (Editor) -> Unit !{Throw<Throwable>}) {
+        if (marked != None) throw IllegalStateException(Some("请先结束输入"))
+        val draft = Editor(doc)
+        draft.history.amend(state)
+        draft.review.author = review.author
+        draft.review.tracking = tracking
+        change(draft)
+        if (draft.documentVersion == 0L) {
+            history.amend(draft.state)
+            return
+        }
+        val current = draft.state
+        val result = fresh(current.doc)
+        publish(current.{doc: result}, title, Some(ByteRange(0L, result.length)))
+    }
+    internal fun revise(story: Story, selected: ByteRange = range) {
+        story.input.index.check(selected)
+        publish(
+            Revision(
+                fresh(story),
+                EditorSelection(Position(selected.start), Position(selected.end))
+            )
+        )
+    }
+    internal fun orderParagraphs(numeric: Boolean, descending: Boolean) {
+        val rows = paragraphs(doc.input)
+        val a = blockAt(rows, range.start)
+        val b = blockAt(rows, range.end)
+        val end = if (b > a && rows[b].start == range.end) b else b + 1L
+        if (end - a < 2L) throw IllegalArgumentException(Some("请先选择多个段落"))
+        val source = doc
+        val items = ArrayList<Long>()
+        for (i in a..<end) {
+            val f = source.formats[i]
+            if (f.table || f.sectionColumns != None || f.section?.title != None)
+                throw IllegalArgumentException(Some("请在同一节中选择普通段落"))
+            items.add(i)
+        }
+        val keys = Array<String>(end - a) { i -> source.text(rows[i + a]).trim().lowercaseAscii() }
+        val order = if (numeric)
+            items
+                .sortedBy<Long, Double> { i ->
+                    val n = keys[i - a].toDoubleOrNone() ?:
+                        throw IllegalArgumentException(Some("请确认所选段落都是数字"))
+                    if (!n.isFinite()) throw IllegalArgumentException(Some("数字无效"))
+                    n
+                }
+                .toArray()
+        else
+            items.sortedBy<Long, String> { i -> keys[i - a] }.toArray()
+        val plan = Array<Long>(rows.size) { i ->
+            if (i !in a..<end) i else order[if (descending) end - 1L - i else i - a]
+        }
+        val move = reorderParagraphs(state, plan, a, end, a, 0L, version()) ?:
+            throw IllegalArgumentException(Some("请先处理跨段的修订"))
+        publish(
+            move
+                .revision.{
+                    selection: EditorSelection(
+                        Position(rows[a].start),
+                        Position(rows[end - 1L].end)
+                    )
+                },
+            "sort",
+            Some(move.span)
+        )
+    }
+    internal fun phonetic(annotation: String) {
+        val p = doc.input
+        val cut = range
+        val value = doc.text(cut)
+        if (cut.start ==
+            cut.end ||
+            value.contains('\n') ||
+            value.contains('\t') ||
+            value.contains('\u{fffc}') ||
+            annotation.contains('\n') ||
+            annotation.byteLength >
+            2048L
+        )
+            throw IllegalArgumentException(Some("请选择一段连续文字，并输入单行拼音"))
+        val retained = ArrayList<RubySpan>()
+        for (span in p.ruby)
+            if (intersect(span.range, cut) == None) retained.add(span)
+        val face = current
+        if (annotation != "")
+            retained
+                .add(RubySpan(cut, annotation, face.{font: face.font.{size: face.font.size * 0.5}}))
+        val next = resolvedParagraph(
+            p.stamp.{revision: version()}, p.text, p.base, p.runs, p.objects, p.style,
+            retained.sortedBy<RubySpan, Long> { item -> item.range.start }.toArray(), p.combined
+        )
+        publishStyle(state.{doc: doc.{input: next}}, false)
+    }
     private var serial = initial.input.stamp.revision
     private var occurrence = 0L
     private var composition: Revision? = None
@@ -361,12 +460,16 @@ public class Editor public constructor(initial: Story) {
      * update rebuilds the entries, so typing and formatting are persistent. */
     public fun insertContents(engine: LayoutEngine? = None): String = contents(engine, false)
     public fun updateContents(engine: LayoutEngine? = None): String = contents(engine, true)
-    private fun contents(engine: LayoutEngine?, update: Boolean): String {
+    internal fun contents(engine: LayoutEngine?, update: Boolean, code: String = ""): String {
         if (marked != None) return "请先完成文字输入"
         val site = if (update)
             doc.contentsAt(range.start) ?: return "请将光标放在要更新的目录中"
         else
-            ContentsSite(range, defaultContents, true)
+            ContentsSite(
+                range,
+                if (code == "") defaultContents else defaultContents.{instruction: code},
+                true
+            )
         if (site.field.locked) return "目录域已锁定"
         val options = ContentsOptions(site.field)
         if (options.special) return "请在 Word 中更新题注或 TC 域目录"

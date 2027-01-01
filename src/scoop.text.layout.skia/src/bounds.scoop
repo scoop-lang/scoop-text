@@ -36,7 +36,10 @@ private class Bounds(private val palette: Palette, private val fragment: Paragra
         rect = Some(LayoutRect(x, y, right - x, bottom - y))
     }
     public override fun background(range: ByteRange, rect: LayoutRect, paintId: Long) {
-        if (palette.resolve(paintId).background != None) include(rect)
+        val style = palette.resolve(paintId)
+        if (style.background != None) include(rect)
+        if (style.border != None)
+            include(LayoutRect(rect.x - 0.4, rect.y - 0.4, rect.width + 0.8, rect.height + 0.8))
     }
     public override fun objectItem(placement: ObjectPlacement) {
         include(placement.rect)
@@ -56,6 +59,26 @@ private class Bounds(private val palette: Palette, private val fragment: Paragra
                             box.height + 2.0 * outset
                         )
                     )
+                    if (style.glow != None)
+                        include(
+                            LayoutRect(
+                                box.x - 9.0,
+                                box.y - 9.0,
+                                box.width + 18.0,
+                                box.height + 18.0
+                            )
+                        )
+                    if (style.reflection && !run.vertical) {
+                        val origin = (run.glyphs[0L].origin.y + run.size * 0.16) * 1.55
+                        include(
+                            LayoutRect(
+                                box.x - 2.0,
+                                origin - (box.y + box.height) * 0.55 - 2.0,
+                                box.width + 4.0,
+                                box.height * 0.55 + 4.0
+                            )
+                        )
+                    }
                     when (style.shadow) {
                         case Some(val shadow) -> {
                             val feather = shadow.blur * 3.0

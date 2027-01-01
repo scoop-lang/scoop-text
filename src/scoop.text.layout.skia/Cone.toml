@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.text.layout.skia"
-version = "0.2.0"
+version = "0.2.1"
 kind = "library"
 description = "HarfBuzz 文字塑形与 Skia 段落绘制"
 categories = ["text"]
@@ -28,6 +28,9 @@ supported-targets = [
     "x86_64-w64-windows-llvm-mingw-msvcrt",
     "x86_64-w64-windows-llvm-mingw-ucrt",
 ]
+
+[diagnostics]
+unhandled-throw = "error"
 
 [dependencies]
 "scoop:scoop.core" = "0.1.0"

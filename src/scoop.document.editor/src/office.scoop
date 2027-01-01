@@ -329,13 +329,17 @@ internal fun fontStyle(f: DocxFont): RunStyle {
             families, fromPoints(f.size), weight = if (f.bold) 700 else 400,
             slant = if (f.italic) Slant.Italic else Slant.Upright
         ), language = f.language,
-        features = [Feature("kern", if (f.kerningFrom > 0.0 && f.size >= f.kerningFrom) 1 else 0)],
+        features = wordFeatures(
+            [Feature("kern", if (f.kerningFrom > 0.0 && f.size >= f.kerningFrom) 1 else 0)],
+            f.typography
+        ),
+        scaleInline = f.typography.scale.toDouble() / 100.0,
         lineBoxEm = wordLineBox(
             if (asian == "" && primary != "Times New Roman") primary else asian
         ), heightFactor = factor,
         tracking = fromPoints(f.tracking), baselineShift = fromPoints(
             f.shift
-        ), paintId = inkId
+        ), paintId = inkId + encodedEffects(f.typography, f.highlight)
     )
     return when (f.script) {
         case "superscript" -> scriptStyle(style, "上标", style.font.size)
@@ -524,6 +528,7 @@ internal fun importedFormat(
         leftOutset = leftOutset(p), rightOutset = if (p.right < 0.0) fromPoints(-p.right) else 0.0,
         leftChars = p.leftChars, rightChars = p.rightChars, firstLineChars = p.firstLineChars,
         mirrorIndents = p.mirrorIndents, adjustRightInd = p.adjustRightInd, collapsed = p.collapsed,
+        border = p.border, fill = p.fill, dropLines = p.dropLines,
         sourceStyle = p.id, snapToGrid = p.snapToGrid, direct = p.direct, contextual = p.contextual,
         hanging = if (n?.id == None) None else Some(-fromPoints(p.firstLine))
     )
@@ -666,6 +671,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             val s = doc.sections[section]
             rule = rule.{
                 section: Some(decor(s, doc)),
+                sectionParity: if (s.start == "oddPage" || s.start == "evenPage") s.start else "",
                 sectionColumns: if ((
                     s.start == "continuous" && s.columns == doc.sections[section - 1L].columns
                 ) ||
@@ -734,7 +740,7 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                     .add(
                         FloatBox(
                             0L, LayoutRect(x, y, w, h), p.description, Some(offset), encoded,
-                            p.wrap, !p.behind, p.horizontal, p.vertical, p.crop, p.art
+                            p.wrap, !p.behind, p.horizontal, p.vertical, p.crop, p.art, p.rotation
                         )
                     )
                 return
@@ -776,6 +782,9 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     }
 
     private fun content(b: ParagraphBuilder, p: DocxParagraph, table: Boolean) {
+        val paragraphStart = offset
+        val prior = RichBuffer()
+        val saved = changes.size
         var blank = true
         for (r in p.runs)
             if (r.text.trim() != "" || r.picture?.part != None || r.field != "") blank = false
@@ -831,7 +840,34 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 var style = importedFace(if (blank) p.style.font else entryFont(p.style, r), raw)
                 if (r.note != "" && style.baselineShift == 0.0)
                     style = scriptStyle(style, "上标", style.font.size)
-                append(b, raw, style)
+                if (r.rubyText != "" && raw != "" && !raw.contains('\u{2028}')) {
+                    val base = style
+                    val rt = r.rubyFont ?: r.font.{size: r.font.size * 0.5}
+                    b.span(base) { ruby(raw, r.rubyText, fontStyle(rt)) }
+                    offset += raw.byteLength
+                } else
+                    append(b, raw, style)
+                if (!table && (p.previousStyle?.alignment != None || r.previousFont?.size != None)
+                ) {
+                    val was = r.previousFont ?: r.font
+                    val old = plainParagraph(SourceStamp(0L, 0L), raw, importedFace(was, raw))
+                    if (p.previousStyle?.alignment != None)
+                        prior.add(old, ByteRange(0L, raw.byteLength))
+                    else if (offset > start && formats.size > 0L) {
+                        val before = Story(old, [formats[formats.size - 1L]])
+                        changes
+                            .add(
+                                TrackedEdit(
+                                    ByteRange(start, offset),
+                                    before,
+                                    r.revisionAuthor,
+                                    true,
+                                    false,
+                                    r.revisionDate
+                                )
+                            )
+                    }
+                }
             }
             if (offset > start) {
                 val range = ByteRange(start, offset)
@@ -851,6 +887,26 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                             )
                         )
                 if (r.hyperlink != "") notes.add(Note(range, NoteKind.Link, r.hyperlink))
+            }
+        }
+        if (!table && p.previousStyle?.alignment != None && saved == changes.size) {
+            val old = prior.build(SourceStamp(0L, 0L), body, ParagraphFormat())
+            if (old.text.byteLength == offset - paragraphStart) {
+                val before = Story(
+                    old,
+                    [importedFormat(p.previousStyle!!, fromPoints(doc.defaultTabStop ?: 36.0))]
+                )
+                changes
+                    .add(
+                        TrackedEdit(
+                            ByteRange(paragraphStart, offset),
+                            before,
+                            p.revisionAuthor,
+                            true,
+                            false,
+                            p.revisionDate
+                        )
+                    )
             }
         }
     }
@@ -1022,16 +1078,19 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
             marginRight = Some(fromPoints(s.right)), marginTop = Some(fromPoints(s.top)),
             marginBottom = Some(fromPoints(s.bottom)), decor = Some(settings), compatibilityMode =
                 doc.compatibilityMode, defaultTabStop = doc.defaultTabStop,
-            characterSpacingControl = doc.characterSpacingControl, separators = Array<NoteDivider>(
-                doc.separators.size
-            ) { i ->
-                val rule = doc.separators[i]
-                NoteDivider(
-                    bandLines([DocxParagraph(rule.style, [])])[0L],
-                    rule.endnote,
-                    rule.continuation
-                )
-            }
+            characterSpacingControl = doc.characterSpacingControl, lineNumberStep = s
+                .lineNumberStep, autoHyphenation = doc.autoHyphenation, sources = doc.sources,
+            footnoteFormat = doc.footnoteFormat, endnoteFormat = doc.endnoteFormat, separators =
+                Array<NoteDivider>(
+                    doc.separators.size
+                ) { i ->
+                    val rule = doc.separators[i]
+                    NoteDivider(
+                        bandLines([DocxParagraph(rule.style, [])])[0L],
+                        rule.endnote,
+                        rule.continuation
+                    )
+                }
         )
         return Story(
             input,

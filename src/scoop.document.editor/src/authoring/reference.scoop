@@ -1,0 +1,804 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.document.layout.numberLabel
+import scoop.collections.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private val labels = "图|表|公式"
+
+private val formats =
+    "decimal=1, 2, 3|lowerRoman=i, ii, iii|upperRoman=I, II, III|lowerLetter=a, b, c|upperLetter=A, B, C|chineseCounting=一、二、三"
+
+private val dates = "yyyy-MM-dd=年-月-日|yyyy年M月d日=中文日期|yyyy-MM-dd HH:mm=日期和时间|HH:mm=时分|HH:mm:ss=时分秒"
+
+private val citeStyles = "author=作者与年份|numeric=顺序编号|title=标题"
+
+internal fun excerpt(text: String): String {
+    val line = text.replace("\n", " ").replace("\t", " ").trim()
+    return if (line.charLength > 45L) line.slice(0L, 45L) + "…" else line
+}
+
+private fun WordField.param(): String = value
+    .instruction
+    .trim()
+    .replace("\t", " ")
+    .substringAfter(' ')
+    .trim()
+    .substringBefore(' ')
+    .replace("\"", "")
+
+private fun WordField.quoted(): String = value.instruction.substringAfter('"').substringBefore('"')
+
+private fun Story.targets(): Array<WordChoice> {
+    val list = ArrayList<WordChoice>()
+    val rows = paragraphs(input)
+    for (i in 0L..<rows.size) {
+        val name = if (formats[i].heading > 0L) "标题" else if (isCaption(i)) "题注" else ""
+        if (name != "" && rows[i].end > rows[i].start)
+            list.add(WordChoice("r" + i.toString(), name + " · " + excerpt(text(rows[i]))))
+    }
+    for (i in 0L..<notes.size) {
+        val n = notes[i]
+        val kind = when (n.kind) {
+            case Bookmark -> if (n.text.startsWith("_")) "" else "书签"
+            case Footnote -> "脚注"
+            case Endnote -> "尾注"
+            else -> ""
+        }
+        if (kind != "") list.add(WordChoice("n" + i.toString(), kind + " · " + excerpt(n.text)))
+    }
+    return list.toArray()
+}
+
+private fun noteMenu(e: Editor, fields: ToolFields, id: String, bookmark: Boolean): WordForm {
+    val choices = ArrayList<WordChoice>()
+    choices.add(WordChoice("+", if (bookmark) "添加书签" else "插入注释"))
+    var active = "+"
+    var current: Note? = None
+    val kind = if (bookmark) NoteKind.Bookmark else NoteKind.Footnote
+    for (i in 0L..<e.doc.notes.size) {
+        val note = e.doc.notes[i]
+        if (note.kind != kind && (bookmark || note.kind != NoteKind.Endnote)) continue
+        if (bookmark && note.text.startsWith("_")) continue
+        val key = i.toString()
+        val prefix = if (bookmark) "" else if (note.kind == NoteKind.Footnote) "脚注 · " else "尾注 · "
+        choices.add(WordChoice(key, prefix + excerpt(note.text)))
+        if (key == id || (id == "" && e.range.start in note.range.start..note.range.end)) {
+            current = Some(note)
+            active = key
+        }
+    }
+    val n = current
+    if (active != "+")
+        fields
+            .pick(
+                "op",
+                "操作",
+                if (bookmark)
+                    "go=定位|edit=重命名|remove=删除"
+                else
+                    "go=定位|edit=修改或转换|next=下一条|prev=上一条|remove=删除"
+            )
+    fields.text("text", if (bookmark) "书签名" else "注释正文", n?.text ?: "")
+    if (!bookmark) {
+        val footer = n?.kind != Some(NoteKind.Endnote)
+        fields.pick("kind", "类型", "foot=脚注|end=尾注", if (footer) "foot" else "end")
+        fields
+            .pick(
+                "number",
+                "编号",
+                formats,
+                if (footer) e.doc.paper.footnoteFormat else e.doc.paper.endnoteFormat
+            )
+    }
+    return fields
+        .form(
+            if (bookmark) "名称以字母或汉字开头，可使用数字和下划线。选择已有书签可管理或定位。" else "切换列表项查看正文。可在修改时更换注释类型和编号。",
+            choices.toArray(),
+            active
+        )
+}
+
+private fun sourceMenu(e: Editor, f: ToolFields, id: String): WordForm {
+    val entries = ArrayList<WordChoice>()
+    entries.add(WordChoice("+", "新增文献"))
+    var active = "+"
+    var current = DocxSource("", "", "", "")
+    for (s in e.doc.paper.sources) {
+        entries.add(WordChoice(s.tag, s.author + " · " + excerpt(s.title)))
+        if (id == s.tag) {
+            active = id;
+            current = s
+        }
+    }
+    if (f.title == "管理引文" && active != "+") f.pick("op", "操作", "save=保存|remove=删除")
+    f.pick("kind", "资料类型", "Book=书籍|JournalArticle=期刊文章|Report=报告|InternetSite=网页", current.kind)
+    f.text("title", "标题", current.title)
+    f.text("author", "作者或机构", current.author)
+    f.text("year", "年份", current.year)
+    f.text("publisher", "出版社或期刊", current.publisher)
+    if (f.title == "插入引文") f.pick("style", "显示样式", citeStyles)
+    return f.form("文献保存在本文档中。更新域可重新生成引文与书目。", entries.toArray(), active)
+}
+
+internal fun referenceForm(e: Editor, f: ToolFields, id: String): WordForm {
+    when (f.title) {
+        case "书签管理" -> return noteMenu(e, f, id, true)
+        case "脚注和尾注" -> return noteMenu(e, f, id, false)
+
+        case "自定义目录" -> {
+            f.text("depth", "显示级别（1 至 9）", "3")
+            f.toggle("page", "显示页码", true)
+            f.toggle("links", "链接到标题", true)
+        }
+
+        case "题注编号" -> {
+            f.pick("label", "标签", labels)
+            f.text("caption", "题注文字", e.captionText())
+            f.toggle("chapter", "包含一级标题章节号", false)
+        }
+
+        case "交叉引用" -> {
+            f.options("target", "引用目标", e.doc.targets())
+            f.pick("mode", "引用内容", "text=目标文字|page=页码|number=编号")
+            f.toggle("link", "创建超链接", true)
+        }
+
+        case "图表目录" -> f.pick("label", "题注标签", labels)
+        case "插入引文" -> return sourceMenu(e, f, id)
+        case "管理引文" -> return sourceMenu(e, f, id)
+        case "参考文献" -> f.pick("style", "书目样式", citeStyles)
+        case "标记条目" -> f.text("entry", "索引条目", e.doc.text(e.range))
+        case "标记引文" -> f.text("entry", "引文条目", e.doc.text(e.range))
+
+        case "插入域" -> {
+            f
+                .pick(
+                    "kind",
+                    "域名",
+                    "PAGE=页码|NUMPAGES=总页数|DATE=日期|TIME=时间|NUMWORDS=字数|NUMCHARS=字符数|SEQ=序号"
+                )
+            f.text("sequence", "序号名称", "示例")
+        }
+
+        case "日期和时间" -> {
+            f.pick("format", "格式", dates)
+            f.toggle("dynamic", "作为可更新域插入", true)
+        }
+
+        case "更新域" -> {
+            f.pick("scope", "更新范围", "all=全文|current=当前域|detach=将当前域转为普通文字")
+            val where = e.range.start
+            for (field in e.doc.wordFields)
+                if (where in field.range.start..field.range.end) {
+                    f.text("code", "当前域代码", field.value.instruction.trim())
+                    break
+                }
+            return f.form("仅处理本文档中的域。锁定域跳过。普通标题目录请使用更新目录。")
+        }
+
+        else -> Unit
+    }
+    return f.form("光标位于现有同类目录中时会更新该目录。")
+}
+
+private fun identifier(text: String): String {
+    if (text == "" || text.charLength > 40L)
+        throw IllegalArgumentException(Some("名称长度应为 1 至 40 个字符"))
+    var first = true
+    for (ch in text) {
+        if (ch !in
+            'a'..'z' &&
+            ch !in
+            'A'..'Z' &&
+            ch.code !in
+            13312..40959 &&
+            (first || (ch !in '0'..'9' && ch != '_'))
+        )
+            throw IllegalArgumentException(Some("名称请以字母或汉字开头，只使用字母、汉字、数字和下划线"))
+        first = false
+    }
+    return text
+}
+
+private fun manageNote(e: Editor, id: String, d: WordFormValues, bookmark: Boolean) {
+    val doc = e.doc
+    val op = d.text("op")
+    val kind = if (bookmark)
+        NoteKind.Bookmark
+    else if (d.text("kind") == "foot") NoteKind.Footnote else NoteKind.Endnote
+    val selected = id.toLongOrNone() ?: -1L
+    if (op == "go" || op == "next" || op == "prev") {
+        val indexes = ArrayList<Long>()
+        for (i in 0L..<doc.notes.size) {
+            val n = doc.notes[i]
+            if ((bookmark && n.kind == NoteKind.Bookmark) ||
+                (!bookmark && (n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote))
+            )
+                indexes.add(i)
+        }
+        val order = indexes.sortedBy<Long, Long> { i -> doc.notes[i].range.start }.toArray()
+        for (i in 0L..<order.size)
+            if (order[i] == selected) {
+                val delta = if (op == "next") 1L else if (op == "prev") order.size - 1L else 0L
+                e.select(doc.notes[order[(i + delta) % order.size]].range)
+                return
+            }
+        throw IllegalArgumentException(Some("找不到所选注释或书签"))
+    }
+    val notes = ArrayList<Note>()
+    val text = if (op == "remove")
+        ""
+    else if (bookmark) identifier(d.text("text")) else d.required("text")
+    for (i in 0L..<doc.notes.size) {
+        val n = doc.notes[i]
+        if (i == selected) {
+            if (op != "remove") notes.add(n.{text: text, kind: kind})
+        } else {
+            if (bookmark && n.kind == NoteKind.Bookmark && n.text == text)
+                throw IllegalArgumentException(Some("书签名已存在"))
+            notes.add(n)
+        }
+    }
+    if (id == "+") notes.add(Note(e.range, kind, text))
+    var paper = doc.paper
+    if (!bookmark && op != "remove")
+        paper = if (kind == NoteKind.Footnote)
+            paper.{footnoteFormat: d.text("number")}
+        else
+            paper.{endnoteFormat: d.text("number")}
+    val fields = Array<WordField>(doc.wordFields.size) { i ->
+        val field = doc.wordFields[i]
+        if (bookmark &&
+            selected >=
+            0L &&
+            field.param() ==
+            doc.notes[selected].text &&
+            (field.value.kind == "REF" || field.value.kind == "PAGEREF")
+        ) {
+            if (op == "remove") throw IllegalArgumentException(Some("此书签仍被引用，请先解除引用"))
+            field.{
+                value: field
+                    .value.{instruction: field.value.instruction.replace(field.param(), text)}
+            }
+        } else
+            field
+    }
+    val old = if (selected >= 0L) Some(doc.notes[selected]) else None
+    e.revise(doc.{notes: notes.toArray(), paper: paper, wordFields: fields})
+    if (op ==
+        "remove" &&
+        !bookmark &&
+        (old?.reference ?: "") !=
+        "" &&
+        doc.input.index.slice(old!!.range) ==
+        old!!.reference
+    ) {
+        e.select(old!!.range)
+        e.type("")
+    }
+}
+
+/** Add a field to an existing result without inserting field-code bytes into
+ * the visible source. Zero-length XE/TA markers participate in rebasing. */
+private fun Editor.field(code: String, r: ByteRange) {
+    val props = DocxField(" " + code + " ")
+    if (!props.supported) throw IllegalArgumentException(Some("不支持该域"))
+    val fields = ArrayList<WordField>()
+    for (f in doc.wordFields) {
+        if (f.range == r && f.value.kind == props.kind && r.start != r.end) continue
+        fields.add(f)
+    }
+    fields.add(WordField(r, props))
+    revise(doc.{wordFields: fields.orderedFields()})
+}
+
+private fun Editor.insertField(code: String, value: String) {
+    val at = range.start
+    if (value == "") throw IllegalArgumentException(Some("没有可插入的内容"))
+    type(value)
+    field(code, ByteRange(at, at + value.byteLength))
+}
+
+private fun bookOf(e: Editor, engine: LayoutEngine?): Book? {
+    return when (engine) {
+        case Some(val host) ->
+            Some(WordLayout(host, expandHeadings = true).layout(e.doc.staticControls(host)))
+        case None -> None
+    }
+}
+
+private fun pageOf(book: Book?, at: Long): String {
+    val piece = book?.locate(Position(at, Affinity.Downstream)) ?: None
+    return if (piece?.page != None) book!!.pageLabel(piece!!.page) else "1"
+}
+
+private fun Story.sequence(name: String, at: Long): Long {
+    var number = 1L
+    for (f in wordFields)
+        if (f.range.start < at && f.value.kind == "SEQ" && f.param() == name) number += 1L
+    return number
+}
+
+private fun caption(e: Editor, d: WordFormValues) {
+    val label = d.text("label")
+    val chapter = d.yes("chapter")
+    var count = 0L
+    val rows = paragraphs(e.doc.input)
+    for (i in 0L..<rows.size)
+        if (rows[i].start <= e.range.start && e.doc.formats[i].heading == 1L) count += 1L
+    val prefix = label + " " + (if (chapter) count.toString() + "-" else "")
+    val number = e.doc.sequence(label, e.range.start).toString()
+    val text = prefix + number + " " + d.text("caption")
+    val error = e.setCaption(text)
+    if (error != "") throw IllegalArgumentException(Some(error))
+    val at = e.range.start - text.byteLength + prefix.byteLength
+    e.field("SEQ " + label + " \\* ARABIC", ByteRange(at, at + number.byteLength))
+}
+
+private fun Story.targetText(note: Note, number: Boolean): String {
+    val rows = paragraphs(input)
+    val row = blockAt(rows, note.range.start)
+    if (number) {
+        for (f in wordFields)
+            if (f.value.kind == "SEQ" && f.range.start in rows[row].start..rows[row].end)
+                return text(f.range)
+        val marker = listMarkers(this)[row]
+        if (marker != "") return marker
+        if (note.kind == NoteKind.Footnote || note.kind == NoteKind.Endnote) {
+            var index = 1L
+            for (other in notes)
+                if (other.kind == note.kind && other.range.start < note.range.start) index += 1L
+            return numberLabel(
+                index,
+                officeNumberFormat(
+                    if (note.kind == NoteKind.Footnote)
+                        paper.footnoteFormat
+                    else
+                        paper.endnoteFormat
+                )
+            )
+        }
+        throw IllegalArgumentException(Some("所选目标没有编号，可改用目标文字或页码"))
+    }
+    return if (note.kind == NoteKind.Bookmark) text(note.range) else note.text
+}
+
+private fun crossReference(e: Editor, d: WordFormValues, host: LayoutEngine?) {
+    val key = d.text("target")
+    val index = key.slice(1L, key.charLength).toLongOrNone() ?: throw IllegalArgumentException()
+    val doc = e.doc
+    val tag = "ScoopRef"
+    var n = 1L
+    val used = HashMap<String, Boolean>()
+    for (note in doc.notes)
+        if (note.kind == NoteKind.Bookmark) used[note.text] = true
+    while (used[tag + n.toString()] != None)
+        n += 1L
+    val generated = tag + n.toString()
+    val target = if (key.startsWith("r"))
+        Note(paragraphs(doc.input)[index], NoteKind.Bookmark, generated)
+    else
+        doc.notes[index]
+    val bookmark = if (target.kind == NoteKind.Bookmark) target.text else generated
+    val mode = d.text("mode")
+    if (e.range.start > target.range.start && e.range.start < target.range.end)
+        throw IllegalArgumentException(Some("请在引用目标之外插入"))
+    if (bookmark == generated) {
+        val previous = e.range
+        e.select(target.range)
+        e.annotate(NoteKind.Bookmark, generated)
+        e.select(previous)
+    }
+    val result = if (mode == "page")
+        pageOf(bookOf(e, host), target.range.start)
+    else
+        doc.targetText(target, mode == "number")
+    val kind = if (mode == "page")
+        "PAGEREF"
+    else if (mode == "number" && target.kind != NoteKind.Bookmark) "NOTEREF" else "REF"
+    val at = e.range.start
+    e
+        .insertField(
+            kind +
+                " " +
+                bookmark +
+                (if (mode == "number" && kind == "REF") " \\n" else "") +
+                (if (d.yes("link")) " \\h" else ""),
+            result
+        )
+    if (d.yes("link")) {
+        e.select(ByteRange(at, at + result.byteLength))
+        e.annotate(NoteKind.Link, "#" + bookmark)
+        e.move(Position(at + result.byteLength))
+    }
+}
+
+private fun citationText(s: DocxSource, i: Long, style: String, full: Boolean): String {
+    val author = if (s.author == "") s.title else s.author
+    if (!full)
+        return when (style) {
+            case "title" -> "《" + s.title + "》"
+            case "numeric" -> "[" + i.toString() + "]"
+            else -> "（" + author + (if (s.year == "") "" else "，" + s.year) + "）"
+        }
+    val description = if (style == "title")
+        "《" + s.title + "》 · " + s.author
+    else
+        s.author + " · " + s.title
+    return (if (style == "numeric") "[" + i.toString() + "] " else "") +
+        description +
+        (if (s.publisher == "") "" else ". " + s.publisher) +
+        (if (s.year == "") "" else ", " + s.year)
+}
+
+private fun manageSources(e: Editor, id: String, d: WordFormValues, insert: Boolean) {
+    val sources = e.doc.paper.sources
+    val entries = ArrayList<DocxSource>()
+    var at = 0L
+    for (s in sources)
+        if (s.tag == id && d.text("op") == "remove") {
+            for (field in e.doc.wordFields)
+                if (field.value.kind == "CITATION" && field.param() == id)
+                    throw IllegalArgumentException(Some("该文献仍有引文，请先删除对应引文"))
+        } else {
+            entries.add(s)
+            if (s.tag == id) at = entries.size
+        }
+    if (d.text("op") == "remove") {
+        e.setPaper(e.doc.paper.{sources: entries.toArray()})
+        return
+    }
+    var tag = id
+    if (id == "+") {
+        var n = 1L
+        val used = HashMap<String, Boolean>()
+        for (s in sources)
+            used[s.tag] = true
+        while (used["Source" + n.toString()] != None)
+            n += 1L
+        tag = "Source" + n.toString()
+    }
+    val next = DocxSource(
+        tag,
+        d.required("title", 1024L),
+        d.text("author"),
+        d.text("year"),
+        d.text("publisher"),
+        d.text("kind")
+    )
+    if (id == "+") {
+        entries.add(next);
+        at = entries.size
+    } else
+        entries[at - 1L] = next
+    e.setPaper(e.doc.paper.{sources: entries.toArray()})
+    if (insert) e.insertField("CITATION " + tag, citationText(next, at, d.text("style"), false))
+}
+
+private fun two(n: Long): String = n.toString().padStart(2L, '0')
+
+private fun dateText(millis: Long, pattern: String): String {
+    if (millis < 0L || millis > 253402300799999L) throw IllegalArgumentException(Some("本地时间无效"))
+    var days = millis / 86400000L
+    var year = 1970L
+    fun leap(y: Long): Boolean = y % 4L == 0L && (y % 100L != 0L || y % 400L == 0L)
+    while (days >= (if (leap(year)) 366L else 365L)) {
+        days -= if (leap(year)) 366L else 365L
+        year += 1L
+    }
+    val lengths = [
+        31L,
+        if (leap(year)) 29L else 28L,
+        31L,
+        30L,
+        31L,
+        30L,
+        31L,
+        31L,
+        30L,
+        31L,
+        30L,
+        31L
+    ]
+    var month = 0L
+    while (month < 11L && days >= lengths[month]) {
+        days -= lengths[month];
+        month += 1L
+    }
+    val time = two(millis / 3600000L % 24L) + ":" + two(millis / 60000L % 60L)
+    val date = year.toString() + "-" + two(month + 1L) + "-" + two(days + 1L)
+    return when (pattern) {
+        case "HH:mm:ss" -> time + ":" + two(millis / 1000L % 60L)
+        case "HH:mm" -> time
+        case "yyyy-MM-dd HH:mm" -> date + " " + time
+        case "yyyy年M月d日" ->
+            year.toString() + "年" + (month + 1L).toString() + "月" + (days + 1L).toString() + "日"
+        else -> date
+    }
+}
+
+private fun calculated(
+    doc: Story,
+    field: WordField,
+    book: Book?,
+    millis: Long,
+    preferred: String = ""
+): String? {
+    val kind = field.value.kind
+    val code = field.value.instruction
+    val param = field.param()
+    // Word's locale switch is independent of how we display a citation.
+    // Recover the display convention from the cached text on refresh.
+    val cached = if (kind == "CITATION" || kind == "BIBLIOGRAPHY") doc.text(field.range) else ""
+    val style = if (preferred != "")
+        preferred
+    else if (cached.startsWith("["))
+        "numeric"
+    else if (cached.startsWith("《")) "title" else "author"
+    if (kind == "DATE" || kind == "TIME")
+        return Some(
+            dateText(
+                millis,
+                if (code.contains('"'))
+                    field.quoted()
+                else if (kind == "TIME") "HH:mm" else "yyyy-MM-dd"
+            )
+        )
+    if (kind == "NUMCHARS" || kind == "NUMWORDS") {
+        var chars = 0L
+        var words = 0L
+        var inside = false
+        for (c in doc.input.text) {
+            if (c.code > 32 && c.code != 12288) chars += 1L
+            val latin = (c in '0'..'9' || c in 'A'..'Z' || c in 'a'..'z')
+            if ((latin && !inside) || c.code in 13312..40959) words += 1L
+            inside = latin
+        }
+        return Some((if (kind == "NUMWORDS") words else chars).toString())
+    }
+    if (kind == "SEQ") return Some(doc.sequence(param, field.range.start).toString())
+    if (kind == "CITATION") {
+        for (i in 0L..<doc.paper.sources.size) {
+            val s = doc.paper.sources[i]
+            if (s.tag == param) return Some(citationText(s, i + 1L, style, false))
+        }
+        return None
+    }
+    if (kind == "REF" || kind == "PAGEREF" || kind == "NOTEREF") {
+        for (note in doc.notes)
+            if (note.kind == NoteKind.Bookmark && note.text == param) {
+                if (kind == "PAGEREF")
+                    return if (book?.count == None) None else Some(pageOf(book, note.range.start))
+                for (n in doc.notes)
+                    if (n.range ==
+                        note.range &&
+                        (n.kind == NoteKind.Footnote || n.kind == NoteKind.Endnote)
+                    )
+                        return Some(doc.targetText(n, kind == "NOTEREF"))
+                if (intersect(field.range, note.range) != None) return None
+                return Some(doc.targetText(note, code.contains("\\n")))
+            }
+        return None
+    }
+    val list = ArrayList<String>()
+    if (kind == "BIBLIOGRAPHY") {
+        for (i in 0L..<doc.paper.sources.size)
+            list.add(citationText(doc.paper.sources[i], i + 1L, style, true))
+    } else if (kind == "TOC" && code.contains("\\c ")) {
+        val rows = paragraphs(doc.input)
+        for (f in doc.wordFields)
+            if (f.value.kind == "SEQ" && f.param() == field.quoted()) {
+                val row = rows[blockAt(rows, f.range.start)]
+                list.add(doc.text(row) + "\t" + pageOf(book, f.range.start))
+            }
+    } else if (kind == "INDEX" || kind == "TOA") {
+        val keys = ArrayList<String>()
+        val lookup = HashMap<String, String>()
+        val mark = if (kind == "INDEX") "XE" else "TA"
+        for (f in doc.wordFields)
+            if (f.value.kind == mark) {
+                val key = f.quoted()
+                val pages = lookup[key] ?: ""
+                val page = pageOf(book, f.range.start)
+                if (pages == "") keys.add(key)
+                if (!("、" + pages + "、").contains("、" + page + "、"))
+                    lookup[key] = if (pages == "") page else pages + "、" + page
+            }
+        for (key in keys.sortedBy<String, String> { s -> s })
+            list.add(key + "\t" + (lookup[key] ?: ""))
+    } else
+        return None
+    if (list.size == 0L) return None
+    val out = StringBuilder()
+    for (i in 0L..<list.size) {
+        if (i > 0L) out.append("\n")
+        out.append(list[i])
+    }
+    return Some(out.toString())
+}
+
+private fun Editor.regenerate(old: WordField, next: DocxField, display: String) {
+    if (display.byteLength > 4000000L) throw IllegalArgumentException(Some("域结果过长"))
+    val cut = old.range
+    val fields = ArrayList<WordField>()
+    for (f in doc.wordFields)
+        if (f != old) fields.add(f)
+    val base = doc.{wordFields: fields.toArray()}
+    val value = plainParagraph(doc.input.stamp, display, doc.input.styleAt(cut.start))
+    val updated = base.replace(cut, value, doc.input.stamp.revision + 1L)
+    val r = ByteRange(cut.start, cut.start + display.byteLength)
+    revise(updated, r)
+    field(next.instruction.trim(), r)
+}
+
+private fun update(e: Editor, d: WordFormValues, host: LayoutEngine?) {
+    val all = d.text("scope") == "all"
+    val at = e.range.start
+    val snapshot = e.doc
+    var current: WordField? = None
+    for (f in snapshot.wordFields)
+        if (at in f.range.start..f.range.end) {
+            current = Some(f);
+            break
+        }
+    if (!all && current == None) throw IllegalArgumentException(Some("请先将光标放入域中"))
+    if (d.text("scope") == "detach") {
+        val items = ArrayList<WordField>()
+        for (f in snapshot.wordFields)
+            if (f != current!!) items.add(f)
+        e.revise(snapshot.{wordFields: items.toArray()})
+        return
+    }
+    if (snapshot.wordFields.size > 5000L) throw IllegalArgumentException(Some("域过多，请分段处理"))
+    var action = false
+    // Resolve numbering before references and only then build aggregate
+    // fields. Re-pagination is needed after a directory changes height.
+    for (pass in 0L..2L) {
+        val doc = e.doc
+        val book = if (pass == 0L) None else bookOf(e, host)
+        var end = doc.length + 1L
+        for (i in 0L..<doc.wordFields.size) {
+            val f = doc.wordFields[doc.wordFields.size - i - 1L]
+            if (f.value.locked || (!all && f != current!!)) continue
+            val props = if (!all && d.text("code") != "")
+                DocxField(" " + d.text("code") + " ")
+            else
+                f.value
+            if (!props.supported) throw IllegalArgumentException(Some("不支持此域代码"))
+            val k = props.kind
+            val level = if (k == "TOC" || k == "BIBLIOGRAPHY" || k == "INDEX" || k == "TOA")
+                2L
+            else if (k == "REF" || k == "NOTEREF" || k == "PAGEREF") 1L else 0L
+            if (level != pass || f.range.end > end) continue
+            val target = f.{value: props}
+            val text = calculated(doc, target, book, e.viewOptions.localMillis) ?: continue
+            action = true
+            if (text == doc.text(f.range) && props == f.value) continue
+            if (f.range.end > e.doc.length) throw IllegalArgumentException(Some("域范围已变更"))
+            e.regenerate(f, props, text)
+            end = f.range.start
+        }
+    }
+    if (!action) throw IllegalArgumentException(Some("没有可更新的域，请检查引用目标或使用更新目录"))
+}
+
+private fun aggregate(e: Editor, name: String, d: WordFormValues, host: LayoutEngine?) {
+    val code = when (name) {
+        case "图表目录" -> "TOC \\c \"" + d.text("label") + "\" \\h"
+        case "参考文献" -> "BIBLIOGRAPHY"
+        case "索引" -> "INDEX"
+        else -> "TOA"
+    }
+    val props = DocxField(" " + code + " ")
+    var old: WordField? = None
+    for (f in e.doc.wordFields)
+        if (f.value.kind ==
+            props.kind &&
+            e.range.start in
+            f.range.start..f.range.end &&
+            (props.kind != "TOC" || f.value.instruction.contains("\\c "))
+        )
+            old = Some(f)
+    val target = old ?: WordField(e.range, props)
+    val result = calculated(
+        e.doc,
+        target.{value: props},
+        bookOf(e, host),
+        e.viewOptions.localMillis,
+        d.text("style")
+    ) ?:
+        throw IllegalArgumentException(Some("没有可用条目，请先插入编号题注、文献或标记条目"))
+    if (old != None) e.regenerate(target, props, result) else e.insertField(code, result)
+}
+
+internal fun applyReference(
+    e: Editor,
+    name: String,
+    id: String,
+    d: WordFormValues,
+    engine: LayoutEngine?
+) {
+    when (name) {
+        case "书签管理" -> manageNote(e, id, d, true)
+        case "脚注和尾注" -> manageNote(e, id, d, false)
+
+        case "自定义目录" -> {
+            val depth = d.bounded("depth", 1L, 9L)
+            val code = " TOC \\o \"1-" +
+                depth.toString() +
+                "\" \\u" +
+                (if (d.yes("page")) "" else " \\n") +
+                (if (d.yes("links")) " \\h" else "") +
+                " "
+            val error = e.contents(engine, false, code)
+            if (error != "") throw IllegalArgumentException(Some(error))
+        }
+
+        case "题注编号" -> caption(e, d)
+        case "交叉引用" -> crossReference(e, d, engine)
+        case "插入引文" -> manageSources(e, id, d, true)
+        case "管理引文" -> manageSources(e, id, d, false)
+        case "更新域" -> update(e, d, engine)
+
+        case "日期和时间" -> {
+            val pattern = d.text("format")
+            val text = dateText(e.viewOptions.localMillis, pattern)
+            if (d.yes("dynamic"))
+                e
+                    .insertField(
+                        (if (pattern.startsWith("HH")) "TIME" else "DATE") +
+                            " \\@ \"" +
+                            pattern +
+                            "\"",
+                        text
+                    )
+            else
+                e.type(text)
+        }
+
+        case "插入域" -> {
+            val kind = d.text("kind")
+            if (kind == "PAGE" || kind == "NUMPAGES") {
+                val book = bookOf(e, engine)
+                val display = if (kind == "PAGE")
+                    pageOf(book, e.range.start)
+                else
+                    book?.pageTotal ?: "1"
+                e
+                    .insertObject(
+                        "page:" + kind + ":" + e.current.font.size.toString(),
+                        display,
+                        e.current.font.size * 2.0,
+                        e.current.font.size * 1.2,
+                        e.current.font.size
+                    )
+            } else {
+                val code = kind + (if (kind == "SEQ") " " + identifier(d.text("sequence")) else "")
+                val field = WordField(e.range, DocxField(code))
+                e
+                    .insertField(
+                        code,
+                        calculated(e.doc, field, None, e.viewOptions.localMillis) ?:
+                            throw IllegalArgumentException(Some("无法计算域"))
+                    )
+            }
+        }
+
+        else ->
+            if (name == "标记条目" || name == "标记引文") {
+                val text = d.required("entry", 512L)
+                if (text.contains('"') || text.contains('\\'))
+                    throw IllegalArgumentException(Some("条目不能含有半角双引号或反斜杠"))
+                val at = e.range.end
+                e
+                    .field(
+                        (if (name == "标记条目") "XE \"" else "TA \\l \"") + text + "\"",
+                        ByteRange(at, at)
+                    )
+            } else
+                aggregate(e, name, d, engine)
+    }
+}

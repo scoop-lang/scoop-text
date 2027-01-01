@@ -126,7 +126,24 @@ public class ProofSession public constructor(public val dictionary: Vocabulary =
         current = -1L
         choice = 0L
         if (loadLocal) dictionary.local()
-        val scan = Inspection(editor.doc.input.index, [Spelling(dictionary), Grammar()])
+        val full = Inspection(editor.doc.input.index, [Spelling(dictionary), Grammar()])
+        val applicable = ArrayList<Finding>()
+        for (finding in full.findings) {
+            val language = editor.doc.input.styleAt(finding.range.start).language
+            if (language !=
+                "zxx" &&
+                (
+                    finding.category !=
+                        "spelling" ||
+                        language.startsWith("en") ||
+                        language ==
+                        "und" ||
+                        language.startsWith("zh")
+                )
+            )
+                applicable.add(finding)
+        }
+        val scan = Inspection(editor.doc.input.index, [KeptFindings(applicable.toArray())])
         data = Some(scan)
         ticket = Some(begin(editor))
         relocated = false

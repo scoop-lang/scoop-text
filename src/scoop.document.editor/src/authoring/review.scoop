@@ -1,0 +1,402 @@
+package scoop.document.editor
+
+import scoop.collections.*
+import scoop.text.*
+import scoop.office.docx.*
+import scoop.text.layout.*
+
+private struct CheckItem(val range: ByteRange, val reason: String)
+
+private fun Story.barriers(): Array<CheckItem> {
+    val list = ArrayList<CheckItem>()
+    val rows = paragraphs(input)
+    var level = 0L
+    for (i in 0L..<formats.size) {
+        val f = formats[i]
+        if (f.heading > level + 1L) list.add(CheckItem(rows[i], "标题跨级"))
+        if (f.heading > 0L) {
+            level = f.heading
+            if (text(rows[i]).trim() == "") list.add(CheckItem(rows[i], "空标题"))
+        }
+        if (f.table && (i == 0L || !formats[i - 1L].table) && !f.shaded)
+            list.add(CheckItem(rows[i], "检查表头"))
+    }
+    for (o in input.objects)
+        if (o.alternateText == "" || o.alternateText == "图片" || o.alternateText == "Image")
+            list.add(CheckItem(o.range, "图片缺少描述"))
+    for (box in paper.objects)
+        if (box.hasPicture && box.caption.trim() == "") {
+            val at = box.anchor ?: 0L
+            list.add(CheckItem(ByteRange(at, at), "浮动图片缺少描述"))
+        }
+    for (n in notes)
+        if (n.kind == NoteKind.Link) {
+            val label = text(n.range).trim()
+            if (label ==
+                "" ||
+                label ==
+                "这里" ||
+                label ==
+                "点击这里" ||
+                label.lowercaseAscii() ==
+                "click here" ||
+                label ==
+                n.text
+            )
+                list.add(CheckItem(n.range, "链接文字缺少说明"))
+        }
+    for (run in input.runs)
+        if ((run.style.paintId and wordRgbFlag) != 0L) {
+            val ink = run.style.paintId / 64L
+            val luminance = ((ink / 65536L) and 255L) *
+                299L +
+                ((ink / 256L) and 255L) *
+                587L +
+                (ink and 255L) *
+                114L
+            if (luminance > 180000L && (run.style.paintId and 32L) == 0L)
+                list.add(CheckItem(run.range, "检查浅色文字与背景对比度"))
+        }
+    return list.toArray()
+}
+
+private val synonyms = [
+    "重要|关键|主要|核心|紧要",
+    "提高|提升|增强|改善|改进",
+    "研究|探讨|考察|分析",
+    "显示|表明|体现|呈现",
+    "功能|作用|效用",
+    "完成|实现|达成",
+    "需要|要求|需求",
+    "工作|任务|事务",
+    "目的|目标|宗旨",
+    "使用|采用|运用|利用",
+    "开始|启动|着手",
+    "结束|终止|完成",
+    "方法|方式|途径|办法",
+    "促进|推动|推进",
+    "清楚|明确|清晰|明白",
+    "良好|优秀|出色",
+    "问题|难题|困难",
+    "快速|迅速|快捷",
+    "由于|因为|鉴于",
+    "important|essential|significant|critical",
+    "use|apply|employ",
+    "good|fine|excellent|sound",
+    "show|display|demonstrate|present",
+    "quick|fast|rapid",
+    "improve|enhance|refine",
+    "begin|start|initiate",
+    "finish|complete|conclude",
+    "help|assist|support",
+    "result|outcome|effect",
+    "clear|plain|explicit"
+]
+
+private fun synonymOptions(text: String): Array<WordChoice> {
+    val list = ArrayList<WordChoice>()
+    for (group in synonyms) {
+        val terms = group.split('|')
+        var matched = false
+        for (word in terms)
+            if (word == text.lowercaseAscii()) matched = true
+        if (matched)
+            for (word in terms)
+                if (word != text.lowercaseAscii()) list.add(WordChoice(word, word))
+    }
+    return list.toArray()
+}
+
+private fun definitions(doc: Story): Array<CheckItem> {
+    val found = ArrayList<CheckItem>()
+    for (row in paragraphs(doc.input)) {
+        val line = doc.text(row)
+        if (line.contains("系指") ||
+            line.contains("是指") ||
+            line.contains("指的是") ||
+            line.contains("定义为") ||
+            line.contains("以下简称") ||
+            line.lowercaseAscii().contains(" means ")
+        )
+            found.add(CheckItem(row, excerpt(line)))
+    }
+    return found.toArray()
+}
+
+private struct Comparison(val original: ByteRange, val proposed: ByteRange)
+
+private fun compareText(a: Story, b: Story): Array<Comparison> {
+    val aa = paragraphs(a.input)
+    val bb = paragraphs(b.input)
+    val result = ArrayList<Comparison>()
+    val limit = 1600000L
+    if (aa.size > limit / (bb.size + 1L)) throw IllegalArgumentException(Some("段落较多，请选择部分文字进行比较"))
+    val left = Array<String>(aa.size) { i -> a.input.index.slice(aa[i]) }
+    val right = Array<String>(bb.size) { i -> b.input.index.slice(bb[i]) }
+    val stride = bb.size + 1L
+    val score = MutableArray<Long>((aa.size + 1L) * stride) { _ -> 0L }
+    var i = aa.size
+    while (i > 0L) {
+        i -= 1L
+        var j = bb.size
+        while (j > 0L) {
+            j -= 1L
+            val k = i * stride + j
+            score[k] = if (left[i] == right[j])
+                score[k + stride + 1L] + 1L
+            else
+                maxSize(score[k + 1L], score[k + stride])
+        }
+    }
+    fun span(
+        rows: Array<ByteRange>,
+        first: Long,
+        until: Long,
+        size: Long,
+        tail: Boolean
+    ): ByteRange {
+        val begin = if (first >= rows.size) size else rows[first].start
+        val end = if (until >= rows.size) size else rows[until].start
+        return ByteRange(if (tail && first > 0L && first < until) begin - 1L else begin, end)
+    }
+    var j = 0L
+    while (i < aa.size || j < bb.size) {
+        if (i < aa.size && j < bb.size && left[i] == right[j]) {
+            i += 1L;
+            j += 1L;
+            continue
+        }
+        val x = i
+        val y = j
+        while (i < aa.size || j < bb.size) {
+            if (i < aa.size && j < bb.size && left[i] == right[j]) break
+            val k = i * stride + j
+            if (j == bb.size || (i < aa.size && score[k + stride] >= score[k + 1L]))
+                i += 1L
+            else
+                j += 1L
+        }
+        val tail = i == aa.size && j == bb.size && (x == i || y == j)
+        result.add(Comparison(span(aa, x, i, a.length, tail), span(bb, y, j, b.length, tail)))
+    }
+    return result.toArray()
+}
+
+private fun reviewList(
+    f: ToolFields,
+    list: ArrayList<WordChoice>,
+    id: String,
+    hint: String
+): WordForm {
+    if (list.size == 0L)
+        throw IllegalArgumentException(Some("没有符合条件的" + f.title.substringBefore("窗格")))
+    return f.form(hint, list.toArray(), id)
+}
+
+internal fun reviewForm(e: Editor, f: ToolFields, id: String): WordForm {
+    val doc = e.doc
+    val options = e.viewOptions
+    val list = ArrayList<WordChoice>()
+    when (f.title) {
+        case "标记选项" -> {
+            f.toggle("comments", "显示批注", options.showComments)
+            f.pick("mode", "修订标记", "all=所有标记|simple=简要标记|none=无标记", options.revisionMode)
+            f.pick("kind", "类型", "=全部类型|插入|删除|替换|格式", options.revisionKind)
+            list.add(WordChoice("", "所有作者"))
+            val used = HashMap<String, Boolean>()
+            for (c in doc.changes)
+                if (c.author != "" && used[c.author] == None) {
+                    list.add(WordChoice(c.author, c.author))
+                    used[c.author] = true
+                }
+            f.options("author", "作者", list.toArray(), options.revisionAuthor)
+            return f.form("仅影响当前编辑视图和审阅列表。")
+        }
+
+        case "批注窗格" -> {
+            var text = ""
+            var original = ""
+            for (i in 0L..<doc.notes.size)
+                if (doc.notes[i].kind == NoteKind.Comment) {
+                    val n = doc.notes[i]
+                    val key = i.toString()
+                    list.add(WordChoice(key, n.author + " · " + excerpt(noteSummary(n))))
+                    if (key == id || (id == "" && list.size == 1L)) {
+                        text = noteSummary(n)
+                        original = n.text
+                    }
+                }
+            f.pick("op", "操作", "go=定位|edit=编辑|reply=回复|resolve=解决或重新打开|remove=删除")
+            f.text("message", "批注内容", original)
+            f.text("reply", "回复")
+            return reviewList(f, list, id, shortLabel(text, 260L))
+        }
+
+        case "上一批注" -> return f.form("定位到上一条批注，文首时转到最后一条。")
+
+        case "审阅窗格" -> {
+            var preview = ""
+            for (i in 0L..<doc.changes.size) {
+                val item = doc.changes[i]
+                if (!options.matches(item)) continue
+                list.add(WordChoice(i.toString(), changeLabel(doc, item)))
+                if (i.toString() == id || (id == "" && list.size == 1L)) {
+                    preview = "原文 “" +
+                        shortLabel(item.before.text(), 92L) +
+                        "”　修订后 “" +
+                        shortLabel(doc.text(item.range), 92L) +
+                        "”"
+                }
+            }
+            f.pick("op", "操作", "go=定位|accept=接受|reject=拒绝")
+            return reviewList(f, list, id, list.size.toString() + " 处修订　" + preview)
+        }
+
+        case "检查辅助功能" -> {
+            val issues = doc.barriers()
+            for (i in 0L..<issues.size)
+                list
+                    .add(
+                        WordChoice(
+                            i.toString(),
+                            issues[i].reason + " · " + excerpt(doc.text(issues[i].range))
+                        )
+                    )
+            if (list.size == 0L) return f.form("未发现明显问题。仍需人工核对阅读顺序、图片说明和颜色。")
+            return f.form("检查标题层级、表头、替代文字、链接描述和浅色文字，选择一项可定位。", list.toArray(), id)
+        }
+
+        case "定义条款" -> {
+            val terms = definitions(doc)
+            for (i in 0L..<terms.size)
+                list.add(WordChoice(i.toString(), terms[i].reason))
+            return reviewList(f, list, id, "按“是指”“定义为”“以下简称”等关键词查找本文中的定义。")
+        }
+
+        case "同义词库" -> {
+            val term = doc.text(e.range).trim()
+            if (term == "") throw IllegalArgumentException(Some("请先选中一个词"))
+            val words = synonymOptions(term)
+            if (words.size == 0L) throw IllegalArgumentException(Some("本地词库未收录这个词"))
+            f.options("word", "替换为", words)
+            return f.form("本地词库 · " + term)
+        }
+
+        else -> {
+            val other = options.comparison
+            if (other?.length == None) {
+                f.text("other", "要与选区比较的文本")
+                f.pick("op", "操作", "track=以修订方式合并|apply=替换选区")
+                return f.form("当前内容　" + excerpt(doc.text(e.range)) + "。可粘贴修订后的文字。")
+            }
+            val differences = compareText(doc, other!!)
+            var hint = ""
+            for (i in 0L..<differences.size) {
+                val diff = differences[i]
+                val a = doc.text(diff.original)
+                val b = other!!.text(diff.proposed)
+                list
+                    .add(
+                        WordChoice(
+                            i.toString(),
+                            (i + 1L).toString() + " · " + excerpt(a) + " → " + excerpt(b)
+                        )
+                    )
+                if (id == i.toString() || (id == "" && i == 0L))
+                    hint = "原文　" + shortLabel(a, 80L) + "　新文　" + shortLabel(b, 80L)
+            }
+            if (list.size == 0L) return f.form("两份文档的正文文字相同。未比较格式和嵌入对象。")
+            f.pick("op", "操作", "go=定位|track=以修订方式合并本处|all=以修订方式合并全部")
+            return f.form(list.size.toString() + " 处正文变化　" + hint, list.toArray(), id)
+        }
+    }
+}
+
+internal fun applyReview(e: Editor, name: String, id: String, d: WordFormValues) {
+    val doc = e.doc
+    val i = id.toLongOrNone() ?: -1L
+    val operation = d.text("op")
+    when (name) {
+        case "上一批注" -> {
+            val comments = ArrayList<Note>()
+            for (note in doc.notes)
+                if (note.kind == NoteKind.Comment) comments.add(note)
+            val sorted = comments.sortedBy<Note, Long> { n -> n.range.start }.toArray()
+            if (sorted.size == 0L) throw IllegalArgumentException(Some("文档中没有批注"))
+            var at = sorted.size - 1L
+            for (j in 0L..<sorted.size)
+                if (sorted[j].range.start < e.range.start) at = j
+            e.select(sorted[at].range)
+        }
+
+        case "批注窗格" -> {
+            val n = doc.notes[i]
+            e.select(n.range)
+            if (operation != "go") {
+                val details = docxReplies(n.replies, n.author, n.replyDetails)
+                val next = when (operation) {
+                    case "resolve" -> n.{resolved: !n.resolved}
+                    case "edit" -> n.{text: d.required("message")}
+
+                    case "reply" -> {
+                        val text = d.required("reply")
+                        val replies = Array<DocxReply>(details.size + 1L) { k ->
+                            if (k == details.size) DocxReply(text, e.review.author) else details[k]
+                        }
+                        n.{
+                            resolved: false,
+                            replies: if (n.replies == "") text else n.replies + "\n" + text,
+                            replyDetails: replies
+                        }
+                    }
+
+                    else -> n
+                }
+                val notes = ArrayList<Note>()
+                for (j in 0L..<doc.notes.size)
+                    if (j != i)
+                        notes.add(doc.notes[j])
+                    else if (operation != "remove") notes.add(next)
+                e.updateNotes(notes.toArray())
+            }
+        }
+
+        case "审阅窗格" -> {
+            e.select(doc.changes[i].range)
+            if (operation != "go") {
+                val _ = e.resolveReview(operation == "accept")
+            }
+        }
+
+        case "同义词库" -> e.type(d.text("word"))
+        case "检查辅助功能" -> if (i >= 0L) e.select(doc.barriers()[i].range)
+        case "定义条款" -> e.select(definitions(doc)[i].range)
+
+        case "比较文本" -> {
+            val other = e.viewOptions.comparison
+            if (other?.length == None) {
+                e.review.tracking = operation == "track" || e.tracking
+                e.type(d.required("other", 65536L))
+            } else if (i >= 0L) {
+                val changes = compareText(doc, other!!)
+                if (operation == "go")
+                    e.select(changes[i].original)
+                else {
+                    e.review.tracking = true
+                    for (k in 0L..<changes.size) {
+                        val j = changes.size - 1L - k
+                        if (operation != "all" && i != j) continue
+                        val change = changes[j]
+                        e.select(change.original)
+                        if (change.proposed.start == change.proposed.end)
+                            e.type("")
+                        else
+                            e.paste(other!!.sliceStory(change.proposed))
+                    }
+                }
+            }
+        }
+
+        else -> throw IllegalArgumentException()
+    }
+}

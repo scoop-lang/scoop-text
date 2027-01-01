@@ -33,10 +33,20 @@ public fun openFonts(): SkiaFonts = openPlatformFonts(
 
 public fun engine(faces: SkiaFonts): LayoutEngine = faces
     .engine(
-        EngineOptions(fontMode = FontMode.Platform, missingGlyph = MissingGlyphPolicy.Placeholder)
+        EngineOptions(
+            fontMode = FontMode.Platform,
+            missingGlyph = MissingGlyphPolicy.Placeholder,
+            hyphenators = wordHyphenators(),
+            allowDegradation = true
+        )
     )
 
 public fun engine(pack: FontPack): LayoutEngine = skiaEngine(
     pack,
-    EngineOptions(fontMode = FontMode.Platform, missingGlyph = MissingGlyphPolicy.Placeholder)
+    EngineOptions(
+        fontMode = FontMode.Platform,
+        missingGlyph = MissingGlyphPolicy.Placeholder,
+        hyphenators = wordHyphenators(),
+        allowDegradation = true
+    )
 )

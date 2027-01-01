@@ -1,0 +1,175 @@
+package scoop.office.docx
+
+import scoop.xml.*
+import scoop.text.*
+
+internal val word2010NS = "http://schemas.microsoft.com/office/word/2010/wordml"
+
+/** Character effects are independent from the foreground and the character style.
+ * Empty OpenType settings leave feature selection up to the font. */
+public struct DocxTypography(
+    val outline: Boolean = false,
+    val shadow: Boolean = false,
+    val reflection: Boolean = false,
+    val glow: Boolean = false,
+    val accent: String = "",
+    val numForm: String = "",
+    val numSpacing: String = "",
+    val ligatures: String = "",
+    val stylisticSet: Long = 0L,
+    val line: String = "single",
+    val lineColor: String = "",
+    val border: String = "",
+    val shade: String = "",
+    val scale: Long = 100L
+)
+
+private fun XmlElement.modern(key: String): XmlElement {
+    for (e in elements())
+        if (e.localName == key && e.namespaceUri == Some(word2010NS)) return e
+    return emptyElement
+}
+
+private fun XmlElement.modernAttr(key: String, base: String): String = attributeNS(
+    Some(word2010NS),
+    key
+) ?:
+    attr(key, base)
+
+internal fun XmlElement.hasTypography(): Boolean {
+    for (e in elements()) {
+        if (e.namespaceUri == Some(word2010NS)) return true
+        if (e.isWord() && "|u|shadow|outline|bdr|shd|w|".contains("|" + e.localName + "|"))
+            return true
+    }
+    return false
+}
+
+internal fun XmlElement.typography(base: DocxTypography): DocxTypography {
+    if (!hasTypography()) return base
+    val edge = modern("textOutline")
+    val light = modern("glow")
+    val stroke = edge.modern("solidFill").modern("srgbClr")
+    val effect = stroke.modernAttr("val", light.modern("srgbClr").modernAttr("val", base.accent))
+    val line = child("u").attr("val", base.line)
+    val frame = child("bdr")
+    val shade = child("shd").attr("fill", base.shade)
+    val set = modern("stylisticSets").modern("stylisticSet")
+    val scale = child("w").number("val", base.scale)
+    return DocxTypography(
+        if (edge.name == "_") on("outline", base.outline) else edge.modern("noFill").name == "_",
+        modern("shadow").name != "_" || on("shadow", base.shadow),
+        modern("reflection").name != "_" || base.reflection,
+        light.name != "_" || base.glow,
+        effect,
+        modern("numForm").modernAttr("val", base.numForm),
+        modern("numSpacing").modernAttr("val", base.numSpacing),
+        modern("ligatures").modernAttr("val", base.ligatures),
+        set.modernAttr("id", "").toLongOrNone() ?: base.stylisticSet,
+        if (line == "none") "single" else line,
+        child("u").attr("color", base.lineColor),
+        if (frame.name == "_")
+            base.border
+        else if (frame.attr("val") == "none") "" else frame.attr("color", "auto"),
+        if (shade == "auto") "" else shade,
+        if (scale in 1L..600L) scale else 100L
+    )
+}
+
+internal fun XmlElement.paragraphBorder(fallback: String): String {
+    val sides = child("pBdr")
+    if (sides.name == "_") return fallback
+    for (side in sides.elements()) {
+        val kind = side.attr("val")
+        if (kind != "nil" && kind != "none" && kind != "") return side.attr("color", "auto")
+    }
+    return ""
+}
+
+private fun prop(key: String, value: String): XmlAttribute = XmlAttribute("w:" + key, value)
+
+private fun opt(key: String, value: String): XmlAttribute = XmlAttribute("w14:" + key, value)
+
+private fun XmlWriter.edge(key: String, color: String) {
+    emptyElement(
+        "w:" + key,
+        [prop("val", "single"), prop("color", color), prop("space", "1"), prop("sz", "6")]
+    )
+}
+
+private fun XmlWriter.shade(fill: String) {
+    if (fill != "") emptyElement("w:shd", [prop("val", "clear"), prop("fill", fill)])
+}
+
+internal fun XmlWriter.writeFrame(p: DocxParagraphStyle) {
+    if (p.dropLines in 2L..10L)
+        emptyElement(
+            "w:framePr",
+            [prop("dropCap", "drop"), prop("lines", p.dropLines.toString()), prop("wrap", "around")]
+        )
+    if (p.border != "") {
+        startElement("w:pBdr")
+        for (side in ["top", "left", "bottom", "right"])
+            edge(side, p.border)
+        endElement()
+    }
+    shade(p.fill)
+}
+
+internal fun XmlWriter.characterFrame(t: DocxTypography) {
+    if (t.border != "") edge("bdr", t.border)
+    shade(t.shade)
+}
+
+internal fun XmlWriter.writeTypography(t: DocxTypography) {
+    val color = if (t.accent.charLength == 6L && t.accent.toLongOrNone(16) != None)
+        t.accent
+    else
+        "417BC8"
+    if (t.glow) {
+        startElement("w14:glow", [opt("rad", "50800")])
+        emptyElement("w14:srgbClr", [opt("val", color)])
+        endElement()
+    }
+    if (t.shadow) {
+        startElement(
+            "w14:shadow",
+            [opt("blurRad", "25400"), opt("dist", "25400"), opt("dir", "2700000")]
+        )
+        startElement("w14:srgbClr", [opt("val", "333333")])
+        emptyElement("w14:alpha", [opt("val", "45000")])
+        endElement()
+        endElement()
+    }
+    if (t.reflection)
+        emptyElement(
+            "w14:reflection",
+            [
+                opt("blurRad", "6350"),
+                opt("stA", "45000"),
+                opt("endA", "0"),
+                opt("endPos", "60000"),
+                opt("sy", "-100000"),
+                opt("dir", "5400000"),
+                opt("algn", "bl")
+            ]
+        )
+    if (t.outline) {
+        startElement(
+            "w14:textOutline",
+            [opt("w", "12700"), opt("cap", "rnd"), opt("cmpd", "sng"), opt("algn", "ctr")]
+        )
+        startElement("w14:solidFill")
+        emptyElement("w14:srgbClr", [opt("val", color)])
+        endElement()
+        endElement()
+    }
+    if (t.ligatures != "") emptyElement("w14:ligatures", [opt("val", t.ligatures)])
+    if (t.numForm != "") emptyElement("w14:numForm", [opt("val", t.numForm)])
+    if (t.numSpacing != "") emptyElement("w14:numSpacing", [opt("val", t.numSpacing)])
+    if (t.stylisticSet in 1L..20L) {
+        startElement("w14:stylisticSets")
+        emptyElement("w14:stylisticSet", [opt("id", t.stylisticSet.toString()), opt("val", "1")])
+        endElement()
+    }
+}

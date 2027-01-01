@@ -82,6 +82,21 @@ internal fun chapterRevision(
                 order.add(j)
         if (i < rows.size && (i < a || i >= end)) order.add(i)
     }
+    return reorderParagraphs(state, order.toArray(), a, end, dest, depth, revision)
+}
+
+/** Use the chapter move remapping rules for paragraph sorting as well. */
+internal fun reorderParagraphs(
+    state: Revision,
+    order: Array<Long>,
+    a: Long,
+    end: Long,
+    dest: Long,
+    depth: Long,
+    revision: Long
+): ChapterMove? {
+    val doc = state.doc
+    val rows = paragraphs(doc.input)
     val delta = MutableArray<Long>(rows.size) { _ -> 0L }
     val buffer = RichBuffer()
     val tabs = ArrayList<Long>()

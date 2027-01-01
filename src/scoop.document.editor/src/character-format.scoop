@@ -28,7 +28,7 @@ internal fun scriptStyle(style: RunStyle, name: String, pixels: Double): RunStyl
         return style.{
             font: style.font.{size: pixels},
             baselineShift: if (wordScript(style) == "") style.baselineShift else 0.0,
-            paintId: style.paintId and (wordScriptFlag - 1L)
+            paintId: style.paintId and -4294967297L
         }
     return style.{
         font: style.font.{size: pixels * wordScriptScale},
@@ -67,5 +67,15 @@ public fun applyWordColor(editor: Editor, hex: String) {
         if (c !in '0'..'9' && c !in 'a'..'f' && c !in 'A'..'F')
             throw IllegalArgumentException(Some("字色须为六位 RGB 十六进制"))
     val ink = if (hex == "") 0L else wordRgbFlag + hex.toLongOrNone(16)!! * 64L
-    editor.format { style -> style.{paintId: ink + (style.paintId and (wordScriptFlag + 56L))} }
+    editor.format { style -> style.{paintId: ink + (style.paintId and keepDecorations)} }
+}
+
+public fun applyWordFamily(editor: Editor, name: String) {
+    editor
+        .format { style ->
+            // DOCX has separate Latin and East Asian font slots. Assign both
+            // when a user explicitly chooses one family for a mixed selection.
+            val names = if (name == "sans-serif") ["sans-serif"] else [name, name, "sans-serif"]
+            style.{font: style.font.{families: names}}
+        }
 }

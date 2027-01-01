@@ -22,7 +22,8 @@ public struct DocxFont(
     /** Word uses the original point size with superscript or subscript. Manual position is separate. */
     val script: String = "",
     val characterStyle: String = "",
-    val direct: Long = 0L
+    val direct: Long = 0L,
+    val typography: DocxTypography = DocxTypography()
 )
 
 /** DrawingML source rectangle in thousandths of a percent. Negative
@@ -62,7 +63,8 @@ public struct DocxShape(
     val stroke: Boolean = true,
     val fill: Boolean = true,
     val arrows: Boolean = false,
-    val dash: Boolean = false
+    val dash: Boolean = false,
+    val color: String = ""
 ) {
     /** The legacy page number frame contains a PAGE field and a cached result. */
     public val pageNumber: Boolean
@@ -95,7 +97,8 @@ public struct DocxPicture(
     val alignX: String,
     val alignY: String,
     val crop: DocxCrop = DocxCrop(),
-    val art: DocxArt? = None
+    val art: DocxArt? = None,
+    val rotation: Long = 0L
 )
 
 /** Each Word reply has its own author and may contain multiple paragraphs. */
@@ -153,7 +156,12 @@ public struct DocxRun(
     val embedded: OfficeObject? = None,
     val marker: DocxMarker? = None,
     /** Self-contained Office Math XML, preserved when the equation is unchanged. */
-    val equation: String = ""
+    val equation: String = "",
+    val rubyText: String = "",
+    val rubyFont: DocxFont? = None,
+    val previousFont: DocxFont? = None,
+    val revisionAuthor: String = "",
+    val revisionDate: String = ""
 )
 
 public struct DocxLevel(
@@ -208,10 +216,19 @@ public struct DocxParagraphStyle(
     val firstLineChars: Double? = None,
     val mirrorIndents: Boolean = false,
     val adjustRightInd: Boolean = true,
-    val collapsed: Boolean = false
+    val collapsed: Boolean = false,
+    val border: String = "",
+    val fill: String = "",
+    val dropLines: Long = 0L
 )
 
-public struct DocxParagraph(val style: DocxParagraphStyle, val runs: Array<DocxRun>)
+public struct DocxParagraph(
+    val style: DocxParagraphStyle,
+    val runs: Array<DocxRun>,
+    val previousStyle: DocxParagraphStyle? = None,
+    val revisionAuthor: String = "",
+    val revisionDate: String = ""
+)
 
 public struct DocxCell(
     val paragraphs: Array<DocxParagraph>,
@@ -278,7 +295,8 @@ public struct DocxSection(
     val gridInTables: Boolean = false,
     val numberFormat: String = "",
     /** Signed change to the standard character pitch in 1/4096 pt. */
-    val charSpace: Long = 0L
+    val charSpace: Long = 0L,
+    val lineNumberStep: Long = 0L
 )
 
 /** Formatting of a built-in footnote or endnote rule, separate from numbered notes. */
@@ -299,5 +317,9 @@ public struct DocxDocument(
     val styles: DocxStyleSheet? = None,
     val characterSpacingControl: String = "",
     /** Font families supplied with the document, for compatibility metrics. */
-    val embeddedFonts: Array<String> = []
+    val embeddedFonts: Array<String> = [],
+    val autoHyphenation: Boolean = false,
+    val sources: Array<DocxSource> = [],
+    val footnoteFormat: String = "",
+    val endnoteFormat: String = ""
 )

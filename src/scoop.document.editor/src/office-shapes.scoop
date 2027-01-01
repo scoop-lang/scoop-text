@@ -44,8 +44,16 @@ internal fun Studio.paintShapes(canvas: Canvas, art: DocxArt?, box: Rect): Boole
                 continue
             }
             if (rect.width <= 0.0 || rect.height <= 0.0) continue
-            if (shape.fill) canvas.drawRect(rect, Paint(Color.White))
-            if (shape.stroke) canvas.drawRect(rect, pen)
+            fun outline(brush: Paint) {
+                if (shape.kind == 3L)
+                    canvas.drawOval(rect, brush)
+                else if (shape.kind == 2L)
+                    canvas.drawRoundRect(rect, 6.0, 6.0, brush)
+                else
+                    canvas.drawRect(rect, brush)
+            }
+            if (shape.fill) outline(Paint(rgb(shape.color.toLongOrNone(16) ?: 0xFFFFFFL)))
+            if (shape.stroke) outline(pen)
             val text = shape.text.trim()
             if (text == "") continue
             val lines = if (rect.height > rect.width && text.charLength == 2L)

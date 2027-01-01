@@ -1,0 +1,465 @@
+package scoop.document.editor
+
+import scoop.text.*
+import scoop.text.layout.*
+import scoop.office.docx.*
+
+private val colors = "C7E0FB=浅蓝|C1E9D8=薄荷绿|F9D6C9=浅橙|E6DAF5=淡紫|FFE8A3=淡黄|FFFFFF=白色|D6DCE3=浅灰"
+
+private val wraps = "wrapSquare=四周型|wrapTopAndBottom=上下型|front=浮于文字上方|back=衬于文字下方"
+
+private val positions = "manual=按坐标|left=左对齐|center=水平居中|right=右对齐|top=顶端对齐|middle=垂直居中|bottom=底端对齐"
+
+private fun objectNames(items: Array<FloatBox>): Array<WordChoice> {
+    if (items.size == 0L) throw IllegalArgumentException(Some("请先插入图片、形状或文本框"))
+    return Array<WordChoice>(items.size) { i ->
+        val box = items[i]
+        val name = if (box.caption != "")
+            excerpt(box.caption)
+        else if (box.image != "") "图片" else "图形"
+        WordChoice(i.toString(), (i + 1L).toString() + " · " + name)
+    }
+}
+
+internal fun artForm(e: Editor, f: ToolFields, id: String): WordForm {
+    val items = e.doc.paper.objects
+    val edit = f.title == "选择窗格" || f.title == "排列对象" || f.title == "组合对象"
+    if (edit) {
+        val options = objectNames(items)
+        var current = items.size - 1L
+        for (i in 0L..<items.size)
+            if (items[i].anchor == Some(e.range.start)) current = i
+        val index = id.toLongOrNone() ?: current
+        if (index !in 0L..<items.size) throw IllegalArgumentException(Some("请重新选择对象"))
+        val box = items[index]
+        if (f.title == "组合对象") {
+            f.pick("op", "操作", "group=组合|split=取消组合")
+            f.options("other", "另一个对象", options, if (index == 0L) "1" else "0")
+            return f.form("将同一坐标系中的矢量对象组合成可一起移动的图形，或拆分已有组合。", options, index.toString())
+        }
+        f
+            .pick(
+                "op",
+                "操作",
+                if (f.title == "选择窗格")
+                    "go=定位到锚点|edit=应用属性|up=前移一层|down=后移一层|top=置于顶层|bottom=置于底层|delete=删除"
+                else
+                    "edit=应用属性|up=前移一层|down=后移一层|top=置于顶层|bottom=置于底层|delete=删除"
+            )
+        f.text("name", "名称和替代文字", box.caption)
+        if (box.art?.parts?.size == Some(1L) || !box.hasPicture)
+            f.text("text", "框内文字", if (box.hasPicture) box.art!!.parts[0L].text else box.caption)
+        f.pick("position", "对象对齐", positions)
+        f
+            .pick(
+                "coordinate",
+                "定位基准",
+                "paragraph=随段落移动|page=页面",
+                if (box.relativeY == "page") "page" else "paragraph"
+            )
+        f
+            .pick(
+                "wrap",
+                "文字环绕",
+                wraps,
+                if (box.wrap == "wrapNone") (if (box.foreground) "front" else "back") else box.wrap
+            )
+        f.number("x", "水平位置（磅）", box.bounds.x * 0.75)
+        f.number("y", "垂直位置（磅）", box.bounds.y * 0.75)
+        f.number("w", "宽度（磅）", box.bounds.width * 0.75)
+        f.number("h", "高度（磅）", box.bounds.height * 0.75)
+        f.text("rotation", "顺时针旋转（度）", box.rotation.toString())
+        return f.form("按从后到前的顺序列出浮动对象。选择对象后可更改位置、大小和环绕。", options, index.toString())
+    }
+    when (f.title) {
+        case "形状" -> {
+            f.pick("kind", "形状", "1=矩形|2=圆角矩形|3=椭圆|20=直线|arrow=箭头|text=文本框")
+            f.text("text", "图形文字", "")
+        }
+
+        case "图标" -> f.pick("text", "图标", "★|✓|✕|⚑|☎|✉|☀|☁|☂|♥|♬|∞|☑|▲|◆|✦|⚠")
+
+        case "SmartArt" -> {
+            f.pick("kind", "布局", "flow=横向流程|stack=垂直列表|tree=层级关系")
+            f.text("nodes", "节点文字（用逗号分隔）", "准备,执行,检查")
+        }
+
+        else -> {
+            f.pick("kind", "图表类型", "bars=柱形图|rows=条形图|line=折线图")
+            f.text("nodes", "分类（用逗号分隔）", "第一季度,第二季度,第三季度")
+            f.text("values", "数据（用逗号分隔）", "24,56,42")
+        }
+    }
+    val small = f.title == "图标"
+    val diagram = f.title == "图表" || f.title == "SmartArt"
+    f.pick("color", "填充颜色", colors)
+    f.text("name", "替代文字", f.title)
+    f.text("w", "宽度（磅）", if (small) "32" else if (diagram) "300" else "120")
+    f.text("h", "高度（磅）", if (small) "32" else if (diagram) "148" else "56")
+    f.pick("wrap", "环绕方式", wraps, if (diagram) "wrapTopAndBottom" else "wrapSquare")
+    return f
+        .form(
+            if (diagram) "根据输入生成可拆分的矢量图形。另存 DOCX 后可在 Word 中编辑各个形状。" else "在当前段落插入矢量图形，使用排列对象调整布局。"
+        )
+}
+
+private fun labels(raw: String): Array<String> {
+    val list = raw.replace("，", ",").split(',')
+    if (list.size !in 2L..16L) throw IllegalArgumentException(Some("请填写 2 至 16 项数据"))
+    return Array<String>(list.size) { i ->
+        val item = list[i].trim()
+        if (item == "" || item.charLength > 50L)
+            throw IllegalArgumentException(Some("分类名称请填写 1 至 50 个字符"))
+        item
+    }
+}
+
+private fun diagram(d: WordFormValues, w: Double, h: Double, chart: Boolean): Array<DocxShape> {
+    val names = labels(d.required("nodes"))
+    val kind = d.text("kind")
+    val count = names.size.toDouble()
+    val out = ArrayList<DocxShape>()
+    val color = d.text("color")
+    if (w < 60.0 || h < 36.0) throw IllegalArgumentException(Some("图形区域太小，请增加宽度或高度"))
+    if (chart) {
+        val raw = labels(d.required("values"))
+        if (names.size != raw.size) throw IllegalArgumentException(Some("分类数与数值数量不同"))
+        var peak = 0.0
+        val numbers = ArrayList<Double>()
+        for (s in raw) {
+            val n = s.toDoubleOrNone() ?: throw IllegalArgumentException(Some("请输入数值"))
+            if (!n.isFinite() || n < 0.0) throw IllegalArgumentException(Some("请输入有限的非负数"))
+            numbers.add(n)
+            if (n > peak) peak = n
+        }
+        if (peak <= 0.0) throw IllegalArgumentException(Some("请至少输入一个正数"))
+        val dx = w / count
+        val dy = h / count
+        var last = 0.0
+        for (i in 0L..<names.size) {
+            val l = i.toDouble()
+            val value = numbers[i] / peak
+            if (kind == "rows") {
+                out.add(DocxShape(1L, 0.0, l * dy, w * 0.3, dy, names[i], false, false))
+                out
+                    .add(
+                        DocxShape(
+                            1L,
+                            w * 0.30,
+                            (l + 0.12) * dy,
+                            w * 0.55 * value + 0.1,
+                            dy * 0.76,
+                            "",
+                            false,
+                            true,
+                            color = color
+                        )
+                    )
+                out.add(DocxShape(1L, w * 0.85, l * dy, w * 0.15, dy, raw[i], false, false))
+            } else {
+                val y = (h - 32.0) * (1.0 - value) + 14.0
+                if (kind == "bars")
+                    out
+                        .add(
+                            DocxShape(
+                                1L,
+                                (l + 0.16) * dx,
+                                y,
+                                dx * 0.68,
+                                h - 17.0 - y,
+                                "",
+                                false,
+                                true,
+                                color = color
+                            )
+                        )
+                else {
+                    if (i > 0L) out.add(DocxShape(20L, (l - 0.5) * dx, last, dx, y - last))
+                    out
+                        .add(
+                            DocxShape(
+                                3L,
+                                (l + 0.5) * dx - 2.5,
+                                y - 2.5,
+                                5.0,
+                                5.0,
+                                "",
+                                true,
+                                true,
+                                color = color
+                            )
+                        )
+                }
+                out.add(DocxShape(1L, l * dx, y - 14.0, dx, 13.0, raw[i], false, false))
+                out.add(DocxShape(1L, l * dx, h - 16.0, dx, 16.0, names[i], false, false))
+                last = y
+            }
+        }
+    } else {
+        val dx = if (kind == "tree") w / (count - 1.0) else w / count
+        val dy = h / count
+        for (i in 0L..<names.size) {
+            val l = i.toDouble()
+            if (kind == "tree") {
+                if (i == 0L)
+                    out
+                        .add(
+                            DocxShape(
+                                2L,
+                                w * 0.3,
+                                0.0,
+                                w * 0.4,
+                                h * 0.32,
+                                names[i],
+                                true,
+                                true,
+                                color = color
+                            )
+                        )
+                else {
+                    out.add(DocxShape(20L, w * 0.5, h * 0.32, (l - 0.5) * dx - w * 0.5, h * 0.36))
+                    out
+                        .add(
+                            DocxShape(
+                                2L,
+                                (l - 0.96) * dx,
+                                h * 0.68,
+                                dx * 0.92,
+                                h * 0.32,
+                                names[i],
+                                true,
+                                true,
+                                color = color
+                            )
+                        )
+                }
+            } else if (kind == "stack")
+                out
+                    .add(
+                        DocxShape(
+                            2L,
+                            0.0,
+                            (l + 0.05) * dy,
+                            w,
+                            dy * 0.9,
+                            names[i],
+                            true,
+                            true,
+                            color = color
+                        )
+                    )
+            else {
+                out
+                    .add(
+                        DocxShape(
+                            2L,
+                            l * dx,
+                            h * 0.15,
+                            dx * 0.8,
+                            h * 0.7,
+                            names[i],
+                            true,
+                            true,
+                            color = color
+                        )
+                    )
+                if (i < names.size - 1L)
+                    out.add(DocxShape(20L, (l + 0.8) * dx, h * 0.5, dx * 0.2, 0.0, arrows = true))
+            }
+        }
+    }
+    return out.toArray()
+}
+
+private fun FloatBox.placed(wrapMode: String): FloatBox = this.{
+    wrap: if (wrapMode == "front" || wrapMode == "back") "wrapNone" else wrapMode,
+    foreground: wrapMode != "back"
+}
+
+private fun Editor.addBox(box: FloatBox) {
+    val p = doc.paper
+    val values = Array<FloatBox>(p.objects.size + 1L) { i ->
+        if (i == p.objects.size) box else p.objects[i]
+    }
+    setPaper(p.{objects: values})
+}
+
+private fun scaled(parts: Array<DocxShape>, sx: Double, sy: Double, text: String): Array<
+    DocxShape
+> = Array<DocxShape>(parts.size) { i ->
+    val s = parts[i]
+    s.{
+        x: s.x * sx,
+        y: s.y * sy,
+        width: s.width * sx,
+        height: s.height * sy,
+        text: if (parts.size == 1L) text else s.text
+    }
+}
+
+private fun groupObjects(e: Editor, i: Long, d: WordFormValues) {
+    val p = e.doc.paper
+    val a = p.objects[i]
+    val parts = a.art?.parts ?: throw IllegalArgumentException(Some("请选择矢量形状"))
+    val result = ArrayList<FloatBox>()
+    if (d.text("op") == "split") {
+        if (parts.size < 2L) throw IllegalArgumentException(Some("当前对象不包含组合"))
+        for (k in 0L..<p.objects.size)
+            if (k != i)
+                result.add(p.objects[k])
+            else
+                for (s in parts) {
+                    val w = if (s.width <= 0.0) 1.0 else s.width
+                    val h = if (s.height <= 0.0) 1.0 else s.height
+                    val r = LayoutRect(
+                        a.bounds.x + fromPoints(s.x),
+                        a.bounds.y + fromPoints(s.y),
+                        fromPoints(w),
+                        fromPoints(h)
+                    )
+                    result
+                        .add(
+                            a.{
+                                bounds: r,
+                                art: Some(DocxArt(0L, [], [s.{x: 0.0, y: 0.0}])),
+                                caption: s.text
+                            }
+                        )
+                }
+    } else {
+        val j = d.bounded("other", 0L, p.objects.size - 1L)
+        val b = p.objects[j]
+        if (i ==
+            j ||
+            a.relativeX !=
+            b.relativeX ||
+            a.relativeY !=
+            b.relativeY ||
+            a.rotation !=
+            0L ||
+            b.rotation !=
+            0L ||
+            a.anchor !=
+            b.anchor
+        )
+            throw IllegalArgumentException(Some("请选择锚点和定位基准相同、没有旋转的两个不同图形"))
+        if (b.art?.parts?.size == None) throw IllegalArgumentException(Some("暂时只能组合矢量形状"))
+        val x = if (a.bounds.x < b.bounds.x) a.bounds.x else b.bounds.x
+        val y = if (a.bounds.y < b.bounds.y) a.bounds.y else b.bounds.y
+        val xa = a.bounds.x + a.bounds.width
+        val xb = b.bounds.x + b.bounds.width
+        val ya = a.bounds.y + a.bounds.height
+        val yb = b.bounds.y + b.bounds.height
+        val r = LayoutRect(x, y, (if (xa > xb) xa else xb) - x, (if (ya > yb) ya else yb) - y)
+        val combined = ArrayList<DocxShape>()
+        for (box in [a, b])
+            for (s in box.art!!.parts)
+                combined
+                    .add(s.{x: s.x + (box.bounds.x - x) * 0.75, y: s.y + (box.bounds.y - y) * 0.75})
+        if (combined.size > 1024L) throw IllegalArgumentException(Some("组合中图形数量过多"))
+        val merged = a.{bounds: r, art: Some(DocxArt(0L, [], combined.toArray())), caption: "组合"}
+        for (k in 0L..<p.objects.size)
+            if (k == i) result.add(merged) else if (k != j) result.add(p.objects[k])
+    }
+    e.setPaper(p.{objects: result.toArray()})
+}
+
+internal fun applyArt(e: Editor, name: String, id: String, d: WordFormValues) {
+    val p = e.doc.paper
+    val list = p.objects
+    val i = id.toLongOrNone() ?: -1L
+    if (name == "组合对象") {
+        groupObjects(e, i, d);
+        return
+    }
+    val op = d.text("op")
+    if (i >= 0L && op != "edit") {
+        if (op == "go") {
+            e.move(Position(list[i].anchor ?: 0L));
+            return
+        }
+        val next = ArrayList<FloatBox>()
+        val at = when (op) {
+            case "up" -> minSize(list.size - 1L, i + 1L)
+            case "down" -> maxSize(0L, i - 1L)
+            case "top" -> list.size - 1L
+            case "bottom" -> 0L
+            else -> -1L
+        }
+        for (k in 0L..<list.size) {
+            if (k == at && at < i) next.add(list[i])
+            if (k != i) next.add(list[k])
+            if (k == at && at >= i) next.add(list[i])
+        }
+        e.setPaper(p.{objects: next.toArray()})
+        return
+    }
+    val w = d.number("w", 0.0, 1.0, 1600.0)
+    val h = d.number("h", 0.0, 1.0, 1600.0)
+    val wrap = d.text("wrap")
+    if (i < 0L) {
+        val kind = d.text("kind")
+        val parts = if (name == "图表" || name == "SmartArt")
+            diagram(d, w, h, name == "图表")
+        else
+            [
+                DocxShape(
+                    kind.toLongOrNone() ?: (if (kind == "arrow") 20L else 1L),
+                    0.0, 0.0, w, h, d.raw("text"), name != "图标", name != "图标" && kind != "text",
+                    kind == "arrow", color = d.text("color")
+                )
+            ]
+        val box = FloatBox(
+            0L,
+            LayoutRect(0.0, 0.0, fromPoints(w), fromPoints(h)),
+            d.raw("name"),
+            Some(e.range.start),
+            art = Some(DocxArt(0L, [], parts))
+        )
+        e.addBox(box.placed(wrap))
+        return
+    }
+    val box = list[i]
+    val byPage = d.text("coordinate") == "page"
+    val availableX = (if (byPage) p.width else p.bodyWidth) - fromPoints(w)
+    val availableY = (if (byPage) p.height else p.bodyHeight) - fromPoints(h)
+    val x = when (d.text("position")) {
+        case "left" -> 0.0
+        case "center" -> availableX * 0.5
+        case "right" -> availableX
+        else -> fromPoints(d.number("x", 0.0, -3000.0, 3000.0))
+    }
+    val y = when (d.text("position")) {
+        case "top" -> 0.0
+        case "middle" -> availableY * 0.5
+        case "bottom" -> availableY
+        else -> fromPoints(d.number("y", 0.0, -3000.0, 3000.0))
+    }
+    val art = if (box.art?.parts?.size != None)
+        Some(
+            box
+                .art!!.{
+                    parts: scaled(
+                        box.art!!.parts,
+                        fromPoints(w) / box.bounds.width,
+                        fromPoints(h) / box.bounds.height,
+                        d.raw("text")
+                    )
+                }
+        )
+    else if (!box.hasPicture)
+        Some(DocxArt(0L, [], [DocxShape(1L, 0.0, 0.0, w, h, d.raw("text"))]))
+    else
+        None
+    val next = box
+        .placed(wrap).{
+            bounds: LayoutRect(x, y, fromPoints(w), fromPoints(h)),
+            caption: d.raw("name"),
+            relativeX: if (byPage) "page" else "column",
+            relativeY: if (byPage) "page" else "paragraph",
+            art: art,
+            anchor: Some(box.anchor ?: e.range.start),
+            rotation: d.bounded("rotation", -360L, 360L)
+        }
+    e.setPaper(p.{objects: Array<FloatBox>(list.size) { k -> if (k == i) next else list[k] }})
+}

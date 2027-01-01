@@ -30,17 +30,29 @@ internal fun XmlWriter.vector(pic: DocxPicture, number: Long) {
             pic.vertical +
             ";z-index:" +
             (if (pic.behind) "-1" else "1")
-    startElement("w:pict", [attr("xmlns:v", vmlNS)])
+    if (pic.rotation != 0L) outer += ";rotation:" + (pic.rotation % 360L).toString()
+    startElement(
+        "w:pict",
+        [attr("xmlns:v", vmlNS), attr("xmlns:w10", "urn:schemas-microsoft-com:office:word")]
+    )
     if (group)
         startElement(
             "v:group",
             [
                 attr("id", base),
+                attr("alt", pic.description),
                 attr("style", outer),
                 attr("coordorigin", "0,0"),
                 attr("coordsize", unit(pic.width) + "," + unit(pic.height))
             ]
         )
+    fun wrap() {
+        if (pic.wrap == "wrapSquare" || pic.wrap == "wrapTopAndBottom")
+            emptyElement(
+                "w10:wrap",
+                [attr("type", if (pic.wrap == "wrapSquare") "square" else "topAndBottom")]
+            )
+    }
     for (i in 0L..<parts.size) {
         val p = parts[i]
         val id = attr("id", base + "_" + i.toString())
@@ -75,10 +87,12 @@ internal fun XmlWriter.vector(pic: DocxPicture, number: Long) {
             else if (p.dash) emptyElement("v:stroke", [attr("dashstyle", "dashDot")])
         } else {
             startElement(
-                "v:rect",
+                if (p.kind == 3L) "v:oval" else if (p.kind == 2L) "v:roundrect" else "v:rect",
                 [
                     id,
                     attr("style", style),
+                    attr("alt", pic.description),
+                    attr("fillcolor", if (p.color == "") "#FFFFFF" else "#" + p.color),
                     attr("stroked", if (p.stroke) "t" else "f"),
                     attr("filled", if (p.fill) "t" else "f")
                 ]
@@ -112,9 +126,13 @@ internal fun XmlWriter.vector(pic: DocxPicture, number: Long) {
                 endElement()
             }
         }
+        if (!group) wrap()
         endElement()
     }
-    if (group) endElement()
+    if (group) {
+        wrap();
+        endElement()
+    }
     endElement()
 }
 
@@ -150,7 +168,17 @@ internal fun readVector(node: XmlElement): DocxPicture? {
     for (element in node.elements()) {
         if (element.namespaceUri != Some(vmlNS)) continue
         val group = element.localName == "group"
-        if (!group && element.localName != "rect" && element.localName != "line") continue
+        if (!group &&
+            element.localName !=
+            "rect" &&
+            element.localName !=
+            "oval" &&
+            element.localName !=
+            "roundrect" &&
+            element.localName !=
+            "line"
+        )
+            continue
         val outer = element.styleMap()
         val width = vmlPoints(outer["width"] ?: "")
         val height = vmlPoints(outer["height"] ?: "")
@@ -162,7 +190,15 @@ internal fun readVector(node: XmlElement): DocxPicture? {
         if (dx <= 0.0 || dy <= 0.0) return None
         fun add(shape: XmlElement): Boolean {
             val line = shape.localName == "line"
-            if (!line && shape.localName != "rect") return false
+            if (!line &&
+                shape.localName !=
+                "rect" &&
+                shape.localName !=
+                "roundrect" &&
+                shape.localName !=
+                "oval"
+            )
+                return false
             val css = shape.styleMap()
             val start = shape.attribute("from") ?: "0,0"
             val end = shape.attribute("to") ?: "0,0"
@@ -178,13 +214,24 @@ internal fun readVector(node: XmlElement): DocxPicture? {
                 number(css["height"] ?: "0")
             val stroke = shape.first("stroke")
             val item = DocxShape(
-                if (line) 20L else 1L, if (group) left * width / dx else 0.0,
+                if (line)
+                    20L
+                else if (shape.localName == "oval")
+                    3L
+                else if (shape.localName == "roundrect") 2L else 1L, if (group)
+                    left * width / dx
+                else
+                    0.0,
                 if (group) top * height / dy else 0.0, if (group)
                     w * width / dx
                 else if (line) w else width,
                 if (group) h * height / dy else if (line) h else height, shape.caption(),
                 shape.attribute("stroked") != Some("f"), shape.attribute("filled") != Some("f"),
-                stroke.attribute("startarrow") != None, stroke.attribute("dashstyle") != None
+                stroke.attribute("startarrow") != None, stroke.attribute("dashstyle") != None,
+                if (shape.attribute("fillcolor") == Some("#FFFFFF"))
+                    ""
+                else
+                    (shape.attribute("fillcolor") ?: "").replace("#", "")
             )
             for (v in [item.x, item.y, item.width, item.height])
                 if (!v.isFinite() || v < -32768.0 || v > 32768.0) return false
@@ -193,7 +240,7 @@ internal fun readVector(node: XmlElement): DocxPicture? {
         }
         if (group) {
             for (child in element.elements())
-                if (!add(child) || parts.size > 1024L) return None
+                if (child.localName != "wrap" && (!add(child) || parts.size > 1024L)) return None
         } else if (!add(element)) return None
         if (parts.size == 0L) return None
         val floating = outer["position"] == Some("absolute")
@@ -208,10 +255,18 @@ internal fun readVector(node: XmlElement): DocxPicture? {
         val art = DocxArt(flags, [], parts.toArray())
         return Some(
             DocxPicture(
-                "drawing.vml", [], width, height, "", floating, "wrapNone", behind,
+                "drawing.vml", [], width, height, element.attribute("alt") ?: "", floating,
+                when (element.first("wrap").attribute("type") ?: "") {
+                    case "square" -> "wrapSquare"
+                    case "topAndBottom" -> "wrapTopAndBottom"
+                    else -> "wrapNone"
+                }, behind,
                 horizontal, vertical, vmlPoints(outer["margin-left"] ?: ""), vmlPoints(
                     outer["margin-top"] ?: ""
-                ), "", "", art = Some(art)
+                ), "", "", art = Some(art), rotation = (
+                    (outer["rotation"] ?: "0").toLongOrNone() ?: 0L
+                ) %
+                    360L
             )
         )
     }

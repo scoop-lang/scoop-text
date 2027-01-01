@@ -1,0 +1,184 @@
+package scoop.document.editor
+
+import scoop.json.*
+import scoop.test.*
+import scoop.office.docx.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private fun authorDoc(text: String): Editor = Editor(
+    story(plainParagraph(SourceStamp(33L, 1L), text, body))
+)
+
+private fun savedCopy(e: Editor): Editor = Editor(
+    importDocument(readDocx(exportDocument(readStory(saveStory(e.doc)))))
+)
+
+private fun perform(
+    e: Editor,
+    name: String,
+    params: String = "{}",
+    id: String = "",
+    engine: LayoutEngine? = None
+) {
+    val overrides = Json.parse(params)
+    val form = wordForm(e, name, id)
+    val data = jsonObject {
+        for (field in form.fields)
+            add(field.key, overrides[field.key] ?: JsonValue.fromString(field.value))
+    }
+    applyWordForm(e, name, form.selected, "both", data, engine)
+}
+
+private fun valueOf(e: Editor, name: String, key: String): String {
+    for (item in wordForm(e, name).fields)
+        if (item.key == key) return item.value
+    throw IllegalArgumentException(Some(key))
+}
+
+@Test
+private class AuthoringCommands {
+    @Test
+    fun everyGroupIsReachableFromTheToolkit() {
+        for (group in wordAuthoringGroups) {
+            var index = -1L
+            for (i in 0L..<tabs.size)
+                if (tabs[i] == group[0L]) index = i
+            assertTrue(index >= 0L)
+            for (i in 1L..<group.size) {
+                assertTrue(isWordForm(group[i]))
+                var found = false
+                for (name in tools[index])
+                    if (name == group[i]) found = true
+                assertTrue(found)
+            }
+        }
+    }
+    @Test
+    fun typographyAndPhoneticsSurviveClipboardStorageAndWord() {
+        val e = authorDoc("拼音 Office 123")
+        e.select(ByteRange(0L, 6L))
+        perform(e, "拼音指南", "{\"phonetic\":\"pīn yīn\"}")
+        e.select(ByteRange(7L, e.doc.length))
+        perform(
+            e,
+            "字体修饰",
+            "{\"line\":\"wave\",\"lineColor\":\"7030A0\",\"border\":\"417BC8\",\"shade\":\"FCE6E5\",\"highlight\":\"green\"}"
+        )
+        perform(
+            e,
+            "文本效果",
+            "{\"glow\":\"1\",\"liga\":\"standard\",\"num\":\"oldStyle\",\"set\":\"7\"}",
+            "13"
+        )
+        val next = savedCopy(e)
+        assertEquals(1L, next.doc.input.ruby.size)
+        assertEquals("pīn yīn", next.doc.input.ruby[0L].text)
+        next.select(ByteRange(7L, next.doc.length))
+        assertEquals("wave", valueOf(next, "字体修饰", "line"))
+        assertEquals("green", valueOf(next, "字体修饰", "highlight"))
+        assertEquals("7030A0", valueOf(next, "字体修饰", "lineColor"))
+        assertEquals("1", valueOf(next, "文本效果", "reflect"))
+        assertEquals("1", valueOf(next, "文本效果", "glow"))
+        assertEquals("oldStyle", valueOf(next, "文本效果", "num"))
+        assertEquals("7", valueOf(next, "文本效果", "set"))
+        Studio()
+            .use { studio ->
+                val book = WordLayout(studio.layout).layout(next.doc)
+                assertTrue(studio.png(book, 0L).size > 100L)
+            }
+    }
+    @Test
+    fun modalSubmissionsCheckDataAndDoNotDirtyOnFailureOrViewChanges() {
+        val e = authorDoc("abc")
+        e.select(ByteRange(0L, 3L))
+        val saved = e.documentVersion
+        perform(e, "显示编辑标记", "{\"paragraph\":\"1\"}")
+        assertTrue(e.viewOptions.showParagraphs)
+        var failed = false
+        try {
+            perform(e, "中文字号", "{\"size\":\"-1\"}")
+        } catch (_: IllegalArgumentException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(saved, e.documentVersion)
+        assertFalse(e.canUndo)
+        perform(e, "更改大小写", "{\"case\":\"upper\"}")
+        assertEquals("ABC", e.doc.input.text)
+        e.undo()
+        assertEquals("abc", e.doc.input.text)
+    }
+    @Test
+    fun dateAndBookFieldsAreLocalAndRefreshable() {
+        val e = authorDoc("Article ")
+        e.move(Position(e.doc.length))
+        e.viewOptions.localMillis = 1709164800000L
+        perform(e, "日期和时间")
+        assertTrue(e.doc.input.text.contains("2024-02-29"))
+        e.type(" ")
+        perform(
+            e,
+            "插入引文",
+            "{\"title\":\"Design\",\"author\":\"Editor\",\"year\":\"2026\",\"style\":\"numeric\"}"
+        )
+        e.type("\n")
+        perform(e, "参考文献", "{\"style\":\"numeric\"}")
+        val copy = savedCopy(e)
+        assertEquals("Design", copy.doc.paper.sources[0L].title)
+        assertEquals(3L, copy.doc.wordFields.size)
+        assertTrue(copy.doc.input.text.contains("[1]"))
+        copy.viewOptions.localMillis = 1709251200000L
+        perform(copy, "更新域")
+        assertTrue(copy.doc.input.text.contains("2024-03-01"))
+        assertTrue(copy.doc.input.text.contains("Design"))
+    }
+    @Test
+    fun editableIllustrationsHaveOneUndoStep() {
+        val e = authorDoc("Start")
+        for (name in ["图标", "图表", "SmartArt", "形状"]) {
+            perform(e, name)
+            assertTrue(e.doc.paper.objects.size > 0L)
+            val copy = savedCopy(e)
+            assertTrue(copy.doc.paper.objects.size > 0L)
+            perform(copy, "排列对象", "{\"rotation\":\"30\"}")
+            assertEquals(30L, copy.doc.paper.objects[0L].rotation)
+            e.undo()
+            assertEquals(0L, e.doc.paper.objects.size)
+        }
+    }
+    @Test
+    fun fileCopiesRemainPassiveAndCanBeRecovered() {
+        val e = authorDoc("Start")
+        e.attachFile("note.txt", "text".toByteArray())
+        val copy = savedCopy(e)
+        assertEquals("text", String.fromUtf8(copy.selectedAttachment().bytes))
+        assertFailsWith<IllegalArgumentException> {
+            e.attachFile("../test.pdf", "data".toByteArray())
+        }
+        assertFailsWith<IllegalArgumentException> { e.attachFile("test.exe", "data".toByteArray()) }
+    }
+    @Test
+    fun compareAndMergeCreatesTrackedText() {
+        val e = authorDoc("A\nB\nC")
+        val other = authorDoc("A\nOther\nC")
+        e.viewOptions.comparison = Some(other.doc)
+        perform(e, "比较文本", "{\"op\":\"all\"}")
+        assertTrue(e.doc.changes.size > 0L)
+        assertEquals(other.doc.input.text, e.doc.input.text)
+        e.undo()
+        assertEquals("A\nB\nC", e.doc.input.text)
+    }
+    @Test
+    fun pageOptionsAndSectionBoundariesSurviveSave() {
+        val e = authorDoc("Start\nEnd")
+        e.move(Position(6L))
+        perform(e, "分节符", "{\"break\":\"oddPage\"}")
+        perform(e, "页面设置", "{\"size\":\"A4\",\"direction\":\"landscape\"}")
+        perform(e, "页码", "{\"format\":\"upperRoman\"}")
+        val copy = savedCopy(e)
+        val sections = documentModel(copy.doc).sections
+        assertEquals(2L, sections.size)
+        assertTrue(sections[1L].width > sections[1L].height)
+    }
+}

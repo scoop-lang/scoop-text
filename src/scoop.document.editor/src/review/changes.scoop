@@ -203,11 +203,29 @@ internal fun changeLabel(doc: Story, item: TrackedEdit): String {
     return item.author + " · " + item.title + "  " + preview
 }
 
-internal fun reviewMarks(e: Editor): Array<SourceMark> = Array<SourceMark>(e.doc.changes.size) {
-    i
-    ->
-    val item = e.doc.changes[i]
-    SourceMark(item.range, if (item.formatting) "style" else "change", changeLabel(e.doc, item))
+internal fun WordViewOptions.matches(item: TrackedEdit): Boolean = (
+    revisionAuthor == "" || revisionAuthor == item.author
+) &&
+    (revisionKind == "" || revisionKind == item.title)
+
+internal fun reviewMarks(e: Editor): Array<SourceMark> {
+    val out = ArrayList<SourceMark>()
+    if (e.viewOptions.revisionMode == "none") return []
+    for (item in e.doc.changes) {
+        if (!e.viewOptions.matches(item)) continue
+        out
+            .add(
+                SourceMark(
+                    item.range,
+                    if (item.formatting) "style" else "change",
+                    if (e.viewOptions.revisionMode == "simple")
+                        item.title
+                    else
+                        changeLabel(e.doc, item)
+                )
+            )
+    }
+    return out.toArray()
 }
 
 internal fun jumpChange(e: Editor, step: Long): String {

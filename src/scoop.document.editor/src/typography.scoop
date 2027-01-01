@@ -1,0 +1,229 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Paint IDs travel with rich text, the clipboard, history and archive. The
+ * first 33 bits contain foreground, emphasis and baseline flags. Additional
+ * paints use stable palette indices, never offsets into a process-local map. */
+private const val effectUnit: Long = 8589934592L
+
+internal const val keepDecorations: Long = -4294967240L
+
+private val inks = [
+    "",
+    "417BC8",
+    "EB655F",
+    "69C1D5",
+    "AA8AC7",
+    "8DAB56",
+    "666666",
+    "FFFFFF",
+    "000000",
+    "FFE699",
+    "E7F2FF",
+    "FCE6E5",
+    "E2F0D9",
+    "D9D9D9",
+    "D97821",
+    "7030A0"
+]
+
+private val highlights = [
+    "yellow",
+    "green",
+    "cyan",
+    "magenta",
+    "blue",
+    "red",
+    "darkBlue",
+    "darkCyan",
+    "darkGreen",
+    "darkMagenta",
+    "darkRed",
+    "darkYellow",
+    "darkGray",
+    "lightGray",
+    "black",
+    "white"
+]
+
+private val markerColors = [
+    "FFE990",
+    "00FF00",
+    "00FFFF",
+    "FF00FF",
+    "0000FF",
+    "FF0000",
+    "000080",
+    "008080",
+    "008000",
+    "800080",
+    "800000",
+    "808000",
+    "808080",
+    "C0C0C0",
+    "000000",
+    "FFFFFF"
+]
+
+private val lines = ["single", "double", "dotted", "dash", "wave", "thick", "words", "dashLong"]
+
+private fun entry(values: Array<String>, key: String): Long {
+    for (i in 0L..<values.size)
+        if (values[i] == key) return i
+    return 0L
+}
+
+private fun inkIndex(key: String): Long {
+    if (key == "") return 0L
+    val exact = entry(inks, key.uppercaseAscii())
+    if (exact != 0L) return exact
+    val rgb = key.toLongOrNone(16) ?: return 8L
+    var best = 8L
+    var distance = 200000L
+    for (i in 1L..<inks.size) {
+        val other = inks[i].toLongOrNone(16)!!
+        var d = 0L
+        for (unit in [1L, 256L, 65536L]) {
+            val v = ((rgb / unit) and 255L) - ((other / unit) and 255L)
+            d += v * v
+        }
+        if (d < distance) {
+            distance = d;
+            best = i
+        }
+    }
+    return best
+}
+
+internal fun encodedEffects(t: DocxTypography, mark: String): Long {
+    val flags = (if (t.outline) 1L else 0L) +
+        (if (t.shadow) 2L else 0L) +
+        (if (t.reflection) 4L else 0L) +
+        (if (t.glow) 8L else 0L)
+    val palette = flags +
+        inkIndex(t.accent) *
+        16L +
+        inkIndex(t.border) *
+        256L +
+        inkIndex(t.shade) *
+        4096L +
+        entry(lines, t.line) *
+        65536L +
+        inkIndex(if (t.lineColor == "auto") "" else t.lineColor) *
+        524288L +
+        entry(highlights, mark) *
+        8388608L
+    return palette * effectUnit
+}
+
+internal fun paintEffects(id: Long): DocxTypography {
+    val p = id / effectUnit
+    return DocxTypography(
+        (p and 1L) != 0L, (p and 2L) != 0L, (p and 4L) != 0L, (p and 8L) != 0L,
+        inks[(p / 16L) and 15L], border = inks[(p / 256L) and 15L], shade = inks[
+            (p / 4096L) and 15L
+        ],
+        line = lines[(p / 65536L) and 7L], lineColor = inks[(p / 524288L) and 15L]
+    )
+}
+
+public fun highlightName(id: Long): String = if ((id and 32L) == 0L)
+    ""
+else
+    highlights[(id / effectUnit / 8388608L) and 15L]
+
+internal fun markerColor(id: Long): Long = markerColors[(id / effectUnit / 8388608L) and 15L]
+    .toLongOrNone(16)!!
+
+private fun wordFeature(tag: String): Boolean = "|lnum|onum|pnum|tnum|liga|clig|dlig|hlig|"
+    .contains("|" + tag + "|") ||
+    (
+        tag.startsWith("ss") &&
+            tag.charLength ==
+            4L &&
+            (tag.substringAfter("ss").toLongOrNone() ?: 0L) in
+            1L..20L
+    )
+
+internal fun wordFeatures(base: Array<Feature>, t: DocxTypography): Array<Feature> {
+    val out = ArrayList<Feature>()
+    for (f in base)
+        if (!wordFeature(f.tag)) out.add(f)
+    if (t.numForm == "lining" || t.numForm == "oldStyle")
+        out.add(Feature(if (t.numForm == "lining") "lnum" else "onum"))
+    if (t.numSpacing == "proportional" || t.numSpacing == "tabular")
+        out.add(Feature(if (t.numSpacing == "tabular") "tnum" else "pnum"))
+    if (t.ligatures != "" && t.ligatures != "default") {
+        val v = t.ligatures.lowercaseAscii()
+        out.add(Feature("liga", if (v.contains("standard") || v == "all") 1 else 0))
+        out.add(Feature("clig", if (v.contains("contextual") || v == "all") 1 else 0))
+        out.add(Feature("dlig", if (v.contains("discretional") || v == "all") 1 else 0))
+        out.add(Feature("hlig", if (v.contains("historical") || v == "all") 1 else 0))
+    }
+    if (t.stylisticSet in 1L..20L)
+        out.add(Feature("ss" + t.stylisticSet.toString().padStart(2L, '0')))
+    return out.toArray()
+}
+
+public fun typography(style: RunStyle): DocxTypography {
+    var t = paintEffects(style.paintId).{scale: (style.scaleInline * 100.0 + 0.5).toLong()}
+    var liga = -1
+    var context = false
+    var extra = false
+    var history = false
+    for (f in style.features) {
+        if (f.tag == "liga") liga = f.value
+        if (f.value == 0) continue
+        when (f.tag) {
+            case "lnum" -> t = t.{numForm: "lining"}
+            case "onum" -> t = t.{numForm: "oldStyle"}
+            case "pnum" -> t = t.{numSpacing: "proportional"}
+            case "tnum" -> t = t.{numSpacing: "tabular"}
+            case "clig" -> context = true
+            case "dlig" -> extra = true
+            case "hlig" -> history = true
+            else ->
+                if (f.tag.startsWith("ss"))
+                    t = t.{stylisticSet: f.tag.substringAfter("ss").toLongOrNone() ?: 0L}
+        }
+    }
+    if (liga == -1 && !context && !extra && !history) return t
+    val kind = if (history && extra && context && liga == 1)
+        "all"
+    else if (history)
+        "historical"
+    else if (extra)
+        "discretional"
+    else if (context && liga == 1)
+        "standardContextual"
+    else if (context) "contextual" else if (liga == 1) "standard" else "none"
+    return t.{ligatures: kind}
+}
+
+public fun withTypography(
+    s: RunStyle,
+    t: DocxTypography,
+    mark: String,
+    underline: Boolean,
+    fill: String = ""
+): RunStyle {
+    if (t.scale !in 1L..600L || t.stylisticSet !in 0L..20L)
+        throw IllegalArgumentException(Some("字符缩放或样式集超出范围"))
+    val ink = if (fill == "")
+        s.paintId and 2147483591L
+    else
+        wordRgbFlag + (fill.toLongOrNone(16)!! and 0xffffffL) * 64L
+    val id = ink +
+        (s.paintId and (wordScriptFlag + 16L)) +
+        (if (mark == "") 0L else 32L) +
+        (if (underline) 8L else 0L) +
+        encodedEffects(t, mark)
+    return s.{
+        paintId: id,
+        features: wordFeatures(s.features, t),
+        scaleInline: t.scale.toDouble() / 100.0
+    }
+}

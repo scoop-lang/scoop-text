@@ -6,7 +6,7 @@ import scoop.text.layout.*
 import scoop.window.TextMovement
 import scoop.window.TextDeletion
 
-private val defaultTabs = ["开始", "样式", "段落", "插入", "布局", "审阅", "文件"]
+private val defaultTabs = ["开始", "样式", "段落", "插入", "布局", "审阅", "文件", "字体", "引用"]
 
 private val defaultTools = [
     [
@@ -87,10 +87,18 @@ private class EditorCommands {
     }
 
     val tools = Array<Array<String>>(tabs.size) { i ->
-        if (i < defaultTools.size)
-            defaultTools[i]
-        else {
-            val group = wordKit.extensions[i - defaultTools.size].commands
+        if (i < defaultTabs.size) {
+            val items = ArrayList<String>()
+            if (i < defaultTools.size)
+                for (tool in defaultTools[i])
+                    items.add(tool)
+            for (row in wordAuthoringGroups)
+                if (row[0L] == defaultTabs[i])
+                    for (n in 1L..<row.size)
+                        items.add(row[n])
+            items.toArray()
+        } else {
+            val group = wordKit.extensions[i - defaultTabs.size].commands
             Array<String>(group.size) { n -> group[n].title }
         }
     }
@@ -126,10 +134,10 @@ public val tabs: Array<String> get() = commands.value.tabs
 
 public val tools: Array<Array<String>> get() = commands.value.tools
 
-public fun buttonCommand(tab: Long, index: Long): String? = if (tab < defaultTools.size)
+public fun buttonCommand(tab: Long, index: Long): String? = if (tab < defaultTabs.size)
     None
 else
-    Some(wordKit.extensions[tab - defaultTools.size].commands[index].id)
+    Some(wordKit.extensions[tab - defaultTabs.size].commands[index].id)
 
 public class Actions public constructor(
     public val editor: Editor,
@@ -344,7 +352,7 @@ public class Actions public constructor(
                 e
                     .format { s ->
                         s.{
-                            paintId: (s.paintId and (wordScriptFlag + 56L)) +
+                            paintId: (s.paintId and keepDecorations) +
                                 ((s.paintId and 7L) + 1L) %
                                 6L
                         }

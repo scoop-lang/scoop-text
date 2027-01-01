@@ -256,7 +256,11 @@ private class Reader(val pkg: OpcPackage) {
                 h.first("align").textContent, v.first("align").textContent, if (crop.valid)
                     crop
                 else
-                    DocxCrop()
+                    DocxCrop(), rotation = (
+                    (anchor.first("xfrm").attribute("rot") ?: "0").toLongOrNone() ?: 0L
+                ) /
+                    60000L %
+                    360L
             )
         )
     }
@@ -302,7 +306,44 @@ private class Reader(val pkg: OpcPackage) {
                 continue
             }
             when (e.localName) {
-                case "r" -> inlineContent(e, styles.font(font, e.child("rPr")), rels, out, url, tag)
+                case "r" -> {
+                    val at = out.size
+                    val pr = e.child("rPr")
+                    val revision = pr.child("rPrChange")
+                    inlineContent(e, styles.font(font, pr), rels, out, url, tag)
+                    if (revision.name != "_" && revision.child("rPr").name != "_") {
+                        val old = styles.font(font, revision.child("rPr"))
+                        for (i in at..<out.size)
+                            out[i] = out[i].{
+                                previousFont: Some(old),
+                                revisionAuthor: revision.attr("author"),
+                                revisionDate: revision.attr("date")
+                            }
+                    }
+                }
+
+                case "ruby" -> {
+                    val bottom = e.child("rubyBase")
+                    val top = e.child("rt")
+                    val base = StringBuilder()
+                    val note = StringBuilder()
+                    for (r in bottom.elements())
+                        if (r.localName == "r") base.append(r.child("t").textContent)
+                    for (r in top.elements())
+                        if (r.localName == "r") note.append(r.child("t").textContent)
+                    if (base.toString() != "")
+                        out
+                            .add(
+                                DocxRun(
+                                    base.toString(), styles
+                                        .font(font, bottom.child("r").child("rPr")), url,
+                                    rubyText = note.toString(), rubyFont = Some(
+                                        styles.font(font, top.child("r").child("rPr"))
+                                    )
+                                )
+                            )
+                }
+
                 case "t" -> out.add(DocxRun(e.textContent, font, url, tag = tag))
                 case "tab" -> out.add(DocxRun("\t", font, url))
                 case "ptab" -> out.add(DocxRun("\t", font, field = e.attr("alignment")))
@@ -520,7 +561,18 @@ private class Reader(val pkg: OpcPackage) {
         // Paragraph-mark formatting is independent of the formatting of text in the runs.
         if (props.child("rPr").name != "_")
             style = style.{font: styles.font(style.font, props.child("rPr"))}
-        return DocxParagraph(style, fields.visible(runs))
+        val change = props.child("pPrChange")
+        val old = if (change.child("pPr").name == "_")
+            None
+        else
+            Some(styles.paragraph(change.child("pPr"), table))
+        return DocxParagraph(
+            style,
+            fields.visible(runs),
+            old,
+            change.attr("author"),
+            change.attr("date")
+        )
     }
 
     // Block content controls (including a generated TOC) are allowed in a
@@ -673,7 +725,9 @@ private class Reader(val pkg: OpcPackage) {
                     m.points("header", 36.0), m.points("footer", 36.0), s.on("titlePg"), headers,
                     footers, grid.attr("type"), grid.points("linePitch"),
                     compat.on("adjustLineHeightInTable") && !compat.on("doNotSnapToGridInCell"),
-                    s.child("pgNumType").attr("fmt"), grid.number("charSpace")
+                    s.child("pgNumType").attr("fmt"), grid.number("charSpace"), s
+                        .child("lnNumType")
+                        .number("countBy")
                 )
             )
         firstBlock = blocks.size
@@ -715,7 +769,10 @@ private class Reader(val pkg: OpcPackage) {
             sections.toArray(),
             settings.on("evenAndOddHeaders"), mode(), if (tab > 0.0) Some(tab) else None, separators
                 .toArray(), styles.sheet(), settings.value("characterSpacingControl", ""),
-            embeddedFonts()
+            embeddedFonts(), settings.on("autoHyphenation"), readSources(pkg, links),
+            settings.child("footnotePr").value("numFmt", ""), settings
+                .child("endnotePr")
+                .value("numFmt", "")
         )
     }
 }

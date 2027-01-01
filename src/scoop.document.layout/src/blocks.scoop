@@ -76,6 +76,14 @@ internal class BlockComposer(
                     }
                 }
         }
+        if (i > 0L && f.columns != None && !f.continuous && f.sectionParity != "") {
+            if ((f.sectionParity == "oddPage" && at.page % 2L != 0L) ||
+                (f.sectionParity == "evenPage" && at.page % 2L == 0L)
+            ) {
+                space.sectionStart = at.page + 1L
+                at = space.newPage(at, at.columns)
+            }
+        }
         if (at.top > space.top(at.page) || (i == 0L && f.keepInitialSpacing))
             at = at.{top: at.top + f.before}
         if (f.keepEmptyOnPage && !space.hasAnchor(i)) {

@@ -79,7 +79,11 @@ public const val styleAdjustRightInd: Long = 34359738368L
 
 public const val styleCollapsed: Long = 68719476736L
 
-public const val styleFontMask: Long = 16383L
+public const val styleTypography: Long = 137438953472L
+
+public const val styleFrame: Long = 274877906944L
+
+public const val styleFontMask: Long = 137438969855L
 
 public struct DocxNamedStyle(
     val id: String,
@@ -150,6 +154,7 @@ public fun docxFontDifference(a: DocxFont, b: DocxFont): Long {
     if (a.strike != b.strike) mask = mask or styleStrike
     if (a.highlight != b.highlight) mask = mask or styleHighlight
     if (a.kerningFrom != b.kerningFrom) mask = mask or styleKerningFrom
+    if (a.typography != b.typography) mask = mask or styleTypography
     if (a.script != b.script) mask = mask or styleScript
     return mask
 }
@@ -179,6 +184,7 @@ public fun mergeDocxFont(
     else if (toggle) base.strike != value.strike else value.strike,
     highlight: if ((mask and styleHighlight) == 0L) base.highlight else value.highlight,
     kerningFrom: if ((mask and styleKerningFrom) == 0L) base.kerningFrom else value.kerningFrom,
+    typography: if ((mask and styleTypography) == 0L) base.typography else value.typography,
     script: if ((mask and styleScript) == 0L) base.script else value.script
 }
 
@@ -201,6 +207,8 @@ public fun docxParagraphDifference(a: DocxParagraphStyle, b: DocxParagraphStyle)
     if (a.autoSpaceDN != b.autoSpaceDN) mask = mask or styleAutoSpaceDN
     if (a.mirrorIndents != b.mirrorIndents) mask = mask or styleMirrorIndents
     if (a.adjustRightInd != b.adjustRightInd) mask = mask or styleAdjustRightInd
+    if (a.fill != b.fill || a.border != b.border || a.dropLines != b.dropLines)
+        mask = mask or styleFrame
     if (a.collapsed != b.collapsed) mask = mask or styleCollapsed
     if (a.snapToGrid != b.snapToGrid) mask = mask or styleSnapToGrid
     if (a.contextual != b.contextual) mask = mask or styleContextual
@@ -245,6 +253,9 @@ public fun mergeDocxParagraph(
         base.adjustRightInd
     else
         value.adjustRightInd,
+    border: if ((mask and styleFrame) == 0L) base.border else value.border,
+    fill: if ((mask and styleFrame) == 0L) base.fill else value.fill,
+    dropLines: if ((mask and styleFrame) == 0L) base.dropLines else value.dropLines,
     collapsed: if ((mask and styleCollapsed) == 0L) base.collapsed else value.collapsed,
     snapToGrid: if ((mask and styleSnapToGrid) == 0L) base.snapToGrid else value.snapToGrid,
     contextual: if ((mask and styleContextual) == 0L) base.contextual else value.contextual,

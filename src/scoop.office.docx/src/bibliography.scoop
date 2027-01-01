@@ -1,0 +1,91 @@
+package scoop.office.docx
+
+import scoop.office.opc.*
+import scoop.text.*
+import scoop.xml.*
+
+public struct DocxSource(
+    val tag: String,
+    val title: String,
+    val author: String,
+    val year: String,
+    val publisher: String = "",
+    val kind: String = "Book"
+)
+
+private val bibliographyNS = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography"
+
+internal fun readSources(pkg: OpcPackage, links: Array<OpcRelationship>): Array<DocxSource> {
+    val out = ArrayList<DocxSource>()
+    for (rel in links) {
+        if (rel.external ||
+            (rel.type != linkNS + "/customXml" && rel.type != strictLinkNS + "/customXml")
+        )
+            continue
+        // Unrelated custom parts are optional, opaque application data.
+        val xml = pkg.bytes(rel.target) ?: continue
+        if (xml.size > 8388608L) continue
+        val root = try {
+            Xml.parse(xml).root
+        } catch (_: Exception) {
+            continue
+        }
+        if (root.localName != "Sources" || root.namespaceUri != Some(bibliographyNS)) continue
+        for (entry in root.elements()) {
+            if (entry.localName != "Source") continue
+            val tag = entry.first("Tag").textContent
+            if (tag == "") continue
+            val author = entry.first("Author")
+            val name = author.first("Corporate").textContent
+            val display = if (name != "")
+                name
+            else
+                (author.first("First").textContent + " " + author.first("Last").textContent).trim()
+            out
+                .add(
+                    DocxSource(
+                        tag,
+                        entry.first("Title").textContent,
+                        display,
+                        entry.first("Year").textContent,
+                        entry.first("Publisher").textContent,
+                        entry.first("SourceType").textContent
+                    )
+                )
+        }
+    }
+    return out.toArray()
+}
+
+internal fun writeSources(pkg: OpcBuilder, items: Array<DocxSource>) {
+    val content = StringBuilder()
+    val x = XmlWriter { t -> content.append(t) }
+    fun field(key: String, text: String) {
+        if (text != "") {
+            x.startElement("b:" + key);
+            x.text(text);
+            x.endElement()
+        }
+    }
+    x.declaration()
+    x.startElement("b:Sources", [XmlAttribute("xmlns:b", bibliographyNS)])
+    for (s in items) {
+        x.startElement("b:Source")
+        field("Tag", s.tag)
+        field("SourceType", s.kind)
+        if (s.author != "") {
+            x.startElement("b:Author")
+            x.startElement("b:Author")
+            field("Corporate", s.author)
+            x.endElement()
+            x.endElement()
+        }
+        field("Title", s.title)
+        field("Year", s.year)
+        field("Publisher", s.publisher)
+        x.endElement()
+    }
+    x.endElement()
+    x.finish()
+    pkg.add("customXml/item1.xml", "application/xml", content.toString().toByteArray())
+}

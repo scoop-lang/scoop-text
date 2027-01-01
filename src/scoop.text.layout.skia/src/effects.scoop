@@ -29,6 +29,8 @@ public enum GlyphOutput {
 
 internal fun validatePaint(style: PaintStyle) {
     validColor(style.foreground)
+    for (color in [style.border, style.glow, style.underlineColor])
+        if (color != None) validColor(color!!)
     when (style.background) {
         case Some(val c) -> validColor(c)
         case None -> Unit
@@ -140,7 +142,25 @@ internal fun decorationRects(
         throw IllegalArgumentException(Some("invalid decoration thickness"))
     if (t == 0.0) return
     if (mode == WritingMode.HorizontalTb) {
-        if (style.underline) emit(LayoutRect(bounds.x, baseline + t, bounds.width, t))
+        if (style.underline) {
+            val y = baseline + t
+            val kind = style.underlinePattern
+            if (kind == "dotted" || kind == "dash" || kind == "wave") {
+                val length = if (kind == "dash") 6.0 else 2.0
+                var x = 0.0
+                var rise = 0.0
+                while (x < bounds.width) {
+                    val w = if (bounds.width - x < length) bounds.width - x else length
+                    emit(LayoutRect(bounds.x + x, y + rise, w, t))
+                    if (kind == "wave") rise = t - rise
+                    x += if (kind == "wave") length else length + 2.0
+                }
+            } else {
+                emit(LayoutRect(bounds.x, y, bounds.width, t))
+                if (kind == "double")
+                    emit(LayoutRect(bounds.x, baseline + 3.0 * t, bounds.width, t))
+            }
+        }
         if (style.strike)
             emit(LayoutRect(bounds.x, bounds.y + bounds.height / 2.0, bounds.width, t))
     } else {

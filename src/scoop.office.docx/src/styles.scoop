@@ -188,6 +188,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         if (r.child("position").name != "_") mask = mask or styleShift
         if (r.child("u").name != "_") mask = mask or styleUnderline
         if (r.child("strike").name != "_") mask = mask or styleStrike
+        if (r.hasTypography()) mask = mask or styleTypography
         if (r.child("highlight").name != "_") mask = mask or styleHighlight
         if (r.child("kern").name != "_") mask = mask or styleKerningFrom
         if (r.child("vertAlign").name != "_") mask = mask or styleScript
@@ -242,6 +243,14 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         if (p.child("autoSpaceDN").name != "_") mask = mask or styleAutoSpaceDN
         if (p.child("mirrorIndents").name != "_") mask = mask or styleMirrorIndents
         if (p.child("adjustRightInd").name != "_") mask = mask or styleAdjustRightInd
+        if (p.child("pBdr").name !=
+            "_" ||
+            p.child("shd").name !=
+            "_" ||
+            p.child("framePr").name !=
+            "_"
+        )
+            mask = mask or styleFrame
         if (p.collapsedValue() != None) mask = mask or styleCollapsed
         if (p.child("snapToGrid").name != "_") mask = mask or styleSnapToGrid
         if (p.child("contextualSpacing").name != "_") mask = mask or styleContextual
@@ -340,6 +349,7 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
             eastAsia: family(f.attr("eastAsiaTheme"), f.attr("eastAsia", old.eastAsia), true),
             bold: if (toggle) old.bold != r.on("b") else r.on("b", old.bold),
             italic: if (toggle) old.italic != r.on("i") else r.on("i", old.italic),
+            typography: r.typography(old.typography),
             highlight: r.value("highlight", old.highlight),
             underline: r.on("u", old.underline),
             strike: if (toggle) old.strike != r.on("strike") else r.on("strike", old.strike),
@@ -391,6 +401,9 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
             firstLineChars: ind.charIndent("hanging", "firstLine", old.firstLineChars),
             mirrorIndents: p.on("mirrorIndents", old.mirrorIndents),
             adjustRightInd: p.on("adjustRightInd", old.adjustRightInd),
+            border: p.paragraphBorder(old.border),
+            fill: p.child("shd").attr("fill", old.fill),
+            dropLines: p.child("framePr").number("lines", old.dropLines),
             collapsed: p.collapsedValue() ?: old.collapsed,
             snapToGrid: p.on("snapToGrid", old.snapToGrid),
             autoSpaceDE: p.on("autoSpaceDE", old.autoSpaceDE),

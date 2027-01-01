@@ -2,6 +2,7 @@ package scoop.office.ods
 
 import scoop.collections.*
 import scoop.office.odf.*
+import scoop.office.format.*
 import scoop.office.xlsx.*
 import scoop.text.*
 import scoop.xml.*
@@ -282,7 +283,9 @@ private fun settings(sheet: String): OdfFile {
     return OdfFile("settings.xml", output.toString().toByteArray(), "text/xml")
 }
 
-public fun writeOds(book: XlsxWorkbook): Array<Byte> {
+public fun writeOds(book: XlsxWorkbook): Array<Byte> !OfficeErrors = officeCodec { encodeOds(book) }
+
+private fun encodeOds(book: XlsxWorkbook): Array<Byte> {
     validateXlsx(book)
     val files = ArrayList<OdfFile>()
     files.add(settings(book.sheets[book.active].name))

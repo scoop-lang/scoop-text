@@ -2,6 +2,7 @@ package scoop.office.ods
 
 import scoop.office.objects.OfficeObject
 import scoop.office.odf.*
+import scoop.office.format.*
 import scoop.office.xlsx.*
 import scoop.text.*
 import scoop.xml.*
@@ -317,8 +318,9 @@ private class Spreadsheet(private val doc: OdfPackage, private val limits: XlsxL
     }
 }
 
-public fun readOds(bytes: Array<Byte>, limits: XlsxLimits = XlsxLimits()): XlsxWorkbook {
+public fun readOds(bytes: Array<Byte>, limits: XlsxLimits = XlsxLimits()): XlsxWorkbook
+    !OfficeErrors = officeCodec {
     val doc = readOdf(bytes)
     valid(doc.kind == "spreadsheet", "not a spreadsheet")
-    return Spreadsheet(doc, limits).read()
+    Spreadsheet(doc, limits).read()
 }

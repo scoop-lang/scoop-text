@@ -2,6 +2,7 @@ package scoop.document.editor
 
 import scoop.io.encoding.Base64
 import scoop.office.docx.*
+import scoop.office.format.*
 import scoop.text.*
 import scoop.text.layout.*
 
@@ -187,6 +188,8 @@ internal fun paragraphProperties(
     return DocxParagraphStyle(
         autoSpaceDE = p.hanLatinSpacing > 0.0,
         autoSpaceDN = (p.hanDigitSpacing ?: p.hanLatinSpacing) > 0.0,
+        leftChars = f.leftChars, rightChars = f.rightChars, firstLineChars = f.firstLineChars,
+        mirrorIndents = f.mirrorIndents, adjustRightInd = f.adjustRightInd, collapsed = f.collapsed,
         id = id, direct = f.direct, snapToGrid = f.snapToGrid, font = font, alignment = alignment,
         before = points(f.before),
         after = points(f.after), line = leading, lineRule = how, left = points(
@@ -242,7 +245,7 @@ private class Exporter(private val doc: Story) {
                         None, points(style?.above ?: page.top / 2.0),
                     points(style?.below ?: page.bottom / 2.0), style?.title ?: false, header,
                     footer, style?.gridMode ?: "", style?.linePitch ?: 0.0, style?.gridInTables ?:
-                        false, style?.numberFormat ?: ""
+                        false, style?.numberFormat ?: "", style?.charSpace ?: 0L
                 )
             )
     }
@@ -593,9 +596,11 @@ private class Exporter(private val doc: Story) {
                         )
                     )
             }
+        val effective = f.{paragraph: p}
+            .resolveIndents(wordPointSize(doc.input.styleAt(range.start)))
         val style = paragraphProperties(
-            f,
-            p,
+            effective,
+            effective.paragraph,
             font,
             numbering(f),
             if (sheet?.definitions?.size == None) f.sourceStyle else doc.styleId(f)
@@ -745,6 +750,10 @@ private class Exporter(private val doc: Story) {
     }
 }
 
-public fun documentModel(story: Story): DocxDocument = Exporter(story).build()
+public fun documentModel(story: Story): DocxDocument !OfficeErrors = officeCodec {
+    Exporter(story).build()
+}
 
-public fun exportDocument(story: Story): Array<Byte> = writeDocx(documentModel(story))
+public fun exportDocument(story: Story): Array<Byte> !OfficeErrors = officeCodec {
+    writeDocx(documentModel(story))
+}

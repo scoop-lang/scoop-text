@@ -38,6 +38,7 @@ internal class BlockComposer(
             !f.after.isFinite() ||
             f.after <
             0.0 ||
+            !f.evenPageOffset.isFinite() ||
             !f.leftOutset.isFinite() ||
             f.leftOutset <
             0.0 ||
@@ -244,7 +245,7 @@ internal class BlockComposer(
             val limit = space.bottom(pos.page)
             val y = if (pos.top + height > limit) limit - height else pos.top
             val top = if (y < space.top(pos.page)) space.top(pos.page) else y
-            val x = space.left(pos) - f.leftOutset + gutter
+            val x = space.textLeft(pos, f) + gutter
             val item = TextPlacement(
                 pos.page,
                 i,
@@ -266,7 +267,7 @@ internal class BlockComposer(
                 at = space.next(at)
                 continue
             }
-            val x = space.left(at) - f.leftOutset + gutter
+            val x = space.textLeft(at, f) + gutter
             val region = space.region(at, x, width, p.baseRtl)
             var flow = p.flow(cursor, region, control = control)
             val min = f.widows
@@ -291,7 +292,8 @@ internal class BlockComposer(
                 }
                 if (min > 1L && flow.fragment.lines.size >= min) {
                     val next = space.next(at)
-                    val band = space.region(next, space.left(next) + gutter, width, p.baseRtl)
+                    val band = space
+                        .region(next, space.textLeft(next, f) + gutter, width, p.baseRtl)
                     val probe = p
                         .flow(flow.next!!, band, FlowOptions(maxLines = Some(min)), control)
                     if (probe.stop == FlowStop.Complete && probe.fragment.lines.size < min) {

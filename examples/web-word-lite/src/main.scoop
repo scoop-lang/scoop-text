@@ -274,11 +274,14 @@ internal class WebEditor {
         describe()
     }
 
-    fun dispatch(command: Int): Int {
+    fun dispatch(command: Int): Int !{} {
         try {
             execute(command)
         } catch (ex: Exception) {
             reply(2, ex.message ?: "无法处理文档或执行此操作")
+        } catch (error: Throwable) {
+            error.printStackTrace()
+            reply(2, "无法处理文档或执行此操作")
         }
         return 1
     }

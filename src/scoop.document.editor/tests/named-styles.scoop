@@ -16,6 +16,38 @@ private fun documentCopy(doc: Story): Editor = Editor(
 @Test
 private class EditableStyles {
     @Test
+    fun displayFailureDoesNotMasqueradeAsPrintableOutput() {
+        Studio()
+            .use { studio ->
+                val layout = WordLayout(studio.layout)
+                val good = styleEditor("plain").doc
+                val bad = good.{formats: [good.formats[0L].{list: ListKind.Decimal, listLevel: 9L}]}
+                val fallback = layout.forDisplay(bad)
+                assertTrue(fallback.unavailable)
+                assertTrue(fallback.displayFailure.isSome)
+                assertFailsWith<IllegalArgumentException> { layout.layout(bad) }
+                assertFalse(layout.forDisplay(good).unavailable)
+            }
+    }
+
+    @Test
+    fun invalidNumberingCannotReachTheFirstFrame() {
+        assertFailsWith<IllegalArgumentException> { importDocument(DocxDocument([], [])) }
+        for (
+            number in [
+                DocxNumbering("bad", -1L, [DocxLevel()]),
+                DocxNumbering("bad", 1L, [DocxLevel()]),
+                DocxNumbering("bad", 0L, [DocxLevel(pattern = "%2")]),
+                DocxNumbering("bad", 0L, Array<DocxLevel>(10L) { _ -> DocxLevel() })
+            ]
+        ) {
+            val style = DocxParagraphStyle(numbering = Some(number))
+            val block = DocxBlock.Paragraph(DocxParagraph(style, [DocxRun("item")]))
+            assertFailsWith<IllegalArgumentException> { importDocument(DocxDocument([block])) }
+        }
+    }
+
+    @Test
     fun editsCascadeIntoDescendantParagraphsAndKeepDirectOverrides() {
         val editor = styleEditor("正文\n标题\n后文")
         val parent = DocxNamedStyle(

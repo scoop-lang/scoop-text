@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.odp"
-version = "0.2.0"
+version = "0.2.1"
 kind = "library"
 description = "OpenDocument 演示文稿与幻灯片模型的双向转换"
 categories = ["text"]
@@ -15,10 +15,14 @@ homepage = "https://scoop-lang.org/"
 documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.odp/README.md"
 readme = "README.md"
 
+[diagnostics]
+unhandled-throw = "error"
+
 [dependencies]
+"scoop:scoop.office.format" = { path = "../scoop.office.format", version = "0.2.1" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"
-"scoop:scoop.office.odf" = { path = "../scoop.office.odf", version = "0.2.0" }
+"scoop:scoop.office.odf" = { path = "../scoop.office.odf", version = "0.2.1" }
 "scoop:scoop.office.pptx" = { path = "../scoop.office.pptx", version = "0.2.2" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.2.0" }
 "scoop:scoop.xml" = "0.2.0"

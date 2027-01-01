@@ -20,7 +20,7 @@ internal fun Paper.withBandText(isHeader: Boolean, value: String): Paper {
         if (isHeader) d.header.withText(value) else d.header,
         if (isHeader) d.footer else d.footer.withText(value),
         d.title, d.evenOdd, d.above, d.below, d.firstNumber, d.continuous, d.gridMode, d.linePitch,
-        d.gridInTables, d.page, d.headerClearance, d.numberFormat
+        d.gridInTables, d.page, d.headerClearance, d.numberFormat, d.charSpace
     )
     return changed.{decor: Some(next)}
 }

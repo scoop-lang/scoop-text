@@ -141,7 +141,8 @@ public class PageDecor internal constructor(
     public val gridInTables: Boolean = false,
     public val page: PageFormat? = None,
     public val headerClearance: Double = 0.0,
-    public val numberFormat: String = ""
+    public val numberFormat: String = "",
+    public val charSpace: Long = 0L
 )
 
 public struct SheetCell(
@@ -195,10 +196,29 @@ internal fun officeNumberFormat(code: String): NumberFormat = when (code) {
     else -> NumberFormat.Decimal
 }
 
+private fun DocxNumbering.currentLevel(): DocxLevel {
+    if (id == "" || levels.size !in 1L..9L || level !in 0L..<levels.size)
+        throw IllegalArgumentException(Some("Invalid document list level"))
+    return levels[level]
+}
+
+// Run the same counters as pagination before the caller replaces its editor.
+// In particular malformed marker references must not first fail in a draw callback.
+internal fun Story.checkListMarkers(): Story {
+    val cursor = ImportedNumbers()
+    for (f in formats) {
+        val number = f.number ?: continue
+        if (f.list != ListKind.None) {
+            val _ = cursor.label(number)
+        }
+    }
+    return this
+}
+
 internal class ImportedNumbers {
     private val cursors = HashMap<String, ListNumbering>()
     fun label(n: DocxNumbering): String {
-        val level = n.levels[n.level]
+        val level = n.currentLevel()
         val cursor = cursors[n.id] ?:
             ListNumbering(
                 Array<ListLevel>(n.levels.size) { i ->
@@ -390,7 +410,7 @@ private fun decor(s: DocxSection, doc: DocxDocument): PageDecor = PageDecor(
                     fromPoints(s.bottom)
                 )
             )
-        ), headerClearance(doc, s), s.numberFormat
+        ), headerClearance(doc, s), s.numberFormat, s.charSpace
 )
 
 private fun leftOutset(p: DocxParagraphStyle): Double {
@@ -485,7 +505,7 @@ internal fun importedFormat(
     val n = p.numbering
     val list = when (n) {
         case Some(val v) ->
-            if (v.levels[v.level].format == "bullet") ListKind.Bullet else ListKind.Decimal
+            if (v.currentLevel().format == "bullet") ListKind.Bullet else ListKind.Decimal
         case None -> ListKind.None
     }
     return Format(
@@ -502,6 +522,8 @@ internal fun importedFormat(
             0L,
         markerWidth = if (n?.id != None && p.left >= 0.0) Some(fromPoints(p.left)) else None,
         leftOutset = leftOutset(p), rightOutset = if (p.right < 0.0) fromPoints(-p.right) else 0.0,
+        leftChars = p.leftChars, rightChars = p.rightChars, firstLineChars = p.firstLineChars,
+        mirrorIndents = p.mirrorIndents, adjustRightInd = p.adjustRightInd, collapsed = p.collapsed,
         sourceStyle = p.id, snapToGrid = p.snapToGrid, direct = p.direct, contextual = p.contextual,
         hanging = if (n?.id == None) None else Some(-fromPoints(p.firstLine))
     )
@@ -983,6 +1005,8 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
     }
 
     fun build(): Story {
+        if (doc.sections.size == 0L)
+            throw IllegalArgumentException(Some("Missing document section"))
         val s = doc.sections[0L]
         val importer = this
         val input = paragraphInput(SourceStamp(1L, 1L), body) { importer.load(this) }
@@ -1019,11 +1043,15 @@ private class Importer(val doc: DocxDocument, private val host: LayoutEngine?) {
                 .orderedFields(), characters = characters
                 .toArray()
         )
+            .checkListMarkers()
             .withFieldCache()
     }
 }
 
-public fun importDocument(document: DocxDocument, host: LayoutEngine? = None): Story {
+public fun importDocument(document: DocxDocument, host: LayoutEngine? = None): Story
+    !DocumentErrors = loadManuscript { fromDocument(document, host) }
+
+private fun fromDocument(document: DocxDocument, host: LayoutEngine?): Story {
     // Imported equations share a single measurement context, also on the
     // native file-open path before the window owns a layout engine.
     if (host.isNone) {

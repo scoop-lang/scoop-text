@@ -81,6 +81,29 @@ internal fun XmlElement.on(key: String, fallback: Boolean = false): Boolean {
     return v != "off" && v != "false" && v != "0" && v != "none"
 }
 
+internal val word2012NS = "http://schemas.microsoft.com/office/word/2012/wordml"
+
+private fun XmlElement.collapsedValue(): Boolean? {
+    for (e in elements()) {
+        if (e.localName != "collapsed" || e.namespaceUri != Some(word2012NS)) continue
+        val v = e.attributeNS(Some(word2012NS), "val") ?: e.attr("val")
+        return Some(v != "0" && v != "false" && v != "off")
+    }
+    return None
+}
+
+// An explicit twip indent overrides any inherited character indent.
+private fun XmlElement.charIndent(key: String, alternate: String, prior: Double?): Double? {
+    val raw = attr(key + "Chars", attr(alternate + "Chars")).toLongOrNone()
+    if (raw == None) return if (attr(key) == "" && attr(alternate) == "") prior else None
+    val count = raw!!
+    if (count < -316800L || count > 316800L)
+        throw IllegalArgumentException(Some("invalid character indent"))
+    return Some(
+        (if (key == "hanging" && attr("hangingChars") != "") -count else count).toDouble() / 100.0
+    )
+}
+
 internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement) {
     private val styles = HashMap<String, XmlElement>()
     private val ordered = ArrayList<String>()
@@ -175,9 +198,36 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         var mask = 0L
         val ind = p.child("ind")
         val space = p.child("spacing")
-        if (ind.attr("left") != "" || ind.attr("start") != "") mask = mask or styleLeft
-        if (ind.attr("right") != "" || ind.attr("end") != "") mask = mask or styleRight
-        if (ind.attr("hanging") != "" || ind.attr("firstLine") != "") mask = mask or styleFirstLine
+        if (ind.attr("left") !=
+            "" ||
+            ind.attr("start") !=
+            "" ||
+            ind.attr("leftChars") !=
+            "" ||
+            ind.attr("startChars") !=
+            ""
+        )
+            mask = mask or styleLeft
+        if (ind.attr("right") !=
+            "" ||
+            ind.attr("end") !=
+            "" ||
+            ind.attr("rightChars") !=
+            "" ||
+            ind.attr("endChars") !=
+            ""
+        )
+            mask = mask or styleRight
+        if (ind.attr("hanging") !=
+            "" ||
+            ind.attr("firstLine") !=
+            "" ||
+            ind.attr("hangingChars") !=
+            "" ||
+            ind.attr("firstLineChars") !=
+            ""
+        )
+            mask = mask or styleFirstLine
         if (space.attr("before") != "" || space.attr("beforeLines") != "")
             mask = mask or styleBefore
         if (space.attr("after") != "" || space.attr("afterLines") != "") mask = mask or styleAfter
@@ -190,6 +240,9 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
         if (p.child("pageBreakBefore").name != "_") mask = mask or stylePageBefore
         if (p.child("autoSpaceDE").name != "_") mask = mask or styleAutoSpaceDE
         if (p.child("autoSpaceDN").name != "_") mask = mask or styleAutoSpaceDN
+        if (p.child("mirrorIndents").name != "_") mask = mask or styleMirrorIndents
+        if (p.child("adjustRightInd").name != "_") mask = mask or styleAdjustRightInd
+        if (p.collapsedValue() != None) mask = mask or styleCollapsed
         if (p.child("snapToGrid").name != "_") mask = mask or styleSnapToGrid
         if (p.child("contextualSpacing").name != "_") mask = mask or styleContextual
         if (p.child("outlineLvl").name != "_") mask = mask or styleHeading
@@ -333,6 +386,12 @@ internal class Styles(root: XmlElement, theme: XmlElement, numbering: XmlElement
             pageBefore: p.on("pageBreakBefore", old.pageBefore),
             widows: p.on("widowControl", old.widows),
             contextual: p.on("contextualSpacing", old.contextual),
+            leftChars: ind.charIndent("start", "left", old.leftChars),
+            rightChars: ind.charIndent("end", "right", old.rightChars),
+            firstLineChars: ind.charIndent("hanging", "firstLine", old.firstLineChars),
+            mirrorIndents: p.on("mirrorIndents", old.mirrorIndents),
+            adjustRightInd: p.on("adjustRightInd", old.adjustRightInd),
+            collapsed: p.collapsedValue() ?: old.collapsed,
             snapToGrid: p.on("snapToGrid", old.snapToGrid),
             autoSpaceDE: p.on("autoSpaceDE", old.autoSpaceDE),
             autoSpaceDN: p.on("autoSpaceDN", old.autoSpaceDN),

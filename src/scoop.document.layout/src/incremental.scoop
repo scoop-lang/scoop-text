@@ -277,7 +277,7 @@ internal class Composition(
             at = space.next(at)
             if (space.obstructed(at.page, at.page) || height > space.remaining(at)) return None
         }
-        val x = space.left(at) - f.leftOutset + (if (p.baseRtl) 0.0 else f.markerWidth)
+        val x = space.textLeft(at, f) + (if (p.baseRtl) 0.0 else f.markerWidth)
         val placed = item.{
             page: at.page,
             block: i,

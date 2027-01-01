@@ -4,6 +4,7 @@ import scoop.json.*
 import scoop.document.layout.PageFormat
 import scoop.io.encoding.Base64
 import scoop.office.docx.*
+import scoop.office.format.*
 import scoop.text.layout.host.CellInsets
 import scoop.text.*
 import scoop.text.layout.*
@@ -261,7 +262,9 @@ private fun decoration(d: PageDecor): JsonValue = jsonArray {
     add(flag(d.evenOdd))
     add(real(d.above))
     add(real(d.below))
-    val extra = d.headerClearance !=
+    val extra = d.charSpace !=
+        0L ||
+        d.headerClearance !=
         0.0 ||
         d.page !=
         None ||
@@ -290,8 +293,10 @@ private fun decoration(d: PageDecor): JsonValue = jsonArray {
                 add(real(f.top))
                 add(real(f.bottom))
             }
-            if (d.headerClearance != 0.0 || d.numberFormat != "") add(real(d.headerClearance))
-            if (d.numberFormat != "") add(str(d.numberFormat))
+            if (d.headerClearance != 0.0 || d.numberFormat != "" || d.charSpace != 0L)
+                add(real(d.headerClearance))
+            if (d.numberFormat != "" || d.charSpace != 0L) add(str(d.numberFormat))
+            if (d.charSpace != 0L) add(num(d.charSpace))
         }
     } else if (d.firstNumber != None) add(num(d.firstNumber!!))
 }
@@ -318,10 +323,13 @@ private fun loadDecoration(value: JsonValue?): PageDecor? {
                 )
             else
                 None,
-            if (a.size == 12L || a.size == 13L)
+            if (a.size >= 12L && a.size <= 14L)
                 a.realAt(11L)
             else if (a.size > 19L) a.realAt(19L) else 0.0,
-            if (a.size == 13L) a[12L].asString() else if (a.size > 20L) a[20L].asString() else ""
+            if (a.size == 13L || a.size == 14L)
+                a[12L].asString()
+            else if (a.size > 20L) a[20L].asString() else "",
+            if (a.size == 14L) a.longAt(13L) else if (a.size == 22L) a.longAt(21L) else 0L
         )
     )
 }
@@ -487,6 +495,12 @@ private fun rule(f: Format): JsonValue = jsonObject {
     val p = f.paragraph
     if (p.hanLatinSpacing != 0.0) add("hanLatinSpacing", real(p.hanLatinSpacing))
     if (p.hanDigitSpacing != None) add("hanDigitSpacing", real(p.hanDigitSpacing!!))
+    if (f.leftChars != None) add("leftChars", real(f.leftChars!!))
+    if (f.rightChars != None) add("rightChars", real(f.rightChars!!))
+    if (f.firstLineChars != None) add("firstLineChars", real(f.firstLineChars!!))
+    if (f.mirrorIndents) add("mirrorIndents", flag(true))
+    if (!f.adjustRightInd) add("adjustRightInd", flag(false))
+    if (f.collapsed) add("collapsed", flag(true))
     if (!f.snapToGrid) add("snapToGrid", flag(false))
     if (p.lineGrid != None) {
         add("lineGrid", real(p.lineGrid!!.pitch))
@@ -639,6 +653,11 @@ private fun readRule(v: JsonValue): Format {
         styleName, number = loadNumbering(v["listSource"]), markerWidth = v["markerWidth"]
             ?.asDouble(),
         row = loadRow(v["row"]), section = loadDecoration(v["section"]),
+        leftChars = v["leftChars"]?.asDouble(), rightChars = v["rightChars"]?.asDouble(),
+        firstLineChars = v["firstLineChars"]?.asDouble(),
+        mirrorIndents = v["mirrorIndents"]?.asBoolean() ?: false,
+        adjustRightInd = v["adjustRightInd"]?.asBoolean() ?: true,
+        collapsed = v["collapsed"]?.asBoolean() ?: false,
         snapToGrid = v["snapToGrid"]?.asBoolean() ?: true, sourceStyle = v["sourceStyle"]
             ?.asString() ?:
             "", direct = v["direct"]?.asLong() ?: 0L,
@@ -662,7 +681,9 @@ private fun readRule(v: JsonValue): Format {
 }
 
 /** Version one stores the formats produced by the editor, never native resources. */
-public fun saveStory(doc: Story): String = Json.stringify(storyData(doc))
+public fun saveStory(doc: Story): String !OfficeErrors = officeCodec {
+    Json.stringify(storyData(doc))
+}
 
 // Keep shape metadata in Word Lite as well as the normal Office save
 // path. The data is passive. Rendering uses only the bounded primitives.
@@ -979,7 +1000,10 @@ private fun storyData(doc: Story): JsonValue {
     }
 }
 
-public fun readStory(text: String, host: LayoutEngine? = None): Story {
+public fun readStory(text: String, host: LayoutEngine? = None): Story !DocumentErrors =
+    loadManuscript { parseStory(text, host) }
+
+private fun parseStory(text: String, host: LayoutEngine?): Story {
     val data = Json.parse(text)
     if (host.isNone && text.contains("omml:"))
         return engine(fonts()).use { layout -> decodeStory(data, true, Some(layout)) }
@@ -1007,6 +1031,7 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
             if (a.size > 8L && kind.startsWith("image:")) {
                 val shape = loadedArt(a[8L])
                 val parts = kind.split(':')
+                check(parts.size >= 4L)
                 val data = Base64.Default.decode(parts[3L])
                 val image = DocxPicture(
                     if (shape.parts.size > 0L) "drawing.vml" else picturePart(data),
@@ -1170,6 +1195,7 @@ private fun decodeStory(v: JsonValue, root: Boolean, host: LayoutEngine?): Story
         source, formats, paper, notes, embeds.toArray(), cellTabs = tabs,
         styleSheet = loadStyleSheet(v["styles"]), characters = characters, wordFields = fields
     )
+    loaded.checkListMarkers()
     val story = if (v["pageFields"]?.asBoolean() == Some(true)) loaded.withFieldCache() else loaded
     val changes = v["changes"] ?: return story
     check(root)

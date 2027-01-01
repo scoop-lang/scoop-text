@@ -51,7 +51,19 @@ private class Data(private val bytes: Array<Byte>) {
     }
 }
 
-fun main(args: Array<String>): Int {
+fun main(args: Array<String>): Int !{} {
+    try {
+        return runExample(args)
+    } catch (e: Exception) {
+        eprintln(e.message ?: "bidi failed")
+        return 1
+    } catch (e: Throwable) {
+        e.printStackTrace()
+        return 1
+    }
+}
+
+private fun runExample(args: Array<String>): Int {
     if (args.size != 2L) return 2
     val data = Data(Path.fromString(args[1L]).readAllBytes())
     var count = 0L

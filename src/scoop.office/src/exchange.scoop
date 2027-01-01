@@ -31,12 +31,18 @@ public fun officeDocumentFormat(format: String): String = documentFormat(format)
 
 /** Preserve this API's compatible WPS hints, including OOXML-based templates.
  * The application uses inspectOfficeInput for strict content-first routing. */
-public fun inspectOffice(data: Array<Byte>, formatHint: String = ""): OfficeInfo {
-    val info = compatibleVariant(inspectOfficeInput(data), formatHint)
-    return OfficeInfo(info.format, info.family, info.macros)
-}
+public fun inspectOffice(data: Array<Byte>, formatHint: String = ""): OfficeInfo !OfficeErrors =
+    officeCodec {
+        val info = compatibleVariant(inspectOfficeInput(data), formatHint)
+        OfficeInfo(info.format, info.family, info.macros)
+    }
 
-public fun readOffice(data: Array<Byte>, format: String = ""): OfficeFile {
+public fun readOffice(data: Array<Byte>, format: String = ""): OfficeFile !OfficeErrors =
+    officeCodec { decodeOffice(data, format) }
+
+private fun decodeOffice(data: Array<Byte>, format: String): OfficeFile {
+    if (data.size > 134217728L)
+        throw OfficeException(OfficeFailure.LimitExceeded, "Office input exceeds 128 MiB")
     val bytes = officePayload(data)
     val key = officeDocumentFormat(if (format == "") inspectOffice(bytes).format else format)
     return when (key) {
@@ -57,7 +63,11 @@ public fun readOffice(data: Array<Byte>, format: String = ""): OfficeFile {
 }
 
 /** Never silently flatten one family into another. */
-public fun writeOffice(file: OfficeFile, format: String): Array<Byte> {
+public fun writeOffice(file: OfficeFile, format: String): Array<Byte> !OfficeErrors = officeCodec {
+    encodeOffice(file, format)
+}
+
+private fun encodeOffice(file: OfficeFile, format: String): Array<Byte> {
     val key = format.lowercaseAscii()
     return when (file) {
         case Document(val doc) ->

@@ -2,15 +2,17 @@
 
 桌面与浏览器可直接依赖的富文档编辑器。它在 [scoop.document.editing](../scoop.document.editing/README.md) 的历史、权限和文本变换之上提供正文、样式、表格、对象、修订、校对与文件交换。窗口、文件系统、线程、词典来源以及示例内容由宿主提供。
 
+[Office 异常契约](../../docs/office-errors.md) 列出读写接口的效应行、错误分类和宿主恢复方式。
+
 ## 建立会话
 
 在当前仓库的示例目录下可使用与 [Word Lite](../../examples/word-lite/Cone.toml) 相同的本地依赖。其他项目将路径替换为自己的检出目录，并声明直接导入的文本和排版库。
 
 ```toml
 [dependencies]
-"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.1.2" }
-"scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.1.2" }
-"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.1.3" }
+"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.2" }
+"scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.2.0" }
+"scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.2.0" }
 ```
 
 ```scoop
@@ -53,3 +55,11 @@ editor.undo()
 - [桌面示例](../../examples/word-lite/README.md) 和 [Web 示例](../../examples/web-word-lite/README.md) 都直接依赖此库。两端共用的演示文稿及页眉标签在[示例数据](../../examples/word-lite/src/sample.scoop)中定义。
 
 在仓库根目录运行 `scoop test src/scoop.document.editor`，覆盖编辑通知、授权、阅读锚点、公式、标题输入和富文本剪贴板。完整窗口与导出测试见 [Word Lite 验收](../../examples/word-lite/README.md)。
+
+### 段落属性与标题折叠
+
+`Editor.selectedParagraphs()` 按文本顺序返回选区所及段落。选区恰好在下段开头结束时不包含下段。用 `Editor.editParagraphs` 变换这些段落，一次提交和撤销。回调只返回修改后的属性，勿在回调中再次操作编辑器。表格行、无效制表位或无法容纳正文的缩进会抛出 `IllegalArgumentException`。变换或校验失败时不会提交部分段落，回调自身的异常原样传给调用方。
+
+`leftChars`、`rightChars` 和 `firstLineChars` 有值时优先于磅值。排版和导出按段首字号重新计算，负的首行值表示悬挂。对称缩进在偶数页逐片段交换左右边距，网格调整只影响排版。DOCX 保留字符单位和磅值，ODT 同时保存标准长度和补充属性。其他软件可能忽略补充属性。
+
+`collapsed` 控制打开文档时的标题折叠状态。`Editor.toggleHeading()` 可切换这种标题的临时展开状态，定位到折叠内容时也会临时展开。临时状态不进入存档和撤销历史。`WordLayout` 默认生成编辑视图，`Typesetter` 和 `WordLayout(engine, expandHeadings = true)` 生成完整的打印视图。

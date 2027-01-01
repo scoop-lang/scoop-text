@@ -52,8 +52,18 @@ public struct Format(
     val leftOutset: Double = 0.0,
     val rightOutset: Double = 0.0,
     val direct: Long = 0L,
-    val snapToGrid: Boolean = true
-)
+    val snapToGrid: Boolean = true,
+    val leftChars: Double? = None,
+    val rightChars: Double? = None,
+    val firstLineChars: Double? = None,
+    val mirrorIndents: Boolean = false,
+    val adjustRightInd: Boolean = true,
+    val collapsed: Boolean = false,
+    /** A transient reveal never changes the saved default for this heading. */
+    val expanded: Boolean = false
+) {
+    public val folded: Boolean get() = heading > 0L && collapsed && !expanded && !table
+}
 
 public struct Paper(
     val width: Double = 660.0,

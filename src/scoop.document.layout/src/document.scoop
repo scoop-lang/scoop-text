@@ -98,7 +98,9 @@ public struct BlockFormat(
     /** A continuous section can return to full width below all previous columns. */
     val continuous: Boolean = false,
     /** Effective geometry of this block when it belongs to a different section. */
-    val page: PageFormat? = None
+    val page: PageFormat? = None,
+    /** Translation from the recto text origin to the verso origin. Width stays constant. */
+    val evenPageOffset: Double = 0.0
 )
 
 public enum BlockContent {
@@ -130,7 +132,9 @@ public struct FloatingObject(
     val contour: Array<LayoutRect> = [],
     val pageY: Boolean = false,
     /** Reserve the bottom edge for a group on an otherwise empty anchor line. */
-    val reserveLine: Boolean = false
+    val reserveLine: Boolean = false,
+    /** Suppress the anchor in a folded view without renumbering the other objects. */
+    val hidden: Boolean = false
 )
 
 public struct DocumentPosition(

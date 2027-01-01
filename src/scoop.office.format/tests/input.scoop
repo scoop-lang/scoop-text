@@ -42,6 +42,28 @@ private class FileFormats {
     )
 
     @Test
+    fun failuresHaveAStableCategoryAndRetainTheCause() {
+        val encrypted = writeCfb([CfbStream("EncryptedPackage", "x".toByteArray())])
+        val error = assertFailsWith<OfficeException> { inspectOfficeInput(encrypted) }
+        assertEquals(OfficeFailure.Encrypted, error.kind)
+        for (input in ["PKxx", "{", "{\"wordLite\":[]}", "PK123456789"]) {
+            val invalid = assertFailsWith<OfficeException> {
+                inspectOfficeInput(input.toByteArray())
+            }
+            assertEquals(OfficeFailure.Damaged, invalid.kind)
+            assertTrue(invalid.cause.isSome)
+        }
+        val limit = ArchiveException(ArchiveFailureKind.LimitExceeded, "entry")
+        val exceeded = assertFailsWith<OfficeException> { officeCodec<Unit> { throw limit } }
+        assertEquals(OfficeFailure.LimitExceeded, exceeded.kind)
+        assertTrue(exceeded.cause!! === limit)
+        val actual = IllegalStateException()
+        val unexpected = assertFailsWith<OfficeException> { officeCodec<Unit> { throw actual } }
+        assertEquals(OfficeFailure.Internal, unexpected.kind)
+        assertTrue(unexpected.cause!! === actual)
+    }
+
+    @Test
     fun metadataPrecedesBulkDataAndMacrosCanFollowIt() {
         val source = archive { writer ->
             writer.addFile("[Content_Types].xml", types(doc))

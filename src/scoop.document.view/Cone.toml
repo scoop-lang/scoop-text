@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.document.view"
-version = "0.2.0"
+version = "0.2.1"
 kind = "library"
 description = "只读分页视图、可见区域与绘制缓存"
 categories = ["text"]
@@ -28,11 +28,14 @@ supported-targets = [
     "x86_64-w64-windows-llvm-mingw-ucrt",
 ]
 
+[diagnostics]
+unhandled-throw = "error"
+
 [dependencies]
 "scoop:scoop.document.editing" = { path = "../scoop.document.editing", version = "0.2.0" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"
-"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.2.1" }
+"scoop:scoop.document.layout" = { path = "../scoop.document.layout", version = "0.2.2" }
 "scoop:scoop.graphics" = "0.2.0"
 "scoop:scoop.pdf" = "0.1.1"
 "scoop:scoop.pdf.writer" = "0.2.0"

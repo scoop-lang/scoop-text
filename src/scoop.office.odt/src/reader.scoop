@@ -2,6 +2,7 @@ package scoop.office.odt
 
 import scoop.collections.HashMap
 import scoop.office.docx.*
+import scoop.office.format.*
 import scoop.office.objects.OfficeObject
 import scoop.office.odf.*
 import scoop.text.*
@@ -20,6 +21,11 @@ private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
     private fun take(n: Long = 1L) {
         odtCheck(n >= 1L && left >= n, "element budget")
         left -= n
+    }
+    private fun chargeText(value: String) {
+        val length = value.charLength
+        odtCheck(length <= chars, "text limit")
+        chars -= length
     }
     private fun count(e: XmlElement, name: String): Long {
         val n = e.getAttr(tableNS, name, "1").toLongOrNone() ?: 0L
@@ -79,8 +85,7 @@ private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
     private fun runs(e: XmlElement, out: ArrayList<DocxRun>, font: DocxFont, url: String = "") {
         fun literal(text: String, field: String = "") {
             take()
-            chars -= text.charLength
-            odtCheck(chars >= 0L, "text limit")
+            chargeText(text)
             out.add(DocxRun(text, font, url, field = field))
         }
         for (child in e.children) {
@@ -91,7 +96,9 @@ private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
                 case Element(val el) -> {
                     if (el.isTag(draw, "frame")) {
                         take()
-                        out.add(frame(el, font))
+                        val item = frame(el, font)
+                        chargeText(item.text)
+                        out.add(item)
                     } else if (el.namespaceUri == Some(textNS)) {
                         when (el.localName) {
                             case "span" ->
@@ -117,10 +124,13 @@ private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
                             case "note" -> {
                                 take()
                                 val note = el.child(textNS, "note-body").textContent
+                                val citation = el.child(textNS, "note-citation").textContent
+                                chargeText(note)
+                                chargeText(citation)
                                 out
                                     .add(
                                         DocxRun(
-                                            el.child(textNS, "note-citation").textContent, font,
+                                            citation, font,
                                             note = note,
                                             endnote = el.getAttr(textNS, "note-class") == "endnote"
                                         )
@@ -246,31 +256,53 @@ private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
             sum += value
         return DocxTable(rows.toArray(), widths.toArray(), sum, 0.0, "start", 0.0, true)
     }
-    private fun listing(e: XmlElement, level: Long, style: String, id: String) {
-        val key = e.getAttr(textNS, "style-name", style)
-        val levels = ArrayList<DocxLevel>()
+    // ODF producers routinely declare ten rules, even for a one-level list.
+    // Use the explicit one-based index, not XML order. All nested items sharing
+    // an ID need the same complete cursor, including levels with no style.
+    private val listStyles = HashMap<String, Array<DocxLevel>>()
+    private fun rules(key: String): Array<DocxLevel> {
+        when (listStyles[key]) {
+            case Some(val known) -> return known
+            case None -> Unit
+        }
+        val levels = MutableArray<DocxLevel?>(9L) { _ -> None }
         for (l in styles.get("list", key).elements()) {
             if (l.namespaceUri != Some(textNS)) continue
             val bullet = l.localName == "list-level-style-bullet"
+            if (!bullet &&
+                l.localName !=
+                "list-level-style-number" &&
+                l.localName !=
+                "list-level-style-image"
+            )
+                continue
+            val index = l.getAttr(textNS, "level").toLongOrNone() ?: 0L
+            odtCheck(index > 0L, "list level")
+            if (index > levels.size) continue
+            odtCheck(levels[index - 1L]?.start == None, "duplicate list level")
+            val start = l.getAttr(textNS, "start-value", "1").toLongOrNone() ?: -1L
+            odtCheck(start in 0L..2147483647L, "list start")
             val symbol = if (bullet)
                 l.getAttr(textNS, "bullet-char", "•")
             else
-                l.getAttr(styleNS, "num-prefix") +
+                l.getAttr(styleNS, "num-prefix").replace("%", "%%") +
                     "%" +
-                    (levels.size + 1L).toString() +
-                    l.getAttr(styleNS, "num-suffix", ".")
-            levels
-                .add(
-                    DocxLevel(
-                        l.getAttr(textNS, "start-value").toLongOrNone() ?: 1L,
-                        if (bullet) "bullet" else "decimal",
-                        symbol
-                    )
-                )
+                    index.toString() +
+                    l.getAttr(styleNS, "num-suffix", ".").replace("%", "%%")
+            levels[index - 1L] = Some(DocxLevel(start, if (bullet) "bullet" else "decimal", symbol))
         }
-        while (levels.size <= level)
-            levels.add(DocxLevel(pattern = "%" + (levels.size + 1L).toString() + "."))
-        val numbering = DocxNumbering(id, level, levels.toArray())
+        val result = Array<DocxLevel>(levels.size) { i ->
+            levels[i] ?: DocxLevel(pattern = "%" + (i + 1L).toString() + ".")
+        }
+        listStyles[key] = result
+        return result
+    }
+    private fun listing(e: XmlElement, level: Long, style: String, id: String) {
+        val key = e.getAttr(textNS, "style-name", style)
+        val levels = rules(key)
+        if (level >= levels.size)
+            throw OfficeException(OfficeFailure.Unsupported, "ODT list nested beyond nine levels")
+        val numbering = DocxNumbering(id, level, levels)
         for (item in e.elements()) {
             var first = item.isTag(textNS, "list-item")
             for (child in item.elements()) {
@@ -305,6 +337,7 @@ private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
         }
     }
     fun read(): DocxDocument {
+        odtCheck(limits.items >= 0L && limits.characters >= 0L, "negative limits")
         odtCheck(pkg.kind == "text", "kind")
         val root = Xml.parse(pkg.content).root
         if (pkg.styles != "") styles.collect(Xml.parse(pkg.styles).root)
@@ -330,8 +363,5 @@ private class Reader(val pkg: OdfPackage, val limits: OdtLimits) {
     }
 }
 
-public fun readOdt(data: Array<Byte>, limits: OdtLimits = OdtLimits()): DocxDocument = Reader(
-    readOdf(data),
-    limits
-)
-    .read()
+public fun readOdt(data: Array<Byte>, limits: OdtLimits = OdtLimits()): DocxDocument !OfficeErrors =
+    officeCodec { Reader(readOdf(data), limits).read() }

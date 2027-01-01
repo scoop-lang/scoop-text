@@ -73,6 +73,7 @@ internal class Regions(
                     obj.bounds.height
                 )
                     throw IllegalArgumentException(Some("contour outside object"))
+            if (obj.hidden) continue
             when (obj.anchor) {
                 case Page(val page) -> {
                     checkPage(spec, page)
@@ -97,6 +98,9 @@ internal class Regions(
     fun left(pos: Location): Double = paper.margin +
         pos.column.toDouble() *
         (width(pos) + paper.gap)
+    fun textLeft(pos: Location, format: BlockFormat): Double = left(pos) -
+        format.leftOutset +
+        (if (pos.page % 2L == 1L) format.evenPageOffset else 0.0)
     fun bottom(page: Long): Double = paper.height -
         paper.bottom -
         (if (page < reserve.size) reserve[page] else 0.0)

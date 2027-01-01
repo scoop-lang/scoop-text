@@ -74,7 +74,9 @@ public class Book public constructor(
     public val backdrop: Book? = None,
     public val preparedRows: Long = 0L,
     public val section: SectionBand? = None,
-    public val decorations: Array<Decoration> = []
+    public val decorations: Array<Decoration> = [],
+    /** Only set on a failed display. Export never consumes a fallback book. */
+    public val displayFailure: Throwable? = None
 ) {
     public val boundary: Long get() = section?.end ?: count
     public fun covers(page: Long, through: Long): Boolean = contains(page) &&
@@ -416,6 +418,9 @@ public class Delivery public constructor(
 
 public fun canStream(doc: Story): Boolean {
     if (doc.paper.contents) return false
+    // Viewport excerpts have neither the enclosing heading nor absolute page parity.
+    for (f in doc.formats)
+        if (f.folded || f.mirrorIndents) return false
     for (note in doc.notes)
         if (note.kind == NoteKind.Footnote || note.kind == NoteKind.Endnote) return false
     return true
@@ -423,7 +428,12 @@ public fun canStream(doc: Story): Boolean {
 
 /** Use one instance per editor to retain the last successful layout. A new file with the
  * same revision stamp is still compared by text, style, annotations and object metrics. */
-public class WordLayout public constructor(private val engine: LayoutEngine) {
+public class WordLayout public constructor(
+    private val engine: LayoutEngine,
+    private val expandHeadings: Boolean = false
+) {
+    // Prepare the immutable placeholder before entering a display callback.
+    private val placeholder = emptyDocumentLayout()
     private val pager = DocumentPager(engine)
     private val session = DocumentSession(engine)
     private var previous: Array<DocumentBlock> = []
@@ -687,18 +697,16 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
 
     /** Leave editing and undo available if the requested geometry cannot be laid out.
      * No stale positions from another revision are exposed. Exports always use layout(). */
-    public fun forDisplay(doc: Story): Book {
+    public fun forDisplay(doc: Story): Book !{} {
         try {
             return layout(doc)
-        } catch (_: LayoutException) {
-            return unavailable(doc)
-        } catch (_: IllegalArgumentException) {
-            return unavailable(doc)
+        } catch (error: Throwable) {
+            return unavailable(doc, Some(error))
         }
     }
 
-    public fun unavailable(doc: Story): Book {
-        return Book(doc, [], emptyDocumentLayout(), [], true)
+    public fun unavailable(doc: Story, failure: Throwable? = None): Book !{} {
+        return Book(doc, [], placeholder, [], true, displayFailure = failure)
     }
 
     private fun reusableTablePrefix(doc: Story, edit: StoryEdit?): Long {
@@ -785,6 +793,10 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         val columns = MutableArray<Long>(blocks.size) { _ -> 0L }
         val sources = ArrayList<SourceBlock>()
         val firstRows = ArrayList<Long>()
+        val rowEnds = MutableArray<Long>(blocks.size) { _ -> 0L }
+        val sections = MutableArray<PageDecor?>(blocks.size) { _ -> None }
+        var section = p.decor
+        var foldedLevel = 0L
         // Split only the pagination input. A form feed or vertical tab occupies
         // one editable byte, never a paragraph or a second list counter.
         val pieces = ArrayList<ByteRange>()
@@ -807,6 +819,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         var cols = p.columns
         while (i < blocks.size) {
             val f = doc.formats[i]
+            if (f.section?.title != None) section = f.section
             cols = f.sectionColumns ?: cols
             if (f.section?.title !=
                 None &&
@@ -830,6 +843,17 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 )
                     end += 1L
             }
+            // Retain the full story and byte offsets. Hidden rows do not
+            // contribute breaks, notes, floating objects or table cells.
+            if (foldedLevel > 0L && (f.table || f.heading == 0L || f.heading > foldedLevel)) {
+                for (r in i..<end)
+                    owner[r] = -1L
+                i = end
+                continue
+            }
+            foldedLevel = if (!expandHeadings && f.folded) f.heading else 0L
+            rowEnds[i] = end
+            sections[i] = section
             for (r in i..<end) {
                 owner[r] = firstRows.size
                 columns[r] = cols
@@ -878,6 +902,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
             val anchored = MutableArray<Boolean>(starts.size) { _ -> false }
             for (box in p.objects) {
                 val offset = box.anchor ?: continue
+                if (owner[blockAt(blocks, offset)] < 0L) continue
                 val index = blockAt(starts, offset)
                 anchored[index] = true
                 if (inFlow(box) &&
@@ -947,8 +972,23 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 case None -> Unit
             }
             val row = firstRows[j]
-            val end = if (j + 1L == firstRows.size) blocks.size else firstRows[j + 1L]
-            val f = doc.formats[row]
+            val end = rowEnds[row]
+            val original = doc.formats[row]
+            val f = if (original.table)
+                original
+            else {
+                val size = wordPointSize(doc.input.styleAt(blocks[row].start))
+                val resolved = original.resolveIndents(size)
+                if (sections[row]?.gridMode == None || sections[row]?.gridMode == Some(""))
+                    resolved
+                else
+                    resolved
+                        .onGrid(
+                            sections[row],
+                            (pages[row] ?: sheet).columnWidth(columns[row]),
+                            size
+                        )
+            }
             if (f.table)
                 sources
                     .add(
@@ -983,7 +1023,18 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                     f.numberedParagraph(engine, labels[row], doc.input.styleAt(part.start))
                 else
                     f.paragraph.{firstLineDelta: 0.0}
-                val current = when (if (whole && f.number?.id == None)
+                val current = when (if (whole &&
+                    f.number?.id ==
+                    None &&
+                    f.leftChars ==
+                    None &&
+                    f.rightChars ==
+                    None &&
+                    f.firstLineChars ==
+                    None &&
+                    sections[row]?.gridMode ==
+                    None
+                )
                     untouched(doc, edit, row, blocks[row])
                 else
                     None
@@ -997,7 +1048,15 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                             fresh
                     }
                 }
-                val para = if (p.decor?.title == None) f else spaced(doc.formats, row)
+                val spacing = spaced(doc.formats, row)
+                val para = if (p.decor?.title ==
+                    None &&
+                    !f.contextual &&
+                    (row == 0L || !doc.formats[row - 1L].contextual)
+                )
+                    f
+                else
+                    f.{before: spacing.before, after: spacing.after}
                 // A right tab may intentionally end in the margin (e.g. a TOC
                 // page number). Keep the stop without wrapping the field to a new line.
                 var right = para.rightOutset
@@ -1035,9 +1094,19 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                     blocks.size &&
                     doc.formats[row + 1L].section?.continuous ==
                     Some(true)
+                val frame = blockFormat(flow, labels[row])
+                val shift = if (f.mirrorIndents)
+                    f.paragraph.endIndent -
+                        f.rightOutset -
+                        f.paragraph.startIndent +
+                        f.leftOutset -
+                        frame.markerWidth
+                else
+                    0.0
                 val spec = DocumentBlock(
                     BlockContent.Text(current),
-                    blockFormat(flow, labels[row]).{
+                    frame.{
+                        evenPageOffset: shift,
                         marker: if (initial) labels[row] else "",
                         page: pages[row],
                         collapseEmpty: anchor || sectionMark,
@@ -1059,7 +1128,9 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                     val r = blockAt(blocks, offset)
                     val region = pages[r] ?: sheet
                     val width = region.columnWidth(columns[r])
-                    if (box.wrap != "") {
+                    if (owner[r] < 0L)
+                        FloatingObject(FloatAnchor.Block(0L), box.bounds, hidden = true)
+                    else if (box.wrap != "") {
                         val side = when (box.wrap) {
                             case "wrapNone" -> WrapSide.Behind
                             case "wrapTopAndBottom" -> WrapSide.AboveBelow
@@ -1117,6 +1188,7 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
                 for (note in attached.sortedBy<Note, Long> { n -> n.range.start }) {
                     val at = note.range.start
                     val r = blockAt(blocks, at)
+                    if (owner[r] < 0L) continue
                     val n = blockAt(starts, at)
                     val pos = sources[n].point(n, r, at)
                     val content = plainParagraph(
@@ -1171,10 +1243,14 @@ public class WordLayout public constructor(private val engine: LayoutEngine) {
         val book = snapshot(doc, sources, starts, result)
         val data = Array<DocumentBlock>(sources.size) { n -> sources[n].retained() }
         byRow = Array<ParagraphInput?>(blocks.size) { row ->
-            when (data[owner[row]].content) {
-                case Text(val input) -> if (starts[owner[row]] == blocks[row]) Some(input) else None
-                case Table(_) -> None
-            }
+            if (owner[row] < 0L)
+                None
+            else
+                when (data[owner[row]].content) {
+                    case Text(val input) ->
+                        if (starts[owner[row]] == blocks[row]) Some(input) else None
+                    case Table(_) -> None
+                }
         }
         previous = data
         display = Some(book)
@@ -1283,5 +1359,6 @@ public class Typesetter public constructor(
     private val engine: LayoutEngine,
     private val story: Story
 ) {
-    public fun layout(): Book = WordLayout(engine).layout(story.staticControls(engine))
+    public fun layout(): Book = WordLayout(engine, expandHeadings = true)
+        .layout(story.staticControls(engine))
 }

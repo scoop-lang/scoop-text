@@ -4,6 +4,7 @@ import scoop.archive.*
 import scoop.archive.zip.*
 import scoop.collections.HashMap
 import scoop.platform.io.*
+import scoop.office.format.*
 import scoop.text.*
 import scoop.xml.*
 
@@ -51,7 +52,9 @@ public fun readOdf(
     options: ZipReadOptions = ZipReadOptions(
         134217728L, ArchiveLimits(8192L, 67108864L, 268435456L)
     )
-): OdfPackage {
+): OdfPackage !OfficeErrors = officeCodec { decodeOdf(data, options) }
+
+private fun decodeOdf(data: Array<Byte>, options: ZipReadOptions): OdfPackage {
     val parts = HashMap<String, Array<Byte>>()
     val names = ArrayList<String>()
     ZipArchive
@@ -78,7 +81,7 @@ public fun readOdf(
         checkPart(types[path] == None, path)
         for (child in e.elements())
             if (child.localName == "encryption-data")
-                throw IllegalArgumentException(Some("Encrypted OpenDocument"))
+                throw OfficeException(OfficeFailure.Encrypted, "Encrypted OpenDocument")
         types[path] = e.attributeNS(Some(ns), "media-type") ?: ""
     }
     val mime = String.fromUtf8(parts["mimetype"] ?: (types["/"] ?: "").toByteArray())
@@ -109,7 +112,9 @@ private fun entry(w: XmlWriter, path: String, mime: String) {
         )
 }
 
-public fun writeOdf(doc: OdfPackage): Array<Byte> {
+public fun writeOdf(doc: OdfPackage): Array<Byte> !OfficeErrors = officeCodec { encodeOdf(doc) }
+
+private fun encodeOdf(doc: OdfPackage): Array<Byte> {
     checkPart(supported(doc.kind), doc.kind)
     checkPart(doc.content != "", "content.xml")
     val names = HashMap<String, Boolean>()

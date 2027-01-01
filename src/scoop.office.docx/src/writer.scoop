@@ -46,6 +46,9 @@ private fun xmlPart(root: String, contents: (XmlWriter) -> Unit !{Throw<Throwabl
             "w:" + root,
             [
                 a("xmlns:w", wordNS),
+                a("xmlns:w15", word2012NS),
+                a("xmlns:mc", "http://schemas.openxmlformats.org/markup-compatibility/2006"),
+                a("mc:Ignorable", "w15"),
                 a("xmlns:r", linkNS),
                 a("xmlns:wp", wp),
                 a("xmlns:a", drawing),
@@ -544,6 +547,8 @@ private class Writer(val doc: DocxDocument) {
             x.prop("autoSpaceDE", if (p.autoSpaceDE) "1" else "0")
         if ((mask and styleAutoSpaceDN) != 0L && (mask >= 0L || !p.autoSpaceDN))
             x.prop("autoSpaceDN", if (p.autoSpaceDN) "1" else "0")
+        if ((mask and styleAdjustRightInd) != 0L && (mask >= 0L || !p.adjustRightInd))
+            x.prop("adjustRightInd", if (p.adjustRightInd) "1" else "0")
         if ((mask and styleSnapToGrid) != 0L && (mask >= 0L || !p.snapToGrid))
             x.prop("snapToGrid", if (p.snapToGrid) "1" else "0")
         if ((mask and styleOverflowPunctuation) != 0L && (mask >= 0L || !p.overflowPunctuation))
@@ -566,9 +571,25 @@ private class Writer(val doc: DocxDocument) {
                     else
                         w("firstLine", units(p.firstLine))
                 )
+        if ((mask and styleLeft) != 0L && p.leftChars != None)
+            ind.add(w("leftChars", units(p.leftChars!!, 100.0)))
+        if ((mask and styleRight) != 0L && p.rightChars != None)
+            ind.add(w("rightChars", units(p.rightChars!!, 100.0)))
+        if ((mask and styleFirstLine) != 0L && p.firstLineChars != None) {
+            val count = p.firstLineChars!!
+            ind
+                .add(
+                    if (count < 0.0)
+                        w("hangingChars", units(-count, 100.0))
+                    else
+                        w("firstLineChars", units(count, 100.0))
+                )
+        }
         if (ind.size > 0L) x.emptyElement("w:ind", ind.toArray())
         if ((mask and styleContextual) != 0L && (mask >= 0L || p.contextual))
             x.prop("contextualSpacing", if (p.contextual) "1" else "0")
+        if ((mask and styleMirrorIndents) != 0L && (mask >= 0L || p.mirrorIndents))
+            x.prop("mirrorIndents", if (p.mirrorIndents) "1" else "0")
         if ((mask and styleAlignment) != 0L) x.prop("jc", p.alignment)
         if ((mask and styleHeading) != 0L && (mask >= 0L || p.heading > 0L))
             x.prop("outlineLvl", if (p.heading == 0L) "9" else (p.heading - 1L).toString())
@@ -642,6 +663,8 @@ private class Writer(val doc: DocxDocument) {
                     docxFontDifference(p.font, inherited.font)
             )
         if (sect?.firstBlock != None) section(x, sect!!)
+        if ((mask and styleCollapsed) != 0L && (mask >= 0L || p.collapsed))
+            x.emptyElement("w15:collapsed", [w("val", if (p.collapsed) "1" else "0")])
         x.endElement()
         if (separator != "") {
             x.begin("r")
@@ -807,10 +830,11 @@ private class Writer(val doc: DocxDocument) {
         }
         x.emptyElement("w:cols", [w("num", s.columns.toString()), w("space", units(s.gap))])
         if (s.titlePage) x.emptyElement("w:titlePg")
-        if (s.linePitch > 0.0) {
+        if (s.linePitch > 0.0 || s.charSpace != 0L || s.gridMode != "") {
             val attrs = ArrayList<XmlAttribute>()
             if (s.gridMode != "") attrs.add(w("type", s.gridMode))
-            attrs.add(w("linePitch", units(s.linePitch)))
+            if (s.linePitch > 0.0) attrs.add(w("linePitch", units(s.linePitch)))
+            if (s.charSpace != 0L) attrs.add(w("charSpace", s.charSpace.toString()))
             x.emptyElement("w:docGrid", attrs.toArray())
         }
         x.endElement()

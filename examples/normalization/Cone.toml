@@ -6,6 +6,9 @@ name = "normalization-conformance"
 version = "0.1.0"
 kind = "executable"
 
+[diagnostics]
+unhandled-throw = "error"
+
 [dependencies]
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"

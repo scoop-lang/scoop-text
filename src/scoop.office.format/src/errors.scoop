@@ -1,0 +1,51 @@
+package scoop.office.format
+
+import scoop.archive.*
+import scoop.xml.XmlException
+
+/** Stable categories for a host. Never infer a category from a parser message. */
+public enum OfficeFailure {
+    Damaged, Unsupported, Encrypted, LimitExceeded, Internal
+}
+
+/** Keep the original exception for diagnostics, including failures during cleanup.
+ * Messages may contain untrusted file content and are not suitable for UI. */
+public class OfficeException public constructor(
+    public val kind: OfficeFailure,
+    detail: String,
+    public val cause: Throwable? = None
+) : RecoverableException(Some(detail))
+
+/** IllegalArgumentException retains the established validation contract for
+ * ambiguous formats, invalid fields and incompatible output models. */
+public effectalias OfficeErrors = {Throw<IllegalArgumentException>, Throw<OfficeException>}
+
+/** Boundary for in-memory codecs only. Do not include host I/O or user callbacks. */
+public fun <T> officeCodec(decode: () -> T !{Throw<Throwable>}): T !OfficeErrors {
+    try {
+        return decode()
+    } catch (e: OfficeException) {
+        throw e
+    } catch (e: IllegalArgumentException) {
+        throw e
+    } catch (e: ArchiveException) {
+        val kind = when (e.kind) {
+            case Unsupported -> OfficeFailure.Unsupported
+            case LimitExceeded -> OfficeFailure.LimitExceeded
+            case InvalidData -> OfficeFailure.Damaged
+            case Truncated -> OfficeFailure.Damaged
+            case ChecksumMismatch -> OfficeFailure.Damaged
+        }
+        throw OfficeException(kind, e.detail, Some(e))
+    } catch (e: XmlException) {
+        throw OfficeException(OfficeFailure.Damaged, e.message ?: "Invalid XML", Some(e))
+    } catch (e: CharacterCodingException) {
+        throw OfficeException(OfficeFailure.Damaged, "Invalid UTF-8", Some(e))
+    } catch (e: DecodingException) {
+        throw OfficeException(OfficeFailure.Damaged, "Invalid metadata", Some(e))
+    } catch (e: EncodingException) {
+        throw OfficeException(OfficeFailure.Unsupported, "Cannot encode metadata", Some(e))
+    } catch (e: Throwable) {
+        throw OfficeException(OfficeFailure.Internal, "Office codec failed", Some(e))
+    }
+}

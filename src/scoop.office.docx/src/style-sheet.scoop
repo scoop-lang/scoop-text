@@ -73,6 +73,12 @@ public const val styleAutoSpaceDE: Long = 4294967296L
 
 public const val styleAutoSpaceDN: Long = 8589934592L
 
+public const val styleMirrorIndents: Long = 17179869184L
+
+public const val styleAdjustRightInd: Long = 34359738368L
+
+public const val styleCollapsed: Long = 68719476736L
+
 public const val styleFontMask: Long = 16383L
 
 public struct DocxNamedStyle(
@@ -183,15 +189,19 @@ public fun docxParagraphDifference(a: DocxParagraphStyle, b: DocxParagraphStyle)
     if (a.after != b.after) mask = mask or styleAfter
     if (a.line != b.line) mask = mask or styleLine
     if (a.lineRule != b.lineRule) mask = mask or styleLineRule
-    if (a.left != b.left) mask = mask or styleLeft
-    if (a.right != b.right) mask = mask or styleRight
-    if (a.firstLine != b.firstLine) mask = mask or styleFirstLine
+    if (a.left != b.left || a.leftChars != b.leftChars) mask = mask or styleLeft
+    if (a.right != b.right || a.rightChars != b.rightChars) mask = mask or styleRight
+    if (a.firstLine != b.firstLine || a.firstLineChars != b.firstLineChars)
+        mask = mask or styleFirstLine
     if (a.keepNext != b.keepNext) mask = mask or styleKeepNext
     if (a.keepLines != b.keepLines) mask = mask or styleKeepLines
     if (a.widows != b.widows) mask = mask or styleWidows
     if (a.pageBefore != b.pageBefore) mask = mask or stylePageBefore
     if (a.autoSpaceDE != b.autoSpaceDE) mask = mask or styleAutoSpaceDE
     if (a.autoSpaceDN != b.autoSpaceDN) mask = mask or styleAutoSpaceDN
+    if (a.mirrorIndents != b.mirrorIndents) mask = mask or styleMirrorIndents
+    if (a.adjustRightInd != b.adjustRightInd) mask = mask or styleAdjustRightInd
+    if (a.collapsed != b.collapsed) mask = mask or styleCollapsed
     if (a.snapToGrid != b.snapToGrid) mask = mask or styleSnapToGrid
     if (a.contextual != b.contextual) mask = mask or styleContextual
     if (a.heading != b.heading) mask = mask or styleHeading
@@ -221,6 +231,21 @@ public fun mergeDocxParagraph(
     pageBefore: if ((mask and stylePageBefore) == 0L) base.pageBefore else value.pageBefore,
     autoSpaceDE: if ((mask and styleAutoSpaceDE) == 0L) base.autoSpaceDE else value.autoSpaceDE,
     autoSpaceDN: if ((mask and styleAutoSpaceDN) == 0L) base.autoSpaceDN else value.autoSpaceDN,
+    leftChars: if ((mask and styleLeft) == 0L) base.leftChars else value.leftChars,
+    rightChars: if ((mask and styleRight) == 0L) base.rightChars else value.rightChars,
+    firstLineChars: if ((mask and styleFirstLine) == 0L)
+        base.firstLineChars
+    else
+        value.firstLineChars,
+    mirrorIndents: if ((mask and styleMirrorIndents) == 0L)
+        base.mirrorIndents
+    else
+        value.mirrorIndents,
+    adjustRightInd: if ((mask and styleAdjustRightInd) == 0L)
+        base.adjustRightInd
+    else
+        value.adjustRightInd,
+    collapsed: if ((mask and styleCollapsed) == 0L) base.collapsed else value.collapsed,
     snapToGrid: if ((mask and styleSnapToGrid) == 0L) base.snapToGrid else value.snapToGrid,
     contextual: if ((mask and styleContextual) == 0L) base.contextual else value.contextual,
     heading: if ((mask and styleHeading) == 0L) base.heading else value.heading,

@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.odf"
-version = "0.2.0"
+version = "0.2.1"
 kind = "library"
 description = "OpenDocument 文本、电子表格与演示文稿的包和清单"
 categories = ["text"]
@@ -15,7 +15,11 @@ homepage = "https://scoop-lang.org/"
 documentation = "https://github.com/scoop-lang/scoop-text/blob/main/src/scoop.office.odf/README.md"
 readme = "README.md"
 
+[diagnostics]
+unhandled-throw = "error"
+
 [dependencies]
+"scoop:scoop.office.format" = { path = "../scoop.office.format", version = "0.2.1" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"
 "scoop:scoop.platform" = "0.2.0"

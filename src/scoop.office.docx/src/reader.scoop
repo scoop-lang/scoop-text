@@ -673,7 +673,7 @@ private class Reader(val pkg: OpcPackage) {
                     m.points("header", 36.0), m.points("footer", 36.0), s.on("titlePg"), headers,
                     footers, grid.attr("type"), grid.points("linePitch"),
                     compat.on("adjustLineHeightInTable") && !compat.on("doNotSnapToGridInCell"),
-                    s.child("pgNumType").attr("fmt")
+                    s.child("pgNumType").attr("fmt"), grid.number("charSpace")
                 )
             )
         firstBlock = blocks.size

@@ -51,7 +51,19 @@ private fun preservesSource(text: String): Boolean {
     return index.utf16At(byte) == utf16 && index.byteAtUtf16(utf16) == byte
 }
 
-fun main(args: Array<String>): Int {
+fun main(args: Array<String>): Int !{} {
+    try {
+        return runExample(args)
+    } catch (e: Exception) {
+        eprintln(e.message ?: "normalization failed")
+        return 1
+    } catch (e: Throwable) {
+        e.printStackTrace()
+        return 1
+    }
+}
+
+private fun runExample(args: Array<String>): Int {
     if (args.size != 2L) return 2
     val data = Data(Path.fromString(args[1L]).readAllBytes())
     val rows = data.u32()

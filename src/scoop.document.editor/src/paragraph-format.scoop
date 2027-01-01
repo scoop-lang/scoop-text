@@ -1,0 +1,229 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.text.*
+import scoop.text.layout.*
+
+/** Resolve relative values at composition/export time. The signed indent is
+ * independent of the extra margin the layout engine needs for a hanging line. */
+internal fun Format.resolveIndents(size: Double): Format {
+    if (leftChars == None && rightChars == None && firstLineChars == None) return this
+    val p = paragraph
+    val em = fromPoints(size)
+    val right = if (rightChars == None) p.endIndent - rightOutset else rightChars!! * em
+    val end = if (right < 0.0) -right else 0.0
+    if (list != ListKind.None)
+        return this.{
+            markerWidth: if (leftChars == None) markerWidth else Some(leftChars!! * em),
+            hanging: if (firstLineChars == None) hanging else Some(-firstLineChars!! * em),
+            rightOutset: end,
+            paragraph: p.{endIndent: right + end}
+        }
+    val left = if (leftChars == None) p.startIndent - leftOutset else leftChars!! * em
+    val first = if (firstLineChars == None) p.firstLineDelta else firstLineChars!! * em
+    val edge = left + (if (first < 0.0) first else 0.0)
+    val start = if (edge < 0.0) -edge else 0.0
+    return this.{
+        leftOutset: start,
+        rightOutset: end,
+        paragraph: p.{
+            startIndent: left + start,
+            endIndent: right + end,
+            firstLineDelta: first,
+            tabOrigin: start
+        }
+    }
+}
+
+internal fun Format.onGrid(section: PageDecor?, width: Double, size: Double): Format {
+    val grid = section ?: return this
+    val chars = grid.gridMode == "linesAndChars" || grid.gridMode == "snapToChars"
+    if (!chars && grid.gridMode != "lines") return this
+    var p = paragraph
+    if (snapToGrid && p.lineGrid == None && grid.linePitch > 0.0 && grid.linePitch <= 1584.0)
+        p = p.{lineGrid: Some(LineGrid(fromPoints(grid.linePitch), 1.30))}
+    // Fit a whole number of grid cells, without changing the authored indent.
+    if (chars && adjustRightInd) {
+        val pitch = fromPoints(size + grid.charSpace.toDouble() / 4096.0)
+        val available = width -
+            p.startIndent +
+            leftOutset -
+            p.endIndent +
+            rightOutset -
+            (markerWidth ?: 0.0)
+        if (pitch >= 0.1 && pitch <= available) {
+            val slack = available - ((available + 0.00001) / pitch).toLong().toDouble() * pitch
+            if (slack > 0.00001 && available - slack > p.firstLineDelta)
+                p = p.{endIndent: p.endIndent + slack}
+        }
+    }
+    return this.{paragraph: p}
+}
+
+private fun Format.properties(size: Double): DocxParagraphStyle {
+    val f = resolveIndents(size)
+    val numbering = if (list == ListKind.None)
+        None
+    else
+        Some(number ?: DocxNumbering("1", 0L, [DocxLevel()]))
+    return paragraphProperties(f, f.paragraph, DocxFont(size = size), numbering, sourceStyle)
+}
+
+/** Snapshot the effective paragraphs intersected by the selection. A selection
+ * ending at the start of the next paragraph excludes it, as in formatSelected. */
+public fun Editor.selectedParagraphs(): Array<DocxParagraphStyle> {
+    val rows = paragraphs(doc.input)
+    val first = blockAt(rows, range.start)
+    val last = blockAt(rows, maxSize(range.start, range.end - 1L))
+    return Array<DocxParagraphStyle>(last - first + 1L) { offset ->
+        val row = first + offset
+        val f = doc.formats[row]
+        if (f.table) throw IllegalArgumentException(Some("请在表格外选择要设置的段落"))
+        f.properties(wordPointSize(doc.input.styleAt(rows[row].start)))
+    }
+}
+
+// Preserve unrelated layout controls, including writing mode, tabs, section
+// geometry and list identity. Only explicitly edited properties become direct.
+private fun Format.updated(style: DocxParagraphStyle, mask: Long): Format {
+    fun set(bit: Long): Boolean = (mask and bit) != 0L
+    val converted = importedFormat(
+        style, paragraph.defaultTab ?: 48.0, paragraph.lineGrid,
+        paragraph.eastAsian.compression
+    )
+        .resolveIndents(style.font.size)
+    val p = converted.paragraph
+    var next = paragraph
+    if (set(styleAlignment)) next = next.{alignment: p.alignment, lastAlignment: p.lastAlignment}
+    if (set(styleLeft or styleFirstLine))
+        next = next.{
+            startIndent: p.startIndent,
+            firstLineDelta: p.firstLineDelta,
+            tabOrigin: p.tabOrigin
+        }
+    if (set(styleRight)) next = next.{endIndent: p.endIndent}
+    if (set(styleLine or styleLineRule))
+        next = next.{lineHeight: p.lineHeight, leadingBefore: p.leadingBefore}
+    if (set(styleTabs)) next = next.{tabs: p.tabs}
+    if (set(styleSnapToGrid)) next = next.{lineGrid: p.lineGrid}
+    if (set(styleAutoSpaceDE)) next = next.{hanLatinSpacing: p.hanLatinSpacing}
+    if (set(styleAutoSpaceDN)) next = next.{hanDigitSpacing: p.hanDigitSpacing}
+    if (set(styleOverflowPunctuation))
+        next = next.{
+            eastAsian: next
+                .eastAsian.{hanging: p.eastAsian.hanging, extraHanging: p.eastAsian.extraHanging}
+        }
+    return this.{
+        paragraph: next,
+        direct: direct or mask,
+        before: if (set(styleBefore)) converted.before else before,
+        after: if (set(styleAfter)) converted.after else after,
+        heading: style.heading,
+        keepNext: style.keepNext,
+        keepTogether: style.keepLines,
+        widows: if (set(styleWidows)) converted.widows else widows,
+        start: if (set(stylePageBefore)) converted.start else start,
+        leftOutset: if (set(styleLeft or styleFirstLine)) converted.leftOutset else leftOutset,
+        rightOutset: if (set(styleRight)) converted.rightOutset else rightOutset,
+        markerWidth: if (set(styleLeft)) converted.markerWidth else markerWidth,
+        hanging: if (set(styleFirstLine)) converted.hanging else hanging,
+        contextual: style.contextual,
+        snapToGrid: style.snapToGrid,
+        leftChars: style.leftChars,
+        rightChars: style.rightChars,
+        firstLineChars: style.firstLineChars,
+        mirrorIndents: style.mirrorIndents,
+        adjustRightInd: style.adjustRightInd,
+        collapsed: style.collapsed && style.heading > 0L,
+        expanded: if (set(styleCollapsed or styleHeading)) false else expanded
+    }
+}
+
+/** Transform each selected paragraph in points and/or characters. Validation
+ * completes for the entire selection before a single undoable revision is published.
+ * @throws IllegalArgumentException for table rows or geometry outside the column.
+ * @throws Throwable if the transform or registered editor observer fails. */
+public fun Editor.editParagraphs(
+    change: (DocxParagraphStyle) -> DocxParagraphStyle !{Throw<Throwable>}
+) {
+    val rows = paragraphs(doc.input)
+    val first = blockAt(rows, range.start)
+    var columns = doc.paper.columns
+    var page = doc.paper.sheet()
+    var any = false
+    val markers = listMarkers(doc)
+    val last = blockAt(rows, maxSize(range.start, range.end - 1L))
+    val result = ArrayList<Format>()
+    for (i in 0L..last) {
+        val f = doc.formats[i]
+        columns = f.sectionColumns ?: columns
+        if (f.section?.title != None) page = f.section!!.page ?: page
+        if (i < first) continue
+        if (f.table) throw IllegalArgumentException(Some("请在表格外选择要设置的段落"))
+        val size = wordPointSize(doc.input.styleAt(rows[i].start))
+        val prior = f.properties(size)
+        val updated = change(prior)
+        if (updated.lineRule !=
+            "auto" &&
+            updated.lineRule !=
+            "exact" &&
+            updated.lineRule !=
+            "atLeast"
+        )
+            throw IllegalArgumentException(Some("无效的行距类型"))
+        var priorTab = 0.0
+        for (tab in updated.tabs) {
+            if (!tab.distance.isFinite() || tab.distance <= priorTab)
+                throw IllegalArgumentException(Some("制表位必须为正数并按从小到大排列"))
+            priorTab = tab.distance
+        }
+        val mask = docxParagraphDifference(prior, updated.{numbering: prior.numbering})
+        if (mask == 0L)
+            result.add(f)
+        else {
+            any = true
+            val next = f.updated(mergeDocxParagraph(prior, updated, mask), mask)
+            val effective = next.resolveIndents(size)
+            val p = effective.paragraph
+            val gutter = effective.markerWidth ?: markerIndent(markers[i], f.listLevel)
+            val available = page.columnWidth(columns) -
+                gutter -
+                p.startIndent -
+                p.endIndent +
+                effective.leftOutset +
+                effective.rightOutset
+            if (!available.isFinite() ||
+                !p.firstLineDelta.isFinite() ||
+                !(effective.hanging ?: 0.0).isFinite() ||
+                available <=
+                0.0 ||
+                available <=
+                p.firstLineDelta ||
+                gutter <
+                0.0 ||
+                effective.leftOutset >
+                page.margin ||
+                effective.rightOutset >
+                page.right
+            )
+                throw IllegalArgumentException(Some("缩进超出页面或分栏范围"))
+            if (next.heading !in
+                0L..9L ||
+                !next.before.isFinite() ||
+                !next.after.isFinite() ||
+                next.before <
+                0.0 ||
+                next.after <
+                0.0 ||
+                !updated.line.isFinite() ||
+                updated.line <=
+                0.0
+            )
+                throw IllegalArgumentException(Some("段落级别或间距无效"))
+            result.add(next)
+        }
+    }
+    if (any) {
+        val _ = formatSelected { offset, _ -> result[offset] }
+    }
+}

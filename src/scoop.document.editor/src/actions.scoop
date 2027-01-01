@@ -1,6 +1,7 @@
 package scoop.document.editor
 
 import scoop.document.editing.*
+import scoop.office.docx.DocxParagraphStyle
 import scoop.text.*
 import scoop.text.layout.*
 import scoop.window.TextMovement
@@ -42,7 +43,10 @@ private val defaultTools = [
         "单倍行距",
         "1.5 倍行距",
         "双倍行距",
-        "段前距"
+        "段前距",
+        "复制段落格式",
+        "应用段落格式",
+        "清除段落格式"
     ],
     [
         "组件",
@@ -147,6 +151,7 @@ public class Actions public constructor(
     public val proof = ProofSession(dictionary)
     public var pad: FormulaPad? = None
     private var copiedStyle: RunStyle? = None
+    private var copiedParagraph: DocxParagraphStyle? = None
     public var exactCase = true
     public var whole = false
     public fun marks(): Array<SourceMark> = if (editor.marked != None)
@@ -251,6 +256,19 @@ public class Actions public constructor(
             case "撤销" -> e.undo()
             case "重做" -> e.redo()
             case "全选" -> e.select(ByteRange(0L, e.doc.length))
+
+            case "复制段落格式" -> {
+                copiedParagraph = Some(e.selectedParagraphs()[0L])
+                message = "已复制段落格式，选择目标并点“应用段落格式”"
+            }
+
+            case "应用段落格式" -> {
+                val sample = copiedParagraph ?: throw IllegalArgumentException(Some("请先复制段落格式"))
+                e.editParagraphs { p -> sample.{font: p.font, numbering: p.numbering} }
+            }
+
+            case "清除段落格式" ->
+                e.editParagraphs { p -> DocxParagraphStyle(font = p.font, numbering = p.numbering) }
 
             case "格式刷" -> {
                 copiedStyle = Some(e.current);

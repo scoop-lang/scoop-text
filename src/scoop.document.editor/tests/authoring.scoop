@@ -159,6 +159,19 @@ private class AuthoringCommands {
         assertFailsWith<IllegalArgumentException> { e.attachFile("test.exe", "data".toByteArray()) }
     }
     @Test
+    fun paragraphPainterDoesNotCopyTextOrCreateASpuriousUndoStep() {
+        val e = authorDoc("one\ntwo")
+        val a = Actions(e)
+        e.editParagraphs { p -> p.{left: 16.0, after: 8.0} }
+        a.run("复制段落格式", 0L)
+        e.move(Position(5L))
+        a.run("应用段落格式", 0L)
+        assertEquals(16.0, e.selectedParagraphs()[0L].left)
+        assertEquals("one\ntwo", e.doc.input.text)
+        e.undo()
+        assertEquals(0.0, e.selectedParagraphs()[0L].left)
+    }
+    @Test
     fun compareAndMergeCreatesTrackedText() {
         val e = authorDoc("A\nB\nC")
         val other = authorDoc("A\nOther\nC")
@@ -166,6 +179,10 @@ private class AuthoringCommands {
         perform(e, "比较文本", "{\"op\":\"all\"}")
         assertTrue(e.doc.changes.size > 0L)
         assertEquals(other.doc.input.text, e.doc.input.text)
+        assertEquals("A\nB\nC", e.reviewVersion(true).input.text)
+        assertEquals(other.doc.input.text, e.reviewVersion(false).input.text)
+        assertTrue(wordForm(e, "原稿和终稿").hint.contains("B"))
+        assertTrue(e.doc.changes.size > 0L)
         e.undo()
         assertEquals("A\nB\nC", e.doc.input.text)
     }

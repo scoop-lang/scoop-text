@@ -10,7 +10,7 @@
 
 ```toml
 [dependencies]
-"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.2" }
+"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.3" }
 "scoop:scoop.text" = { path = "../../src/scoop.text", version = "0.2.0" }
 "scoop:scoop.text.layout" = { path = "../../src/scoop.text.layout", version = "0.2.0" }
 ```
@@ -63,3 +63,15 @@ editor.undo()
 `leftChars`、`rightChars` 和 `firstLineChars` 有值时优先于磅值。排版和导出按段首字号重新计算，负的首行值表示悬挂。对称缩进在偶数页逐片段交换左右边距，网格调整只影响排版。DOCX 保留字符单位和磅值，ODT 同时保存标准长度和补充属性。其他软件可能忽略补充属性。
 
 `collapsed` 控制打开文档时的标题折叠状态。`Editor.toggleHeading()` 可切换这种标题的临时展开状态，定位到折叠内容时也会临时展开。临时状态不进入存档和撤销历史。`WordLayout` 默认生成编辑视图，`Typesetter` 和 `WordLayout(engine, expandHeadings = true)` 生成完整的打印视图。
+
+## 文字编辑工具
+
+宿主用 `tabs` 和 `tools` 生成工具栏。对 `isWordForm(name)` 返回真的命令，先用 `wordForm(editor, name, selected)` 取得当前选择、候选项、字段和说明。切换目标后重新取表单。确认时核对会话、文档版本和选区，将字段的字符串值交给 `applyWordForm`。跨 Wasm 边界可用 `wordAuthoringSource`、`wordFormSource` 和 `submitWordForm`。分页相关命令要提供当前引擎。时间由宿主采样，传入含本地时区偏移的毫秒数。
+
+- 字体工具包括中文字号、字符底纹和边框、下划线颜色和线型、拼音、带圈字符、字符缩放、效果预设、数字、连字和样式集。OpenType 的实际字形取决于字体。效果颜色和线型使用有限的调色板，读入其它颜色时会选近似值。
+- 段落设置、预览、页面与分节、页码、行号、断字和编辑标记都在库里处理。段落表单适用于表格外的正文。英文自动断字使用本地词缀规则。
+- 图表和 SmartArt 命令把数据或节点排成可拆分的矢量图形。DOCX 写出图形组合，不提供原生图表数据表或 SmartArt 数据模型。艺术字是带效果的可编辑文字。嵌入的文件是被动副本，只有选中时才能提取，不激活 OLE 或跟随外链。
+- 引用只查找本文档内的目标。目录、题注、交叉引用、脚尾注、文献、索引和引文目录可由编辑器创建和更新。域代码使用允许列表。其它应用更新域时可能按自己的样式生成文字。
+- 标记选项只影响当前会话。原稿和终稿视图通过不可变快照生成。比较两份正文按段落匹配，支持定位和合并为修订，忽略纯格式和对象差异。本地校对、同义词和辅助功能检查是规则和有限词表。
+
+非法选择、越界数值和不适用的命令由表单抛出 `IllegalArgumentException`，未结束输入等状态冲突由 `IllegalStateException` 报告。渲染、文档读写和宿主回调沿用各自的效应契约。表单先在隔离副本上执行，校验通过后一次性发布到历史。取消、校验失败和显示选项不建立撤销点。文件选择、系统截图、剪贴板和提示由宿主提供。

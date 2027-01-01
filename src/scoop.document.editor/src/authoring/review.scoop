@@ -193,13 +193,69 @@ private fun reviewList(
     return f.form(hint, list.toArray(), id)
 }
 
+internal fun WordViewOptions.includes(note: Note): Boolean = (
+    commentAuthor == "" || commentAuthor == note.author
+) &&
+    (commentState == "" || (commentState == "resolved") == note.resolved)
+
+/** Both copies are immutable and have no pending changes. Opening a preview
+ * must never reject revisions in the caller's history. */
+public fun Editor.reviewVersion(original: Boolean): Story {
+    if (doc.changes.size == 0L) return doc
+    if (!original) return doc.{changes: []}
+    if (doc.changes.size > 4096L || doc.length > 64000000L / doc.changes.size)
+        throw IllegalArgumentException(Some("修订过多，请在审阅窗格逐项对照原文"))
+    return review.decide(doc, range, false, true, doc.input.stamp.revision + 1L).doc
+}
+
+private fun revisionPages(e: Editor, f: ToolFields, id: String): WordForm {
+    val choices = ArrayList<WordChoice>()
+    var current = ""
+    for (original in [true, false]) {
+        val story = e.reviewVersion(original)
+        val label = if (original) "原稿" else "终稿"
+        var fragment = StringBuilder()
+        var n = 0L
+        var page = 0L
+        for (c in story.input.text) {
+            fragment.append(c)
+            n += 1L
+            if (n < 144L) continue
+            page += 1L
+            val key = label + page.toString()
+            choices.add(WordChoice(key, label + " · " + page.toString()))
+            if ((id == "" && choices.size == 1L) || id == key) current = fragment.toString()
+            fragment = StringBuilder()
+            n = 0L
+        }
+        if (n != 0L || page == 0L) {
+            val key = label + (page + 1L).toString()
+            choices.add(WordChoice(key, label + " · " + (page + 1L).toString()))
+            if ((id == "" && choices.size == 1L) || id == key) current = fragment.toString()
+        }
+    }
+    return f.form(if (current == "") "（空文档）" else current, choices.toArray(), id)
+}
+
 internal fun reviewForm(e: Editor, f: ToolFields, id: String): WordForm {
     val doc = e.doc
     val options = e.viewOptions
     val list = ArrayList<WordChoice>()
     when (f.title) {
+        case "原稿和终稿" -> return revisionPages(e, f, id)
+
         case "标记选项" -> {
             f.toggle("comments", "显示批注", options.showComments)
+            f.pick("state", "批注状态", "=全部|open=未解决|resolved=已解决", options.commentState)
+            val authors = ArrayList<WordChoice>()
+            val known = HashMap<String, Boolean>()
+            authors.add(WordChoice("", "全部作者"))
+            for (n in doc.notes)
+                if (n.kind == NoteKind.Comment && n.author != "" && known[n.author] == None) {
+                    known[n.author] = true
+                    authors.add(WordChoice(n.author, n.author))
+                }
+            f.options("commentAuthor", "批注作者", authors.toArray(), options.commentAuthor)
             f.pick("mode", "修订标记", "all=所有标记|simple=简要标记|none=无标记", options.revisionMode)
             f.pick("kind", "类型", "=全部类型|插入|删除|替换|格式", options.revisionKind)
             list.add(WordChoice("", "所有作者"))
@@ -217,7 +273,7 @@ internal fun reviewForm(e: Editor, f: ToolFields, id: String): WordForm {
             var text = ""
             var original = ""
             for (i in 0L..<doc.notes.size)
-                if (doc.notes[i].kind == NoteKind.Comment) {
+                if (doc.notes[i].kind == NoteKind.Comment && options.includes(doc.notes[i])) {
                     val n = doc.notes[i]
                     val key = i.toString()
                     list.add(WordChoice(key, n.author + " · " + excerpt(noteSummary(n))))
@@ -320,7 +376,8 @@ internal fun applyReview(e: Editor, name: String, id: String, d: WordFormValues)
         case "上一批注" -> {
             val comments = ArrayList<Note>()
             for (note in doc.notes)
-                if (note.kind == NoteKind.Comment) comments.add(note)
+                if (note.kind == NoteKind.Comment && e.viewOptions.includes(note))
+                    comments.add(note)
             val sorted = comments.sortedBy<Note, Long> { n -> n.range.start }.toArray()
             if (sorted.size == 0L) throw IllegalArgumentException(Some("文档中没有批注"))
             var at = sorted.size - 1L

@@ -11,6 +11,8 @@ public class WordViewOptions {
     public var showTabs = false
     public var showParagraphs = false
     public var showComments = true
+    public var commentState = ""
+    public var commentAuthor = ""
     public var revisionMode = "all"
     public var revisionAuthor = ""
     public var revisionKind = ""
@@ -56,7 +58,7 @@ public val wordAuthoringGroups = [
         "标记引文",
         "引文目录"
     ],
-    ["审阅", "批注窗格", "上一批注", "审阅窗格", "标记选项", "比较文本", "同义词库", "校对语言", "检查辅助功能", "定义条款"]
+    ["审阅", "批注窗格", "上一批注", "审阅窗格", "原稿和终稿", "标记选项", "比较文本", "同义词库", "校对语言", "检查辅助功能", "定义条款"]
 ]
 
 internal fun isAuthoringForm(name: String): Boolean {
@@ -114,7 +116,7 @@ private fun category(name: String): Int {
         .contains(key)
     )
         return 2
-    if ("|批注窗格|上一批注|审阅窗格|标记选项|比较文本|同义词库|检查辅助功能|定义条款|".contains(key)) return 3
+    if ("|批注窗格|上一批注|审阅窗格|原稿和终稿|标记选项|比较文本|同义词库|检查辅助功能|定义条款|".contains(key)) return 3
     return 4
 }
 
@@ -147,6 +149,7 @@ internal fun applyAuthoringForm(
             if (data.raw(item.key) == option.id) found = true
         if (!found) throw IllegalArgumentException(Some("请选择有效的" + item.label))
     }
+    if (name == "原稿和终稿") return
     val view = editor.viewOptions
     if (name == "显示编辑标记") {
         view.showSpaces = data.yes("spaces")
@@ -156,13 +159,17 @@ internal fun applyAuthoringForm(
     }
     if (name == "标记选项") {
         view.showComments = data.yes("comments")
+        view.commentState = data.text("state")
+        view.commentAuthor = data.raw("commentAuthor")
         view.revisionMode = data.text("mode")
         view.revisionKind = data.text("kind")
-        view.revisionAuthor = data.text("author")
+        view.revisionAuthor = data.raw("author")
         return
     }
     editor
         .transaction(name) { e ->
+            e.viewOptions.commentAuthor = view.commentAuthor
+            e.viewOptions.commentState = view.commentState
             e.viewOptions.localMillis = view.localMillis
             e.viewOptions.comparison = view.comparison
             when (category(name)) {

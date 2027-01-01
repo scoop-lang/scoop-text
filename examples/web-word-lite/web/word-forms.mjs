@@ -152,6 +152,7 @@ export async function showWordForm(title, load, commit) {
     footer.inert = true;
     const next = await load(id);
     if (serial !== ticket) return;
+    const art = model && title === "艺术字" ? new FormData(form) : null;
     model = next;
     error.textContent = "";
     hint.textContent = model.hint;
@@ -159,6 +160,25 @@ export async function showWordForm(title, load, commit) {
     form.classList.toggle("single-target", selector.hidden);
     populate(selector, model.choices, model.selected);
     fields.replaceChildren();
+    if (model.presets) {
+      const gallery = element("div");
+      gallery.className = "effect-presets";
+      for (const [id, name, color, edge, flags] of model.presets) {
+        const button = element("button", "A");
+        button.type = "button";
+        button.title = name;
+        button.setAttribute("aria-label", name);
+        button.setAttribute("aria-pressed", model.selected === id);
+        button.style.color = "#" + color;
+        if (flags & 1) button.style.webkitTextStroke = "1px #" + edge;
+        if (flags & 2) button.style.textShadow = "1px 2px 2px #0005";
+        if (flags & 4) button.classList.add("reflected");
+        if (flags & 8) button.style.textShadow = "0 0 4px #" + edge;
+        button.onclick = () => display(id).catch(e => { error.textContent = e.message; });
+        gallery.append(button);
+      }
+      fields.append(gallery);
+    }
     if (title === "段落设置") paragraph = paragraphControls();
     else for (const field of model.fields) {
       const label = element("label", field.label);
@@ -166,7 +186,7 @@ export async function showWordForm(title, load, commit) {
       control.name = field.key;
       if (field.choices.length) populate(control, field.choices, field.value);
       else {
-        control.value = field.value;
+        control.value = art?.get(field.key) ?? field.value;
         if (title === "管理样式" && field.key !== "name") control.placeholder = "继承";
         if (field.key === "name") control.maxLength = 255;
         if (field.key === "color") control.placeholder = "225599";

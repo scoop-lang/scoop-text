@@ -539,6 +539,7 @@ public class Studio public constructor(
                     !(
                         showAnnotations &&
                             (options?.showComments ?: true) &&
+                            (options?.includes(note) ?: true) &&
                             note.kind ==
                             NoteKind.Comment
                     )

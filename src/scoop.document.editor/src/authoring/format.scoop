@@ -8,9 +8,9 @@ import scoop.office.docx.*
 private val colorMenu =
     "=无|417BC8=蓝|EB655F=红|69C1D5=青|AA8AC7=紫|8DAB56=绿|666666=灰|FFFFFF=白|000000=黑|FFE699=浅黄|E7F2FF=浅蓝|FCE6E5=浅红|E2F0D9=浅绿|D9D9D9=浅灰|D97821=橙|7030A0=深紫"
 
-private struct TextPreset(val title: String, val text: String, val edge: String, val mask: Long)
+internal struct TextPreset(val title: String, val text: String, val edge: String, val mask: Long)
 
-private val presets = [
+internal val presets = [
     TextPreset("清除效果", "", "", 0L),
     TextPreset("石墨阴影", "666666", "", 2L),
     TextPreset("雾蓝阴影", "88A9D2", "417BC8", 2L),

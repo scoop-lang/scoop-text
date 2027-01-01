@@ -21,6 +21,24 @@ public fun wordFormSource(editor: Editor, title: String, selected: String): Stri
                 add("selected", JsonValue.fromString(form.selected))
                 add("choices", choices(form.choices))
                 add("hint", JsonValue.fromString(form.hint))
+                if (title == "文本效果" || title == "艺术字")
+                    add(
+                        "presets",
+                        jsonArray {
+                            for (i in 1L..<presets.size) {
+                                val p = presets[i]
+                                add(
+                                    jsonArray {
+                                        add(JsonValue.fromString(i.toString()))
+                                        add(JsonValue.fromString(p.title))
+                                        add(JsonValue.fromString(p.text))
+                                        add(JsonValue.fromString(p.edge))
+                                        add(JsonValue.fromLong(p.mask))
+                                    }
+                                )
+                            }
+                        }
+                    )
                 if (title == "段落设置") {
                     add("sample", JsonValue.fromString(form.sample))
                     add(

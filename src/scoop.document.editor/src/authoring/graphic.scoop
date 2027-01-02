@@ -1,0 +1,292 @@
+package scoop.document.editor
+
+import scoop.office.docx.*
+import scoop.office.smartart.*
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.text.layout.*
+
+private val basicCharts = "bars=柱形图|rows=条形图|line=折线图|combo=柱形与折线组合"
+
+private fun layouts(f: ToolFields, current: String) {
+    val items = ArrayList<WordChoice>()
+    if (current != "" && smartArtLayoutInfo(current).isNone)
+        items.add(WordChoice(current, "保留文档布局"))
+    for (item in smartArtCatalog())
+        items.add(WordChoice(item.key, item.category + " · " + item.name))
+    f.options("kind", "布局", items.toArray(), current)
+}
+
+internal fun newGraphicFields(f: ToolFields) {
+    if (f.title == "图表") {
+        f.pick("kind", "图表类型", basicCharts)
+        f.text("title", "图表标题", "季度统计")
+        f.text("nodes", "分类", "第一季度,第二季度,第三季度")
+        f.text("series", "系列名称", "系列 1")
+        f.text("values", "系列数据", "24,56,42")
+        f.toggle("legend", "显示图例", true)
+    } else {
+        layouts(f, "process")
+        f.text("nodes", "节点文字", "准备,执行,检查")
+        f.toggle("reverse", "反转方向", false)
+    }
+}
+
+internal fun graphicHint(name: String): String = if (name == "图表")
+    "逗号分隔分类、系列名和数值。不同系列的数据用分号分隔，如 1,2,3;4,5,6。可在 Word 中编辑数据。"
+else
+    "以逗号分隔节点，用 > 表示下一级，如 主管,>设计,>开发。保存 DOCX 后可继续用 Word 编辑。"
+
+// Single-line controls are shared by the desktop and web hosts. Escape
+// punctuation and line breaks so reopening the form does not split a label.
+private fun escaped(value: String): String = value
+    .replace("\\", "\\\\")
+    .replace(",", "\\,")
+    .replace("，", "\\，")
+    .replace(">", "\\>")
+    .replace("\n", "\\n")
+    .replace("\r", "\\r")
+
+private fun joined(values: Array<String>): String {
+    val out = StringBuilder()
+    for (i in 0L..<values.size) {
+        if (i != 0L) out.append(",")
+        out.append(escaped(values[i]))
+    }
+    return out.toString()
+}
+
+private fun splitValues(text: String, outline: Boolean = false): Array<String> {
+    val values = ArrayList<String>()
+    var item = StringBuilder()
+    var escape = false
+    var start = true
+    for (c in text) {
+        if (escape) {
+            item
+                .append(
+                    if (c == 'n')
+                        (if (outline) "\u{2028}" else "\n")
+                    else if (c == 'r') "\r" else c.toString()
+                )
+            escape = false
+            start = false
+        } else if (c == '\\')
+            escape = true
+        else if (c == ',' || c == '，') {
+            values.add(item.toString())
+            item = StringBuilder()
+            start = true
+        } else if (outline && start && c == '>')
+            item.append("\t")
+        else {
+            item.append(c.toString())
+            start = false
+        }
+    }
+    if (escape) item.append("\\")
+    values.add(item.toString())
+    return values.toArray()
+}
+
+private fun outline(raw: String): String {
+    val rows = splitValues(raw, true)
+    val result = StringBuilder()
+    for (i in 0L..<rows.size) {
+        if (i > 0L) result.append("\n")
+        result.append(rows[i])
+    }
+    return result.toString()
+}
+
+private fun nodeText(art: SmartArt): String {
+    val result = StringBuilder()
+    for (i in 0L..<art.nodes.size) {
+        val node = art.nodes[i]
+        if (i > 0L) result.append(",")
+        for (_ in 0L..<node.level)
+            result.append(">")
+        result.append(escaped(node.label))
+    }
+    return result.toString()
+}
+
+internal fun newGraphic(d: WordFormValues, w: Double, h: Double, name: String): DocxGraphic {
+    val kind = d.text("kind")
+    if (name == "SmartArt") {
+        val diagram = newSmartArt(outline(d.required("nodes")), kind)
+        return docxSmartArt(smartArtDesign(diagram, reversed = d.yes("reverse")), w, h)
+    }
+    val labels = splitValues(d.required("nodes"))
+    val names = splitValues(d.required("series"))
+    val columns = d.required("values").replace("；", ";").split(';')
+    if (columns.size != names.size) throw IllegalArgumentException(Some("系列名称和数据组数不符"))
+    if (kind == "combo" && names.size < 2L) throw IllegalArgumentException(Some("组合图至少需要两个系列"))
+    val series = Array<XlsxSeries>(names.size) { i ->
+        val values = splitValues(columns[i])
+        XlsxSeries(names[i], Array<String>(values.size) { j -> values[j].trim() }, labels)
+    }
+    val style = if (kind == "bars") "column" else if (kind == "rows") "bar" else kind
+    return docxChart(XlsxChart(style, d.raw("title"), series, d.yes("legend")))
+}
+
+private struct GraphicTarget(
+    val id: String,
+    val index: Long,
+    val caption: String,
+    val objectData: DocxGraphic
+)
+
+private fun targets(e: Editor, name: String): Array<GraphicTarget> {
+    val result = ArrayList<GraphicTarget>()
+    val chart = name == "编辑图表数据"
+    fun add(id: String, index: Long, label: String, art: DocxArt?) {
+        val g = (art?.graphic ?: None) ?: return
+        if ((g.kind == "chart") != chart) return
+        val caption = if (chart) g.chart?.title ?: "" else g.diagram?.outline() ?: ""
+        result
+            .add(
+                GraphicTarget(
+                    id + index.toString(),
+                    index,
+                    excerpt(if (caption == "") label else caption.replace("\n", " · ")),
+                    g
+                )
+            )
+    }
+    val boxes = e.doc.paper.objects
+    for (i in 0L..<boxes.size)
+        add("f", i, boxes[i].caption, boxes[i].art)
+    val entries = e.doc.embeds
+    for (i in 0L..<entries.size) {
+        val pic = entries[i].picture ?: continue
+        add("i", i, pic.description, pic.art)
+    }
+    if (result.size == 0L)
+        throw IllegalArgumentException(Some(if (chart) "当前文档中没有原生图表" else "当前文档中没有原生 SmartArt"))
+    return result.toArray()
+}
+
+private fun sameLabels(series: Array<XlsxSeries>): Boolean {
+    if (series.size <= 1L) return true
+    val first = series[0L]
+    for (s in series)
+        if (s.labelRef != first.labelRef || joined(s.labels) != joined(first.labels)) return false
+    return true
+}
+
+internal fun graphicForm(e: Editor, f: ToolFields, id: String): WordForm {
+    val list = targets(e, f.title)
+    var selected = list[0L]
+    val options = ArrayList<WordChoice>()
+    for (i in 0L..<list.size) {
+        val item = list[i]
+        if (item.id ==
+            id ||
+            (
+                id ==
+                    "" &&
+                    item.id.startsWith("f") &&
+                    e.doc.paper.objects[item.index].anchor ==
+                    Some(e.range.start)
+            )
+        )
+            selected = item
+        options.add(WordChoice(item.id, (i + 1L).toString() + " · " + item.caption))
+    }
+    val obj = selected.objectData
+    var hint = "此对象保留原始数据，当前版本不支持编辑它的内容。"
+    if (obj.chart.isSome) {
+        val chart = obj.chart!!
+        val shared = sameLabels(chart.series)
+        f.text("title", "图表标题", chart.title)
+        if (shared && chart.series.size > 0L && chart.series[0L].labels.size > 0L)
+            f.text("nodes", "分类", joined(chart.series[0L].labels))
+        for (i in 0L..<chart.series.size) {
+            val s = chart.series[i]
+            val k = i.toString()
+            val label = "系列 " + (i + 1L).toString()
+            f.text("name" + k, label + " 名称", escaped(s.name))
+            if (!shared && s.labels.size > 0L) f.text("nodes" + k, label + " 分类", joined(s.labels))
+            f.text("values" + k, label + " 数据", joined(s.values))
+        }
+        hint = "逗号分隔各项，保留原数据区域的长度。空项表示缺失值。修改会同步到内嵌工作簿。"
+    } else if (obj.diagram.isSome) {
+        val art = obj.diagram!!
+        layouts(f, art.layout)
+        f.text("nodes", "节点文字", nodeText(art))
+        f.toggle("reverse", "反转方向", art.reversed)
+        hint = graphicHint("SmartArt")
+    }
+    return f.form(hint, options.toArray(), selected.id)
+}
+
+private fun revised(g: DocxGraphic, d: WordFormValues, w: Double, h: Double): DocxGraphic {
+    if (g.chart.isSome) {
+        val chart = g.chart!!
+        val shared = sameLabels(chart.series)
+        val series = Array<XlsxSeries>(chart.series.size) { i ->
+            val s = chart.series[i]
+            val k = i.toString()
+            val names = splitValues(d.raw("name" + k))
+            if (names.size != 1L) throw IllegalArgumentException(Some("系列名中的逗号请写成 \\,"))
+            val labels = if (s.labels.size == 0L)
+                s.labels
+            else
+                splitValues(d.raw(if (shared) "nodes" else "nodes" + k))
+            val values = splitValues(d.raw("values" + k))
+            s.{
+                name: names[0L],
+                labels: labels,
+                values: if (s.values.size == 0L)
+                    s.values
+                else
+                    Array<String>(values.size) { j -> values[j].trim() }
+            }
+        }
+        return g.editChart(d.raw("title"), series)
+    }
+    val art = g.diagram ?: throw IllegalArgumentException(Some("无法安全编辑此对象，已保留原始数据"))
+    val kind = d.text("kind")
+    val reverse = d.yes("reverse")
+    val text = d.raw("nodes")
+    if (kind == art.layout && reverse == art.reversed && text == nodeText(art)) return g
+    return g.editSmartArt(outline(text), kind, reverse, w, h)
+}
+
+internal fun editGraphic(e: Editor, name: String, id: String, d: WordFormValues) {
+    val doc = e.doc
+    for (item in targets(e, name)) {
+        if (item.id != id) continue
+        val i = item.index
+        if (id.startsWith("f")) {
+            val boxes = doc.paper.objects
+            val box = boxes[i]
+            val w = box.bounds.width * 0.75
+            val h = box.bounds.height * 0.75
+            val next = box.{art: Some(revised(item.objectData, d, w, h).art(w, h))}
+            e
+                .setPaper(
+                    doc
+                        .paper.{
+                            objects: Array<FloatBox>(boxes.size) { j ->
+                                if (j == i) next else boxes[j]
+                            }
+                        }
+                )
+        } else {
+            val entries = doc.embeds
+            val pic = entries[i].picture!!
+            val g = revised(item.objectData, d, pic.width, pic.height)
+            val next = entries[i].{picture: Some(pic.{art: Some(g.art(pic.width, pic.height))})}
+            e
+                .revise(
+                    doc.{
+                        embeds: Array<Embed>(entries.size) { j -> if (j == i) next else entries[j] }
+                    }
+                )
+        }
+        return
+    }
+    throw IllegalArgumentException(Some("请重新选择对象"))
+}

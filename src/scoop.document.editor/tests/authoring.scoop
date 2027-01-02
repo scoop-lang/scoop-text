@@ -219,6 +219,29 @@ private class AuthoringCommands {
         }
     }
     @Test
+    fun nativeGraphicsCanBeEditedWithoutSplittingOrRebuildingTheDocument() {
+        val e = authorDoc("Start")
+        perform(e, "图表", "{\"series\":\"成本,利润\",\"values\":\"0,-12,40;12,24,36\"}")
+        perform(e, "SmartArt", "{\"nodes\":\"主管,>研发,>设计\",\"kind\":\"hierarchy\"}")
+        val edited = savedCopy(e)
+        assertEquals("成本", valueOf(edited, "编辑图表数据", "name0"))
+        assertEquals("主管,>研发,>设计", valueOf(edited, "编辑 SmartArt", "nodes"))
+        perform(edited, "编辑图表数据", "{\"values1\":\"42,,50\"}")
+        assertEquals("42,,50", valueOf(edited, "编辑图表数据", "values1"))
+        edited.undo()
+        assertEquals("12,24,36", valueOf(edited, "编辑图表数据", "values1"))
+        edited.redo()
+        perform(edited, "编辑 SmartArt", "{\"nodes\":\"主管,>研发,>产品,>设计\"}")
+        val copy = savedCopy(edited)
+        assertEquals("主管,>研发,>产品,>设计", valueOf(copy, "编辑 SmartArt", "nodes"))
+        assertEquals("42,,50", valueOf(copy, "编辑图表数据", "values1"))
+        assertFailsWith<IllegalArgumentException> { perform(copy, "组合对象", "{\"op\":\"split\"}") }
+        assertFailsWith<IllegalArgumentException> {
+            perform(copy, "编辑图表数据", "{\"values1\":\"10,20\"}")
+        }
+        assertEquals("42,,50", valueOf(copy, "编辑图表数据", "values1"))
+    }
+    @Test
     fun fileCopiesRemainPassiveAndCanBeRecovered() {
         val e = authorDoc("Start")
         e.attachFile("note.txt", "text".toByteArray())

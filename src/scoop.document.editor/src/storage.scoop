@@ -701,7 +701,15 @@ public fun saveStory(doc: Story): String !OfficeErrors = officeCodec {
 // path. The data is passive. Rendering uses only the bounded primitives.
 private fun savedArt(art: DocxArt): JsonValue = jsonArray {
     add(num(art.flags))
-    add(str(Base64.Default.encode(art.container)))
+    val graphic = art.graphic
+    add(
+        str(
+            if (graphic.isSome)
+                "opc1:" + Base64.Default.encode(graphic!!.source)
+            else
+                Base64.Default.encode(art.container)
+        )
+    )
     for (part in art.parts)
         add(
             jsonArray {
@@ -738,7 +746,15 @@ private fun loadedArt(a: JsonValue): DocxArt {
             if (row.size > 10L) row[10L].asString() else ""
         )
     }
-    return DocxArt(a.longAt(0L), Base64.Default.decode(a[1L].asString()), parts)
+    val bytes = a[1L].asString()
+    if (bytes.startsWith("opc1:"))
+        return DocxArt(
+            0L,
+            [],
+            parts,
+            Some(readDocxGraphic(Base64.Default.decode(bytes.substring(5L))))
+        )
+    return DocxArt(a.longAt(0L), Base64.Default.decode(bytes), parts)
 }
 
 private fun storyData(doc: Story): JsonValue {

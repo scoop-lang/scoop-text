@@ -8,6 +8,7 @@ import { checkPaging, checkPageBodies } from "./tests/paging.mjs";
 import { checkFormats } from "./tests/formats.mjs";
 import { checkInk } from "./tests/ink.mjs";
 import "./tests/calculate.mjs";
+import "./tests/loading.mjs";
 
 const root = pathToFileURL(resolve(process.argv[2], "index.html"));
 const html = await readFile(root, "utf8");

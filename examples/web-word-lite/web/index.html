@@ -9,8 +9,16 @@
   <link rel="stylesheet" href="./workspace.css">
   <link rel="stylesheet" href="./slides.css">
   <script type="module" src="./editor.mjs"></script>
+  <link rel="stylesheet" href="./loading.css">
 </head>
 <body data-family="text">
+  <output id="loading" role="status">
+    <img src="./mark.svg" width="56" height="56" alt="">
+    <strong>正在准备 Scoop Office…</strong>
+    <progress max="1" aria-label="编辑器资源下载进度"></progress>
+    <small>首次加载需要下载编辑器和字体</small>
+    <button type="button" hidden>重新加载</button>
+  </output>
   <header inert>
     <div class="top">
       <img src="./mark.svg" width="36" height="36" alt="">
@@ -61,7 +69,6 @@
     </aside>
     <div id="viewport" tabindex="0" aria-label="文档视图">
       <div id="paper"></div>
-      <div id="loading" role="status"><div class="spin"></div>正在准备文档和中文字体…</div>
     </div>
     <form id="find" hidden>
       <label>查找<input id="query" type="search" required autocomplete="off" aria-label="查找文字"></label>

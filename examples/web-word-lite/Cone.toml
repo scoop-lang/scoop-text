@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop.examples"
 name = "web-word-lite"
-version = "0.1.1"
+version = "0.1.2"
 kind = "executable"
 supported-targets = ["wasm32-unknown-wasmgc"]
 
@@ -11,9 +11,9 @@ supported-targets = ["wasm32-unknown-wasmgc"]
 unhandled-throw = "error"
 
 [dependencies]
-"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.3" }
+"scoop:scoop.document.editor" = { path = "../../src/scoop.document.editor", version = "0.2.4" }
 "scoop:scoop.office" = { path = "../../src/scoop.office", version = "0.2.1" }
-"scoop:scoop.office.docx" = { path = "../../src/scoop.office.docx", version = "0.2.3" }
+"scoop:scoop.office.docx" = { path = "../../src/scoop.office.docx", version = "0.2.4" }
 "scoop:scoop.office.objects" = { path = "../../src/scoop.office.objects", version = "0.2.0" }
 "scoop:scoop.office.xlsx" = { path = "../../src/scoop.office.xlsx", version = "0.2.0" }
 "scoop:scoop.office.pptx" = { path = "../../src/scoop.office.pptx", version = "0.2.2" }

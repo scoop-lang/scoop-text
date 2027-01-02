@@ -24,7 +24,10 @@ fun reflowSource(bytes: Array<Byte>): DocxDocument = readDocx(bytes)
 - `DocxParagraph.style` 和 `DocxRun.font` 已经合并文档默认值、表格样式、段落与字符样式继承、编号属性以及直接格式。普通文字、链接、内容控件标签、分页符、图片及注释引用由 `DocxRun` 表达。图片保留原始字节、尺寸、浮动方式和定位参照。
 - 新建 `DocxDocument` 默认采用兼容模式 15。读取时若原件缺失模式，`compatibilityMode` 保留为空。`defaultTabStop` 表示文档默认制表距离。`DocxFont.kerningFrom` 保存启用字偶距的字号阈值，零表示关闭。段落标记字号与可见文字各自解析。
 - 分节的 `gridMode`、`linePitch` 和 `gridInTables` 控制行网格与表格适用范围。段落的 `snapToGrid` 可显式覆盖继承值。`characterSpacingControl` 保存东亚标点压缩设置。仅提供 `beforeLines` 或 `afterLines` 时，以 12 磅为参考行高换算，另存时使用换算后的磅值。
-- `DocxPicture.art` 描述来自旧式 OfficeArt 的绘图。矢量部分由 `DocxShape` 表示，支持矩形、文本框、直线、箭头和一级组合。DOCX 中使用 VML 保存这些图元和文字，位图及图元文件保留图像数据。重新导入可恢复本库写出的图形，复杂样式和任意嵌套 VML 仍可能简化。
+- `DocxPicture.art.graphic` 保存行内或浮动的原生 Word 图表和 SmartArt。`DocxGraphic.source` 是自包含的部件包，包括可达的图表样式、颜色、图片、工作簿和图示绘制缓存。`readDocxGraphic` 可恢复它。`DocxGraphic.chart` 与 `diagram` 分别提供 `XlsxChart` 与 `SmartArt` 视图。`art(width, height)` 的 `parts` 仅供本地预览。导出时每次放置重新分配部件名和宿主关系 ID，内部关系保持原有作用域。
+- `docxChart` 从同一组分类和多个等长系列创建图表与内嵌 XLSX。`editChart` 在原有数据区域内修改标题、系列名、分类与数值，支持一维 A1 引用、空点、横排和纵排数据。更新同时应用于图表缓存和工作表，其他工作表、样式和工作簿部件不重建。遇到公式目标、外部工作簿、复杂引用或不匹配的区域会抛出 `IllegalArgumentException`，调用方应保留旧对象并显示原因。
+- `docxSmartArt` 从结构化节点与布局创建图示。`editSmartArt` 使用制表符缩进的大纲，文字修改同步调整节点和绘图缓存。改动层级或布局时重新计算几何。布局库不支持的专有样式可能在重新布局后简化。没有可编辑模型的已识别图表仍可带原部件保存。每个图形最多 512 个部件、2048 条内部或外部关系和 64 MiB 部件内容，不请求外部链接。
+- `DocxPicture.art` 也描述来自旧式 OfficeArt 的绘图。矢量部分由 `DocxShape` 表示，支持矩形、文本框、直线、箭头和一级组合。DOCX 中使用 VML 保存这些图元和文字，位图及图元文件保留图像数据。重新导入可恢复本库写出的图形，复杂样式和任意嵌套 VML 仍可能简化。
 - `DocxRun.noteFont` 保存脚注或尾注正文的首个非空文字样式。`DocxDocument.separators` 区分普通分隔线与续页分隔线，写出时同步生成设置引用。复杂的多段注释及自定义分隔图形仍可能简化。
 - `DocxTable` 提供网格、宽度、对齐、缩进、边框颜色以及统一的边框线宽。单元格单独保存段落数组、跨列数、纵向合并标记、填充和内边距。单元格中块级内容控件内的可见段落按原顺序读取。页眉、页脚按节保留默认、首页与偶数页变体。
 - `DocxDocument.styles` 保存段落和字符样式。`DocxStyleSheet.resolve` 逐级合并命名样式，`character` 在段落字体上应用字符样式。`DocxNamedStyle.defined` 和直接格式的 `direct` 位标记区分继承、显式关闭和数值零。制表位按位置合并，可以清除父样式中的单个制表位。

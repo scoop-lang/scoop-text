@@ -20,6 +20,7 @@ fun readMain(data: Array<Byte>): Array<Byte> {
 ```
 
 - 路径用包内相对路径，例如 `word/document.xml`。源路径空串表示包根。关系 ID 只在自己的源部件中唯一。读取时按源部件解析相对目标，写入时传规范化包路径。
+- `OpcPackage.replacing(changes)` 按包内路径替换已有部件，返回新包。未修改部件的内容字节原样复制，ZIP 封装可改变。目标不存在时抛出 `IllegalArgumentException`。调用方负责保证替换后的类型、关系和引用一致。
 - 外部关系仅记录地址，`external` 为真。库不会打开 URL，也不会把包内容解压到文件系统。
 - `OpcLimits` 默认限制压缩包 128 MiB、8192 项、单部件 32 MiB、展开总量 256 MiB。按输入规模传入更小的限额。解压与校验使用 `scoop.archive.zip`，XML 使用 `scoop.xml`。
 - 读取在内存内完成。重复路径、越界的相对路径、损坏的包以及生成时引用不存在的内部部件都会报错。范围不含加密包、数字签名、完整 Pack URI 规范化或分片部件。

@@ -13,6 +13,7 @@ fun example(): SmartArt {
 ```
 
 - `nodes` 为深度优先的语义节点，`points` 和 `connections` 提供原始图关系。索引从零开始，操作保留未删除节点的 ID。`outline()` 每行一个节点，Tab 表示层级，U+2028 表示节点内的段落分隔符。`smartArtOutline` 一次替换大纲。
+- `writeSmartArt` 按宿主目录写入 Word 或演示文稿的图示部件。Word 的绘制缓存关系挂在图示数据部件上。只更改文字时可先检查 `canReuseLayout()`，再调用 `textParts()` 获取更新后的数据和绘制缓存字节。结构或布局发生变化时该接口抛出 `IllegalArgumentException`，应通过 `writeSmartArt` 重新布局。
 - `smartArtEdit` 支持 text、before、after、child、assistant、up、down、promote、demote 和 remove。移动和删除按子树进行。最多支持 4096 个语义节点和 64 层。无效输入会抛出 IllegalArgumentException。
 - `readSmartArt` 从宿主关系读取数据、布局、快速样式、颜色和缓存绘图，只解析包内资源。宿主可按 `drawingPath` 用原生 DrawingML 渲染器绘制。只改标签时会同步更新数据和缓存，保留其余节点样式。重复插入同一图时，宿主要给 `writeSmartArt` 传入包内唯一编号。
 - `smartArtCatalog()` 枚举 167 个标准布局和旧版纵向流程。每个条目提供布局键、标准 ID、中文名称、类别、排版系列和几何形状。`smartArtLayoutInfo` 可以用布局键或完整 ID 查找。常用的 process、list、hierarchy 等旧键保持兼容。

@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -291,6 +292,15 @@ def stage(site, bundle):
     for path in (HERE / "web").iterdir():
         if path.suffix in (".mjs", ".css", ".svg"):
             shutil.copyfile(path, bundle / path.name)
+    sizes = {}
+    for folder in ("engine.web",):
+        directory = bundle / folder
+        names = ["app.wasm", "native.wasm", "resources.json", *json.loads((directory / "resources.json").read_text())]
+        sizes[folder] = {name: (directory / name).stat().st_size for name in names}
+    loader = (HERE / "web/loading.mjs").read_text()
+    if "/*sizes*/{}" not in loader:
+        raise RuntimeError("Missing loading manifest placeholder")
+    (bundle / "loading.mjs").write_text(loader.replace("/*sizes*/{}", json.dumps(sizes)))
     release = "releases/" + release_id(bundle)
     html = (HERE / "web/index.html").read_text()
     (site / "releases").mkdir(parents=True)

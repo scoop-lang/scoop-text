@@ -92,6 +92,22 @@ public class OpcPackage internal constructor(private val files: HashMap<String, 
         return overrides[part] ?: defaults[part.substring(dot + 1L).lowercaseAscii()] ?: ""
     }
 
+    /** Replace existing payloads only. Preserve all other payload bytes, including
+     * the original content types, relationships and unrecognized extensions. */
+    public fun replacing(changes: HashMap<String, Array<Byte>>): Array<Byte> {
+        for (name in changes.keys)
+            requirePart(files[name]?.size != None, name)
+        val sink = ArchiveByteSink()
+        ZipArchive
+            .create(sink)
+            .use { writer ->
+                for (name in files.keys)
+                    writer.addFile(name, changes[name] ?: files[name]!!)
+                writer.finish()
+            }
+        return sink.toByteArray()
+    }
+
     public fun relationships(source: String = ""): Array<OpcRelationship> {
         val data = bytes(relPath(source)) ?: return []
         val root = Xml.parse(data).root

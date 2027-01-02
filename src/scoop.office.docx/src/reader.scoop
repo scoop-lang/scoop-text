@@ -222,12 +222,17 @@ private class Reader(val pkg: OpcPackage) {
         )
     }
 
+    private var graphicsBytes = 0L
+
     private fun picture(node: XmlElement, rels: Array<OpcRelationship>): DocxPicture? {
         val floating = node.first("anchor")
         val anchor = if (floating.name == "_") node.first("inline") else floating
         val embed = anchor.first("blip").link("embed")
-        if (embed == "") return None
-        val path = target(rels, "image", embed)
+        val graphic = importGraphic(pkg, rels, anchor.first("graphicData"))
+        graphicsBytes += graphic?.source?.size ?: 0L
+        if (graphicsBytes > 134217728L) throw IllegalArgumentException(Some("文档图形资源过大"))
+        if (embed == "" && graphic.isNone) return None
+        val path = if (graphic.isSome) graphic!!.kind + ".xml" else target(rels, "image", embed)
         if (path == "") return None
         val extent = anchor.first("extent")
         val h = anchor.first("positionH")
@@ -248,7 +253,8 @@ private class Reader(val pkg: OpcPackage) {
         val crop = DocxCrop(edge("l"), edge("t"), edge("r"), edge("b"))
         return Some(
             DocxPicture(
-                path, pkg.requireBytes(path), extent.emu("cx"), extent.emu("cy"),
+                path, if (graphic.isSome) [] else pkg.requireBytes(path), extent.emu("cx"), extent
+                    .emu("cy"),
                 props.attribute("descr") ?: props.attribute("name") ?: "", floating.name != "_",
                 wrap,
                 behind == "1" || behind == "true", h.attribute("relativeFrom") ?: "column",
@@ -256,11 +262,15 @@ private class Reader(val pkg: OpcPackage) {
                 h.first("align").textContent, v.first("align").textContent, if (crop.valid)
                     crop
                 else
-                    DocxCrop(), rotation = (
-                    (anchor.first("xfrm").attribute("rot") ?: "0").toLongOrNone() ?: 0L
-                ) /
-                    60000L %
-                    360L
+                    DocxCrop(), art = if (graphic.isSome)
+                    Some(graphic!!.art(extent.emu("cx"), extent.emu("cy")))
+                else
+                    None, rotation = if (graphic.isSome)
+                    0L
+                else
+                    ((anchor.first("xfrm").attribute("rot") ?: "0").toLongOrNone() ?: 0L) /
+                        60000L %
+                        360L
             )
         )
     }

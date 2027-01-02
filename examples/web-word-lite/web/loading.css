@@ -1,0 +1,12 @@
+#loading:not([hidden]) {
+  position:fixed; inset:0; z-index:10000; margin:0; background:#f6f8fc; color:#172a49;
+  display:grid; place-content:center; justify-items:center; gap:16px;
+  text-align:center; font:15px/1.5 system-ui,sans-serif;
+}
+#loading strong { font-weight:600; font-size:17px }
+#loading small { color:#50627f; font-size:13px; max-width:min(90vw,380px);
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+#loading progress { width:min(76vw,320px); height:10px; accent-color:#295cdc }
+#loading button { background:#295cdc; border:0; padding:9px 24px; border-radius:8px;
+  color:white; cursor:pointer; font-size:14px }
+#loading [hidden], #loading[hidden] { display:none }

@@ -1,0 +1,355 @@
+package scoop.office.docx
+
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.xml.*
+
+private fun equalStrings(a: Array<String>, b: Array<String>): Boolean {
+    if (a.size != b.size) return false
+    for (i in 0L..<a.size)
+        if (a[i] != b[i]) return false
+    return true
+}
+
+private fun validateNumbers(values: Array<String>) {
+    for (value in values)
+        if (value != "" && value.toDoubleOrNone()?.isFinite() != Some(true))
+            throw IllegalArgumentException(Some("请输入有限数值，空白表示缺失数据"))
+}
+
+private fun chartRef(col: Long, row: Long): String {
+    val name = xlsxAddress(row, col)
+    val n = (row + 1L).toString()
+    return "$" + name.substring(0L, name.charLength - n.charLength) + "$" + n
+}
+
+/** Create an editable chart with a private .xlsx. Coordinates in the new
+ * workbook belong to this object; incoming references are never dereferenced. */
+public fun docxChart(chart: XlsxChart): DocxGraphic {
+    if (chart.series.size !in 1L..255L) throw IllegalArgumentException(Some("缺少数据系列或系列过多"))
+    val rows = chart.series[0L].values.size
+    if (rows !in 1L..100000L || rows * chart.series.size > 1000000L)
+        throw IllegalArgumentException(Some("图表数据过多或为空"))
+    val cells = ArrayList<XlsxCell>()
+    val scatter = chart.kind == "scatter"
+    val labels = if (chart.series[0L].labels.size > 0L)
+        chart.series[0L].labels
+    else
+        Array<String>(rows) { i -> (i + 1L).toString() }
+    if (labels.size != rows) throw IllegalArgumentException(Some("分类数与数据数量不同"))
+    if (scatter) validateNumbers(labels)
+    for (r in 0L..<rows)
+        cells.add(XlsxCell(r + 1L, 0L, labels[r], if (scatter) "number" else "text"))
+    val series = ArrayList<XlsxSeries>()
+    for (i in 0L..<chart.series.size) {
+        val s = chart.series[i]
+        if (s.values.size != rows || (s.labels.size > 0L && !equalStrings(s.labels, labels)))
+            throw IllegalArgumentException(Some("请为各系列使用相同的分类"))
+        validateNumbers(s.values)
+        val col = i + 1L
+        cells.add(XlsxCell(0L, col, s.name))
+        for (r in 0L..<rows)
+            if (s.values[r] != "") cells.add(XlsxCell(r + 1L, col, s.values[r], "number"))
+        series
+            .add(
+                s.{
+                    labels: labels,
+                    nameRef: "Sheet1!" + chartRef(col, 0L),
+                    valueRef: "Sheet1!" + chartRef(col, 1L) + ":" + chartRef(col, rows),
+                    labelRef: "Sheet1!" + chartRef(0L, 1L) + ":" + chartRef(0L, rows)
+                }
+            )
+    }
+    val book = writeXlsx(XlsxWorkbook([XlsxSheet("Sheet1", cells.toArray())]))
+    val root = Xml.parse(writeChart(chart.{series: series.toArray()})).root
+    val payload = graphicXml { x ->
+        x.startElement(root.name, root.attributes)
+        for (e in root.elements())
+            x.writeElement(e)
+        x.startElement("c:externalData", [XmlAttribute("r:id", "rId1")])
+        x.emptyElement("c:autoUpdate", [XmlAttribute("val", "0")])
+        x.endElement()
+        x.endElement()
+    }
+    return packageChart(payload, book)
+}
+
+internal fun unsupportedChart(reason: String): Nothing = throw IllegalArgumentException(
+    Some("无法安全修改图表，" + reason + "。原图表已保留")
+)
+
+internal fun XmlElement.qualified(key: String): String = if (name.contains(':'))
+    name.substringBefore(':') + ":" + key
+else
+    key
+
+internal fun XmlWriter.copyPart(
+    node: XmlElement,
+    replace: (XmlElement) -> Unit !{Throw<Throwable>}
+) {
+    startElement(node.name, node.attributes)
+    for (child in node.children)
+        when (child) {
+            case XmlNode.Element(val e) -> replace(e)
+            case XmlNode.Text(val t) -> text(t)
+            case XmlNode.CData(val t) -> cdata(t)
+            case XmlNode.Comment(val t) -> comment(t)
+            case XmlNode.ProcessingInstruction(val target, val data) ->
+                processingInstruction(target, data)
+            else -> Unit
+        }
+    endElement()
+}
+
+private class ChartPatch(val old: XlsxChart, val title: String, val series: Array<XlsxSeries>) {
+    val cells = WorkbookPatch()
+    private val positions = HashMap<Long, Long>()
+    private var index = 0L
+    private var titleWritten = false
+
+    private fun order(node: XmlElement): Long = (node.direct("order").attribute("val") ?: "")
+        .toLongOrNone() ?:
+        0L
+
+    private fun point(x: XmlWriter, parent: XmlElement, i: Long, value: String) {
+        x.startElement(parent.qualified("pt"), [XmlAttribute("idx", i.toString())])
+        x.startElement(parent.qualified("v"))
+        x.text(value)
+        x.endElement()
+        x.endElement()
+    }
+
+    private fun cache(x: XmlWriter, node: XmlElement, before: Array<String>, after: Array<String>) {
+        var next = 0L
+        x.startElement(node.name, node.attributes)
+        for (e in node.elements()) {
+            if (e.localName == "pt") {
+                val i = (e.attribute("idx") ?: "").toLongOrNone() ?: unsupportedChart("无效的数据点编号")
+                if (i < next || i >= after.size) unsupportedChart("无效的数据点顺序")
+                while (next < i) {
+                    if (after[next] != "") point(x, node, next, after[next])
+                    next += 1L
+                }
+                next = i + 1L
+                if (before[i] == after[i])
+                    x.writeElement(e)
+                else if (after[i] != "")
+                    x
+                        .copyPart(e) { part ->
+                            if (part.localName == "v") {
+                                x.startElement(part.name, part.attributes)
+                                x.text(after[i])
+                                x.endElement()
+                            } else
+                                x.writeElement(part)
+                        }
+            } else {
+                if (e.localName == "extLst") {
+                    while (next < after.size) {
+                        if (after[next] != "") point(x, node, next, after[next])
+                        next += 1L
+                    }
+                }
+                x.writeElement(e)
+            }
+        }
+        while (next < after.size) {
+            if (after[next] != "") point(x, node, next, after[next])
+            next += 1L
+        }
+        x.endElement()
+    }
+
+    private fun modify(
+        x: XmlWriter,
+        e: XmlElement,
+        before: Array<String>,
+        after: Array<String>,
+        updated: ArrayList<String>
+    ) {
+        when {
+            e.localName == "strRef" || e.localName == "numRef" ->
+                x.copyPart(e) { child -> modify(x, child, before, after, updated) }
+
+            e.localName ==
+                "numCache" ||
+                e.localName ==
+                "strCache" ||
+                e.localName ==
+                "strLit" ||
+                e.localName ==
+                "numLit" -> {
+                cache(x, e, before, after)
+                updated.add(e.name)
+            }
+
+            e.localName == "v" -> {
+                x.startElement(e.name, e.attributes)
+                x.text(after[0L])
+                x.endElement()
+                updated.add(e.name)
+            }
+
+            else -> x.writeElement(e)
+        }
+    }
+
+    private fun data(
+        x: XmlWriter,
+        node: XmlElement,
+        before: Array<String>,
+        after: Array<String>,
+        ref: String
+    ) {
+        if (equalStrings(before, after)) {
+            x.writeElement(node)
+            return
+        }
+        if (after.size != before.size) unsupportedChart("请保持原数据区域的长度")
+        val numeric = node.first("numRef").name != "_" || node.direct("numLit").name != "_"
+        if (numeric) validateNumbers(after)
+        if (ref != "") cells.record(ref, before, after, numeric)
+        val updated = ArrayList<String>()
+        x.copyPart(node) { e -> modify(x, e, before, after, updated) }
+        if (updated.size != 1L) unsupportedChart("数据缓存缺失或包含多级分类")
+    }
+
+    private fun writeSeries(x: XmlWriter, node: XmlElement) {
+        val i = positions[index] ?: unsupportedChart("系列顺序有误")
+        index += 1L
+        val a = old.series[i]
+        val b = series[i]
+        if (a.name != b.name && node.direct("tx").name == "_") unsupportedChart("未设置系列标题")
+        if (!equalStrings(a.labels, b.labels) &&
+            node.direct("cat").name ==
+            "_" &&
+            node.direct("xVal").name ==
+            "_"
+        )
+            unsupportedChart("未设置分类区域")
+        x
+            .copyPart(node) { e ->
+                when (e.localName) {
+                    case "tx" -> data(x, e, [a.name], [b.name], a.nameRef)
+                    case "cat" -> data(x, e, a.labels, b.labels, a.labelRef)
+                    case "xVal" -> data(x, e, a.labels, b.labels, a.labelRef)
+                    case "val" -> data(x, e, a.values, b.values, a.valueRef)
+                    case "yVal" -> data(x, e, a.values, b.values, a.valueRef)
+                    else -> x.writeElement(e)
+                }
+            }
+    }
+
+    private fun text(x: XmlWriter, node: XmlElement) {
+        if (node.localName == "t") {
+            x.startElement(node.name, node.attributes)
+            if (!titleWritten) x.text(title)
+            titleWritten = true
+            x.endElement()
+        } else
+            x.copyPart(node) { e -> text(x, e) }
+    }
+
+    fun apply(root: XmlElement): Array<Byte> {
+        if (old.series.size != series.size) unsupportedChart("请保持原系列数量")
+        val orders = ArrayList<Long>()
+        val chart = root.direct("chart")
+        for (g in chart.direct("plotArea").elements())
+            for (s in g.elements())
+                if (s.localName == "ser") orders.add(order(s))
+        if (orders.size != series.size) unsupportedChart("无法识别所有数据系列")
+        val sorted = Array<Long>(orders.size) { i -> i }.sortedBy { i -> orders[i] }
+        for (i in 0L..<sorted.size)
+            positions[sorted[i]] = i
+        return graphicXml { x ->
+            x
+                .copyPart(root) { c ->
+                    if (c.localName != "chart")
+                        x.writeElement(c)
+                    else {
+                        x.startElement(c.name, c.attributes)
+                        if (title != old.title && title != "" && c.direct("title").name == "_") {
+                            val made = Xml
+                                .parse(writeChart(old.{title: title}))
+                                .root
+                                .direct("chart")
+                                .direct("title")
+                            x
+                                .startElement(
+                                    "c:title",
+                                    [
+                                        XmlAttribute(
+                                            "xmlns:c",
+                                            "http://schemas.openxmlformats.org/drawingml/2006/chart"
+                                        ),
+                                        XmlAttribute(
+                                            "xmlns:a",
+                                            "http://schemas.openxmlformats.org/drawingml/2006/main"
+                                        )
+                                    ]
+                                )
+                            for (v in made.elements())
+                                x.writeElement(v)
+                            x.endElement()
+                        }
+                        for (child in c.elements()) {
+                            if (child.localName == "title" && title != old.title) {
+                                if (child.direct("tx").direct("rich").name == "_")
+                                    unsupportedChart("标题链接到其他数据")
+                                if (title != "") {
+                                    text(x, child)
+                                    if (!titleWritten) unsupportedChart("无法识别标题")
+                                }
+                            } else if (child.localName == "autoTitleDeleted" && title != old.title)
+                                x
+                                    .emptyElement(
+                                        child.name,
+                                        [XmlAttribute("val", if (title == "") "1" else "0")]
+                                    )
+                            else if (child.localName == "plotArea")
+                                x
+                                    .copyPart(child) { group ->
+                                        if (group.direct("ser").name == "_")
+                                            x.writeElement(group)
+                                        else
+                                            x
+                                                .copyPart(group) { s ->
+                                                    if (s.localName == "ser")
+                                                        writeSeries(x, s)
+                                                    else
+                                                        x.writeElement(s)
+                                                }
+                                    }
+                            else
+                                x.writeElement(child)
+                        }
+                        x.endElement()
+                    }
+                }
+        }
+    }
+}
+
+/** Change chart text and data without regenerating its styles, externalData,
+ * axes, series order, formatting, auxiliary parts or other workbook sheets. */
+public fun DocxGraphic.editChart(title: String, series: Array<XlsxSeries>): DocxGraphic {
+    val model = chart ?: unsupportedChart("不支持此类型")
+    val pkg = readOpc(source)
+    val path = pkg.relationships(graphicHost)[0L].target
+    val root = Xml.parse(pkg.requireBytes(path)).root
+    val patch = ChartPatch(model, title, series)
+    val changes = HashMap<String, Array<Byte>>()
+    changes[path] = patch.apply(root)
+    if (patch.cells.pending) {
+        val id = root.direct("externalData").link()
+        var embedded = ""
+        for (r in pkg.relationships(path))
+            if (r.id == id && !r.external && r.type.endsWith("/package")) embedded = r.target
+        if (embedded == "" || !embedded.lowercaseAscii().endsWith(".xlsx"))
+            unsupportedChart("数据源不是内嵌的 XLSX 工作簿")
+        changes[embedded] = patch.cells.write(pkg.requireBytes(embedded))
+    }
+    return readDocxGraphic(pkg.replacing(changes))
+}

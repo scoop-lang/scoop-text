@@ -142,6 +142,23 @@ private class Rewrite(val art: SmartArt, val rid: String) {
     }
 }
 
+/** Patch an imported diagram in place after a label edit. Both projections
+ * retain their original relationship ids. A layout change needs writeSmartArt. */
+public fun SmartArt.textParts(): (Array<Byte>, Array<Byte>) {
+    if (!canReuseLayout()) throw IllegalArgumentException(Some("SmartArt 结构已变化，需要重新布局"))
+    val old = source!!
+    val id = old.root.child("extLst").first("dataModelExt").attr("relId")
+    val patch = Rewrite(this, id)
+    patch.prepare()
+    if (patch.updates.size == 0L) return (old.data.bytes, old.drawing.bytes)
+    val data = xml { w -> patch.copy(w, old.root) }
+    val visual = if (old.drawing.bytes.size == 0L)
+        old.drawing.bytes
+    else
+        xml { w -> patch.copy(w, Xml.parse(old.drawing.bytes).root) }
+    return (data, visual)
+}
+
 private fun place(
     pkg: OpcBuilder,
     host: String,
@@ -151,12 +168,14 @@ private fun place(
     mediaType: String,
     part: Part
 ) {
-    val file = "ppt/diagrams/" + name + ".xml"
+    val folder = if (host.startsWith("word/")) "word" else "ppt"
+    val file = folder + "/diagrams/" + name + ".xml"
     pkg.add(file, mediaType, part.bytes)
     pkg.relate(host, OpcRelationship(id, kind, file))
     var index = 0L
     for (asset in part.media) {
-        val target = "ppt/media/" +
+        val target = folder +
+            "/media/" +
             name +
             "_" +
             index.toString() +
@@ -317,7 +336,7 @@ public fun writeSmartArt(
                 .drawing.{bytes: xml { w -> patch.copy(w, Xml.parse(source!!.drawing.bytes).root) }}
         place(
             pkg,
-            host,
+            if (host.startsWith("word/")) "word/diagrams/data" + id + ".xml" else host,
             key,
             "drawing" + id,
             cacheRel,

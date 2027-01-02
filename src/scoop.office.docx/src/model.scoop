@@ -78,7 +78,8 @@ public struct DocxShape(
 public struct DocxArt(
     val flags: Long,
     val container: Array<Byte>,
-    val parts: Array<DocxShape> = []
+    val parts: Array<DocxShape> = [],
+    val graphic: DocxGraphic? = None
 )
 
 public struct DocxPicture(

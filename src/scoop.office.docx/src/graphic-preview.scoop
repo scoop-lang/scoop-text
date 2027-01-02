@@ -1,0 +1,187 @@
+package scoop.office.docx
+
+import scoop.office.smartart.*
+import scoop.office.xlsx.*
+import scoop.text.*
+
+private val chartColors = ["4472C4", "ED7D31", "70AD47", "A5A5A5", "FFC000", "5B9BD5"]
+
+private fun chartPreview(chart: XlsxChart, w: Double, h: Double, out: ArrayList<DocxShape>) {
+    fun label(x: Double, y: Double, width: Double, text: String) {
+        out.add(DocxShape(1L, x, y, width, 14.0, text, false, false))
+    }
+    if (chart.title != "") label(0.0, 0.0, w, chart.title)
+    val top = if (chart.title != "") 17.0 else 3.0
+    val legend = if (chart.legend) 16.0 else 0.0
+    val rows = chart.kind == "bar"
+    val start = if (rows) w * 0.22 else 0.0
+    val width = w - start
+    val height = h - top - legend - (if (rows) 1.0 else 16.0)
+    val series = chart.series
+    var length = 0L
+    var high = 0.0
+    var low = 0.0
+    for (s in series) {
+        if (s.values.size > length) length = s.values.size
+        for (v in s.values) {
+            val n = v.toDoubleOrNone() ?: continue
+            if (!n.isFinite()) continue
+            if (n > high) high = n
+            if (n < low) low = n
+        }
+    }
+    if (height <
+        3.0 ||
+        length ==
+        0L ||
+        series.size *
+        length >
+        240L ||
+        !(high - low).isFinite() ||
+        (chart.kind != "column" && chart.kind != "line" && chart.kind != "combo" && !rows)
+    ) {
+        val name = if (chart.title != "") chart.title else chart.kind
+        label(
+            0.0,
+            h / 2.0 - 7.0,
+            w,
+            name + " · " + series.size.toString() + " 个系列 · " + length.toString() + " 项数据"
+        )
+        return
+    }
+    val span = if (high > low) high - low else 1.0
+    val zero = if (rows) start - low / span * width else top + high / span * height
+    val step = (if (rows) height else width) / length.toDouble()
+    val band = step * 0.72 / series.size.toDouble()
+    if (rows)
+        out.add(DocxShape(20L, zero, top, 0.0, height))
+    else
+        out.add(DocxShape(20L, start, zero, width, 0.0))
+    for (i in 0L..<series.size) {
+        val s = series[i]
+        val color = if (s.color != "") s.color else chartColors[i % chartColors.size]
+        val line = chart.kind == "line" || (chart.kind == "combo" && i == series.size - 1L)
+        val legendWidth = width / series.size.toDouble()
+        val pos = start + legendWidth * i.toDouble()
+        if (chart.legend) {
+            out.add(DocxShape(1L, pos + 2.0, h - 11.0, 7.0, 7.0, "", false, true, color = color))
+            label(pos + 10.0, h - 15.0, legendWidth - 11.0, s.name)
+        }
+        var last = 0.0
+        var connected = false
+        for (r in 0L..<s.values.size) {
+            val offset = step * r.toDouble()
+            val q = offset + 0.14 * step + band * i.toDouble()
+            if (i == 0L && r < s.labels.size) {
+                if (rows)
+                    label(0.0, top + offset + step * 0.5 - 7.0, start, s.labels[r])
+                else
+                    label(start + offset, top + height, step, s.labels[r])
+            }
+            val n = s.values[r].toDoubleOrNone() ?: 0.0
+            if (s.values[r] == "" || !n.isFinite()) {
+                connected = false
+                continue
+            }
+            val delta = n / span * (if (rows) width else height)
+            if (line) {
+                val y = zero - delta
+                val x = start + offset + step * 0.5
+                if (connected)
+                    out.add(DocxShape(20L, x - step, last, step, y - last, color = color))
+                out.add(DocxShape(3L, x - 2.0, y - 2.0, 4.0, 4.0, "", false, true, color = color))
+                connected = true
+                last = y
+            } else if (rows)
+                out
+                    .add(
+                        DocxShape(
+                            1L,
+                            if (delta < 0.0) zero + delta else zero,
+                            top + q,
+                            (if (delta < 0.0) -delta else delta),
+                            band,
+                            "",
+                            false,
+                            true,
+                            color = color
+                        )
+                    )
+            else
+                out
+                    .add(
+                        DocxShape(
+                            1L,
+                            start + q,
+                            if (delta > 0.0) zero - delta else zero,
+                            band,
+                            (if (delta < 0.0) -delta else delta),
+                            "",
+                            false,
+                            true,
+                            color = color
+                        )
+                    )
+        }
+    }
+}
+
+/** Local point-space preview only. Neither saving nor editing is based on it. */
+public fun DocxGraphic.art(width: Double, height: Double): DocxArt {
+    val out = ArrayList<DocxShape>()
+    val w = if (width > 0.0 && width <= 16000.0) width else 300.0
+    val h = if (height > 0.0 && height <= 16000.0) height else 150.0
+    val smart = diagram
+    val model = chart
+    if (smart.isSome && smart!!.nodes.size in 1L..192L) {
+        val boxes = layoutSmartArt(smart!!, w, h)
+        if (boxes.size <= 1024L)
+            for (b in boxes) {
+                if (b.kind == "line")
+                    out
+                        .add(
+                            DocxShape(
+                                20L,
+                                b.x,
+                                if (b.flipY) b.y + b.height else b.y,
+                                b.width,
+                                if (b.flipY) -b.height else b.height,
+                                color = b.stroke
+                            )
+                        )
+                else {
+                    val shape = if (b.kind == "ellipse")
+                        3L
+                    else if (b.kind == "roundRect") 2L else 1L
+                    out
+                        .add(
+                            DocxShape(
+                                shape,
+                                b.x,
+                                b.y,
+                                b.width,
+                                b.height,
+                                b.text,
+                                b.stroke != "",
+                                b.fill != "" && b.opacity > 0.0,
+                                color = b.fill
+                            )
+                        )
+                }
+            }
+    } else if (model.isSome) chartPreview(model!!, w, h, out)
+    if (out.size == 0L)
+        out
+            .add(
+                DocxShape(
+                    1L,
+                    0.0,
+                    0.0,
+                    w,
+                    h,
+                    if (kind == "chart") "图表" else "SmartArt",
+                    color = "F2F6FA"
+                )
+            )
+    return DocxArt(0L, [], out.toArray(), Some(this))
+}

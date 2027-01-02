@@ -1,0 +1,294 @@
+package scoop.office.docx
+
+import scoop.collections.HashMap
+import scoop.office.opc.*
+import scoop.office.smartart.*
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.xml.*
+
+/** A self-contained DrawingML object. The source contains only the reachable
+ * parts, never the surrounding document. Missing projections are opaque and
+ * can still be moved, copied and saved without turning them into a picture. */
+public class DocxGraphic internal constructor(
+    public val kind: String,
+    public val source: Array<Byte>,
+    public val chart: XlsxChart?,
+    public val diagram: SmartArt?
+)
+
+internal val graphicHost = "word/document.xml"
+
+private val drawingUri = "http://schemas.openxmlformats.org/drawingml/2006/"
+
+private val chartUri = drawingUri + "chart"
+
+private val diagramUri = drawingUri + "diagram"
+
+internal fun graphicXml(write: (XmlWriter) -> Unit !{Throw<Throwable>}): Array<Byte> {
+    val buffer = StringBuilder()
+    val x = XmlWriter { s -> buffer.append(s) }
+    x.declaration()
+    write(x)
+    x.finish()
+    return buffer.toString().toByteArray()
+}
+
+internal fun XmlElement.direct(key: String): XmlElement {
+    for (e in elements())
+        if (e.localName == key) return e
+    return emptyElement
+}
+
+private class DrawingRefs(val data: XmlElement, val links: Array<OpcRelationship>) {
+    private var bytes = 0L
+    val chart = data.direct("chart")
+    val ids = data.direct("relIds")
+    val isChart = chart.name != "_"
+    val extended = chart.namespaceUri ==
+        Some("http://schemas.microsoft.com/office/drawing/2014/chartex")
+    val uri = if (extended) chart.namespaceUri!! else if (isChart) chartUri else diagramUri
+    val kind = if (isChart) "chart" else "diagram"
+    val roots = ArrayList<OpcRelationship>()
+    fun resolve(node: XmlElement, key: String, suffix: String) {
+        val id = node.link(key)
+        for (r in links) {
+            if (r.id == id && !r.external && r.type.endsWith("/" + suffix)) {
+                roots.add(r)
+                return
+            }
+        }
+        throw IllegalArgumentException(Some("缺少图形关系 " + suffix))
+    }
+    fun prepare() {
+        if (isChart)
+            resolve(chart, "id", if (extended) "chartEx" else "chart")
+        else {
+            resolve(ids, "dm", "diagramData")
+            resolve(ids, "lo", "diagramLayout")
+            resolve(ids, "qs", "diagramQuickStyle")
+            resolve(ids, "cs", "diagramColors")
+        }
+    }
+    fun write(x: XmlWriter, prefix: String) {
+        x
+            .startElement(
+                "a:graphicData",
+                [XmlAttribute("uri", uri)]
+            )
+        if (isChart)
+            x
+                .emptyElement(
+                    "c:chart",
+                    [
+                        XmlAttribute("xmlns:c", uri),
+                        XmlAttribute("xmlns:r", linkNS),
+                        XmlAttribute("r:id", prefix + "0")
+                    ]
+                )
+        else
+            x
+                .emptyElement(
+                    "dgm:relIds",
+                    [
+                        XmlAttribute("xmlns:dgm", diagramUri),
+                        XmlAttribute("xmlns:r", linkNS),
+                        XmlAttribute("r:dm", prefix + "0"),
+                        XmlAttribute("r:lo", prefix + "1"),
+                        XmlAttribute("r:qs", prefix + "2"),
+                        XmlAttribute("r:cs", prefix + "3")
+                    ]
+                )
+        x.endElement()
+    }
+    // Allocate fresh part names per placement. Internal relationship ids are
+    // scoped to the owning part, so chart XML and embedded files stay verbatim.
+    fun transfer(pkg: OpcPackage, dest: OpcBuilder, host: String, serial: String) {
+        val names = HashMap<String, String>()
+        val pending = ArrayList<String>()
+        var edges = 0L
+        fun include(old: String, preferred: String): String {
+            val seen = names[old]
+            if (seen.isSome) return seen!!
+            val n = pending.size
+            if (n >= 512L || old == graphicHost) throw IllegalArgumentException(Some("图形部件过多或无效"))
+            val ext = old.substring(old.lastIndexOf('.') + 1L)
+            val folder = if (ext == "xlsx" || ext == "xlsm" || ext == "bin")
+                "embeddings"
+            else if (pkg.contentType(old).startsWith("image/"))
+                "media"
+            else if (isChart) "charts" else "diagrams"
+            val path = if (preferred == "")
+                "word/" + folder + "/object" + serial + "_" + n.toString() + "." + ext
+            else
+                preferred
+            val payload = pkg.requireBytes(old)
+            bytes += payload.size
+            if (bytes > 67108864L) throw IllegalArgumentException(Some("图形资源过大"))
+            names[old] = path
+            pending.add(old)
+            dest.add(path, pkg.contentType(old), payload)
+            return path
+        }
+        val bases = if (isChart)
+            ["charts/chart"]
+        else
+            ["diagrams/data", "diagrams/layout", "diagrams/quickStyle", "diagrams/colors"]
+        for (i in 0L..<roots.size) {
+            val r = roots[i]
+            val path = include(r.target, "word/" + bases[i] + serial + ".xml")
+            dest
+                .relate(
+                    host,
+                    OpcRelationship("graphic" + serial + "_" + i.toString(), r.type, path)
+                )
+        }
+        var index = 0L
+        while (index < pending.size) {
+            val old = pending[index]
+            val path = names[old]!!
+            val local = pkg.relationships(old)
+            var cache = ""
+            if (index == 0L && !isChart)
+                cache = Xml
+                    .parse(pkg.requireBytes(old))
+                    .root
+                    .first("dataModelExt")
+                    .attribute("relId") ?:
+                    ""
+            for (r in local) {
+                edges += 1L
+                if (edges > 2048L) throw IllegalArgumentException(Some("图形关系过多"))
+                if (r.id == cache) cache = ""
+                if (r.external)
+                    dest.relate(path, r)
+                else
+                    dest.relate(path, r.{target: include(r.target, "")})
+            }
+            // Word may place the cache on the host. Scope it to the data part
+            // on import to avoid collisions when copying several diagrams.
+            if (cache != "") {
+                for (r in links)
+                    if (r.id == cache && !r.external && r.type.endsWith("/diagramDrawing"))
+                        dest.relate(path, r.{target: include(r.target, "")})
+            }
+            index += 1L
+        }
+    }
+}
+
+internal fun graphicPackage(pkg: OpcBuilder, write: (XmlWriter) -> Unit !{Throw<Throwable>}): Array<
+    Byte
+> {
+    val bytes = graphicXml { x ->
+        x.startElement("a:graphic", [XmlAttribute("xmlns:a", drawingUri + "main")])
+        write(x)
+        x.endElement()
+    }
+    pkg.add(graphicHost, "application/xml", bytes)
+    return pkg.build()
+}
+
+private fun references(pkg: OpcPackage): DrawingRefs {
+    val refs = DrawingRefs(
+        Xml.parse(pkg.requireBytes(graphicHost)).root.direct("graphicData"),
+        pkg.relationships(graphicHost)
+    )
+    refs.prepare()
+    return refs
+}
+
+public fun readDocxGraphic(source: Array<Byte>): DocxGraphic {
+    val pkg = readOpc(source)
+    val refs = references(pkg)
+    if (refs.isChart) {
+        val bytes = pkg.requireBytes(refs.roots[0L].target)
+        val chart = if (refs.extended) None else readChart(bytes)
+        return DocxGraphic(refs.kind, source, chart, None)
+    }
+    return DocxGraphic(refs.kind, source, None, readSmartArt(pkg, graphicHost, refs.ids))
+}
+
+internal fun importGraphic(
+    pkg: OpcPackage,
+    links: Array<OpcRelationship>,
+    data: XmlElement
+): DocxGraphic? {
+    if (data.direct("chart").name == "_" && data.direct("relIds").name == "_") return None
+    val refs = DrawingRefs(data, links)
+    refs.prepare()
+    val dest = OpcBuilder()
+    refs.transfer(pkg, dest, graphicHost, "1")
+    return Some(readDocxGraphic(graphicPackage(dest) { x -> refs.write(x, "graphic1_") }))
+}
+
+internal fun exportGraphic(
+    x: XmlWriter,
+    dest: OpcBuilder,
+    host: String,
+    serial: String,
+    graphic: DocxGraphic
+) {
+    val pkg = readOpc(graphic.source)
+    val refs = references(pkg)
+    refs.transfer(pkg, dest, host, serial)
+    refs.write(x, "graphic" + serial + "_")
+}
+
+public fun docxSmartArt(art: SmartArt, width: Double, height: Double): DocxGraphic {
+    val dest = OpcBuilder()
+    return readDocxGraphic(
+        graphicPackage(dest) { x -> writeSmartArt(dest, graphicHost, 1L, art, width, height, x) }
+    )
+}
+
+/** Keep original styles, colors, auxiliary relationships and unmapped
+ * extensions intact when Word only needs a label and cache update. */
+public fun DocxGraphic.editSmartArt(
+    outline: String,
+    layout: String,
+    reversed: Boolean,
+    width: Double,
+    height: Double
+): DocxGraphic {
+    val old = diagram ?: throw IllegalArgumentException(Some("无法识别 SmartArt 数据"))
+    val next = smartArtOutline(old, outline)
+    val art = if (layout == old.layout && reversed == old.reversed)
+        next
+    else
+        smartArtDesign(next, layout, reversed, old.palette)
+    if (!art.canReuseLayout()) return docxSmartArt(art, width, height)
+    if (art === old) return this
+    val pkg = readOpc(source)
+    val refs = references(pkg)
+    val(data, visual) = art.textParts()
+    val changes = HashMap<String, Array<Byte>>()
+    changes[refs.roots[0L].target] = data
+    if (visual.size > 0L && art.drawingPath != "") changes[art.drawingPath] = visual
+    return readDocxGraphic(pkg.replacing(changes))
+}
+
+internal fun packageChart(xml: Array<Byte>, book: Array<Byte>): DocxGraphic {
+    val dest = OpcBuilder()
+    val path = "word/charts/chart1.xml"
+    val embedding = "word/embeddings/worksheet1.xlsx"
+    dest.add(path, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml", xml)
+    dest.add(embedding, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", book)
+    dest.relate(path, OpcRelationship("rId1", linkNS + "/package", embedding))
+    dest.relate(graphicHost, OpcRelationship("graphic1_0", linkNS + "/chart", path))
+    return readDocxGraphic(
+        graphicPackage(dest) { x ->
+            x.startElement("a:graphicData", [XmlAttribute("uri", chartUri)])
+            x
+                .emptyElement(
+                    "c:chart",
+                    [
+                        XmlAttribute("xmlns:c", chartUri),
+                        XmlAttribute("xmlns:r", linkNS),
+                        XmlAttribute("r:id", "graphic1_0")
+                    ]
+                )
+            x.endElement()
+        }
+    )
+}

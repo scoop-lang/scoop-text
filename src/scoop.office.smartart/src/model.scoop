@@ -62,10 +62,12 @@ private fun associations(points: Array<SmartPoint>, links: Array<SmartConnection
     String
 > {
     val result = HashMap<String, String>()
-    for (link in links)
-        if (link.kind == "presOf") result[link.to] = link.from
     for (point in points)
         if (point.associated != "") result[point.id] = point.associated
+    // Word may set presAssocID to the document root on every presentation
+    // shape. An explicit presOf edge identifies the actual text owner.
+    for (link in links)
+        if (link.kind == "presOf") result[link.to] = link.from
     return result
 }
 

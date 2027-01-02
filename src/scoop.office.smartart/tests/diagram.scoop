@@ -4,6 +4,15 @@ import scoop.collections.*
 import scoop.test.*
 
 @Test private class DiagramTests {
+    @Test fun explicitPresentationLinkWinsOverWordRootAssociation() {
+        val art = SmartArt(
+            [], "process", "", "", "",
+            [SmartPoint("visual", "pres", "root", "", "")],
+            [SmartConnection("edge", "presOf", "content", "visual", 0L, 0L)]
+        )
+        assertEquals("content", art.nodeForShape("visual"))
+    }
+
     @Test fun outlinesKeepParentIdsAndSubtrees() {
         val doc = newSmartArt("头\n\t甲\n\t\t组\n\t乙\n尾", "hierarchy")
         val down = smartArtEdit(doc, 1L, "down")

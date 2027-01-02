@@ -155,7 +155,13 @@ private fun XmlWriter.axis(name: String, relative: String, align: String, distan
     endElement()
 }
 
-private fun XmlWriter.image(p: DocxPicture, id: String, number: String) {
+private fun XmlWriter.image(
+    p: DocxPicture,
+    id: String,
+    number: String,
+    dest: OpcBuilder,
+    host: String
+) {
     val size = [a("cx", units(p.width, 12700.0)), a("cy", units(p.height, 12700.0))]
     val origin = [a("x", "0"), a("y", "0")]
     begin("drawing")
@@ -188,6 +194,13 @@ private fun XmlWriter.image(p: DocxPicture, id: String, number: String) {
         [a("id", number), a("name", "Picture " + number), a("descr", p.description)]
     )
     startElement("a:graphic")
+    val graphic = p.art?.graphic ?: None
+    if (graphic.isSome) {
+        exportGraphic(this, dest, host, number, graphic!!)
+        for (_ in 0L..<3L)
+            endElement()
+        return
+    }
     startElement("a:graphicData", [a("uri", pic)])
     startElement("pic:pic")
     startElement("pic:nvPicPr")
@@ -371,6 +384,11 @@ private class Writer(val doc: DocxDocument) {
     }
 
     private fun picture(x: XmlWriter, source: String, p: DocxPicture) {
+        if ((p.art?.graphic ?: None).isSome) {
+            serial += 1L
+            x.image(p, "", serial.toString(), pkg, source)
+            return
+        }
         if ((p.art?.parts?.size ?: 0L) > 0L) {
             serial += 1L
             x.vector(p, serial)
@@ -385,7 +403,7 @@ private class Writer(val doc: DocxDocument) {
         val name = "word/media/image" + serial.toString() + "." + ext
         pkg.add(name, "image/" + mime, p.data)
         val id = link(source, "image", name)
-        x.image(p, id, serial.toString())
+        x.image(p, id, serial.toString(), pkg, source)
     }
 
     private fun run(x: XmlWriter, source: String, r: DocxRun, mask: Long = -1L) {

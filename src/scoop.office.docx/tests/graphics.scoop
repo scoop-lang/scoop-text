@@ -1,0 +1,155 @@
+package scoop.office.docx
+
+import scoop.collections.HashMap
+import scoop.office.opc.*
+import scoop.office.smartart.*
+import scoop.office.xlsx.*
+import scoop.test.*
+import scoop.text.*
+
+private fun graphicRun(g: DocxGraphic, floating: Boolean): DocxRun = DocxRun(
+    "",
+    picture = Some(
+        DocxPicture(
+            "drawing.xml", [], 300.0, 150.0, "图形", floating, "wrapTopAndBottom", false, "column",
+            "paragraph", 2.0, 4.0, "", "", art = Some(g.art(300.0, 150.0))
+        )
+    )
+)
+
+private fun sampleChart(): DocxGraphic = docxChart(
+    XlsxChart(
+        "column",
+        "季度",
+        [
+            XlsxSeries("甲", ["1", "", "-2"], ["A", "B", "C"]),
+            XlsxSeries("乙", ["4", "5", "6"], ["A", "B", "C"])
+        ]
+    )
+)
+
+private fun embedded(g: DocxGraphic): Array<Byte> {
+    val pkg = readOpc(g.source)
+    val chart = pkg.relationships(graphicHost)[0L].target
+    return pkg.requireBytes(pkg.relationships(chart)[0L].target)
+}
+
+@Test
+private class NativeWordGraphics {
+    @Test fun opaqueChartsRetainOriginalXmlAndEmbeddedWorkbook() {
+        val bytes = sampleChart().source
+        val pkg = readOpc(bytes)
+        val path = "word/charts/chart1.xml"
+        val changes = HashMap<String, Array<Byte>>()
+        val unknown = String.fromUtf8(pkg.requireBytes(path)).replace("barChart", "surface3DChart")
+        changes[path] = unknown.toByteArray()
+        val g = readDocxGraphic(pkg.replacing(changes))
+        assertTrue(g.chart.isNone)
+        val p = DocxParagraph(DocxParagraphStyle(), [graphicRun(g, true)])
+        val file = writeDocx(readDocx(writeDocx(DocxDocument([DocxBlock.Paragraph(p)]))))
+        val saved = readOpc(file)
+        for (r in saved.relationships(graphicHost))
+            if (r.type.endsWith("/chart")) {
+                assertEquals(unknown, String.fromUtf8(saved.requireBytes(r.target)))
+                val book = saved.relationships(r.target)[0L].target
+                val old = embedded(g)
+                val copied = saved.requireBytes(book)
+                assertEquals(old.size, copied.size)
+                for (i in 0L..<old.size)
+                    assertEquals(old[i], copied[i])
+                return
+            }
+        throw IllegalArgumentException(Some("丢失原生图表"))
+    }
+
+    @Test fun separateRelationshipScopesSurviveInlineFloatingAndRepeatedObjects() {
+        val g = sampleChart()
+        val a = docxSmartArt(newSmartArt("主管\n\t开发\n\t测试", "hierarchy"), 300.0, 150.0)
+        val p = DocxParagraph(
+            DocxParagraphStyle(),
+            [graphicRun(g, false), graphicRun(a, true), graphicRun(g, true), graphicRun(a, false)]
+        )
+        val data = writeDocx(DocxDocument([DocxBlock.Paragraph(p)]))
+        val pkg = readOpc(data)
+        val xml = String.fromUtf8(pkg.requireBytes(graphicHost))
+        assertTrue(xml.contains("c:chart"))
+        assertTrue(xml.contains("dgm:relIds"))
+        assertTrue(!xml.contains("v:group"))
+        val doc = readDocx(writeDocx(readDocx(data)))
+        val runs = when (doc.blocks[0L]) {
+            case Paragraph(val block) -> block.runs
+            else -> throw IllegalArgumentException(None)
+        }
+        assertEquals(4L, runs.size)
+        assertEquals("乙", runs[0L].picture!!.art!!.graphic!!.chart!!.series[1L].name)
+        assertEquals("主管\n\t开发\n\t测试", runs[1L].picture!!.art!!.graphic!!.diagram!!.outline())
+        assertTrue(runs[2L].picture!!.floating)
+        assertTrue(!runs[3L].picture!!.floating)
+        val art = runs[3L].picture!!.art!!.graphic!!.diagram!!
+        assertTrue(art.drawingPath != "")
+        val updated = runs[3L]
+            .picture!!
+            .art!!
+            .graphic!!
+            .editSmartArt("主管\n\t产品\n\t测试", art.layout, art.reversed, 300.0, 150.0)
+        assertEquals("产品", updated.diagram!!.nodes[1L].label)
+        assertEquals(art.nodes[1L].id, updated.diagram!!.nodes[1L].id)
+    }
+
+    @Test fun changeCachesAndWorkbookIncludingGapsWhileKeepingOtherSheetsAndFormulas() {
+        val g = sampleChart()
+        val pkg = readOpc(g.source)
+        val book = readXlsx(embedded(g))
+        val extra = XlsxSheet("其他", [XlsxCell(0L, 0L, "3", "number", formula = "1+2")])
+        val changes = HashMap<String, Array<Byte>>()
+        changes["word/embeddings/worksheet1.xlsx"] = writeXlsx(
+            book.{sheets: [book.sheets[0L], extra]}
+        )
+        val path = "word/charts/chart1.xml"
+        changes[path] = String
+            .fromUtf8(pkg.requireBytes(path))
+            .replace("</c:chartSpace>", "<c:extLst><c:ext uri='keep'/></c:extLst></c:chartSpace>")
+            .toByteArray()
+        val model = readDocxGraphic(pkg.replacing(changes))
+        val series = model.chart!!.series
+        val labels = ["A", "二 & < >", "C"]
+        val newArt = model
+            .editChart(
+                "新标题",
+                [
+                    series[0L].{name: "成本", values: ["-2.5", "42", ""], labels: labels},
+                    series[1L].{labels: labels}
+                ]
+            )
+        assertEquals("新标题", newArt.chart!!.title)
+        assertEquals("42", newArt.chart!!.series[0L].values[1L])
+        assertEquals("", newArt.chart!!.series[0L].values[2L])
+        assertTrue(String.fromUtf8(readOpc(newArt.source).requireBytes(path)).contains("keep"))
+        val result = readXlsx(embedded(newArt))
+        assertEquals("1+2", result.sheets[1L].cells[0L].formula)
+        val cells = HashMap<String, String>()
+        for (c in result.sheets[0L].cells)
+            cells[xlsxAddress(c.row, c.column)] = c.value
+        assertEquals("成本", cells["B1"]!!)
+        assertEquals("二 & < >", cells["A3"]!!)
+        assertEquals("42", cells["B3"]!!)
+        assertEquals("6", cells["C4"]!!)
+        assertEquals("-2.5", cells["B2"]!!)
+        assertEquals("", cells["B4"] ?: "")
+    }
+
+    @Test fun unsafeEditsDoNotOverwriteTheWorkbook() {
+        val source = sampleChart()
+        val changes = HashMap<String, Array<Byte>>()
+        val book = XlsxWorkbook(
+            [XlsxSheet("Sheet1", [XlsxCell(1L, 1L, "1", "number", formula = "1+0")])]
+        )
+        changes["word/embeddings/worksheet1.xlsx"] = writeXlsx(book)
+        val g = readDocxGraphic(readOpc(source.source).replacing(changes))
+        val s = g.chart!!.series
+        assertFailsWith<IllegalArgumentException> {
+            g.editChart("", [s[0L].{values: ["14", "", "-2"]}, s[1L]])
+        }
+        assertEquals("1+0", readXlsx(embedded(g)).sheets[0L].cells[0L].formula)
+    }
+}

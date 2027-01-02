@@ -426,7 +426,7 @@ public class Editor public constructor(initial: Story) {
      * preserving the original bytes and its physical frame. */
     public fun cropPicture(crop: DocxCrop): String {
         if (!crop.valid) return "请保留部分图片，左右和上下裁剪之和均需小于 100%"
-        val selected = pictureAtCaret() ?: return "请将光标放在图片所在段落"
+        val selected = pictureAtCaret(true) ?: return "请将光标放在图片所在段落"
         if (selected.crop == crop) return ""
         if (selected.floating >= 0L) {
             val boxes = Array<FloatBox>(doc.paper.objects.size) { i ->

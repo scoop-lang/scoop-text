@@ -178,7 +178,7 @@ internal struct SelectedPicture(
     val inlineIndex: Long = -1L
 )
 
-internal fun Editor.pictureAtCaret(): SelectedPicture? {
+internal fun Editor.pictureAtCaret(forCrop: Boolean = false): SelectedPicture? {
     val line = paragraphs(doc.input)
     val row = line[blockAt(line, range.start)]
     var selected: SelectedPicture? = None
@@ -186,7 +186,12 @@ internal fun Editor.pictureAtCaret(): SelectedPicture? {
     for (i in 0L..<doc.paper.objects.size) {
         val box = doc.paper.objects[i]
         val at = box.anchor ?: continue
-        if (!box.hasPicture || at !in row.start..row.end) continue
+        if (!box.hasPicture ||
+            (forCrop && (box.art?.graphic ?: None).isSome) ||
+            at !in
+            row.start..row.end
+        )
+            continue
         val delta = maxSize(at, range.start) - minSize(at, range.start)
         if (delta < distance) {
             selected = Some(SelectedPicture(box.crop, floating = i))
@@ -199,7 +204,10 @@ internal fun Editor.pictureAtCaret(): SelectedPicture? {
         if (at !in row.start..row.end) continue
         val entry = doc.embedded(item.key)
         val kind = entry.kind
-        if (!kind.startsWith("image:")) continue
+        if (!kind.startsWith("image:") ||
+            (forCrop && ((entry.picture?.art ?: None)?.graphic ?: None).isSome)
+        )
+            continue
         val delta = if (range.start > item.range.end)
             range.start - item.range.end
         else
@@ -215,7 +223,7 @@ internal fun Editor.pictureAtCaret(): SelectedPicture? {
 }
 
 public fun Editor.cropText(): String {
-    val value = pictureAtCaret()?.crop ?: return ""
+    val value = pictureAtCaret(true)?.crop ?: return ""
     val result = ArrayList<String>()
     for (edge in [value.left, value.top, value.right, value.bottom])
         result

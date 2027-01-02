@@ -32,6 +32,8 @@ public val wordAuthoringGroups = [
         "图标",
         "SmartArt",
         "图表",
+        "编辑 SmartArt",
+        "编辑图表数据",
         "首字下沉",
         "高级符号",
         "日期和时间",
@@ -111,7 +113,7 @@ internal class ToolFields(val title: String) {
 private fun category(name: String): Int {
     val key = "|" + name + "|"
     if ("|页面设置|分节符|行号和断字|页眉页脚|页码|".contains(key)) return 0
-    if ("|选择窗格|排列对象|组合对象|图标|形状|SmartArt|图表|".contains(key)) return 1
+    if ("|选择窗格|排列对象|组合对象|图标|形状|SmartArt|图表|编辑 SmartArt|编辑图表数据|".contains(key)) return 1
     if ("|自定义目录|脚注和尾注|题注编号|交叉引用|更新域|图表目录|插入引文|管理引文|参考文献|标记条目|索引|标记引文|引文目录|插入域|日期和时间|书签管理|"
         .contains(key)
     )

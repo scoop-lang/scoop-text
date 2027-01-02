@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.office.docx"
-version = "0.2.3"
+version = "0.2.4"
 kind = "library"
 description = "DOCX 读写、样式解析与文档结构"
 categories = ["text"]
@@ -19,10 +19,12 @@ readme = "README.md"
 unhandled-throw = "error"
 
 [dependencies]
+"scoop:scoop.office.smartart" = { path = "../scoop.office.smartart", version = "0.2.1" }
+"scoop:scoop.office.xlsx" = { path = "../scoop.office.xlsx", version = "0.2.0" }
 "scoop:scoop.office.objects" = { path = "../scoop.office.objects", version = "0.2.0" }
 "scoop:scoop.core" = "0.1.0"
 "scoop:scoop.std" = "0.2.0"
-"scoop:scoop.office.opc" = { path = "../scoop.office.opc", version = "0.2.0" }
+"scoop:scoop.office.opc" = { path = "../scoop.office.opc", version = "0.2.1" }
 "scoop:scoop.xml" = "0.2.0"
 
 [test-dependencies]

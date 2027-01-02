@@ -9,6 +9,8 @@ ASSETS = {
     "icons.mjs",
     "worker.mjs",
     "session.mjs",
+    "loading.mjs",
+    "loading.css",
     "mark.svg",
     "editor.css",
     "workspace.css",

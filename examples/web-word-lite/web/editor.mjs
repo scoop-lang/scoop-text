@@ -1,3 +1,4 @@
+import { loadingScreen } from "./loading.mjs";
 import { showWordForm, captureFrame } from "./word-forms.mjs";
 import { createWorkspace, documentFormat, documentName, familyOf } from "./workspace.mjs";
 import { Session, screenCachePages } from "./session.mjs";
@@ -14,7 +15,8 @@ let savedHistoryId = "0";
 let state, changed = false, reading = false, current = 0, scale = 1;
 let fit = small.matches, timer, fileBusy = false, composing = false;
 let stopped = false;
-const session = new Session({ progress, complete, ink, fail, warn: notify });
+const loading = loadingScreen($("loading"));
+const session = new Session({ onLoad:loading.update, progress, complete, ink, fail, warn: notify });
 const call = (kind, text = "", args = [], data = "") => session.request({kind, text, args, data});
 function notify(message) {
   clearTimeout(timer);
@@ -26,8 +28,7 @@ function fail(error) {
   if (stopped) return;
   stopped = true;
   $("status").textContent = "加载失败";
-  $("loading").hidden = false;
-  $("loading").textContent = "请使用支持 WebAssembly GC 的新版浏览器，检查网络并刷新。";
+  loading.fail("请使用支持 WebAssembly GC 的新版浏览器，并检查网络连接。");
   notify(error);
 }
 const workspace = createWorkspace({

@@ -17,7 +17,14 @@ internal fun Studio.paintShapes(canvas: Canvas, art: DocxArt?, box: Rect): Boole
         canvas.scale(scale, scale)
         for (shape in source.parts) {
             val rect = Rect(shape.x, shape.y, shape.width, shape.height)
-            val pen = Paint(Color.Black, PaintingStyle.Stroke, 0.75)
+            val pen = Paint(
+                if (shape.kind == 20L && shape.color != "")
+                    rgb(shape.color.toLongOrNone(16) ?: 0L)
+                else
+                    Color.Black,
+                PaintingStyle.Stroke,
+                0.75
+            )
             if (shape.kind == 20L) {
                 val y = shape.y + 0.5
                 val end = shape.x + shape.width
@@ -73,7 +80,15 @@ internal fun Studio.paintShapes(canvas: Canvas, art: DocxArt?, box: Rect): Boole
                         rect.x + (rect.width - labelFragment(line, fit).size.width) / 2.0,
                         y,
                         fit,
-                        Color.Black
+                        if (source.graphic?.kind ==
+                            Some("diagram") &&
+                            shape.fill &&
+                            shape.color !=
+                            "FFFFFF"
+                        )
+                            Color.White
+                        else
+                            Color.Black
                     )
                 y += size * 1.3
             }

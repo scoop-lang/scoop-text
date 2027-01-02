@@ -1,0 +1,167 @@
+package scoop.office.docx
+
+import scoop.collections.*
+import scoop.office.opc.*
+import scoop.office.xlsx.*
+import scoop.text.*
+import scoop.xml.*
+
+private struct Replacement(val row: Long, val col: Long, val value: String, val numeric: Boolean)
+
+/** Only the changed cells are serialized. Text is written inline so that
+ * changing a category never changes other cells sharing its string index. */
+private class SheetPatch {
+    val edits = HashMap<Long, Replacement>()
+    private var cursor = 0L
+    private var sorted: Array<Replacement> = []
+
+    fun add(edit: Replacement) {
+        val key = edit.row * 16384L + edit.col
+        val prev = edits[key]
+        if (prev.isSome && (prev!!.value != edit.value || prev!!.numeric != edit.numeric))
+            unsupportedChart("多个系列对同一单元格的修改不一致")
+        edits[key] = edit
+    }
+
+    private fun cell(x: XmlWriter, parent: XmlElement, old: XmlElement) {
+        val edit = sorted[cursor]
+        cursor += 1L
+        if (old.direct("f").name != "_" || old.attribute("cm") != None)
+            unsupportedChart("目标单元格含有公式或动态数组")
+        val attrs = ArrayList<XmlAttribute>()
+        for (a in old.attributes)
+            if (a.name != "t" && a.name != "r") attrs.add(a)
+        attrs.add(XmlAttribute("r", xlsxAddress(edit.row, edit.col)))
+        attrs.add(XmlAttribute("t", if (edit.numeric) "n" else "inlineStr"))
+        x.startElement(parent.qualified("c"), attrs.toArray())
+        if (edit.numeric) {
+            if (edit.value != "") {
+                x.startElement(parent.qualified("v"))
+                x.text(edit.value)
+                x.endElement()
+            }
+        } else {
+            x.startElement(parent.qualified("is"))
+            x.startElement(parent.qualified("t"), [XmlAttribute("xml:space", "preserve")])
+            x.text(edit.value)
+            x.endElement()
+            x.endElement()
+        }
+        for (e in old.elements())
+            if (e.localName != "v" && e.localName != "is") x.writeElement(e)
+        x.endElement()
+    }
+
+    private fun row(x: XmlWriter, parent: XmlElement, old: XmlElement, n: Long) {
+        val attrs = if (old.name == "_")
+            [XmlAttribute("r", (n + 1L).toString())]
+        else
+            old.attributes
+        x.startElement(parent.qualified("row"), attrs)
+        for (e in old.elements()) {
+            val col = if (e.localName == "c")
+                (parseXlsxAddress(e.attribute("r") ?: "") ?: unsupportedChart("无法确定单元格位置")).column
+            else
+                16384L
+            while (cursor < sorted.size && sorted[cursor].row == n && sorted[cursor].col < col)
+                cell(x, parent, emptyElement)
+            if (cursor < sorted.size && sorted[cursor].row == n && sorted[cursor].col == col)
+                cell(x, parent, e)
+            else
+                x.writeElement(e)
+        }
+        while (cursor < sorted.size && sorted[cursor].row == n)
+            cell(x, parent, emptyElement)
+        x.endElement()
+    }
+
+    fun apply(bytes: Array<Byte>): Array<Byte> {
+        val all = ArrayList<Replacement>()
+        for (key in edits.keys)
+            all.add(edits[key]!!)
+        sorted = all.sortedBy<Replacement, Long> { e -> e.row * 16384L + e.col }.toArray()
+        val sheet = Xml.parse(bytes).root
+        val result = graphicXml { x ->
+            x
+                .copyPart(sheet) { data ->
+                    if (data.localName != "sheetData")
+                        x.writeElement(data)
+                    else {
+                        x.startElement(data.name, data.attributes)
+                        for (r in data.elements()) {
+                            val n = (
+                                (r.attribute("r") ?: "").toLongOrNone() ?:
+                                    unsupportedChart("无法确定行号")
+                            ) -
+                                1L
+                            while (cursor < sorted.size && sorted[cursor].row < n)
+                                row(x, data, emptyElement, sorted[cursor].row)
+                            if (cursor < sorted.size && sorted[cursor].row == n)
+                                row(x, data, r, n)
+                            else
+                                x.writeElement(r)
+                        }
+                        while (cursor < sorted.size)
+                            row(x, data, emptyElement, sorted[cursor].row)
+                        x.endElement()
+                    }
+                }
+        }
+        if (cursor != sorted.size) unsupportedChart("工作表缺少数据区")
+        return result
+    }
+}
+
+internal class WorkbookPatch {
+    private val sheets = HashMap<String, SheetPatch>()
+    val pending: Boolean get() = sheets.size > 0L
+    fun record(ref: String, before: Array<String>, after: Array<String>, numeric: Boolean) {
+        val bang = ref.lastIndexOf('!')
+        if (bang <= 0L || ref.contains('[')) unsupportedChart("数据源是外部链接或命名区域")
+        val raw = ref.substring(0L, bang)
+        val name = if (raw.charLength >= 2L && raw.startsWith("'") && raw.endsWith("'"))
+            raw.substring(1L, raw.charLength - 1L).replace("''", "'")
+        else
+            raw
+        val range = ref.substring(bang + 1L).split(':')
+        if (range.size !in 1L..2L) unsupportedChart("不支持此引用")
+        val start = parseXlsxAddress(range[0L]) ?: unsupportedChart("无法解析单元格引用")
+        val end = parseXlsxAddress(range[range.size - 1L]) ?: unsupportedChart("无法解析单元格引用")
+        val dx = end.column - start.column
+        val dy = end.row - start.row
+        if (dx < 0L || dy < 0L || dx * dy != 0L || dx + dy + 1L != after.size)
+            unsupportedChart("缓存与工作表区域长度不匹配")
+        val sheet = sheets[name] ?: SheetPatch()
+        sheets[name] = sheet
+        for (i in 0L..<after.size)
+            if (before[i] != after[i])
+                sheet
+                    .add(
+                        Replacement(
+                            start.row + (if (dy > 0L) i else 0L),
+                            start.column + (if (dx > 0L) i else 0L),
+                            after[i],
+                            numeric
+                        )
+                    )
+    }
+
+    fun write(bytes: Array<Byte>): Array<Byte> {
+        val pkg = readOpc(bytes, OpcLimits(totalBytes = 67108864L))
+        var book = ""
+        for (r in pkg.relationships())
+            if (!r.external && r.type.endsWith("/officeDocument")) book = r.target
+        if (book == "") unsupportedChart("缺少内嵌工作簿")
+        val targets = HashMap<String, String>()
+        for (r in pkg.relationships(book))
+            if (!r.external && r.type.endsWith("/worksheet")) targets[r.id] = r.target
+        val changes = HashMap<String, Array<Byte>>()
+        for (sheet in Xml.parse(pkg.requireBytes(book)).root.direct("sheets").elements()) {
+            val edit = sheets[sheet.attribute("name") ?: ""] ?: continue
+            val path = targets[sheet.link()] ?: unsupportedChart("无法找到工作表")
+            changes[path] = edit.apply(pkg.requireBytes(path))
+        }
+        if (changes.size != sheets.size) unsupportedChart("无法找到引用的工作表")
+        return pkg.replacing(changes)
+    }
+}

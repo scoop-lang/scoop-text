@@ -28,7 +28,7 @@ internal fun XmlElement.child(key: String): XmlElement {
     return absent
 }
 
-private fun XmlElement.first(key: String): XmlElement {
+internal fun XmlElement.first(key: String): XmlElement {
     if (localName == key) return this
     for (e in elements()) {
         val v = e.first(key)
@@ -177,7 +177,7 @@ public fun readSmartArt(
     for (id in nodes.keys)
         if (seen[id] != Some(true)) visit(id, 0L)
     val lo = options.attr("loTypeId", spec.attr("uniqueId", layoutId("list")))
-    val key = smartArtLayoutInfo(lo)?.key ?: lo
+    val key = smartArtLayoutInfo(lo.substringBefore('#'))?.key ?: lo
     val list = ordered.toArray()
     val rtl = options.child("presLayoutVars").child("dir").attr("val") == "rev"
     val palette = ArrayList<String>()

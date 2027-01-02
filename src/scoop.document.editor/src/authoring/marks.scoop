@@ -104,7 +104,10 @@ internal fun Studio.drawInitial(c: Canvas, doc: Story, row: Long, box: LayoutRec
 }
 
 internal fun Studio.drawEditingMarks(c: Canvas, piece: Piece, story: Story, view: WordViewOptions) {
-    if (!view.showSpaces && !view.showTabs && !view.showParagraphs) return
+    val spaces = view.showAllMarks || view.showSpaces
+    val tabs = view.showAllMarks || view.showTabs
+    val paragraphs = view.showAllMarks || view.showParagraphs
+    if (!spaces && !tabs && !paragraphs) return
     val index = story.input.index
     if (piece.range.end >
         story.length ||
@@ -120,12 +123,12 @@ internal fun Studio.drawEditingMarks(c: Canvas, piece: Piece, story: Story, view
         label(c, value, r.x, r.y, 10.0, pen)
     }
     for (ch in text) {
-        if (view.showSpaces && ch == ' ') mark(offset, "·")
-        if (view.showTabs && ch == '\t') mark(offset, "→")
-        if (view.showParagraphs && ch.code == 8232) mark(offset, "↵")
+        if (spaces && ch == ' ') mark(offset, "·")
+        if (tabs && ch == '\t') mark(offset, "→")
+        if (paragraphs && ch.code == 8232) mark(offset, "↵")
         offset += ch.toString().byteLength
     }
-    if (view.showParagraphs &&
+    if (paragraphs &&
         (
             offset ==
                 story.length ||

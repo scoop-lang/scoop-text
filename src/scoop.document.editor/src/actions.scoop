@@ -19,6 +19,7 @@ private val defaultTools = [
         "斜体",
         "下划线",
         "高亮",
+        "显示/隐藏编辑标记",
         "字号+",
         "字号−",
         "字色",
@@ -34,6 +35,7 @@ private val defaultTools = [
         "居右",
         "两端",
         "分散",
+        "显示/隐藏编辑标记",
         "项目符号",
         "编号",
         "缩进+",
@@ -254,6 +256,8 @@ public class Actions public constructor(
             return
         }
         when (name) {
+            case "显示/隐藏编辑标记" -> e.viewOptions.showAllMarks = !e.viewOptions.showAllMarks
+
             case "新建" -> {
                 proof.clear()
                 pad = None

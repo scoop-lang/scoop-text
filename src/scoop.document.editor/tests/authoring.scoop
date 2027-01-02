@@ -160,6 +160,28 @@ private class AuthoringCommands {
             }
     }
     @Test
+    fun pilcrowSwitchPreservesIndividualPreferencesSelectionAndHistory() {
+        val e = authorDoc("甲 乙\t丙\u{2028}丁\n下一段")
+        val actions = Actions(e)
+        e.select(ByteRange(0L, 3L))
+        val selected = e.selection
+        val saved = saveStory(e.doc)
+        val version = e.documentVersion
+        perform(e, "显示编辑标记", "{\"tabs\":\"1\"}")
+        actions.run("显示/隐藏编辑标记", 0L)
+        assertTrue(e.viewOptions.showAllMarks)
+        assertEquals(saved, saveStory(e.doc))
+        actions.run("显示/隐藏编辑标记", 0L)
+        assertFalse(e.viewOptions.showAllMarks)
+        assertFalse(e.viewOptions.showSpaces)
+        assertFalse(e.viewOptions.showParagraphs)
+        assertTrue(e.viewOptions.showTabs)
+        assertEquals(selected, e.selection)
+        assertEquals(version, e.documentVersion)
+        assertFalse(e.canUndo)
+        assertEquals(saved, saveStory(e.doc))
+    }
+    @Test
     fun modalSubmissionsCheckDataAndDoNotDirtyOnFailureOrViewChanges() {
         val e = authorDoc("abc")
         e.select(ByteRange(0L, 3L))

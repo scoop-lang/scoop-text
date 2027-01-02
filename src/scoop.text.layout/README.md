@@ -34,6 +34,7 @@ when (first.next) {
 `ParagraphFormat` 的下列参数也可以从 `paragraphFormat` 设置。
 
 - `leadingBefore` 决定额外行距分配在基线上方的比例，取值为 0 到 1，默认均分。
+- `ParagraphFragment.insertionCaret` 沿当前字形的基线绘制插入光标，跟随字号、上下标和竖排方向。行距不会拉长光标，空行使用段落基础字体。`caret` 继续提供整行几何信息。
 - `useRunMetrics` 让每一行依据该行实际文字计算度量。默认为关闭，空行仍使用段落基础字体。区域试排与缓存重用遵守相同的高度规则。
 - `advanceQuantum` 指定自然行距和多倍行距的取整步长。默认不做取整，指定时必须为正值。固定行距和最小行距不受该设置影响。
 - `tabOrigin` 表示制表原点相对于排版区域起点的偏移，默认为零。它使超出正文边界的段落仍可共享正文的制表网格。

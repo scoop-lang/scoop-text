@@ -57,6 +57,25 @@ private class WordBoundaries {
             }
     }
 
+    @Test fun caretStaysNearTheFontHeightInWidelySpacedWordLines() {
+        val runs = [DocxRun("面积是", DocxFont(size = 12.0)), DocxRun("______", DocxFont(size = 24.0))]
+        val doc = importDocument(DocxDocument([wordLine(runs, 60.0)]))
+        Studio()
+            .use { studio ->
+                val piece = WordLayout(studio.layout).layout(doc).pieces[0L]
+                val offset = "面积是".byteLength
+                val small = piece.caret(Position(offset, Affinity.Upstream))!!
+                val large = piece.caret(Position(offset))!!
+                val line = piece.fragment.lines[0L]
+                val baseline = piece.y + line.baseline
+                assertTrue(small.height > 0.0 && small.height <= fromPoints(12.0) * 1.15)
+                assertTrue(large.height > small.height && large.height <= fromPoints(24.0) * 1.15)
+                assertTrue(large.y < baseline && large.y + large.height >= baseline)
+                assertEquals(fromPoints(60.0), line.rect.height)
+                assertEquals(small.x, large.x)
+            }
+    }
+
     @Test fun tableCellRetainsEachParagraphHeightAndSpacing() {
         val first = DocxParagraphStyle(lineRule = "exact", line = 18.0, after = 3.0)
         val second = first.{line: 30.0, before: 6.0, after: 0.0, alignment: "right"}

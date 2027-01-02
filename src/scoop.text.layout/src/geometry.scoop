@@ -142,6 +142,42 @@ public fun ParagraphFragment.caret(position: Position, thickness: Double = 1.0):
     return Some(CaretGeometry(primary, if (other == Some(primary)) None else other, line, rtl))
 }
 
+/** The visible insertion bar shares the logical caret's bidi edge and line.
+ * Use the adjacent shaped cell's actual font box, including baseline shifts.
+ * Empty lines and object edges have no text box, so use the paragraph face.
+ * Selection and hit testing deliberately keep their full line geometry. */
+public fun ParagraphFragment.insertionCaret(
+    position: Position,
+    thickness: Double = 1.0
+): LayoutRect? {
+    verify(valid(thickness), "invalid caret thickness")
+    val line = lineAt(position) ?: return None
+    val row = geometry.rows[line]
+    var after = position.affinity == Affinity.Downstream
+    var cell = row.adjacent(position, after)
+    if (cell == None) {
+        after = !after
+        cell = row.adjacent(position, after)
+    }
+    val bar = cell?.edge(vertical, after, thickness) ?: fallback(lines[line], thickness)
+    val down = vertical && cell?.horizontal != Some(true)
+    val reverse = down && input.style.writingMode == WritingMode.VerticalRl
+    var em = input.base.font.size
+    var span = baseMetrics.ascent + baseMetrics.descent
+    var origin = lines[line].baseline - (if (reverse) baseMetrics.descent else baseMetrics.ascent)
+    if (cell != None && cell!!.objectKey == None && cell!!.tight.extent(!down) > 0.0) {
+        em = input.styleAt(cell!!.source.start).font.size
+        span = cell!!.tight.extent(!down)
+        origin = cell!!.tight.start(!down)
+    }
+    // Keep unusually tall fallback fonts close to the em. A short fixed line
+    // may clip the text, but the bar must never overlap an adjacent line.
+    val size = smaller(bar.extent(!down), smaller(em * 1.15, if (span > 0.0) span else em))
+    val centered = origin + (span - size) / 2.0
+    val start = larger(bar.start(!down), smaller(centered, bar.end(!down) - size))
+    return Some(if (down) bar.{x: start, width: size} else bar.{y: start, height: size})
+}
+
 private fun gap(v: Double, a: Double, b: Double): Double = if (v < a)
     a - v
 else if (v > b) v - b else 0.0

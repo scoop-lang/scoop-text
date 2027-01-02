@@ -1,6 +1,7 @@
 package scoop.text.layout
 
 import scoop.text.*
+import scoop.text.layout.backend.Metrics
 
 public struct PlacedGlyph(
     val id: Int,
@@ -124,6 +125,7 @@ public class ParagraphFragment internal constructor(
     public val size: LayoutSize,
     public val usedBlock: Double,
     internal val baseRtl: Boolean,
+    internal val baseMetrics: Metrics,
     output: Output,
     internal val words: Array<Long>
 ) {

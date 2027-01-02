@@ -7,6 +7,9 @@ import scoop.json.*
 /** View preferences and clock are host input. Never save them in the document,
  * let them dirty a save point, or show nonprinting marks on paper. */
 public class WordViewOptions {
+    /** The pilcrow temporarily reveals every mark without modifying the
+     * individual preferences the user wants to see all the time. */
+    public var showAllMarks = false
     public var showSpaces = false
     public var showTabs = false
     public var showParagraphs = false

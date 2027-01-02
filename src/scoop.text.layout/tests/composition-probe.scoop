@@ -6,13 +6,14 @@ import scoop.text.layout.backend.*
 /** Ten-unit graphemes, except an indivisible 16-unit fi ligature. */
 internal class Probe(
     internal val anywhere: Boolean = false,
-    internal val ideographic: Double? = None
+    internal val ideographic: Double? = None,
+    vertical: Boolean = false
 ) : LayoutBackend {
     public override val environment = EnvironmentInfo(
         FontDomain(),
         "probe",
         "fixed",
-        [Capability.Basic]
+        if (vertical) [Capability.Basic, Capability.Vertical] else [Capability.Basic]
     )
     public override fun analyze(index: TextIndex, direction: Direction): Analysis {
         val count = index.graphemes.size - 1L

@@ -3,7 +3,7 @@ schema = 1
 [cone]
 group = "scoop"
 name = "scoop.text.layout"
-version = "0.2.1"
+version = "0.2.2"
 kind = "library"
 description = "连续段落、跨栏排版、文字几何与源映射"
 categories = ["text"]

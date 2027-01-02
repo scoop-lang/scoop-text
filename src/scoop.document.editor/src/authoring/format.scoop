@@ -160,7 +160,7 @@ internal fun formatForm(e: Editor, f: ToolFields, id: String): WordForm {
             f.toggle("spaces", "空格", e.viewOptions.showSpaces)
             f.toggle("tabs", "制表符", e.viewOptions.showTabs)
             f.toggle("paragraph", "段落标记", e.viewOptions.showParagraphs)
-            return f.form("标记只在编辑时显示，不会打印或写入文件。")
+            return f.form("选择关闭 ¶ 后仍要显示的标记。编辑标记不会打印或写入文件。")
         }
 
         case "样式库" -> {

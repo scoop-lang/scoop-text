@@ -26,6 +26,7 @@ export async function startEngine(progress = () => {}) {
       if ("tracking" in output) {
         output.canUndo = !!(output.tracking & 2);
         output.canRedo = !!(output.tracking & 4);
+        output.showAllMarks = !!(output.tracking & 32);
         output.tracking = !!(output.tracking & 1);
       }
       return output;

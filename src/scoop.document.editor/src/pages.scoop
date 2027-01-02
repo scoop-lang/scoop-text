@@ -33,8 +33,8 @@ public struct Piece(
         val position = local(p)
         if (!fragment.input.index.isBoundary(position.offset)) return None
         val snap = fragment.snap(position) ?: return None
-        val inner = fragment.caret(snap) ?: return None
-        return Some(rect(inner.primary))
+        val inner = fragment.insertionCaret(snap) ?: return None
+        return Some(rect(inner))
     }
     public fun boxes(r: ByteRange): Array<SelectionBox> {
         val overlap = intersect(r, range) ?: return []

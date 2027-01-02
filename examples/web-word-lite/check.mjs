@@ -1,6 +1,7 @@
 // Run the linked Wasm GC editor, the native Skia renderer and the actual DOCX
 // package using precisely the module paths that the public entry point loads.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -70,6 +71,37 @@ try {
   const editable = run("save").source;
   render(paginate(run("load", "", [], editable)));
   assert.equal(select().selected, combined);
+
+  // Formatting marks affect only the on-screen raster, never the saved text
+  // or the image used by printing and export.
+  run("new");
+  const plain = paginate(run("type", "甲 乙\t丙\u2028丁\n下一段"));
+  const manuscript = run("save").source;
+  const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+  const screen = state => digest(run("render", "", [0, state.generation, 0, 1, 1]).pixels);
+  const print = state => digest(run("render", "", [0, state.generation]).bytes);
+  const originalScreen = screen(plain), originalPrint = print(plain);
+  assert.equal(plain.showAllMarks, false);
+  const shown = paginate(run("command", "显示/隐藏编辑标记"));
+  assert.equal(shown.showAllMarks, true);
+  assert(shown.generation > plain.generation);
+  assert.notEqual(screen(shown), originalScreen);
+  assert.equal(print(shown), originalPrint);
+  assert.equal(shown.historyId, plain.historyId);
+  assert.equal(run("save").source, manuscript);
+  const hidden = paginate(run("command", "显示/隐藏编辑标记"));
+  assert.equal(hidden.showAllMarks, false);
+  assert.equal(screen(hidden), originalScreen);
+  assert.equal(hidden.historyId, plain.historyId);
+
+  const single = paginate(run("command", "单倍行距"));
+  const cursor = state => run("geometry", "", [0, state.generation]).caret;
+  const firstCaret = cursor(single);
+  const double = paginate(run("command", "双倍行距"));
+  const secondCaret = cursor(double);
+  assert(firstCaret.h > 0 && firstCaret.h <= single.size * 1.15 + 0.01);
+  assert(Math.abs(firstCaret.h - secondCaret.h) < 0.01);
+  assert(secondCaret.y > firstCaret.y);
 
   checkInk(run, paginate);
 

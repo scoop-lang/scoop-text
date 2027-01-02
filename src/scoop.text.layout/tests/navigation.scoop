@@ -22,6 +22,48 @@ private fun logicalPoint(
 @Test
 private class MovementTest {
     @Test
+    fun insertionBarFollowsFontBoxesWithoutChangingLineGeometry() {
+        LayoutEngine(Probe(vertical = true))
+            .use { engine ->
+                for (mode in allAxes) {
+                    val format = ParagraphFormat(
+                        writingMode = mode,
+                        lineHeight = LineHeight.Exact(50.0)
+                    )
+                    val large = probeStyle.{font: probeStyle.font.{size: 20.0}}
+                    val input = paragraphInput(stampForMovement, probeStyle, format) {
+                        text("a")
+                        span(large) { text("b") }
+                    }
+                    val f = engine.prepare(input).layout(150.0).fragment
+                    val small = f.insertionCaret(Position(1L, Affinity.Upstream))!!
+                    val big = f.insertionCaret(Position(1L))!!
+                    val line = f.caret(Position(1L))!!.primary
+                    val blank = engine.paragraph("", format).layout(150.0).fragment
+                    val empty = blank.insertionCaret(Position(0L))!!
+                    val horizontal = mode == WritingMode.HorizontalTb
+                    fun length(r: LayoutRect): Double = if (horizontal) r.height else r.width
+                    assertEquals(10.0, length(small))
+                    assertEquals(20.0, length(big))
+                    assertEquals(10.0, length(empty))
+                    assertEquals(50.0, length(line))
+                    if (horizontal) {
+                        assertEquals(line.x, small.x)
+                        assertEquals(line.x, big.x)
+                        assertEquals(f.lines[0L].baseline, small.y + 8.0)
+                        assertEquals(f.lines[0L].baseline, big.y + 16.0)
+                    } else {
+                        assertEquals(line.y, small.y)
+                        assertEquals(line.y, big.y)
+                        val rl = mode == WritingMode.VerticalRl
+                        assertEquals(f.lines[0L].baseline, small.x + (if (rl) 2.0 else 8.0))
+                        assertEquals(f.lines[0L].baseline, big.x + (if (rl) 4.0 else 16.0))
+                    }
+                }
+            }
+    }
+
+    @Test
     fun nearestRowAcrossAnExcludedBand() {
         LayoutEngine(EditorProbe())
             .use { engine ->

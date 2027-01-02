@@ -737,7 +737,22 @@ private class Desk(private val props: Props<DeskProps>, scope: ComponentScope) :
                         case _ -> Unit
                     }
                 }
-                if (input !==
+                if (input ===
+                    editor &&
+                    editor.marked ==
+                    None &&
+                    key.modifiers.shift &&
+                    !key.modifiers.alt &&
+                    (key.modifiers.control || key.modifiers.superKey) &&
+                    (
+                        key.logicalKey ==
+                            LogicalKey.Character("8") ||
+                            key.logicalKey ==
+                            LogicalKey.Character("*")
+                    )
+                ) {
+                    action("显示/隐藏编辑标记")
+                } else if (input !==
                     editor &&
                     input.marked ==
                     None &&
@@ -867,7 +882,8 @@ private class Desk(private val props: Props<DeskProps>, scope: ComponentScope) :
                                                     selection,
                                                     mark,
                                                     false,
-                                                    marks
+                                                    marks,
+                                                    options = Some(editor.viewOptions)
                                                 )
                                     }
                                 }
@@ -965,14 +981,16 @@ private class Desk(private val props: Props<DeskProps>, scope: ComponentScope) :
             val b = item.bounds
             val selected = item.tab ==
                 session.tab ||
+                (item.name == "显示/隐藏编辑标记" && editor.viewOptions.showAllMarks) ||
                 (item.name == "修订" && editor.tracking) ||
                 (item.name == "区分大小写" && session.actions.exactCase) ||
                 (item.name == "全词匹配" && session.actions.whole)
             if (selected || item.tab == -1L)
                 c.drawRoundRect(b, 5.0, 5.0, Paint(if (selected) tint else Color(0.96, 0.97, 0.98)))
-            val size = if (b.width < 57.0 && item.name.charLength > 3L) 10.0 else 12.5
-            val x = b.x + (b.width - item.name.charLength.toDouble() * size) / 2.0
-            studio.label(c, item.name, x, b.y + 6.0, size, if (selected) teal else ink, selected)
+            val title = if (item.name == "显示/隐藏编辑标记") "¶" else item.name
+            val size = if (b.width < 57.0 && title.charLength > 3L) 10.0 else 12.5
+            val x = b.x + (b.width - title.charLength.toDouble() * size) / 2.0
+            studio.label(c, title, x, b.y + 6.0, size, if (selected) teal else ink, selected)
         }
         panel?.paint(c, w)
         val paper = layout.book.story.paper

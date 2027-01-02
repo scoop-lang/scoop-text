@@ -3,6 +3,8 @@ package scoop.document.editor
 import scoop.graphics.*
 import scoop.text.*
 import scoop.text.layout.*
+import scoop.text.layout.skia.PaintStyle
+import scoop.text.layout.skia.uniformPalette
 
 /** Derive atomic groups only once the paragraph's actual writing mode is
  * known. Storage, editing, and search keep the original bytes and style runs.
@@ -117,16 +119,39 @@ internal fun Studio.drawEditingMarks(c: Canvas, piece: Piece, story: Story, view
         return
     val text = index.slice(piece.range)
     var offset = piece.range.start
-    val pen = Color(0.15, 0.49, 0.76, 0.8)
-    fun mark(at: Long, value: String) {
+    val pen = uniformPalette(PaintStyle(Color(0.15, 0.49, 0.76, 0.8)))
+    fun mark(at: Long, value: String, end: Long? = None) {
         val r = piece.caret(Position(at)) ?: return
-        label(c, value, r.x, r.y, 10.0, pen)
+        val vertical = r.width > r.height
+        val extent = if (vertical) r.width else r.height
+        val size = if (extent >= 22.0) 14.0 else if (extent >= 15.0) 12.0 else 9.0
+        val fragment = labelFragment(value, size)
+        val ink = fragment.inkBounds ?:
+            LayoutRect(0.0, 0.0, fragment.size.width, fragment.size.height)
+        // Centre visible ink on the insertion bar, not the top of the line.
+        // Use both text edges for spaces and tabs, including justified runs.
+        val next = if (end != None) piece.caret(Position(end!!, Affinity.Upstream)) else None
+        val across = if (vertical) r.y else r.x
+        val other = if (vertical) next?.y else next?.x
+        val center = if (other != None) (across + other!!) * 0.5 else across + size * 0.4
+        val x = if (vertical) r.x + r.width * 0.5 else center
+        val y = if (vertical) center else r.y + r.height * 0.5
+        renderer
+            .draw(
+                c,
+                fragment,
+                Point(x - ink.x - ink.width * 0.5, y - ink.y - ink.height * 0.5),
+                pen
+            )
     }
     for (ch in text) {
-        if (spaces && ch == ' ') mark(offset, "·")
-        if (tabs && ch == '\t') mark(offset, "→")
+        val end = offset + ch.toString().byteLength
+        if (spaces && ch == ' ') mark(offset, "·", Some(end))
+        if (spaces && ch.code == 160) mark(offset, "°", Some(end))
+        if (spaces && ch.code == 12288) mark(offset, "□", Some(end))
+        if (tabs && ch == '\t') mark(offset, "→", Some(end))
         if (paragraphs && ch.code == 8232) mark(offset, "↵")
-        offset += ch.toString().byteLength
+        offset = end
     }
     if (paragraphs &&
         (
